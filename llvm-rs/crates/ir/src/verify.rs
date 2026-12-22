@@ -354,6 +354,52 @@ const NO_DUMP: &str = "\u{2}";
 /// call (`Check(..., ArgVal, &Call)`): the mark, then the argument's index.
 const ARG_MARK: char = '\u{3}';
 
+/// A note on an error about the module's own structure, such as an index out
+/// of range: printing the module is not safe.
+const MALFORMED: &str = "\u{4}";
+
+/// The most errors one call reports. C++ stops at the first failed `Check`
+/// of a visitor, but the checks of a call's attributes are functions of
+/// their own, and several can fail.
+const MAX_CALL_ERRORS: usize = 8;
+
+/// Keeps the errors of one instruction, `errors[before..]`, that C++ would
+/// report: the first, and for a call the first with each message. The text
+/// of the instruction follows each of them, so without a bound an
+/// instruction with n failures would print n times its own size.
+fn limit_instruction_errors(errors: &mut Vec<VerifyError>, before: usize, kind: &InstKind) {
+    if errors.len() - before < 2 {
+        return;
+    }
+    if !matches!(
+        kind,
+        InstKind::Call { .. } | InstKind::Invoke { .. } | InstKind::CallBr { .. }
+    ) {
+        errors.truncate(before + 1);
+        return;
+    }
+    let mut kept = before;
+    for at in before..errors.len() {
+        if errors[before..kept]
+            .iter()
+            .all(|error| error.message != errors[at].message)
+        {
+            errors.swap(kept, at);
+            kept += 1;
+            if kept - before == MAX_CALL_ERRORS {
+                break;
+            }
+        }
+    }
+    errors.truncate(kept);
+}
+
+fn malformed(message: impl Into<String>) -> VerifyError {
+    let mut error = Error::verify(message);
+    error.notes.push(MALFORMED.to_string());
+    error
+}
+
 fn without_dump(mut error: VerifyError) -> VerifyError {
     error.notes.push(NO_DUMP.to_string());
     error
@@ -385,8 +431,7 @@ fn mark_instruction_dump(error: &mut VerifyError, func_id: FuncId, inst_id: Inst
 
 /// Replaces every dump note with the marked instruction's text (and its
 /// argument's, if asked), printed once for all of them, and drops the other
-/// marks. An error about the module's own structure (an index out of range)
-/// means printing it is not safe, and then no dump is printed.
+/// marks. A `malformed` module is not safe to print, and gets no dump.
 fn render_instruction_dumps(module: &Module, errors: &mut [VerifyError]) {
     let parse = |note: &str| -> Option<(FuncId, InstId, Option<u32>)> {
         let mut fields = note.strip_prefix(DUMP_MARK)?.split(' ');
@@ -398,11 +443,9 @@ fn render_instruction_dumps(module: &Module, errors: &mut [VerifyError]) {
         };
         Some((func, inst, arg))
     };
-    let malformed = errors.iter().any(|error| {
-        error.message.contains(" is out of range")
-            || error.message.contains("does not point back")
-            || error.message.contains("targets an unknown block")
-    });
+    let malformed = errors
+        .iter()
+        .any(|error| error.notes.iter().any(|note| note == MALFORMED));
     let mut wanted = FastHashSet::default();
     let mut wanted_args = FastHashSet::default();
     for error in errors.iter() {
@@ -427,7 +470,7 @@ fn render_instruction_dumps(module: &Module, errors: &mut [VerifyError]) {
         let notes = std::mem::take(&mut error.notes);
         for note in notes {
             let Some((func, inst, arg)) = parse(&note) else {
-                if note != NO_DUMP && !note.starts_with(ARG_MARK) {
+                if note != NO_DUMP && note != MALFORMED && !note.starts_with(ARG_MARK) {
                     error.notes.push(note);
                 }
                 continue;
@@ -2008,14 +2051,16 @@ fn param_kinds(module: &Module, attrs: &[Attribute], checked: &mut AttrCheckCach
     kinds
 }
 
-/// The allockind mask of a function's or call's attributes, groups
-/// included; each group is read once.
+/// The allockind mask of a function's or call's attributes. LLParser merges
+/// the groups over the attributes written directly, whatever their order, so
+/// the last group that has one wins. Each group is read once.
 fn allockind_mask(
     module: &Module,
     attrs: &[Attribute],
     checked: &mut AttrCheckCache,
 ) -> Option<u64> {
-    let mut mask = None;
+    let mut direct = None;
+    let mut grouped = None;
     for attr in attrs {
         let text = attr.0.trim();
         if let Some(number) = group_ref_number(text) {
@@ -2028,12 +2073,12 @@ fn allockind_mask(
                     .find(|text| text.starts_with("allockind("))
                     .and_then(|text| crate::attrs::parse_allockind(text))
             });
-            mask = found.or(mask);
+            grouped = found.or(grouped);
         } else if text.starts_with("allockind(") {
-            mask = crate::attrs::parse_allockind(text).or(mask);
+            direct = crate::attrs::parse_allockind(text).or(direct);
         }
     }
-    mask
+    grouped.or(direct)
 }
 
 /// Verifier::verifyFunctionAttrs on `allockind`, for a function or a call
@@ -2196,6 +2241,7 @@ fn verify_function_attributes(
     checked: &mut AttrCheckCache,
     errors: &mut Vec<VerifyError>,
 ) {
+    let before = errors.len();
     verify_attribute_set(
         module,
         &function.attrs,
@@ -2205,6 +2251,10 @@ fn verify_function_attributes(
         checked,
         errors,
     );
+    // An allocsize error ends verifyFunctionAttrs before it reads allockind.
+    let allocsize_failed = errors[before..]
+        .iter()
+        .any(|error| error.message.starts_with("'allocsize'"));
     let context = format!("@{}", module.name(function.name));
     verify_attribute_slot(
         module,
@@ -2266,7 +2316,9 @@ fn verify_function_attributes(
         checked,
         errors,
     );
-    verify_allockind(module, &function.attrs, ret, &context, checked, errors);
+    if !allocsize_failed {
+        verify_allockind(module, &function.attrs, ret, &context, checked, errors);
+    }
 }
 
 /// Verifier::verifyFunctionAttrs: a parameter that is captured through the
@@ -2731,9 +2783,12 @@ fn verify_immarg_operands(
         let callee_attrs = function.map_or(&[][..], |function| function.param_attrs(index));
         let (callee_immarg, callee_range) = immarg_info(module, callee_attrs, checked);
         if call_immarg && !callee_immarg {
-            errors.push(Error::verify(format!(
-                "immarg may not apply only to call sites in {context}"
-            )));
+            errors.push(with_arg_dump(
+                Error::verify(format!(
+                    "immarg may not apply only to call sites in {context}"
+                )),
+                index,
+            ));
         }
         if (call_immarg || callee_immarg) && call_range.is_some() {
             errors.push(Error::verify(format!(
@@ -3445,12 +3500,12 @@ fn verify_function(
             }
             if let Some(result) = function.inst_result(inst_id) {
                 if result as usize >= function.locals.len() {
-                    errors.push(Error::verify(format!(
+                    errors.push(malformed(format!(
                         "instruction result in @{} is out of range",
                         module.name(function.name)
                     )));
                 } else if function.local(result).def() != Some(inst_id) {
-                    errors.push(Error::verify(format!(
+                    errors.push(malformed(format!(
                         "instruction result in @{} does not point back to the instruction",
                         module.name(function.name)
                     )));
@@ -3467,6 +3522,7 @@ fn verify_function(
                 checked,
                 errors,
             );
+            limit_instruction_errors(errors, before, &inst.kind);
             for error in &mut errors[before..] {
                 mark_instruction_dump(error, func_id, inst_id);
             }
@@ -3706,7 +3762,8 @@ fn constant_is_zero(
     result
 }
 
-fn switch_case_key(module: &Module, case: crate::constant::ConstId) -> Option<u128> {
+/// The value of a switch case, or `None` when it is not a constant integer.
+pub(crate) fn switch_case_key(module: &Module, case: crate::constant::ConstId) -> Option<u128> {
     match module.constant(case).kind {
         ConstKind::Int(value) => Some(value),
         ConstKind::ZeroInitializer => Some(0),
@@ -3741,10 +3798,13 @@ fn verify_inline_asm_call(
     else {
         return;
     };
-    let mut fail = |message: &str| errors.push(Error::verify(message));
     if asm.unwind && matches!(inst.kind, InstKind::CallBr { .. }) {
-        return fail("Unwinding from Callbr is not allowed");
+        errors.push(without_dump(Error::verify(
+            "Unwinding from Callbr is not allowed",
+        )));
+        return;
     }
+    let mut fail = |message: &str| errors.push(Error::verify(message));
     let mut arg_no = 0;
     let mut labels = 0;
     for constraint in parse_constraints(&asm.constraints) {
@@ -3857,7 +3917,7 @@ fn verify_instruction(
             ..
         } => {
             if *elem_ty as usize >= module.types.len() {
-                errors.push(Error::verify("alloca element type is out of range"));
+                errors.push(malformed("alloca element type is out of range"));
             } else {
                 // Verifier::visitAllocaInst; the parser only checks the size
                 // of an alloca without an alignment.
@@ -4169,9 +4229,7 @@ fn verify_instruction(
                     continue;
                 }
                 if function.blocks.try_get(*block).is_none() {
-                    errors.push(Error::verify(
-                        "callbr label argument targets an unknown block",
-                    ));
+                    errors.push(malformed("callbr label argument targets an unknown block"));
                 }
             }
         }
@@ -4193,6 +4251,7 @@ fn verify_instruction(
             }
             if verify_call_signature(module, data, result_ty, errors) {
                 verify_call_attributes(module, data, "an invoke", checked, errors);
+                verify_is_fpclass_mask(module, data, errors);
                 if let OperandKind::Function(id) = callee.kind()
                     && let Some(target) = module.functions.try_get(id)
                     && !invokable_intrinsic(module.name(target.name))
@@ -4374,7 +4433,7 @@ fn verify_instruction(
         InstKind::Cast { op, value, to, .. } => {
             check_operand(module, function, *value, errors, "cast value");
             if *to as usize >= module.types.len() {
-                errors.push(Error::verify("cast target type is out of range"));
+                errors.push(malformed("cast target type is out of range"));
             } else {
                 if result_ty != Some(*to) {
                     errors.push(Error::verify("cast result type does not match its target"));
@@ -4434,7 +4493,7 @@ fn verify_instruction(
                 let constant = module.constant(*case);
                 if constant.ty != value.ty {
                     errors.push(Error::verify(
-                        "switch case type does not match the value type",
+                        "Switch constants must all be same type as switch value!",
                     ));
                 }
                 check_block(function, *block, errors, "switch case target");
@@ -4792,14 +4851,14 @@ fn check_const_operand(
             Some(_) => errors.push(Error::verify(format!(
                 "{what} type does not match the constant"
             ))),
-            None => errors.push(Error::verify(format!("{what} constant is out of range"))),
+            None => errors.push(malformed(format!("{what} constant is out of range"))),
         },
         OperandKind::Global(id) => match module.globals.try_get(id) {
             Some(global) if module.types.is_valid(global.ty) => {}
             Some(_) => errors.push(Error::verify(format!(
                 "{what} refers to an undefined global"
             ))),
-            None => errors.push(Error::verify(format!("{what} global is out of range"))),
+            None => errors.push(malformed(format!("{what} global is out of range"))),
         },
         OperandKind::Function(id) => match module.functions.try_get(id) {
             Some(function) if module.types.is_valid(function.ty) => {}
@@ -4807,7 +4866,7 @@ fn check_const_operand(
             Some(_) => errors.push(Error::verify(format!(
                 "{what} refers to an undefined function"
             ))),
-            None => errors.push(Error::verify(format!("{what} function is out of range"))),
+            None => errors.push(malformed(format!("{what} function is out of range"))),
         },
         OperandKind::Local(_) => {
             errors.push(Error::verify(format!("{what} is a local value")));
@@ -4845,7 +4904,7 @@ fn check_operand(
     match operand.kind() {
         OperandKind::Local(id) => {
             if id as usize >= function.locals.len() {
-                errors.push(Error::verify(format!("{what} local value is out of range")));
+                errors.push(malformed(format!("{what} local value is out of range")));
             } else if function.local_type(id) != operand.ty {
                 errors.push(Error::verify(format!(
                     "{what} type does not match the local value"
@@ -4864,14 +4923,14 @@ fn check_operand(
             Some(_) => errors.push(Error::verify(format!(
                 "{what} type does not match the constant"
             ))),
-            None => errors.push(Error::verify(format!("{what} constant is out of range"))),
+            None => errors.push(malformed(format!("{what} constant is out of range"))),
         },
         OperandKind::Global(id) => match module.globals.try_get(id) {
             Some(global) if module.types.is_valid(global.ty) => {}
             Some(_) => errors.push(Error::verify(format!(
                 "{what} refers to an undefined global"
             ))),
-            None => errors.push(Error::verify(format!("{what} global is out of range"))),
+            None => errors.push(malformed(format!("{what} global is out of range"))),
         },
         OperandKind::Function(id) => match module.functions.try_get(id) {
             Some(function_ref) if module.types.is_valid(function_ref.ty) => {}
@@ -4879,11 +4938,11 @@ fn check_operand(
             Some(_) => errors.push(Error::verify(format!(
                 "{what} refers to an undefined function"
             ))),
-            None => errors.push(Error::verify(format!("{what} function is out of range"))),
+            None => errors.push(malformed(format!("{what} function is out of range"))),
         },
         OperandKind::Metadata(id) => {
             if module.metadata.try_get(id).is_none() {
-                errors.push(Error::verify(format!("{what} metadata is out of range")));
+                errors.push(malformed(format!("{what} metadata is out of range")));
             } else if !matches!(module.types.get(operand.ty), Type::Metadata) {
                 errors.push(Error::verify(format!(
                     "{what} metadata has a non-metadata type"
@@ -5050,7 +5109,7 @@ fn check_block(
     what: &str,
 ) {
     if block.index() >= function.blocks.len() {
-        errors.push(Error::verify(format!("{what} is out of range")));
+        errors.push(malformed(format!("{what} is out of range")));
     }
 }
 

@@ -7329,6 +7329,59 @@ define void @f() {
     );
 }
 
+/// LLParser merges attribute groups over the attributes written directly,
+/// before or after them.
+#[test]
+fn an_attribute_groups_allockind_overrides_a_direct_one() {
+    let source = |attrs: &str, group: &str| {
+        format!("declare ptr @a(i64) {attrs}\nattributes #0 = {{ allockind(\"{group}\") }}\n")
+    };
+    for attrs in ["#0 allockind(\"free\")", "allockind(\"free\") #0"] {
+        let module = parse_module(&source(attrs, "alloc")).expect("parse");
+        verify_module(&module).expect("the group's alloc counts");
+    }
+    let module = parse_module(&source("allockind(\"alloc\") #0", "free")).expect("parse");
+    let errors = verify_module(&module).expect_err("the group's free counts");
+    assert!(
+        errors[0]
+            .message
+            .starts_with("'allockind(\"free\")' requires a void or integer return type"),
+        "{errors:?}"
+    );
+}
+
+/// A value of an instruction is printed after a message as the whole
+/// instruction, and one instruction's failures do not each print it.
+#[test]
+fn verifier_dumps_print_an_instruction_argument_in_full_and_are_bounded() {
+    let module = parse_module(
+        "declare ptr @llvm.returnaddress.p0(i32)\ndefine ptr @f(i32 %x) {\n  \
+         %n = add i32 %x, 1\n  %y = call ptr @llvm.returnaddress.p0(i32 %n)\n  ret ptr %y\n}\n",
+    )
+    .expect("parse");
+    let errors = verify_module(&module).expect_err("an immarg that is no immediate");
+    assert_eq!(
+        errors[0].notes,
+        [
+            "  %n = add i32 %x, 1",
+            "  %y = call ptr @llvm.returnaddress.p0(i32 %n)"
+        ]
+    );
+    let count = 200;
+    let source = format!(
+        "define void @f() {{\n  call void (...) @g({})\n  ret void\n}}\ndeclare void @g(...)\n",
+        vec!["i32 immarg 1"; count].join(", ")
+    );
+    let module = parse_module(&source).expect("parse");
+    let errors = verify_module(&module).expect_err("immarg on a call to a function");
+    let dumped: usize = errors
+        .iter()
+        .flat_map(|error| &error.notes)
+        .map(String::len)
+        .sum();
+    assert!(dumped < 9 * source.len(), "{dumped} bytes of notes");
+}
+
 #[test]
 fn wmma_upgrades_only_the_intrinsics_autoupgrade_names() {
     // An iu4 call with today's six operands is not a legacy form: its implicit
