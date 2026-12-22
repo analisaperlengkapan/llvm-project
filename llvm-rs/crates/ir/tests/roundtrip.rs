@@ -3045,6 +3045,30 @@ entry:
     );
 }
 
+/// DataLayout::parsePointerSpec: a name in parentheses may follow the number
+/// of an address space, and the last specification of one wins.
+#[test]
+fn named_address_spaces_have_their_own_layout() {
+    let printed = roundtrip(
+        "target datalayout = \"e-p1(global):32:32-p2:64:64-p2:16:16\"\n\
+         define void @f(ptr addrspace(1) %p) {\n  %a = load ptr addrspace(1), ptr addrspace(1) %p\n  \
+         %b = load ptr addrspace(2), ptr addrspace(1) %p\n  ret void\n}\n",
+    );
+    assert!(
+        printed.contains("%a = load ptr addrspace(1), ptr addrspace(1) %p, align 4\n"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("%b = load ptr addrspace(2), ptr addrspace(1) %p, align 2\n"),
+        "{printed}"
+    );
+    // An empty layout is none.
+    let printed = roundtrip("target datalayout = \"\"\n@g = global i32 0\n");
+    assert!(!printed.contains("datalayout"), "{printed}");
+    let error = parse_module("target triple = 5\n").expect_err("a number for a string");
+    assert_eq!(error.message, "expected string constant");
+}
+
 #[test]
 fn vector_alignment_uses_explicit_vector_spec() {
     let source = r#"
@@ -10335,6 +10359,7 @@ fn data_layouts_are_checked_like_data_layout_parse() {
     }
     // A non-ASCII specifier is named whole, where C++ prints its first byte.
     assert_eq!(
+        // A gap: C++ prints the first byte only, which no String can hold.
         validate_data_layout("\u{e9}").err().as_deref(),
         Some("unknown specifier '\u{e9}'")
     );

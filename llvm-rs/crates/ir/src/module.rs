@@ -11620,6 +11620,7 @@ impl Module {
             .and_then(|layout| {
                 layout
                     .split('-')
+                    .rev()
                     .find_map(|part| part.strip_prefix('A'))
                     .and_then(|value| value.parse().ok())
             })
@@ -12483,20 +12484,18 @@ fn normalize_layout_key(name: &str) -> Option<(u8, u32)> {
     }
 }
 
+/// The address space of a pointer specification's first component, `None`
+/// for any other specification: `p[<flags>][<number>][(<name>)]`, as
+/// [`validate_pointer_spec`] checks it.
 fn parse_pointer_addrspace(name: &str) -> Option<u32> {
-    let mut rest = name.strip_prefix('p')?;
-    while let Some(flag) = rest.chars().next() {
-        match flag {
-            'e' | 'u' | 'z' | 'o' => rest = &rest[1..],
-            c if c.is_ascii_alphabetic() => return None,
-            _ => break,
-        }
-    }
+    let rest = name.strip_prefix('p')?;
+    let rest = rest.trim_start_matches(['e', 'u', 'z', 'o']);
     if rest.is_empty() {
-        Some(0)
-    } else {
-        rest.parse::<u32>().ok()
+        return Some(0);
     }
+    layout_addrspace_and_name(rest)
+        .ok()
+        .map(|(addrspace, _)| addrspace)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

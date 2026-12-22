@@ -7528,7 +7528,8 @@ impl<'a> Parser<'a> {
                 if let Some((value, span)) = layout.take() {
                     crate::module::validate_data_layout(&value)
                         .map_err(|message| Error::parse_at(message, span))?;
-                    self.module.set_data_layout(Some(value));
+                    self.module
+                        .set_data_layout((!value.is_empty()).then_some(value));
                     self.program_addrspace.set(None);
                     self.align_cache.clear();
                 }
@@ -11115,12 +11116,13 @@ impl<'a> Parser<'a> {
             TokenKind::AttrGroup(value) => Ok(group_reference_attribute(value)),
             TokenKind::Str(key) => {
                 if self.eat_punct('=') {
-                    let value = match self.take().kind {
+                    let value_token = self.take();
+                    let value = match value_token.kind {
                         TokenKind::Str(bytes) => bytes,
-                        other => {
+                        _ => {
                             return Err(Error::parse_at(
-                                format!("expected a string, found {other:?}"),
-                                token.span,
+                                "expected string constant",
+                                value_token.span,
                             ));
                         }
                     };
@@ -16342,17 +16344,14 @@ impl<'a> Parser<'a> {
                 String::from_utf8(bytes.into_owned())
                     .map_err(|_| self.error("string literal is not valid UTF-8"))
             }
-            other => Err(self.error(format!("expected a string, found {other:?}"))),
+            _ => Err(self.error("expected string constant")),
         }
     }
 
     fn expect_rc_string(&mut self) -> Result<Arc<str>> {
         let token = self.take();
         let TokenKind::Str(bytes) = token.kind else {
-            return Err(Error::parse_at(
-                format!("expected a string, found {:?}", token.kind),
-                token.span,
-            ));
+            return Err(Error::parse_at("expected string constant", token.span));
         };
         match bytes {
             Cow::Borrowed(bytes) => {
@@ -16379,10 +16378,7 @@ impl<'a> Parser<'a> {
         let token = self.take();
         match token.kind {
             TokenKind::Str(bytes) => Ok(bytes.into_owned()),
-            other => Err(Error::parse_at(
-                format!("expected a string, found {other:?}"),
-                token.span,
-            )),
+            _ => Err(Error::parse_at("expected string constant", token.span)),
         }
     }
 

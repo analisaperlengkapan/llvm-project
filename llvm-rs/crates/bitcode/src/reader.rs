@@ -609,6 +609,8 @@ fn read_bitcode_named_impl(
         function_param_pointee_presence: Vec::new(),
         old_type_ids: OldTypeIds::default(),
         constant_type_index: None,
+        layout: String::new(),
+        layout_resolved: false,
         asm_features: None,
         asm_cpu: None,
         types: Vec::new(),
@@ -682,6 +684,7 @@ fn read_bitcode_named_impl(
     stream.for_each_item(&mut |item| reader.read_module_item(item), &mut |position| {
         release(wrapper_offset + position.saturating_sub(64 * 1024));
     })?;
+    reader.resolve_data_layout()?;
     reader.finish_metadata()?;
     if reader.module.source_filename.is_none()
         && let Some(module_id) = module_id
@@ -725,14 +728,6 @@ fn read_bitcode_named_impl(
     reader.module.fold_trivial_constants();
     reader.module.expand_removed_const_exprs();
     reader.upgrade_global_ctors_dtors();
-    if let Some(layout) = reader.module.data_layout().map(str::to_owned) {
-        // The reader's ResolveDataLayout: DataLayout::parse after the
-        // upgrade, and its error is the reader's.
-        let layout =
-            llvm_rust_ir::canonicalize_data_layout(&layout, reader.module.target_triple.as_deref());
-        llvm_rust_ir::validate_data_layout(&layout).map_err(Error::bitcode)?;
-        reader.module.set_data_layout(Some(layout));
-    }
     let intrinsic_names: Vec<_> = reader
         .module
         .functions
@@ -1030,6 +1025,9 @@ struct Reader {
     function_param_pointee_presence: Vec<bool>,
     old_type_ids: OldTypeIds,
     constant_type_index: Option<u64>,
+    /// The module's data layout as written, until `resolve_data_layout`.
+    layout: String,
+    layout_resolved: bool,
     asm_features: Option<String>,
     asm_cpu: Option<String>,
     types: Vec<TypeId>,
@@ -1173,9 +1171,30 @@ impl Reader {
         Ok(())
     }
 
+    /// The reader's ResolveDataLayout: upgrades and parses the layout before
+    /// the first function needs it, once, or at the end of the module. Its
+    /// error is DataLayout::parse's.
+    fn resolve_data_layout(&mut self) -> Result<()> {
+        if self.layout_resolved {
+            return Ok(());
+        }
+        self.layout_resolved = true;
+        let layout = llvm_rust_ir::canonicalize_data_layout(
+            &self.layout,
+            self.module.target_triple.as_deref(),
+        );
+        llvm_rust_ir::validate_data_layout(&layout).map_err(Error::bitcode)?;
+        self.module
+            .set_data_layout((!layout.is_empty()).then_some(layout));
+        Ok(())
+    }
+
     fn read_module_item(&mut self, item: &Item) -> Result<()> {
         match item {
             Item::Record(record) => match record.code {
+                MODULE_TRIPLE if self.layout_resolved => {
+                    return Err(Error::bitcode("target triple too late in module"));
+                }
                 MODULE_VERSION => {
                     self.module_version = record.operands.first().copied().unwrap_or(1);
                 }
@@ -1186,13 +1205,13 @@ impl Reader {
                     );
                 }
                 MODULE_DATALAYOUT => {
+                    if self.layout_resolved {
+                        return Err(Error::bitcode("datalayout too late in module"));
+                    }
+                    // A second record continues the first (convertToString).
                     let layout = bytes_to_utf8(&record.operands)
                         .ok_or_else(|| Error::bitcode("data layout is not valid UTF-8"))?;
-                    let layout = llvm_rust_ir::canonicalize_data_layout(
-                        &layout,
-                        self.module.target_triple.as_deref(),
-                    );
-                    self.module.set_data_layout(Some(layout));
+                    self.layout.push_str(&layout);
                 }
                 MODULE_ASM => {
                     let text: Vec<u8> = record.operands.iter().map(|b| *b as u8).collect();
@@ -1242,6 +1261,7 @@ impl Reader {
                     self.note_module_value_type_id(record, value);
                 }
                 MODULE_FUNCTION => {
+                    self.resolve_data_layout()?;
                     let value = self.values.len();
                     self.read_function(record)?;
                     self.note_module_value_type_id(record, value);
@@ -1279,7 +1299,10 @@ impl Reader {
                 SYNC_SCOPE_NAMES_BLOCK => self.read_sync_scope_names(child)?,
                 METADATA_BLOCK => self.read_metadata_block(child, None)?,
                 METADATA_KIND_BLOCK => self.read_metadata_kinds(child)?,
-                FUNCTION_BLOCK => self.read_body(child)?,
+                FUNCTION_BLOCK => {
+                    self.resolve_data_layout()?;
+                    self.read_body(child)?;
+                }
                 USELIST_BLOCK => self.read_use_lists(child, None)?,
                 VALUE_SYMTAB_BLOCK => self.read_module_vst(child)?,
                 MODULE_STRTAB_BLOCK => self.read_module_strtab(child)?,
@@ -12654,6 +12677,8 @@ mod tests {
             x86_byval_cache: FastHashMap::default(),
             without_align_cache: std::cell::RefCell::new(FastHashMap::default()),
             asm_cpu: None,
+            layout: String::new(),
+            layout_resolved: false,
             asm_features: None,
             attr_lists: Vec::new(),
             debug_info_version: None,

@@ -5948,3 +5948,18 @@ fn reader_rejects_an_invalid_data_layout() {
     let bytes = write_bitcode(&mut module).expect("write bitcode");
     read_bitcode(&bytes).expect("a valid layout");
 }
+
+/// The layout is parsed before the first function body is read. A module with
+/// `e-i32:0` and a load of i32 without an alignment once reached the
+/// alignment of i32 first, and panicked.
+#[test]
+fn reader_checks_the_data_layout_before_function_bodies() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/data_layout_zero_alignment.bc");
+    let bytes = fs::read(path).expect("read the fixture");
+    let error = read_bitcode(&bytes).expect_err("an ABI alignment of zero");
+    assert!(
+        error.to_string().contains("ABI alignment must be non-zero"),
+        "{error}"
+    );
+}
