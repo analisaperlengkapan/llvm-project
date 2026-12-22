@@ -456,6 +456,15 @@ def alias_scope_list_shared(n):
     return s + "".join(f"!{k + 2} = distinct !{{!{k + 2}, !1}}\n" for k in range(n))
 
 
+@shape(8000)
+@rejected
+def call_with_failing_arguments(n):
+    # n arguments of one call each fail the same check. The call's text
+    # follows its message, so printing it for every one made that n * n.
+    s = "declare void @g(...)\ndefine void @f() {\n  call void (...) @g("
+    return s + ", ".join("i32 immarg 1" for _ in range(n)) + ")\n  ret void\n}\n"
+
+
 @shape(4000, rust_only=True)
 @rejected
 def alias_scope_wide_shared(n):
@@ -1255,6 +1264,19 @@ def switch_phi_constexprs(n):
             f"  ret i32 %r{k}\n"
         )
     return s + "}\n"
+
+
+@shape(500)
+def nested_vector_bitcasts(n):
+    # n casts of one n-lane vector, back and forth between two types: each
+    # level folds element by element, to a vector already folded.
+    lanes = ", ".join(f"i32 {k + 1}" for k in range(n))
+    value, ty = f"<{lanes}>", "i32"
+    for _ in range(n):
+        other = "float" if ty == "i32" else "i32"
+        value = f"bitcast (<{n} x {ty}> {value} to <{n} x {other}>)"
+        ty = other
+    return f"@g = global <{n} x {ty}> {value}\n"
 
 
 @shape(1000, rust_only=True)

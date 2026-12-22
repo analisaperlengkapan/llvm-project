@@ -497,6 +497,28 @@ needs no test.
 - **Upstream:** not reported yet. Found in review of the debug-info
   verifier (PR 41).
 
+## D-0020: inalloca on a variadic argument of a function without parameters
+
+- **Input:** `llvm-as` on a call that passes `inalloca` through `...` to a
+  function type with no fixed parameter:
+  ```llvm
+  declare void @v(...)
+  define void @f(ptr %p) {
+    call void (...) @v(i32 1, ptr inalloca(i32) %p)
+    ret void
+  }
+  ```
+- **C++** (oracle at upstream d049f49a2665): `Verifier::visitCallBase` sees
+  an `inalloca` argument and reads the operand of the last fixed parameter,
+  `FTy->getNumParams() - 1`. With no parameter that index wraps: the
+  assertion `i < arg_size() && "Out of bounds!"` in
+  `CallBase::getArgOperand` fails, and without assertions `llvm-as` crashes.
+- **Rust:** accepts the call. `inalloca` is on the last argument, which is
+  all `visitCallBase` asks of a variadic one.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in review of the parameter attribute
+  checks (PR 37).
+
 ## Closed
 
 None yet.

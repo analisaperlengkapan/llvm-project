@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 371,
-   "PASS": 944,
+   "FAIL": 369,
+   "PASS": 946,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 367,
-   "PASS": 766,
+   "FAIL": 365,
+   "PASS": 768,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -1155,7 +1155,7 @@
    "rust": true
   },
   "Assembler/insertvalue-invalid-type.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/internal-hidden-alias.ll": {
@@ -1227,7 +1227,7 @@
    "rust": true
   },
   "Assembler/invalid-c-style-comment1.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-c-style-comment2.ll": {
