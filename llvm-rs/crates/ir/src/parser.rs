@@ -2981,30 +2981,15 @@ fn split_attr_tokens(text: &str) -> Vec<String> {
     out
 }
 
-fn merge_intrinsic_attrs(existing: Vec<Attribute>, add: &str, is_function: bool) -> Vec<Attribute> {
+/// The attributes in the text of an intrinsic's attribute list, in LLVM's
+/// order and each once.
+fn intrinsic_attributes(text: &str, is_function: bool) -> Vec<Attribute> {
     let mut seen = FastHashSet::default();
-    let mut attrs: Vec<Attribute> = existing
+    let mut attrs: Vec<Attribute> = split_attr_tokens(text)
         .into_iter()
-        .filter(|attr| !attr.0.trim().starts_with('#'))
-        .filter(|attr| seen.insert(attribute_key(&attr.0).to_string()))
+        .filter(|token| seen.insert(attribute_key(token).to_string()))
+        .map(Attribute)
         .collect();
-    for token in split_attr_tokens(add) {
-        let key = attribute_key(&token);
-        if key == "captures" {
-            attrs.retain(|attr| attribute_key(&attr.0) != "nocapture");
-            seen.clear_for_reuse();
-            seen.extend(attrs.iter().map(|attr| attribute_key(&attr.0).to_string()));
-        }
-        if is_function && key == "memory" {
-            attrs.retain(|attr| !is_memory_attribute(&attr.0));
-            seen.clear_for_reuse();
-            seen.extend(attrs.iter().map(|attr| attribute_key(&attr.0).to_string()));
-        }
-        if !seen.insert(key.to_string()) {
-            continue;
-        }
-        attrs.push(Attribute(token));
-    }
     if is_function && let Some(memory) = canonical_memory_attribute(&attrs) {
         attrs.retain(|attr| !is_memory_attribute(&attr.0));
         attrs.push(Attribute(memory));
@@ -6390,18 +6375,18 @@ fn zero_gep_index(module: &Module, index: &GepIndex) -> bool {
     }
 }
 
+/// The attributes `UpgradeIntrinsicFunction` gives every declaration of a
+/// known intrinsic whose signature is valid: the intrinsic's own. Whatever
+/// the declaration was written with is gone before the verifier runs.
 pub fn upgrade_intrinsic_declarations(module: &mut Module) {
     let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
-    let mut empty_merged: FastHashMap<(&'static str, bool), Arc<Vec<Attribute>>> =
-        FastHashMap::default();
-    let mut merge = |existing: Vec<Attribute>, add: &'static str, is_function: bool| {
-        if existing.is_empty() {
-            Arc::clone(empty_merged.entry((add, is_function)).or_insert_with(|| {
-                into_attributes(merge_intrinsic_attrs(Vec::new(), add, is_function))
-            }))
-        } else {
-            into_attributes(merge_intrinsic_attrs(existing, add, is_function))
-        }
+    let mut lists: FastHashMap<(&'static str, bool), Arc<Vec<Attribute>>> = FastHashMap::default();
+    let mut list = |text: &'static str, is_function: bool| {
+        Arc::clone(
+            lists
+                .entry((text, is_function))
+                .or_insert_with(|| into_attributes(intrinsic_attributes(text, is_function))),
+        )
     };
     for id in ids {
         let function = &module.functions[id];
@@ -6412,50 +6397,31 @@ pub fn upgrade_intrinsic_declarations(module: &mut Module) {
         let Some(info) = crate::intrinsics::attributes_for(name) else {
             continue;
         };
-        // UpgradeIntrinsicFunction replaces a declaration's attributes with
-        // the intrinsic's own when its signature is valid. For ctlz and cttz
-        // the declaration keeps none of the attributes it was written with,
-        // so a `noundef` beside the flag's `immarg` does not survive.
-        let bit_count = bit_count_base(name)
-            .and_then(|base| bit_count_canonical_name(module, base, function.ty))
-            .is_some();
-        if bit_count {
-            let function = &mut module.functions[id];
-            function.attrs = empty_attributes();
-            function.ret_attrs = empty_attributes();
-            function.set_attr_group(None);
-            for index in 0..function.param_count() {
+        if !crate::verify::intrinsic_signature_is_valid(module, function) {
+            continue;
+        }
+        let function = &mut module.functions[id];
+        function.attrs = list(info.fn_attrs, true);
+        function.ret_attrs = empty_attributes();
+        function.set_attr_group(None);
+        for index in 0..function.param_count() {
+            if !function.param_attrs(index).is_empty() {
                 function.set_param_attrs(index, empty_attributes());
             }
         }
-        let group_text = module.functions[id]
-            .attr_group()
-            .and_then(|group| module.attr_group_text(group))
-            .map(str::to_owned);
-        let function = &mut module.functions[id];
-        let mut function_attrs: Vec<Attribute> = function.attrs.iter().cloned().collect();
-        if let Some(text) = group_text {
-            function_attrs.extend(split_attr_tokens(&text).into_iter().map(Attribute));
-        }
-        function.attrs = merge(function_attrs, info.fn_attrs, true);
-        function.set_attr_group(None);
-
         for (arg_no, set) in info.args {
             let text = crate::intrinsics::arg_attr_text(*set);
             if text.is_empty() {
                 continue;
             }
             if *arg_no == 0 {
-                let attrs: Vec<Attribute> = function.ret_attrs.iter().cloned().collect();
-                function.ret_attrs = merge(attrs, text, false);
+                function.ret_attrs = list(text, false);
                 continue;
             }
             let index = *arg_no as usize - 1;
-            if index >= function.param_count() {
-                continue;
+            if index < function.param_count() {
+                function.set_param_attrs(index, list(text, false));
             }
-            let attrs = function.param_attrs(index).to_vec();
-            function.set_param_attrs(index, merge(attrs, text, false));
         }
     }
 }

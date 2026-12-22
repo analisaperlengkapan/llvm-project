@@ -2051,7 +2051,15 @@ fn parameter_attributes_are_limited_like_verify_function_attrs() {
         "declare void @f(i32, ptr inalloca(i32))\n".to_owned(),
         "define void @h(ptr %p) {\n  call void asm \"\", \"=*m\"(ptr elementtype(i32) %p)\n  ret void\n}\n"
             .to_owned(),
+        // divergence D-0020: C++ crashes on a variadic inalloca argument.
         call("declare void @v(...)", "call void (...) @v(i32 1, ptr inalloca(i32) %p)"),
+        // visitCallBrInst never reaches the attribute checks of a call.
+        "define void @f(ptr %p) {\n  callbr void asm \"\", \"r,r,!i\"(ptr nest %p, ptr nest %p) \
+         to label %a [label %b]\na:\n  ret void\nb:\n  ret void\n}\n"
+            .to_owned(),
+        "define void @f() {\n  callbr void asm \"\", \"r,!i\"(i32 immarg 1) \
+         to label %a [label %b]\na:\n  ret void\nb:\n  ret void\n}\n"
+            .to_owned(),
     ] {
         roundtrip(&source);
     }
@@ -2064,6 +2072,35 @@ fn parameter_attributes_are_limited_like_verify_function_attrs() {
         "functions with 'sret' argument must return void"
     );
     assert_eq!(error.span.expect("a located error").start, 8);
+}
+
+/// UpgradeIntrinsicFunction replaces the attributes of an intrinsic's
+/// declaration before the verifier runs, so none it was written with counts.
+#[test]
+fn an_intrinsic_declaration_keeps_only_the_intrinsics_attributes() {
+    for (written, kept) in [
+        (
+            "declare i64 @llvm.objectsize.i64.p0(ptr returned, i1, i1, i1)",
+            "declare i64 @llvm.objectsize.i64.p0(ptr, i1 immarg, i1 immarg, i1 immarg) #0",
+        ),
+        (
+            "declare ptr @llvm.ptrmask.p0.i64(ptr nest, i64 sret(i32)) \"k\"=\"v\"",
+            "declare ptr @llvm.ptrmask.p0.i64(ptr, i64) #0",
+        ),
+        (
+            "declare void @llvm.memcpy.p0.p0.i64(ptr nest, ptr nest, i64, i1 immarg)",
+            "declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly captures(none), \
+             ptr noalias readonly captures(none), i64, i1 immarg) #0",
+        ),
+        (
+            "declare ptr @llvm.returnaddress.p0(i32) allocsize(4) vscale_range(0,3)",
+            "declare ptr @llvm.returnaddress.p0(i32 immarg) #0",
+        ),
+    ] {
+        let printed = roundtrip(&format!("{written}\n"));
+        assert!(printed.contains(kept), "{written}:\n{printed}");
+        assert!(!printed.contains("\"k\""), "{printed}");
+    }
 }
 
 /// ConstantStruct, ConstantArray and ConstantVector::get turn an aggregate
