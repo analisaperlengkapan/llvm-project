@@ -1294,6 +1294,21 @@ fn types_reaching_a_cycle(types: &TypeTable) -> Vec<bool> {
     reaches
 }
 
+/// Whether `Intrinsic::isSignatureValid` accepts a function named like an
+/// intrinsic, as far as this port checks signatures.
+pub(crate) fn intrinsic_signature_is_valid(module: &Module, function: &Function) -> bool {
+    // A placeholder has no type yet.
+    if !module.types.is_valid(function.ty) {
+        return false;
+    }
+    let Type::Function { ret, params, .. } = module.types.get(function.ty) else {
+        return false;
+    };
+    let mut errors = Vec::new();
+    verify_intrinsic_signature(module, function, *ret, params, &mut errors);
+    errors.is_empty()
+}
+
 /// `Intrinsic::isSignatureValid`'s message for llvm.ctlz and llvm.cttz,
 /// `[llvm_anyint_ty] (LLVMMatchType<0>, llvm_i1_ty)`, or `None` when the
 /// signature is valid.
@@ -4087,18 +4102,9 @@ fn verify_instruction(
             for arg in args {
                 check_operand(module, function, *arg, errors, "callbr argument");
             }
-            verify_attribute_set(
-                module,
-                &data.attrs,
-                args.len(),
-                function,
-                Some("a callbr"),
-                checked,
-                errors,
-            );
-            if verify_call_signature(module, data, result_ty, errors) {
-                verify_call_attributes(module, data, "a callbr", checked, errors);
-            }
+            // visitCallBrInst does not call visitCallBase, so C++ checks no
+            // attribute of a callbr.
+            verify_call_signature(module, data, result_ty, errors);
             for bundle in operand_bundles {
                 for input in &bundle.inputs {
                     check_operand(

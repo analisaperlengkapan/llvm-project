@@ -945,6 +945,8 @@ pub struct Module {
     pub interner: Interner,
     constant_keys: FastHashMap<ConstantKey, ConstId>,
     aggregate_keys: FastHashMap<AggregateKey, ConstId>,
+    /// Folded element-wise bitcasts of vectors, by source and target type.
+    vector_bitcasts: FastHashMap<(ConstId, TypeId), ConstId>,
     last_constant: Option<(ConstantKey, ConstId)>,
     small_int32: Vec<Option<ConstId>>,
     pub named_types: Vec<TypeId>,
@@ -8849,8 +8851,9 @@ impl Module {
     /// floating-point value with every bit set, or a vector of them.
     fn bitcast_all_ones(&self, value: ConstId) -> bool {
         let constant = self.constant(value);
+        // No value above 128 bits is all ones: it does not fit its kind.
         let width = |ty: TypeId| match self.types.get(ty) {
-            Type::Int(bits) | Type::Byte(bits) => Some(*bits),
+            Type::Int(bits) | Type::Byte(bits) => (*bits <= 128).then_some(*bits),
             Type::Float(kind) => Some(kind.bits()),
             _ => None,
         };
@@ -8872,8 +8875,13 @@ impl Module {
     }
 
     /// `getAllOnesValue` for an integer, byte or floating-point type or a
-    /// fixed vector of one.
+    /// fixed vector of one. None above 128 bits, the widest value a
+    /// constant holds: the expression stays, and C++ folds it.
     fn bitcast_all_ones_value(&mut self, ty: TypeId) -> Option<ConstId> {
+        let (scalar, _) = self.bitcast_shape(ty);
+        if matches!(scalar, BitcastScalar::Int(bits) | BitcastScalar::Byte(bits) if bits > 128) {
+            return None;
+        }
         match *self.types.get(ty) {
             Type::Vector {
                 elem,
@@ -8927,10 +8935,15 @@ impl Module {
             let ConstKind::Aggregate(elements) = &self.constant(value).kind else {
                 return None;
             };
-            let elements = elements.clone();
             if elements.len() != len as usize {
                 return None;
             }
+            // Casts back and forth between two types meet the same two
+            // vectors again: without this, n casts of n lanes cost n * n.
+            if let Some(&folded) = self.vector_bitcasts.get(&(value, ty)) {
+                return Some(folded);
+            }
+            let elements = elements.clone();
             let mut folded = Vec::with_capacity(elements.len());
             let mut last: Option<(ConstId, ConstId)> = None;
             for element in elements {
@@ -8941,7 +8954,9 @@ impl Module {
                 last = Some((element, result));
                 folded.push(result);
             }
-            return Some(self.const_aggregate(ty, folded));
+            let folded = self.const_aggregate(ty, folded);
+            self.vector_bitcasts.insert((value, ty), folded);
+            return Some(folded);
         }
         // FoldBitCast.
         if target != BitcastScalar::Pointer && self.bitcast_all_ones(value) {
@@ -9035,8 +9050,12 @@ impl Module {
                 if source_shape.is_none() && !target_scalar {
                     return to_vector(self);
                 }
+                // C++ keeps a scalar ppc_fp128 as it is (`isPPC_FP128Ty` is
+                // false for a vector of one).
+                let mut bits = bits;
                 if kind == FloatKind::PpcFp128 {
-                    return None;
+                    source_shape?;
+                    bits = bits.rotate_left(64);
                 }
                 let fits = matches!(target, BitcastScalar::Int(_) | BitcastScalar::Byte(_))
                     && same_width(kind.bits(), target);
@@ -9124,6 +9143,10 @@ impl Module {
 
     /// Creates a wide floating-point constant from raw bits.
     pub fn const_float128(&mut self, ty: TypeId, bits: u128) -> ConstId {
+        let bits = match self.types.get(ty) {
+            Type::Float(FloatKind::X86Fp80) => crate::float::canonical_x86_fp80(bits),
+            _ => bits,
+        };
         self.add_constant(Constant::new(ty, ConstKind::Float128(bits)))
     }
 
