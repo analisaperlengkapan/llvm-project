@@ -478,7 +478,28 @@ fn with_arg_dump(mut error: VerifyError, index: usize) -> VerifyError {
     error
 }
 
-fn mark_instruction_dump(error: &mut VerifyError, func_id: FuncId, inst_id: InstId) {
+/// The instruction that defines argument `index` of the call `inst_id`.
+fn argument_definition(function: &Function, inst_id: InstId, index: usize) -> Option<InstId> {
+    let (InstKind::Call { data, .. }
+    | InstKind::Invoke { data, .. }
+    | InstKind::CallBr { data, .. }) = &function.insts[inst_id].kind
+    else {
+        return None;
+    };
+    match data.args.get(index)?.kind() {
+        OperandKind::Local(local) if (local as usize) < function.locals.len() => {
+            function.local(local).def()
+        }
+        _ => None,
+    }
+}
+
+fn mark_instruction_dump(
+    error: &mut VerifyError,
+    func_id: FuncId,
+    function: &Function,
+    inst_id: InstId,
+) {
     if error
         .notes
         .iter()
@@ -491,7 +512,15 @@ fn mark_instruction_dump(error: &mut VerifyError, func_id: FuncId, inst_id: Inst
         .iter()
         .position(|note| note.starts_with(ARG_MARK))
         .and_then(|at| error.notes.remove(at)[ARG_MARK.len_utf8()..].parse().ok());
-    error.notes.push(Dump::Inst(func_id, inst_id, arg).note());
+    // VerifierSupport::Write prints an instruction in full, and any other
+    // value as an operand.
+    let definition =
+        arg.and_then(|index: u32| argument_definition(function, inst_id, index as usize));
+    if let Some(definition) = definition {
+        push_dumps(error, &[Dump::Inst(func_id, definition, None)]);
+    }
+    let arg = arg.filter(|_| definition.is_none());
+    push_dumps(error, &[Dump::Inst(func_id, inst_id, arg)]);
 }
 
 /// Replaces every dump note with the value's text, printed once for all of
@@ -3404,7 +3433,7 @@ fn verify_function(
             );
             limit_instruction_errors(errors, before, &inst.kind);
             for error in &mut errors[before..] {
-                mark_instruction_dump(error, func_id, inst_id);
+                mark_instruction_dump(error, func_id, function, inst_id);
             }
             if let InstKind::Phi { incoming, .. } = &inst.kind {
                 verify_phi_predecessors(
