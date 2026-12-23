@@ -520,13 +520,14 @@ def alias_scope_list_shared(n):
     return s + "".join(f"!{k + 2} = distinct !{{!{k + 2}, !1}}\n" for k in range(n))
 
 
-@shape(8000)
+@shape(8000, rust_only=True)
 @rejected
 def call_with_failing_arguments(n):
     # n arguments of one call each fail the same check. The call's text
-    # follows its message, so printing it for every one made that n * n.
+    # follows its message, so printing it for every one made that n * n. C++
+    # does print it for every one.
     s = "declare void @g(...)\ndefine void @f() {\n  call void (...) @g("
-    return s + ", ".join("i32 immarg 1" for _ in range(n)) + ")\n  ret void\n}\n"
+    return s + ", ".join("i32 align 8 1" for _ in range(n)) + ")\n  ret void\n}\n"
 
 
 @shape(4000, rust_only=True)
