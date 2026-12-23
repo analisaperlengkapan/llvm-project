@@ -3165,7 +3165,7 @@ fn group_body_and_comment(text: &str) -> (String, Option<String>) {
             enums.push(attr);
         }
     }
-    enums.sort_by_key(|attr| attribute_rank(attr));
+    enums.sort_by_key(attribute_rank_key);
     strings.sort();
     enums.extend(strings);
     body_and_comment_from_attrs(&enums)
@@ -3299,10 +3299,16 @@ fn sorted_attribute_text_and_comment(attrs: &[crate::Attribute]) -> (String, Opt
             enums.push(&attr.0);
         }
     }
-    enums.sort_by_key(|attr| attribute_rank(attr));
+    enums.sort_by_key(attribute_rank_key);
     strings.sort();
     enums.extend(strings);
     body_and_comment_from_attrs(&enums)
+}
+
+/// `attribute_rank` as a sort key. Both attribute sorts pass this one
+/// function, so the stable sort is compiled once, not once per closure.
+fn attribute_rank_key(attr: &&str) -> u8 {
+    attribute_rank(attr)
 }
 
 /// An attribute's place among the non-string attributes of its set.
