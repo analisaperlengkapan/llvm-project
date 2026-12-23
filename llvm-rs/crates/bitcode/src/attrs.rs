@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use llvm_rust_ir::attrs::{captures_text, fp_class_mask, fp_class_names};
 use llvm_rust_ir::names::{unescape_bytes, write_quoted_bytes};
 use llvm_rust_ir::ty::{write_i128, write_type, write_u64};
 use llvm_rust_ir::{Attribute, Module, TypeId, TypeTable};
@@ -504,105 +505,16 @@ pub(crate) fn encode_attribute_into(attr: &Attribute, operands: &mut Vec<u64>) -
 }
 
 fn parse_captures(text: &str) -> Result<Option<u64>> {
-    let Some(inner) = text
-        .strip_prefix("captures(")
-        .and_then(|value| value.strip_suffix(')'))
-    else {
+    if !text.starts_with("captures(") {
         return Ok(None);
-    };
-    let mut other = 0u8;
-    let mut ret = 0u8;
-    let mut explicit_ret = false;
-    for part in inner.split(',') {
-        let part = part.trim();
-        if let Some(rest) = part.strip_prefix("ret:") {
-            explicit_ret = true;
-            ret = parse_capture_components(rest.trim())?;
-        } else {
-            let bits = parse_capture_components(part)?;
-            if explicit_ret {
-                ret |= bits;
-            } else {
-                other |= bits;
-                ret |= bits;
-            }
-        }
     }
-    if !explicit_ret {
-        ret = other;
-    }
+    let (other, ret) = llvm_rust_ir::attrs::parse_captures(text)
+        .ok_or_else(|| Error::bitcode(format!("invalid captures attribute `{text}`")))?;
     Ok(Some((u64::from(other) << 4) | u64::from(ret)))
 }
 
-fn parse_capture_components(text: &str) -> Result<u8> {
-    let mut bits = 0u8;
-    for part in text.split(',') {
-        bits |= match part.trim() {
-            "none" | "" => 0,
-            "address_is_null" => 1,
-            "address" => 3,
-            "read_provenance" => 4,
-            "provenance" => 12,
-            other => {
-                return Err(Error::bitcode(format!(
-                    "invalid captures component `{other}`"
-                )));
-            }
-        };
-    }
-    Ok(bits)
-}
-
 fn format_captures(value: u64) -> String {
-    let other = ((value >> 4) & 0xf) as u8;
-    let ret = (value & 0xf) as u8;
-    let mut text = String::from("captures(");
-    if other == 0 && ret == 0 {
-        text.push_str("none");
-    } else {
-        let mut separator = false;
-        if other != 0 || other == ret {
-            push_capture_components(&mut text, other, &mut separator);
-        }
-        if other != ret {
-            if separator {
-                text.push_str(", ");
-            }
-            text.push_str("ret: ");
-            let mut ret_separator = false;
-            push_capture_components(&mut text, ret, &mut ret_separator);
-        }
-    }
-    text.push(')');
-    text
-}
-
-fn push_capture_components(text: &mut String, bits: u8, separator: &mut bool) {
-    if bits == 0 {
-        text.push_str("none");
-        *separator = true;
-        return;
-    }
-    if bits & 0x3 == 0x3 {
-        text.push_str("address");
-        *separator = true;
-    } else if bits & 0x1 != 0 {
-        text.push_str("address_is_null");
-        *separator = true;
-    }
-    if bits & 0xc == 0xc {
-        if *separator {
-            text.push_str(", ");
-        }
-        text.push_str("provenance");
-        *separator = true;
-    } else if bits & 0x4 != 0 {
-        if *separator {
-            text.push_str(", ");
-        }
-        text.push_str("read_provenance");
-        *separator = true;
-    }
+    captures_text(((value >> 4) & 0xf) as u8, (value & 0xf) as u8)
 }
 
 fn parse_denormal_fpenv(text: &str) -> Result<Option<u64>> {
@@ -945,30 +857,9 @@ fn parse_fpclass(text: &str) -> Result<u64> {
         return Ok(value);
     }
     let mut mask = 0u64;
-    for name in text.split_whitespace() {
-        let bits = match name {
-            "all" => 1023,
-            "none" => 0,
-            "nan" => 3,
-            "snan" => 1,
-            "qnan" => 2,
-            "inf" => 516,
-            "ninf" => 4,
-            "pinf" => 512,
-            "zero" => 96,
-            "nzero" => 32,
-            "pzero" => 64,
-            "sub" => 144,
-            "nsub" => 16,
-            "psub" => 128,
-            "norm" => 264,
-            "nnorm" => 8,
-            "pnorm" => 256,
-            "pos" => 263,
-            "neg" => 776,
-            other => return Err(Error::bitcode(format!("unknown fpclass name `{other}`"))),
-        };
-        mask |= bits;
+    for name in text.split_whitespace().filter(|name| *name != "none") {
+        mask |= fp_class_mask(name)
+            .ok_or_else(|| Error::bitcode(format!("unknown fpclass name `{name}`")))?;
     }
     Ok(mask)
 }
@@ -1131,6 +1022,10 @@ const ENUM_ATTRIBUTES: &[(&str, u64)] = &[
     ("nooutline", 107),
     ("flatten", 108),
     ("noipa", 109),
+    ("nofreeobj", 110),
+    ("sanitize_concurrency", 111),
+    ("likely_module_local", 112),
+    ("alwaysuniform", 113),
 ];
 
 fn enum_attribute_code(text: &str) -> Option<u64> {
@@ -1474,6 +1369,7 @@ pub(crate) fn decode_attribute_group(
     types: &TypeTable,
     type_ids: &[TypeId],
     target_triple: Option<&str>,
+    named_types: &mut Vec<(String, TypeId)>,
 ) -> Result<(u64, u32, Vec<Attribute>)> {
     if record.operands.len() < 3 {
         return Err(Error::bitcode("invalid parameter attribute group"));
@@ -1725,6 +1621,7 @@ pub(crate) fn decode_attribute_group(
                     text.push_str(name);
                     text.push('(');
                     write_type(&mut text, types, ty);
+                    named_types.push((text[name.len() + 1..].to_string(), ty));
                     text.push(')');
                     attrs.push(Attribute(text));
                 } else {
@@ -1840,44 +1737,6 @@ fn type_attribute_name(code: u64) -> Result<&'static str> {
     }
 }
 
-fn fpclass_names(mask: u64) -> String {
-    const NAMES: [(u64, &str); 18] = [
-        (1023, "all"),
-        (3, "nan"),
-        (1, "snan"),
-        (2, "qnan"),
-        (516, "inf"),
-        (4, "ninf"),
-        (512, "pinf"),
-        (96, "zero"),
-        (32, "nzero"),
-        (64, "pzero"),
-        (144, "sub"),
-        (16, "nsub"),
-        (128, "psub"),
-        (264, "norm"),
-        (8, "nnorm"),
-        (256, "pnorm"),
-        (263, "pos"),
-        (776, "neg"),
-    ];
-    if mask == 0 {
-        return "none".to_string();
-    }
-    let mut remaining = mask;
-    let mut parts = Vec::new();
-    for (bits, name) in NAMES {
-        if remaining & bits == bits {
-            parts.push(name);
-            remaining &= !bits;
-        }
-    }
-    if remaining != 0 {
-        return mask.to_string();
-    }
-    parts.join(" ")
-}
-
 fn decode_int_attribute(code: u64, value: u64) -> Result<Attribute> {
     let mut text = String::with_capacity(32);
     match code {
@@ -1914,7 +1773,7 @@ fn decode_int_attribute(code: u64, value: u64) -> Result<Attribute> {
         }),
         87 => {
             text.push_str("nofpclass(");
-            text.push_str(&fpclass_names(value));
+            text.push_str(&fp_class_names(value));
             text.push(')');
         }
         82 => {
@@ -2071,6 +1930,74 @@ mod tests {
             .collect()
     }
 
+    /// Every attribute LLVM knows has the code `getAttrKindEncoding` gives
+    /// it, when written and when read.
+    #[test]
+    fn attribute_codes_match_the_oracle() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../llvm");
+        let read = |file: &str| std::fs::read_to_string(root.join(file));
+        let (Ok(td), Ok(codes), Ok(writer)) = (
+            read("include/llvm/IR/Attributes.td"),
+            read("include/llvm/Bitcode/LLVMBitCodes.h"),
+            read("lib/Bitcode/Writer/BitcodeWriter.cpp"),
+        ) else {
+            // A sparse checkout without the oracle; CI checks out all of it.
+            eprintln!("skipped: the oracle's sources are missing");
+            return;
+        };
+        // `def NoFree : EnumAttr<"nofree", ...`, possibly over two lines.
+        let td = td.split_whitespace().collect::<Vec<_>>().join(" ");
+        let records: FastHashMap<&str, &str> = td
+            .split(" def ")
+            .filter_map(|definition| {
+                let (record, rest) = definition.split_once(':')?;
+                let name = rest.split_once('"')?.1.split_once('"')?.0;
+                Some((name, record.trim()))
+            })
+            .collect();
+        for (name, _) in llvm_rust_ir::attrs::ATTRIBUTES {
+            // `case Attribute::NoFree:` and `return bitc::ATTR_KIND_NOFREE;`
+            let constant = writer
+                .split_once(&format!("case Attribute::{}:", records[name]))
+                .and_then(|(_, rest)| rest.split_once("return bitc::"))
+                .and_then(|(_, rest)| rest.split_once(';'))
+                .map(|(constant, _)| constant)
+                .unwrap_or_else(|| panic!("no code for {name}"));
+            // `ATTR_KIND_NOFREE = 62,`
+            let code: u64 = codes
+                .split_once(&format!(" {constant} = "))
+                .and_then(|(_, rest)| rest.split_once(','))
+                .and_then(|(code, _)| code.parse().ok())
+                .unwrap_or_else(|| panic!("no value for {constant}"));
+            let text = match *name {
+                "align" => "align 8".to_string(),
+                "alignstack"
+                | "allocsize"
+                | "vscale_range"
+                | "dereferenceable"
+                | "dereferenceable_or_null" => format!("{name}(8)"),
+                "allockind" => "allockind(\"alloc\")".to_string(),
+                "captures" | "memory" => format!("{name}(none)"),
+                "denormal_fpenv" => "denormal_fpenv(dynamic)".to_string(),
+                "initializes" => "initializes((0, 4))".to_string(),
+                "nofpclass" => "nofpclass(nan)".to_string(),
+                "range" => "range(i8 0, 4)".to_string(),
+                "byref" | "byval" | "elementtype" | "inalloca" | "preallocated" | "sret" => {
+                    let text = format!("{name}(i32)");
+                    assert_eq!(type_attribute_code(&text), Some(code), "{name}");
+                    assert_eq!(type_attribute_name(code).ok(), Some(*name));
+                    continue;
+                }
+                _ => (*name).to_string(),
+            };
+            let operands = encode_attribute(&Attribute(text)).expect("encode");
+            assert_eq!(operands[1], code, "{name}");
+            if operands[0] == 0 && !matches!(*name, "readnone" | "readonly" | "writeonly") {
+                assert_eq!(decode_enum_attribute(code, 0).ok(), Some(*name));
+            }
+        }
+    }
+
     #[test]
     fn merge_replaces_same_kind_or_string_key() {
         let mut existing = attrs(&[
@@ -2178,7 +2105,8 @@ mod tests {
             blob: None,
         };
         let (_, index, attrs) =
-            decode_attribute_group(&record, &TypeTable::new(), &[], None).expect("decode");
+            decode_attribute_group(&record, &TypeTable::new(), &[], None, &mut Vec::new())
+                .expect("decode");
         assert_eq!(index, u32::MAX);
         assert_eq!(attrs, vec![Attribute("memory(none)".to_string())]);
     }
@@ -2276,15 +2204,21 @@ mod tests {
             operands: vec![1, u64::from(u32::MAX), 1, 86, value].into(),
             blob: None,
         };
-        let (_, _, attrs) =
-            decode_attribute_group(&record((2u64 << 56) | 0x555), &TypeTable::new(), &[], None)
-                .expect("version 2 read");
+        let (_, _, attrs) = decode_attribute_group(
+            &record((2u64 << 56) | 0x555),
+            &TypeTable::new(),
+            &[],
+            None,
+            &mut Vec::new(),
+        )
+        .expect("version 2 read");
         assert_eq!(attrs, vec![Attribute("memory(read)".to_string())]);
         let (_, _, attrs) = decode_attribute_group(
             &record((2u64 << 56) | (1 << 9)),
             &TypeTable::new(),
             &[],
             None,
+            &mut Vec::new(),
         )
         .expect("version 2 target memory");
         assert_eq!(
@@ -2360,6 +2294,7 @@ mod tests {
             &TypeTable::new(),
             &[],
             Some("aarch64-unknown-linux-gnu"),
+            &mut Vec::new(),
         )
         .expect("target memory decode");
         assert_eq!(
@@ -2374,6 +2309,7 @@ mod tests {
             &TypeTable::new(),
             &[],
             Some("aarch64-unknown-linux-gnu"),
+            &mut Vec::new(),
         )
         .expect("target read decode");
         assert_eq!(
@@ -2407,6 +2343,7 @@ mod tests {
             &TypeTable::new(),
             &[],
             Some("aarch64-unknown-linux-gnu"),
+            &mut Vec::new(),
         )
         .expect("aarch64 target memory");
         assert_eq!(

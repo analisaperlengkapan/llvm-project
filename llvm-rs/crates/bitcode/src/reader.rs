@@ -2128,6 +2128,7 @@ impl Reader {
     }
 
     fn read_attr_groups(&mut self, block: &Block) -> Result<()> {
+        let mut named_types = Vec::new();
         for record in block.records() {
             if record.code != PARAMATTR_GRP_CODE_ENTRY {
                 continue;
@@ -2137,7 +2138,11 @@ impl Reader {
                 &self.module.types,
                 &self.types,
                 self.module.target_triple.as_deref(),
+                &mut named_types,
             )?;
+            for (text, ty) in named_types.drain(..) {
+                self.module.register_attribute_type(text, ty);
+            }
             deduplicate_attributes(&mut attrs);
             self.attr_budget = self
                 .attr_budget
@@ -3065,6 +3070,8 @@ impl Reader {
                 text.push_str(&attr.0);
                 text.push('(');
                 llvm_rust_ir::ty::write_type(&mut text, &self.module.types, ty);
+                self.module
+                    .register_attribute_type(text[attr.0.len() + 1..].to_string(), ty);
                 text.push(')');
                 filled.push(Attribute(text));
             } else if let Some(filled) = filled.as_mut() {

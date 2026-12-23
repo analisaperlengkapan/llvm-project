@@ -806,13 +806,11 @@ entry:
 
 %T = type { %T }
 "#;
-    // C++ rejects the argument type before it reaches %T; either way the
-    // module is rejected without sizing %T.
+    // The argument type, which has no body yet, is rejected first; %T is
+    // never sized.
     let error = parse_module(recursive).expect_err("recursive atomicrmw must fail");
     assert!(
-        error
-            .message
-            .contains("identified structure type 'T' is recursive"),
+        error.message.contains("invalid type for function argument"),
         "{error}"
     );
 
@@ -827,9 +825,7 @@ entry:
 "#;
     let error = parse_module(recursive_cmpxchg).expect_err("recursive cmpxchg must fail");
     assert!(
-        error
-            .message
-            .contains("identified structure type 'T' is recursive"),
+        error.message.contains("invalid type for function argument"),
         "{error}"
     );
 }
@@ -878,7 +874,12 @@ declare ptr @alloc(i64, i64) allocsize(1, 2) vscale_range(2, 32)
 declare ptr @alloc(i64, i64) allocsize(4294967296, 0)
 "#;
     let error = parse_module(too_wide).expect_err("allocsize must fit in 32 bits");
-    assert!(error.to_string().contains("32 bits"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("expected 32-bit integer (too large)"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -4265,7 +4266,9 @@ fn oversized_alignment_is_rejected() {
     let source = "declare void @f(ptr align 18446744073709551624)\n";
     let error = parse_module(source).expect_err("alignment above u64::MAX must fail");
     assert!(
-        error.to_string().contains("alignment is out of range"),
+        error
+            .to_string()
+            .contains("alignment is not a power of two"),
         "{error}"
     );
 }

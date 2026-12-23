@@ -1159,6 +1159,25 @@ fn normalize_function_aligns(module: &mut crate::module::Module) {
         if align.is_some() {
             function.set_align(align);
         }
+        // Only a function has an alignment to move the attribute to. A call
+        // keeps it, and the verifier rejects it there.
+        for inst in function.insts.values_mut() {
+            let (InstKind::Call { data, .. }
+            | InstKind::Invoke { data, .. }
+            | InstKind::CallBr { data, .. }) = &mut inst.kind
+            else {
+                continue;
+            };
+            let align = data
+                .attrs
+                .iter()
+                .filter_map(|attr| attr.0.strip_prefix('#')?.parse().ok())
+                .filter_map(|group: u32| group_aligns.get(&group))
+                .next_back();
+            if let Some(&align) = align {
+                Arc::make_mut(&mut data.attrs).push(alignment_attribute(align));
+            }
+        }
     }
 }
 
@@ -1599,6 +1618,9 @@ impl<'a> Lexer<'a> {
             TokenKind::Int(u128::from(value))
         } else if is_float_literal(text) {
             TokenKind::Float(Cow::Borrowed(text))
+        } else if text.starts_with('+') {
+            // LLLexer::LexPositive reads a floating-point constant only.
+            TokenKind::Ident(Cow::Borrowed(text))
         } else {
             match parse_int_literal(text) {
                 Some(value) => TokenKind::Int(value),
@@ -1680,26 +1702,6 @@ fn is_float_literal(text: &str) -> bool {
         return true;
     }
     text.bytes().any(|byte| matches!(byte, b'.' | b'e' | b'E'))
-}
-
-fn canonical_range_bound(bitwidth: u32, value: i128) -> Option<i128> {
-    if bitwidth == 0 {
-        return None;
-    }
-    if bitwidth >= 128 {
-        return Some(value);
-    }
-    let modulus = 1i128 << bitwidth;
-    let signed_min = -(1i128 << (bitwidth - 1));
-    if value < signed_min || value >= modulus {
-        return None;
-    }
-    let masked = (value as u128) & (modulus as u128 - 1);
-    Some(if masked & (1u128 << (bitwidth - 1)) != 0 {
-        masked as i128 - modulus
-    } else {
-        masked as i128
-    })
 }
 
 fn parse_int_literal(text: &str) -> Option<u128> {
@@ -6774,11 +6776,12 @@ fn push_attr_arg(out: &mut String, kind: &TokenKind<'_>) {
 
 /// Where an attribute list stands, for LLParser's "this attribute does not
 /// apply to ..." checks.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum AttrPlace {
-    /// parseFnAttributeValuePairs: functions, call sites, attribute groups
-    /// and globals.
+    /// parseFnAttributeValuePairs: functions, call sites and globals.
     Function,
+    /// parseFnAttributeValuePairs with InAttrGrp.
+    Group,
     /// parseOptionalParamAttrs: parameters and call arguments.
     Parameter,
     /// parseOptionalReturnAttrs.
@@ -6791,6 +6794,66 @@ fn is_param_or_return_attr_keyword(text: &str) -> bool {
     crate::attrs::attribute_positions(text).is_some() || text == "nocapture"
 }
 
+/// The `lltok::APSInt` a token is: a decimal number, or a hexadecimal one
+/// after `u0x` or `s0x`. Its value in two's complement, whether it is signed,
+/// and the fewest bits that hold it, which LLLexer gives it. (`s0x7` has three
+/// bits, all set: it is -1.) `None` for any other token. A number that needs
+/// more than 128 bits, which no attribute takes, is any one of 129.
+fn apsint(token: &Token<'_>) -> Option<(u128, bool, u32)> {
+    match &token.kind {
+        TokenKind::Int(value) if token.negative => {
+            Some((*value, true, 129 - (!value).leading_zeros()))
+        }
+        TokenKind::Int(value) => Some((*value, false, (128 - value.leading_zeros()).max(1))),
+        TokenKind::Ident(text) => {
+            let decimal = text.strip_prefix('-').unwrap_or(text);
+            if !decimal.is_empty() && decimal.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Some((u128::MAX, text.starts_with('-'), 129));
+            }
+            let signed = text.starts_with('s');
+            let digits = text.strip_prefix(['s', 'u'])?.strip_prefix("0x")?;
+            if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return None;
+            }
+            let Ok(value) = u128::from_str_radix(digits, 16) else {
+                return Some((u128::MAX, signed, 129));
+            };
+            if value == 0 {
+                return Some((0, signed, u32::try_from(digits.len()).ok()?.checked_mul(4)?));
+            }
+            let unused = value.leading_zeros();
+            let value = if signed {
+                ((value << unused) as i128 >> unused) as u128
+            } else {
+                value
+            };
+            Some((value, signed, 128 - unused))
+        }
+        _ => None,
+    }
+}
+
+fn alignment_attribute(value: u64) -> Attribute {
+    let mut text = String::with_capacity(24);
+    text.push_str("align ");
+    write_u64(&mut text, value);
+    Attribute(text)
+}
+
+/// The checks of LLParser::parseOptionalAlignment, reported at `span`.
+fn check_alignment(value: u64, span: Span) -> Result<u64> {
+    if !value.is_power_of_two() {
+        return Err(Error::parse_at("alignment is not a power of two", span));
+    }
+    if value > MAX_ALIGNMENT {
+        return Err(Error::parse_at(
+            "huge alignments are not supported yet",
+            span,
+        ));
+    }
+    Ok(value)
+}
+
 /// LLParser's check after parseEnumAttribute: the attribute `name` at
 /// `span` must have the property of `place` (canUseAsFnAttr,
 /// canUseAsParamAttr, canUseAsRetAttr). Keywords upgradeMemoryAttr reads
@@ -6800,7 +6863,7 @@ fn attribute_placement_error(name: &str, place: AttrPlace, span: Span) -> Option
     use crate::attrs::{FN_ATTR, PARAM_ATTR, RET_ATTR};
     let positions = crate::attrs::attribute_positions(name)?;
     let (allowed, message) = match place {
-        AttrPlace::Function => (
+        AttrPlace::Function | AttrPlace::Group => (
             positions & FN_ATTR != 0
                 || name == "align"
                 || crate::attrs::LEGACY_MEMORY_KEYWORDS.contains(&name),
@@ -7613,8 +7676,9 @@ impl<'a> Parser<'a> {
                         self.expect_eol()?;
                     }
                     "attributes" => {
+                        let start = self.peek().span;
                         self.advance();
-                        self.parse_attribute_group()?;
+                        self.parse_attribute_group(start)?;
                     }
                     "module" => {
                         self.advance();
@@ -10131,7 +10195,7 @@ impl<'a> Parser<'a> {
         self.expect_eol()
     }
 
-    fn parse_attribute_group(&mut self) -> Result<()> {
+    fn parse_attribute_group(&mut self, start: Span) -> Result<()> {
         let group = match self.peek_kind() {
             TokenKind::AttrGroup(value) => *value,
             _ => return Err(self.error("expected an attribute group number")),
@@ -10162,25 +10226,20 @@ impl<'a> Parser<'a> {
                     return Err(self
                         .error("cannot have an attribute group reference in an attribute group"));
                 }
-                // parseEnumAttribute with InAttrGroup: `align=N`, `alignstack=N`.
-                TokenKind::Ident(name)
-                    if matches!(&**name, "align" | "alignstack")
-                        && !matches!(self.peek_kind_at(1), TokenKind::Punct('=')) =>
-                {
-                    self.advance();
-                    return Err(self.error("expected '=' here"));
-                }
                 TokenKind::Ident(name) if crate::attrs::is_attribute_keyword(name) => {
-                    self.parse_placed_attribute(AttrPlace::Function, &mut misplaced)?
+                    self.parse_placed_attribute(AttrPlace::Group, &mut misplaced)?
                 }
                 _ => return Err(self.error("unterminated attribute group")),
             };
-            attrs.push(normalize_group_attribute(attr));
+            if !attr.0.is_empty() {
+                attrs.push(attr);
+            }
         }
         let keys = self.group_type_keys.take().unwrap_or_default();
+        crate::attrs::upgrade_memory_keywords(&mut attrs);
         let canonical = canonicalize_attribute_group(&attrs);
         if canonical.text.is_empty() {
-            return Err(self.error("attribute group has no attributes"));
+            return Err(Error::parse_at("attribute group has no attributes", start));
         }
         let attributes = canonical.spans.as_ref().map(|_| std::sync::Arc::new(attrs));
         self.module.push_attr_group_with_parts_and_types(
@@ -10393,9 +10452,7 @@ impl<'a> Parser<'a> {
                 TokenKind::Ident(key) => match &*key {
                     "align" => {
                         self.advance();
-                        let value = self.expect_u64("alignment")?;
-                        self.validate_alignment(value)?;
-                        align = Some(value);
+                        align = Some(self.parse_alignment()?);
                     }
                     "section" => {
                         self.advance();
@@ -10670,6 +10727,7 @@ impl<'a> Parser<'a> {
         if let Some(error) = misplaced_ret_attr {
             return Err(error);
         }
+        crate::attrs::sort_attributes(&mut ret_attrs);
         let ret_span = self.peek().span;
         let ret_ty = self.parse_type()?;
         let linkage_error = match linkage {
@@ -10729,6 +10787,7 @@ impl<'a> Parser<'a> {
                 }
                 let type_loc = self.peek().span;
                 let ty = self.parse_type()?;
+                self.reject_void(ty, type_loc)?;
                 let param_attrs = into_attributes(self.parse_param_attrs()?);
                 let param_name = match self.peek_kind() {
                     TokenKind::Local(name) => {
@@ -10757,6 +10816,7 @@ impl<'a> Parser<'a> {
                     Some(_) => {}
                     None => next_arg_id = next_arg_id.wrapping_add(1),
                 }
+                self.check_argument_type(ty, type_loc)?;
                 let (local_symbol, local_key) = if is_declaration {
                     (param_name.map(|(name, _)| self.module.intern(&name)), None)
                 } else {
@@ -10793,6 +10853,7 @@ impl<'a> Parser<'a> {
             ));
         }
         self.record_function_header_uses(&function)?;
+        crate::attrs::upgrade_memory_keywords(&mut function_attrs);
         if let Some(index) = function_attrs
             .iter()
             .position(|attr| attr.0 == "local_unnamed_addr")
@@ -10817,7 +10878,6 @@ impl<'a> Parser<'a> {
             }
         });
         if let Some(value) = align {
-            self.validate_alignment(value)?;
             function.set_align(Some(value));
         }
         function.attrs = into_attributes(function_attrs);
@@ -10903,7 +10963,10 @@ impl<'a> Parser<'a> {
                 TokenKind::Str(_) => {
                     attrs.push(self.parse_attribute_token()?);
                 }
-                _ => return misplaced.map_or(Ok(attrs), Err),
+                _ => {
+                    crate::attrs::sort_attributes(&mut attrs);
+                    return misplaced.map_or(Ok(attrs), Err);
+                }
             }
         }
     }
@@ -11041,7 +11104,7 @@ impl<'a> Parser<'a> {
                                 function.set_prologue(Some(value));
                             }
                             "align" => {
-                                let value = self.expect_u64("alignment")?;
+                                let value = self.parse_alignment()?;
                                 function.set_align(Some(value));
                             }
                             "prefalign" => {
@@ -11128,7 +11191,7 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(name) => attribute_placement_error(name, place, span),
             _ => None,
         };
-        let attr = self.parse_attribute()?;
+        let attr = self.parse_attribute(place == AttrPlace::Group)?;
         if error.is_some() {
             *misplaced = error;
         }
@@ -11166,30 +11229,25 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_attribute(&mut self) -> Result<Attribute> {
+    fn parse_attribute(&mut self, in_group: bool) -> Result<Attribute> {
         let name = match self.peek_kind() {
             TokenKind::Ident(text) => text.clone(),
             other => return Err(self.error(format!("expected an identifier, found {other:?}"))),
         };
         self.advance();
-        if matches!(name.as_ref(), "allocsize" | "vscale_range") && self.at_punct('(') {
-            let (first, second) = self.parse_attribute_pair(name.as_ref())?;
+        if matches!(name.as_ref(), "allocsize" | "vscale_range") {
+            let is_allocsize = name == "allocsize";
+            let (first, second) = self.parse_attribute_pair(is_allocsize)?;
             let mut text = String::with_capacity(24);
-            if name == "allocsize" {
-                let second = second.filter(|value| *value != u32::MAX);
-                if second == Some(first) {
-                    return Err(self.error("'allocsize' indices can't refer to the same parameter"));
-                }
-                text.push_str("allocsize(");
-                write_u64(&mut text, u64::from(first));
-                if let Some(second) = second {
-                    text.push(',');
-                    write_u64(&mut text, u64::from(second));
-                }
+            text.push_str(&name);
+            text.push('(');
+            write_u64(&mut text, u64::from(first));
+            let second = if is_allocsize {
+                second.filter(|value| *value != u32::MAX)
             } else {
-                let second = second.unwrap_or(first);
-                text.push_str("vscale_range(");
-                write_u64(&mut text, u64::from(first));
+                Some(second.unwrap_or(first))
+            };
+            if let Some(second) = second {
                 text.push(',');
                 write_u64(&mut text, u64::from(second));
             }
@@ -11197,102 +11255,10 @@ impl<'a> Parser<'a> {
             return Ok(Attribute(text));
         }
         if name.as_ref() == "range" {
-            self.expect_punct('(')?;
-            self.skip_eol();
-            let token = self.take();
-            let TokenKind::Ident(ty) = token.kind else {
-                return Err(Error::parse_at("expected type", token.span));
-            };
-            let bitwidth = ty
-                .strip_prefix('i')
-                .and_then(|value| value.parse::<u32>().ok())
-                .filter(|value| (1..=128).contains(value))
-                .ok_or_else(|| {
-                    self.error(format!(
-                        "constant range attributes wider than 128 bits are not supported in `{ty}`"
-                    ))
-                })?;
-            self.skip_eol();
-            let lower = self.expect_signed_attr_int128()?;
-            self.skip_eol();
-            self.expect_punct(',')?;
-            self.skip_eol();
-            let upper = self.expect_signed_attr_int128()?;
-            self.skip_eol();
-            self.expect_punct(')')?;
-            let lower = canonical_range_bound(bitwidth, lower).ok_or_else(|| {
-                Error::parse_at(
-                    "integer is too large for the bit width of specified type",
-                    token.span,
-                )
-            })?;
-            let upper = canonical_range_bound(bitwidth, upper).ok_or_else(|| {
-                Error::parse_at(
-                    "integer is too large for the bit width of specified type",
-                    token.span,
-                )
-            })?;
-            if lower == upper && lower != 0 {
-                return Err(Error::parse_at(
-                    "the range should not represent the full or empty set!",
-                    token.span,
-                ));
-            }
-            let mut text = String::with_capacity(32);
-            text.push_str("range(i");
-            write_u64(&mut text, u64::from(bitwidth));
-            text.push(' ');
-            write_i128(&mut text, lower);
-            text.push_str(", ");
-            write_i128(&mut text, upper);
-            text.push(')');
-            return Ok(Attribute(text));
+            return self.parse_range_attribute();
         }
         if name.as_ref() == "initializes" {
-            self.expect_punct('(')?;
-            self.skip_eol();
-            let mut text = String::with_capacity(48);
-            text.push_str("initializes(");
-            let mut first = true;
-            let mut previous_upper: Option<i64> = None;
-            loop {
-                self.expect_punct('(')?;
-                self.skip_eol();
-                let lower = self.expect_signed_attr_int()?;
-                self.skip_eol();
-                self.expect_punct(',')?;
-                self.skip_eol();
-                let upper = self.expect_signed_attr_int()?;
-                self.skip_eol();
-                self.expect_punct(')')?;
-                if lower >= upper {
-                    return Err(self.error("initializes ranges must be non-empty and ordered"));
-                }
-                if previous_upper.is_some_and(|previous| lower <= previous) {
-                    return Err(self.error(
-                        "initializes ranges must be ordered, non-overlapping, and non-adjacent",
-                    ));
-                }
-                previous_upper = Some(upper);
-                if !first {
-                    text.push_str(", ");
-                }
-                text.push('(');
-                write_i128(&mut text, i128::from(lower));
-                text.push_str(", ");
-                write_i128(&mut text, i128::from(upper));
-                text.push(')');
-                first = false;
-                self.skip_eol();
-                if !self.eat_punct(',') {
-                    break;
-                }
-                self.skip_eol();
-            }
-            self.skip_eol();
-            self.expect_punct(')')?;
-            text.push(')');
-            return Ok(Attribute(text));
+            return self.parse_initializes_attribute();
         }
         if name.as_ref() == "allockind" {
             // LLParser::parseAllocKind: the names are checked here, their
@@ -11337,13 +11303,12 @@ impl<'a> Parser<'a> {
                 return Err(self.error("expected '('"));
             }
             self.expect_punct('(')?;
+            let type_span = self.peek().span;
             let ty = self.parse_type()?;
+            self.reject_void(ty, type_span)?;
             self.expect_punct(')')?;
             if name.as_ref() == "byval"
-                && matches!(
-                    self.module.types.get(ty),
-                    Type::Void | Type::Function { .. }
-                )
+                && matches!(self.module.types.get(ty), Type::Function { .. })
             {
                 return Err(self.error("Attribute 'byval' does not support unsized types!"));
             }
@@ -11359,6 +11324,12 @@ impl<'a> Parser<'a> {
             text.push_str(&type_text);
             text.push(')');
             return Ok(Attribute(text));
+        }
+        if name.as_ref() == "nocapture" {
+            return Ok(Attribute(crate::attrs::captures_text(0, 0)));
+        }
+        if in_group && matches!(name.as_ref(), "align" | "alignstack") {
+            return self.parse_group_alignment(name.as_ref());
         }
         // LLParser::parseEnumAttribute: these take an argument list with a
         // grammar of their own. Any other attribute leaves a following `(`
@@ -11379,89 +11350,176 @@ impl<'a> Parser<'a> {
                 return parse_args(self, Self::parse_attr_bytes_args);
             }
             "uwtable" if self.at_punct('(') => return parse_args(self, Self::parse_uwtable_args),
-            "alignstack" if !self.at_punct('=') => {
-                return parse_args(self, Self::parse_stack_alignment_args);
+            "alignstack" => return parse_args(self, Self::parse_stack_alignment_args),
+            "align" if self.at_punct('(') => {
+                let value = self.parse_alignment_args()?;
+                return Ok(alignment_attribute(value));
             }
-            "align" if self.at_punct('(') => return parse_args(self, Self::parse_alignment_args),
             _ => {}
         }
-        if self.at_punct('=') && matches!(name.as_ref(), "align" | "alignstack") {
-            self.advance();
-            let value = self.expect_u64(name.as_ref())?;
-            if name.as_ref() == "align" {
-                self.validate_alignment(value)?;
-            }
-            let mut text = String::with_capacity(name.len() + 24);
-            if name.as_ref() == "align" {
-                text.push_str("align ");
-                write_u64(&mut text, value);
-            } else {
-                text.push_str(&name);
-                text.push('(');
-                write_u64(&mut text, value);
-                text.push(')');
-            }
-            return Ok(Attribute(text));
-        }
         if name.as_ref() == "align" {
-            let value = self.expect_u64("alignment")?;
-            self.validate_alignment(value)?;
-            let mut text = String::with_capacity(24);
-            text.push_str("align ");
-            write_u64(&mut text, value);
-            return Ok(Attribute(text));
+            return self.parse_alignment().map(alignment_attribute);
         }
         Ok(Attribute(name.into_owned()))
     }
 
-    fn parse_attribute_pair(&mut self, name: &str) -> Result<(u32, Option<u32>)> {
-        self.expect_punct('(')?;
+    /// `parseToken(ch, message)` in an attribute's arguments.
+    fn expect_attr_token(&mut self, ch: char, message: &str) -> Result<()> {
+        if !self.at_attr_punct(ch) {
+            return Err(self.error(message));
+        }
+        self.advance();
+        Ok(())
+    }
+
+    /// An APSInt token in an attribute's arguments: [`apsint`].
+    fn take_attr_apsint(&mut self) -> Result<(u128, bool, u32)> {
         self.skip_eol();
-        let first = self.expect_attr_int()?;
-        self.skip_eol();
-        let second = if self.eat_punct(',') {
-            self.skip_eol();
-            Some(self.expect_attr_int()?)
-        } else {
-            None
+        let Some(value) = apsint(self.peek()) else {
+            return Err(self.error("expected integer"));
         };
+        self.advance();
+        Ok(value)
+    }
+
+    /// LLParser::parseRangeAttr, after the keyword.
+    fn parse_range_attribute(&mut self) -> Result<Attribute> {
+        self.expect_attr_token('(', "expected '('")?;
         self.skip_eol();
-        self.expect_punct(')')?;
-        if first > u128::from(u32::MAX) || second.is_some_and(|value| value > u128::from(u32::MAX))
-        {
-            return Err(self.error(format!("{name} arguments must fit in 32 bits")));
-        }
-        Ok((first as u32, second.map(|value| value as u32)))
-    }
-
-    fn expect_attr_int(&mut self) -> Result<u128> {
-        let token = self.take();
-        match token.kind {
-            TokenKind::Int(value) => Ok(value),
-            TokenKind::Ident(text) => parse_int_literal(&text).ok_or_else(|| {
-                Error::parse_at(format!("expected an integer, found {text:?}"), token.span)
-            }),
-            other => Err(Error::parse_at(
-                format!("expected an integer, found {other:?}"),
-                token.span,
-            )),
-        }
-    }
-
-    fn expect_signed_attr_int(&mut self) -> Result<i64> {
-        let token = self.peek().span;
-        let value = self.expect_attr_int()?;
-        if value > u128::from(u64::MAX) && value < (1u128 << 127) {
+        let type_span = self.peek().span;
+        let ty = self.parse_type()?;
+        self.reject_void(ty, type_span)?;
+        let &Type::Int(width) = self.module.types.get(ty) else {
             return Err(Error::parse_at(
-                "attribute integer does not fit in 64 bits",
-                token,
+                "the range must have integer type!",
+                type_span,
+            ));
+        };
+        if width > 128 {
+            return Err(Error::parse_at(
+                "constant range attributes wider than 128 bits are not supported",
+                type_span,
             ));
         }
-        Ok(value as u64 as i64)
+        let bound = |parser: &mut Self| {
+            parser.skip_eol();
+            let span = parser.peek().span;
+            let (value, _, bits) = parser.take_attr_apsint()?;
+            if bits > width {
+                return Err(Error::parse_at(
+                    "integer is too large for the bit width of specified type",
+                    span,
+                ));
+            }
+            // As the signed number of the type's width, which C++ prints.
+            let unused = 128 - width;
+            Ok((value << unused) as i128 >> unused)
+        };
+        let lower = bound(self)?;
+        self.expect_attr_token(',', "expected ','")?;
+        let upper = bound(self)?;
+        if lower == upper && lower != 0 {
+            self.skip_eol();
+            return Err(self.error("the range represent the empty set but limits aren't 0!"));
+        }
+        self.expect_attr_token(')', "expected ')'")?;
+        let mut text = String::with_capacity(32);
+        text.push_str("range(i");
+        write_u64(&mut text, u64::from(width));
+        text.push(' ');
+        write_i128(&mut text, lower);
+        text.push_str(", ");
+        write_i128(&mut text, upper);
+        text.push(')');
+        Ok(Attribute(text))
     }
 
-    fn expect_signed_attr_int128(&mut self) -> Result<i128> {
-        Ok(self.expect_attr_int()? as i128)
+    /// LLParser::parseInitializesAttr, after the keyword.
+    fn parse_initializes_attribute(&mut self) -> Result<Attribute> {
+        self.expect_attr_token('(', "expected '('")?;
+        let mut text = String::with_capacity(48);
+        text.push_str("initializes(");
+        // ConstantRangeList::isOrderedRanges.
+        let mut ordered = true;
+        let mut previous_upper = None;
+        loop {
+            self.expect_attr_token('(', "expected '('")?;
+            let bound = |parser: &mut Self| {
+                parser.skip_eol();
+                let span = parser.peek().span;
+                let (value, _, bits) = parser.take_attr_apsint()?;
+                // C++ asserts on an integer wider than 64 bits.
+                if bits > 64 {
+                    return Err(Error::parse_at(
+                        "attribute integer does not fit in 64 bits",
+                        span,
+                    ));
+                }
+                Ok(value as u64 as i64)
+            };
+            let lower = bound(self)?;
+            self.expect_attr_token(',', "expected ','")?;
+            let upper = bound(self)?;
+            if lower == upper {
+                self.skip_eol();
+                return Err(self.error("the range should not represent the full or empty set!"));
+            }
+            self.expect_attr_token(')', "expected ')'")?;
+            ordered &= lower < upper && previous_upper.is_none_or(|previous| lower > previous);
+            if previous_upper.replace(upper).is_some() {
+                text.push_str(", ");
+            }
+            text.push('(');
+            write_i128(&mut text, i128::from(lower));
+            text.push_str(", ");
+            write_i128(&mut text, i128::from(upper));
+            text.push(')');
+            if !self.at_attr_punct(',') {
+                break;
+            }
+            self.advance();
+        }
+        self.expect_attr_token(')', "expected ')'")?;
+        if !ordered {
+            self.skip_eol();
+            return Err(self.error("Invalid (unordered or overlapping) range list"));
+        }
+        text.push(')');
+        Ok(Attribute(text))
+    }
+
+    /// The arguments of LLParser::parseAllocSizeArguments, which must differ,
+    /// or of parseVScaleRangeArguments.
+    fn parse_attribute_pair(&mut self, must_differ: bool) -> Result<(u32, Option<u32>)> {
+        self.expect_attr_token('(', "expected '('")?;
+        let (first, _) = self.take_attr_u32()?;
+        let mut second = None;
+        if self.at_attr_punct(',') {
+            self.advance();
+            let (value, span) = self.take_attr_u32()?;
+            if must_differ && value == first {
+                return Err(Error::parse_at(
+                    "'allocsize' indices can't refer to the same parameter",
+                    span,
+                ));
+            }
+            second = Some(value);
+        }
+        self.expect_attr_token(')', "expected ')'")?;
+        Ok((first, second))
+    }
+
+    /// LLParser::parseUInt32 in an attribute's arguments.
+    fn take_attr_u32(&mut self) -> Result<(u32, Span)> {
+        self.skip_eol();
+        let span = self.peek().span;
+        let Some((value, false, _)) = apsint(self.peek()) else {
+            return Err(self.error("expected integer"));
+        };
+        self.advance();
+        let value = u32::try_from(value)
+            .map_err(|_| Error::parse_at("expected 32-bit integer (too large)", span))?;
+        Ok((value, span))
     }
 
     fn consume_balanced_text(&mut self, out: &mut String) -> Result<()> {
@@ -11526,12 +11584,13 @@ impl<'a> Parser<'a> {
     fn take_attr_u64(&mut self, text: &mut String) -> Result<(u64, Span)> {
         self.skip_eol();
         let token = self.peek();
-        let (TokenKind::Int(value), false) = (&token.kind, token.negative) else {
+        let Some((value, false, _)) = apsint(token) else {
             return Err(self.error("expected integer"));
         };
-        let value = u64::try_from(*value).unwrap_or(u64::MAX);
+        let value = u64::try_from(value).unwrap_or(u64::MAX);
         let span = token.span;
-        self.take_attr_arg(text);
+        self.advance();
+        write_u64(text, value);
         Ok((value, span))
     }
 
@@ -11618,26 +11677,37 @@ impl<'a> Parser<'a> {
         /// fcAllFlags.
         const ALL_FLAGS: u64 = 0x3ff;
         self.expect_attr_punct('(', "expected '('", text)?;
+        let open = text.len();
         let mut seen_test = false;
+        // C++ prints the classes of the mask, whatever was written.
+        let set_names = |text: &mut String, mask: u64| {
+            text.truncate(open);
+            text.push_str(&crate::attrs::fp_class_names(mask));
+            text.push(')');
+        };
         loop {
             if self.at_attr_word(TESTS) {
                 seen_test = true;
-            } else if !seen_test
-                && matches!(self.peek_kind(), TokenKind::Int(_))
-                && !self.peek().negative
-            {
+            } else if !seen_test && matches!(apsint(self.peek()), Some((_, false, _))) {
                 let (value, _) = self.take_attr_u64(text)?;
                 if value == 0 || value & !ALL_FLAGS != 0 {
                     self.skip_eol();
                     return Err(self.error("invalid mask value for 'nofpclass'"));
                 }
-                return self.expect_attr_punct(')', "expected ')'", text);
+                self.expect_attr_punct(')', "expected ')'", text)?;
+                set_names(text, value);
+                return Ok(());
             } else {
                 return Err(self.error("expected nofpclass test mask"));
             }
             self.take_attr_arg(text);
             if self.at_attr_punct(')') {
+                let mask = text[open..]
+                    .split_whitespace()
+                    .filter_map(crate::attrs::fp_class_mask)
+                    .fold(0, |mask, class| mask | class);
                 self.take_attr_arg(text);
+                set_names(text, mask);
                 return Ok(());
             }
         }
@@ -11692,6 +11762,10 @@ impl<'a> Parser<'a> {
             seen_component = true;
             if self.at_attr_punct(')') {
                 self.take_attr_arg(text);
+                // C++ keeps the components, not how they were written.
+                if let Some((other, ret)) = crate::attrs::parse_captures(text) {
+                    *text = crate::attrs::captures_text(other, ret);
+                }
                 return Ok(());
             }
             self.expect_attr_punct(',', "expected ',' or ')'", text)?;
@@ -11740,26 +11814,33 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// `align=N` and `alignstack=N` in an attribute group, after the keyword.
+    fn parse_group_alignment(&mut self, name: &str) -> Result<Attribute> {
+        if !self.at_punct('=') {
+            return Err(self.error("expected '=' here"));
+        }
+        self.advance();
+        let (value, span) = self.take_attr_u32()?;
+        // C++ asserts on a number that is no alignment (divergence D-0023),
+        // and adds nothing for `alignstack=0`.
+        if name == "alignstack" && value == 0 {
+            return Ok(Attribute(String::new()));
+        }
+        check_alignment(u64::from(value), span)?;
+        Ok(Attribute(format!("{name}={value}")))
+    }
+
     /// LLParser::parseOptionalAlignment with parentheses.
-    fn parse_alignment_args(&mut self, text: &mut String) -> Result<()> {
+    fn parse_alignment_args(&mut self) -> Result<u64> {
         // AlignLoc and ParenLoc are both the `(`.
         let paren = self.peek().span;
-        self.take_attr_arg(text);
-        let (alignment, _) = self.take_attr_u64(text)?;
+        self.advance();
+        let (alignment, _) = self.take_attr_u64(&mut String::new())?;
         if !self.at_attr_punct(')') {
             return Err(Error::parse_at("expected ')'", paren));
         }
-        self.take_attr_arg(text);
-        if !alignment.is_power_of_two() {
-            return Err(Error::parse_at("alignment is not a power of two", paren));
-        }
-        if alignment > MAX_ALIGNMENT {
-            return Err(Error::parse_at(
-                "huge alignments are not supported yet",
-                paren,
-            ));
-        }
-        Ok(())
+        self.advance();
+        check_alignment(alignment, paren)
     }
 
     #[inline]
@@ -12383,7 +12464,10 @@ impl<'a> Parser<'a> {
                             varargs = true;
                             break;
                         }
-                        params.push(self.parse_type()?);
+                        let span = self.peek().span;
+                        let param = self.parse_type()?;
+                        self.check_argument_type(param, span)?;
+                        params.push(param);
                         if !self.eat_punct(',') {
                             break;
                         }
@@ -12396,6 +12480,34 @@ impl<'a> Parser<'a> {
             break;
         }
         Ok(base)
+    }
+
+    /// LLParser::parseType without AllowVoid, for a type parsed at `span`.
+    fn reject_void(&self, ty: TypeId, span: Span) -> Result<()> {
+        if self.module.types.get(ty).is_void() {
+            return Err(Error::parse_at(
+                "void type only allowed for function results",
+                span,
+            ));
+        }
+        Ok(())
+    }
+
+    /// `FunctionType::isValidArgumentType`, for the type at `span`. A named
+    /// type without a body yet is opaque to LLParser.
+    fn check_argument_type(&self, ty: TypeId, span: Span) -> Result<()> {
+        self.reject_void(ty, span)?;
+        let types = &self.module.types;
+        let valid = match types.get(ty) {
+            Type::Function { .. } | Type::Label | Type::Opaque => false,
+            Type::Struct { name: Some(_), .. } => types.is_defined(ty) && !types.is_opaque(ty),
+            _ => true,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(Error::parse_at("invalid type for function argument", span))
+        }
     }
 
     fn parse_struct_fields(&mut self, close: char) -> Result<Vec<TypeId>> {
@@ -14496,7 +14608,7 @@ impl<'a> Parser<'a> {
                         return Err(self.error("expected metadata after comma"));
                     }
                     if self.eat_ident("align") {
-                        align = Some(self.expect_u64("alignment")?);
+                        align = Some(self.parse_alignment()?);
                     } else if self.eat_ident("addrspace") {
                         self.expect_punct('(')?;
                         let value = self.expect_int()?;
@@ -14528,7 +14640,7 @@ impl<'a> Parser<'a> {
                     InstKind::Alloca {
                         elem_ty,
                         count,
-                        align: self.checked_alignment(align)?,
+                        align: alignment(align),
                         inalloca,
                         swifterror,
                         addrspace,
@@ -14570,7 +14682,7 @@ impl<'a> Parser<'a> {
                     InstKind::Load {
                         ty,
                         ptr,
-                        align: self.checked_alignment(align)?,
+                        align: alignment(align),
                         volatile,
                         ordering,
                         syncscope,
@@ -14611,7 +14723,7 @@ impl<'a> Parser<'a> {
                     InstKind::Store {
                         value,
                         ptr,
-                        align: self.checked_alignment(align)?,
+                        align: alignment(align),
                         volatile,
                         ordering,
                         syncscope,
@@ -15721,6 +15833,7 @@ impl<'a> Parser<'a> {
         if let Some(error) = misplaced_ret_attr {
             return Err(error);
         }
+        crate::attrs::sort_attributes(&mut ret_attrs);
         let ty = self.parse_type()?;
         let ret_ty = match self.module.types.get(ty) {
             Type::Function { ret, .. } => *ret,
@@ -15746,6 +15859,7 @@ impl<'a> Parser<'a> {
                 }
                 let arg_span = self.peek().span;
                 let arg_ty = self.parse_type()?;
+                self.check_argument_type(arg_ty, arg_span)?;
                 if matches!(self.module.types.get(arg_ty), Type::Metadata) {
                     let metadata = self.parse_metadata_operand(Some(function))?;
                     let id = match metadata {
@@ -15820,6 +15934,8 @@ impl<'a> Parser<'a> {
             }
         }
         self.parse_call_attrs(&mut attrs)?;
+        crate::attrs::upgrade_memory_keywords(&mut attrs);
+        crate::attrs::sort_attributes(&mut attrs);
         let operand_bundles = self.parse_operand_bundles(function)?;
         let fn_ty = if matches!(self.module.types.get(ty), Type::Function { .. }) {
             ty
@@ -16031,33 +16147,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn validate_alignment(&self, value: u64) -> Result<()> {
-        if value == 0 {
-            return Err(self.error("alignment must be non-zero"));
-        }
-        if !value.is_power_of_two() {
-            return Err(self.error("alignment is not a power of two"));
-        }
-        if value > MAX_ALIGNMENT {
-            return Err(self.error("huge alignments are not supported yet"));
-        }
-        Ok(())
-    }
-
-    fn checked_alignment(&self, align: Option<u64>) -> Result<Alignment> {
-        match align {
-            Some(0) => Err(self.error("alignment must be non-zero")),
-            Some(value) if !value.is_power_of_two() => {
-                Err(self.error("alignment is not a power of two"))
-            }
-            Some(value) if value > MAX_ALIGNMENT => {
-                Err(self.error("huge alignments are not supported yet"))
-            }
-            Some(value) => Ok(alignment(Some(value))),
-            None => Ok(None),
-        }
-    }
-
     fn atomic_implicit_alignment(&self, ty: TypeId) -> Option<u64> {
         let scalar = match self.module.types.get(ty) {
             Type::Vector { elem, .. } => *elem,
@@ -16100,14 +16189,17 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         self.expect_ident_is("align")?;
-        let align = self.expect_u64("alignment")?;
-        if align == 0 || !align.is_power_of_two() {
-            return Err(self.error("alignment is not a power of two"));
-        }
-        if align > MAX_ALIGNMENT {
-            return Err(self.error("huge alignments are not supported yet"));
-        }
-        Ok(Some(align))
+        self.parse_alignment().map(Some)
+    }
+
+    /// LLParser::parseOptionalAlignment after `align`: errors are reported at
+    /// the number.
+    fn parse_alignment(&mut self) -> Result<u64> {
+        let token = self.take();
+        let Some((value, false, _)) = apsint(&token) else {
+            return Err(Error::parse_at("expected integer", token.span));
+        };
+        check_alignment(u64::try_from(value).unwrap_or(u64::MAX), token.span)
     }
 
     #[inline(always)]
@@ -18009,7 +18101,7 @@ entry:
         let source = "define void @f() {\nentry:\n  %p = alloca i32, align 0\n  ret void\n}\n";
         let error = parse_module(source).expect_err("zero alignment must fail");
         assert!(
-            error.message.contains("alignment must be non-zero"),
+            error.message.contains("alignment is not a power of two"),
             "{error:?}"
         );
     }
