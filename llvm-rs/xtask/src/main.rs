@@ -38,7 +38,8 @@ usage: cargo xtask <command> [args]
                   needs valgrind and build/oracle-assert); DIR gets the JSON
                   and Markdown reports
   scale [--cxx] [args]  every tool linear in its input: each of ~60 shapes at N and
-                  8N (rn_scale.py; --check fails on more than 8x growth;
+                  8N (rn_scale.py; --check fails on more than 8x growth, needs
+                  valgrind to tell slow memory from more work;
                   --cxx adds C++ columns from build/oracle-perf)
   determinism     same output twice and with 1 vs N threads
   fuzz [target|all] [--seconds N] [--jobs N] [--keep-going] [--minimize FILE]

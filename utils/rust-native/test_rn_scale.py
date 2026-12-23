@@ -26,13 +26,18 @@ def source_size(command: list[str]) -> int:
     return Path(source).stat().st_size
 
 
+def no_valgrind(valgrind, command, reject=False, *, timeout):
+    return None, "valgrind not found"
+
+
 class ScalingProbe(unittest.TestCase):
-    def probe(self, best_of, shape="functions") -> tuple[int, str]:
+    def probe(self, best_of, shape="functions", instruction_count=no_valgrind) -> tuple[int, str]:
         with tempfile.TemporaryDirectory() as out:
             argv = ["rn_scale.py", "--rust-bin", out, "--out", out, "--shape", shape, "--check"]
             stdout = io.StringIO()
             with (
                 mock.patch.object(rn_scale, "best_of", best_of),
+                mock.patch.object(rn_scale, "instruction_count", instruction_count),
                 mock.patch.object(sys, "argv", argv),
                 contextlib.redirect_stdout(stdout),
             ):
@@ -152,6 +157,91 @@ class ScalingProbe(unittest.TestCase):
         code, output = self.probe(best_of)
         self.assertEqual(code, 0, output)
         self.assertIn("2.0->15.0 ms", output)
+
+    def test_instructions_clear_a_tool_that_is_slow_but_linear(self):
+        # Time grows 8.4x for an 8x input, as cache misses can make it; the
+        # instructions grow with the bytes, so the tool is linear.
+        counted = []
+
+        def best_of(command, count, timeout, reject=False):
+            size = source_size(command)
+            return size * 1e-7 * (1.05 if size > 500_000 else 1.0), ""
+
+        def instruction_count(valgrind, command, reject=False, *, timeout):
+            counted.append(Path(command[0]).name)
+            return int(source_size(command) * 100 * 0.99), ""
+
+        code, output = self.probe(best_of, instruction_count=instruction_count)
+        self.assertEqual(code, 0, output)
+        self.assertIn("rust as", output)
+        self.assertRegex(output, r"instructions [\d.]+M->[\d.]+M \(8\.\d\dx\)")
+        # Only the tools over the time limit are counted, at both sizes.
+        self.assertTrue(counted)
+        self.assertEqual(len(counted) % 2, 0)
+
+    def test_instructions_that_grow_faster_than_the_bytes_fail(self):
+        def best_of(command, count, timeout, reject=False):
+            size = source_size(command)
+            return size * 1e-7 * (1.05 if size > 500_000 else 1.0), ""
+
+        def instruction_count(valgrind, command, reject=False, *, timeout):
+            size = source_size(command)
+            return int(size * 100 * (1.01 if size > 500_000 else 1.0)), ""
+
+        code, output = self.probe(best_of, instruction_count=instruction_count)
+        self.assertEqual(code, 1, output)
+        self.assertIn("functions: rust as executes", output)
+
+    def test_time_far_over_the_limit_fails_whatever_the_instructions(self):
+        # Work the kernel does for the tool, such as zeroing fresh pages, is
+        # not in the instruction count.
+        def best_of(command, count, timeout, reject=False):
+            return source_size(command) ** 1.3 * 1e-7, ""
+
+        def instruction_count(valgrind, command, reject=False, *, timeout):
+            self.fail(f"counted a tool over the time ceiling: {command}")
+
+        code, output = self.probe(best_of, instruction_count=instruction_count)
+        self.assertEqual(code, 1, output)
+        self.assertIn("functions: rust as grows", output)
+
+    def test_without_valgrind_the_time_verdict_stands(self):
+        def best_of(command, count, timeout, reject=False):
+            size = source_size(command)
+            return size * 1e-7 * (1.05 if size > 500_000 else 1.0), ""
+
+        code, output = self.probe(best_of)
+        self.assertEqual(code, 1, output)
+        self.assertIn("functions: rust as grows", output)
+        self.assertIn("instructions not counted (valgrind not found): the time verdict stands", output)
+
+    def test_a_linear_tool_is_not_counted(self):
+        def best_of(command, count, timeout, reject=False):
+            return source_size(command) * 1e-7, ""
+
+        def instruction_count(valgrind, command, reject=False, *, timeout):
+            self.fail(f"counted a tool under the time limit: {command}")
+
+        code, output = self.probe(best_of, instruction_count=instruction_count)
+        self.assertEqual(code, 0, output)
+
+    def test_a_rejected_shape_is_counted_as_a_rejection(self):
+        rejects = []
+
+        shape = sorted(rn_scale.REJECTED)[0]
+        large = f"-{rn_scale.SHAPES[shape][0] * 8}."
+
+        def best_of(command, count, timeout, reject=False):
+            self.assertTrue(reject, command)
+            return source_size(command) * 1e-7 * (1.05 if large in command[-1] else 1.0), ""
+
+        def instruction_count(valgrind, command, reject=False, *, timeout):
+            rejects.append(reject)
+            return source_size(command) * 100, ""
+
+        code, output = self.probe(best_of, shape=shape, instruction_count=instruction_count)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(set(rejects), {True})
 
     def test_runs_must_be_at_least_one(self):
         for runs in ["0", "-1"]:
