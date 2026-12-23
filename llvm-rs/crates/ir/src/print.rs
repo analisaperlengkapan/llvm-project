@@ -209,6 +209,15 @@ pub(crate) fn dump_texts(module: &Module, request: DumpRequest) -> DumpTexts {
                     write_block_label(&mut text, module, function, block, slots);
                     lines.push(text);
                 }
+                Dump::Param(func, local) => {
+                    let Some(function) = module.functions.try_get(func) else {
+                        continue;
+                    };
+                    write_type(&mut text, &module.types, function.local_type(local));
+                    text.push_str(" %");
+                    write_local_name(&mut text, module, function, local);
+                    lines.push(text);
+                }
                 Dump::Function(func) => {
                     let Some(function) = module.functions.try_get(func) else {
                         continue;

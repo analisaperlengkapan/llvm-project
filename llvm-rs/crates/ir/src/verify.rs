@@ -4,18 +4,20 @@ use std::collections::HashSet;
 
 use llvm_rust_support::{Error, FastHashMap, FastHashSet, Symbol};
 
-use crate::attrs::{is_absent_vscale_range, parse_u32_pair};
 use crate::constant::{ConstExpr, ConstKind};
 use crate::function::{BlockId, FuncId, Function, LocalId};
 use crate::inline_asm::{ConstraintKind, parse_constraints};
 use crate::inst::{
-    AtomicOrdering, AtomicRmwOp, Attribute, CallData, CastOp, CmpXchgData, GepIndex,
-    InsertValueData, InstId, InstKind, Instruction, LandingPadClause,
+    AtomicOrdering, AtomicRmwOp, CallData, CastOp, CmpXchgData, GepIndex, InsertValueData, InstId,
+    InstKind, Instruction, LandingPadClause, TailKind,
 };
 use crate::linkage::{Linkage, Visibility};
 use crate::module::{Global, GlobalId, GlobalKind, Metadata, MetadataId, MetadataOperand, Module};
 use crate::ty::{Type, TypeId, TypeTable};
 use crate::value::{Operand, OperandKind};
+use crate::verify_attrs::{
+    AttrCheckCache, Call, ELEMENTTYPE, verify_call_attributes, verify_function_attributes,
+};
 
 /// Verification error type.
 pub type VerifyError = Error;
@@ -255,7 +257,7 @@ fn verify_function_entry(
         )));
         return;
     }
-    let Some((ret, params, _)) = module.function_type(id) else {
+    let Some((ret, params, varargs)) = module.function_type(id) else {
         errors.push(Error::verify(format!(
             "function @{} does not have a function type",
             module.name(function.name)
@@ -300,7 +302,14 @@ fn verify_function_entry(
             module.name(comdat)
         )));
     }
-    verify_function_attributes(module, function, ret, &params, checked, errors);
+    verify_function_attributes(
+        module,
+        id,
+        function,
+        (ret, &params, varargs),
+        checked,
+        errors,
+    );
     verify_intrinsic_signature(module, function, ret, &params, errors);
     if function.is_declaration {
         if function.comdat().is_some() {
@@ -350,6 +359,8 @@ pub(crate) enum Dump {
     Record(FuncId, InstId, u32),
     /// A basic block as an operand: `label %entry`.
     Block(FuncId, BlockId),
+    /// A parameter as an operand: `ptr %p`.
+    Param(FuncId, LocalId),
     /// A function as an operand: `ptr @f`.
     Function(FuncId),
     /// A global as an operand: `ptr @g`.
@@ -371,6 +382,10 @@ const NO_DUMP: &str = "\u{2}";
 /// call (`Check(..., ArgVal, &Call)`): the mark, then the argument's index.
 const ARG_MARK: char = '\u{3}';
 
+/// The same for a local value that an argument is computed from: the mark,
+/// then the local's index.
+const LOCAL_MARK: char = '\u{5}';
+
 impl Dump {
     fn note(self) -> String {
         match self {
@@ -383,6 +398,7 @@ impl Dump {
                 format!("{DUMP_MARK}R {} {} {index}", func.raw(), inst.raw())
             }
             Dump::Block(func, block) => format!("{DUMP_MARK}B {} {}", func.raw(), block.raw()),
+            Dump::Param(func, local) => format!("{DUMP_MARK}P {} {local}", func.raw()),
             Dump::Function(func) => format!("{DUMP_MARK}F {}", func.raw()),
             Dump::Global(global) => format!("{DUMP_MARK}G {}", global.raw()),
             Dump::NamedMetadata(index) => format!("{DUMP_MARK}N {index}"),
@@ -408,6 +424,7 @@ impl Dump {
                 number()?,
             ),
             "B" => Dump::Block(FuncId::from_raw(number()?), BlockId::from_raw(number()?)),
+            "P" => Dump::Param(FuncId::from_raw(number()?), number()?),
             "F" => Dump::Function(FuncId::from_raw(number()?)),
             "G" => Dump::Global(GlobalId::from_raw(number()?)),
             "N" => Dump::NamedMetadata(number()?),
@@ -468,13 +485,18 @@ fn malformed(message: impl Into<String>) -> VerifyError {
     error
 }
 
-fn without_dump(mut error: VerifyError) -> VerifyError {
+pub(crate) fn without_dump(mut error: VerifyError) -> VerifyError {
     error.notes.push(NO_DUMP.to_string());
     error
 }
 
-fn with_arg_dump(mut error: VerifyError, index: usize) -> VerifyError {
+pub(crate) fn with_arg_dump(mut error: VerifyError, index: usize) -> VerifyError {
     error.notes.push(format!("{ARG_MARK}{index}"));
+    error
+}
+
+pub(crate) fn with_local_dump(mut error: VerifyError, local: LocalId) -> VerifyError {
+    error.notes.push(format!("{LOCAL_MARK}{local}"));
     error
 }
 
@@ -506,6 +528,19 @@ fn mark_instruction_dump(
         .any(|note| note == NO_DUMP || note.starts_with(DUMP_MARK))
     {
         return;
+    }
+    let local = error
+        .notes
+        .iter()
+        .position(|note| note.starts_with(LOCAL_MARK))
+        .and_then(|at| error.notes.remove(at)[LOCAL_MARK.len_utf8()..].parse().ok());
+    if let Some(local) = local.filter(|local| (*local as usize) < function.locals.len()) {
+        // As below: an instruction in full, a parameter as an operand.
+        let value = match function.local(local).def() {
+            Some(definition) => Dump::Inst(func_id, definition, None),
+            None => Dump::Param(func_id, local),
+        };
+        push_dumps(error, &[value]);
     }
     let arg = error
         .notes
@@ -553,7 +588,8 @@ fn render_dumps(module: &Module, errors: &mut [VerifyError]) {
         let notes = std::mem::take(&mut error.notes);
         for note in notes {
             let Some(dump) = Dump::parse(&note) else {
-                if note != NO_DUMP && note != MALFORMED && !note.starts_with(ARG_MARK) {
+                if note != NO_DUMP && note != MALFORMED && !note.starts_with([ARG_MARK, LOCAL_MARK])
+                {
                     error.notes.push(note);
                 }
                 continue;
@@ -1539,7 +1575,7 @@ fn element_count(module: &Module, ty: TypeId) -> (TypeId, Option<(u32, bool)>) {
 
 /// `Type::getPrimitiveSizeInBits` of a scalar: 0 for pointers and other
 /// types without a fixed primitive size. It never consults the data layout.
-fn primitive_scalar_bits(module: &Module, scalar: TypeId) -> u32 {
+pub(crate) fn primitive_scalar_bits(module: &Module, scalar: TypeId) -> u32 {
     match module.types.get(scalar) {
         Type::Int(bits) | Type::Byte(bits) => *bits,
         Type::Float(kind) => kind.bits(),
@@ -1783,514 +1819,6 @@ fn verify_attachments(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum AttrSlot {
-    Function,
-    Call,
-    Return,
-    Param,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct AttrIdentity {
-    group: Option<u32>,
-    ptr: usize,
-    len: usize,
-}
-
-fn attr_identity(attrs: &[Attribute]) -> AttrIdentity {
-    let group = (attrs.len() == 1)
-        .then(|| group_ref_number(&attrs[0].0))
-        .flatten();
-    AttrIdentity {
-        group,
-        ptr: if group.is_some() || attrs.is_empty() {
-            0
-        } else {
-            attrs.as_ptr() as usize
-        },
-        len: attrs.len(),
-    }
-}
-
-const IMMARG_CACHE_LEN: usize = 16;
-const ATTR_CACHE_LEN: usize = 32;
-
-fn attr_cache_slot(identity: AttrIdentity) -> usize {
-    let group = identity.group.map_or(0, |number| number as usize);
-    (identity.ptr.wrapping_mul(0x9e37_79b1) ^ identity.len.rotate_left(7) ^ group)
-        & (ATTR_CACHE_LEN - 1)
-}
-
-fn expanded_slot(key: (AttrSlot, Option<TypeId>, usize, usize)) -> usize {
-    let (slot, ty, ptr, len) = key;
-    let tag = match slot {
-        AttrSlot::Function => 1,
-        AttrSlot::Call => 2,
-        AttrSlot::Return => 3,
-        AttrSlot::Param => 4,
-    };
-    (ptr.wrapping_mul(0x9e37_79b1)
-        ^ len.rotate_left(7)
-        ^ (ty.unwrap_or(u32::MAX) as usize).rotate_left(13)
-        ^ tag)
-        & (ATTR_CACHE_LEN - 1)
-}
-
-fn expanded_set_slot(key: (usize, usize, usize)) -> usize {
-    let (a, b, c) = key;
-    (a.wrapping_mul(0x9e37_79b1) ^ b.rotate_left(7) ^ c.rotate_left(13)) & (ATTR_CACHE_LEN - 1)
-}
-
-#[derive(Clone, Copy, Default)]
-struct ImmargCacheEntry {
-    key: Option<AttrIdentity>,
-    immarg: bool,
-    range: Option<(i128, i128)>,
-}
-
-#[derive(Clone, Copy, Default)]
-struct BoolCacheEntry {
-    key: Option<AttrIdentity>,
-    value: bool,
-}
-
-#[derive(Default)]
-struct AttrBoolCache {
-    entries: [BoolCacheEntry; ATTR_CACHE_LEN],
-}
-
-impl AttrBoolCache {
-    fn get_or_insert_with(
-        &mut self,
-        identity: AttrIdentity,
-        compute: impl FnOnce() -> bool,
-    ) -> bool {
-        let cached = self.entries[attr_cache_slot(identity)];
-        if cached.key == Some(identity) {
-            return cached.value;
-        }
-        let value = compute();
-        self.entries[attr_cache_slot(identity)] = BoolCacheEntry {
-            key: Some(identity),
-            value,
-        };
-        value
-    }
-}
-
-/// `ParamKinds` per attribute list, cached like `AttrBoolCache`.
-#[derive(Default)]
-struct AttrKindsCache {
-    entries: [(Option<AttrIdentity>, ParamKinds); ATTR_CACHE_LEN],
-}
-
-/// The parameter attributes `Verifier::verifyFunctionAttrs` limits to one
-/// parameter, to one position, or to intrinsics, as bits.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct ParamKinds(u16);
-
-impl ParamKinds {
-    const NEST: u16 = 1;
-    const RETURNED: u16 = 1 << 1;
-    const SRET: u16 = 1 << 2;
-    const SWIFTSELF: u16 = 1 << 3;
-    const SWIFTASYNC: u16 = 1 << 4;
-    const SWIFTERROR: u16 = 1 << 5;
-    const INALLOCA: u16 = 1 << 6;
-    const IMMARG: u16 = 1 << 7;
-    const ELEMENTTYPE: u16 = 1 << 8;
-
-    const fn has(self, kind: u16) -> bool {
-        self.0 & kind != 0
-    }
-}
-
-/// The `ParamKinds` bit of one attribute's text.
-fn param_kind_bit(text: &str) -> u16 {
-    match text.split(['(', ' ', '=']).next().unwrap_or("") {
-        "nest" => ParamKinds::NEST,
-        "returned" => ParamKinds::RETURNED,
-        "sret" => ParamKinds::SRET,
-        "swiftself" => ParamKinds::SWIFTSELF,
-        "swiftasync" => ParamKinds::SWIFTASYNC,
-        "swifterror" => ParamKinds::SWIFTERROR,
-        "inalloca" => ParamKinds::INALLOCA,
-        "immarg" => ParamKinds::IMMARG,
-        "elementtype" => ParamKinds::ELEMENTTYPE,
-        _ => 0,
-    }
-}
-
-/// The `ParamKinds` of one parameter's attributes, groups included. Each
-/// call site has its own list, so a miss reads the texts in place and
-/// collects group texts only when the list names a group.
-fn param_kinds(module: &Module, attrs: &[Attribute], checked: &mut AttrCheckCache) -> ParamKinds {
-    if attrs.is_empty() {
-        return ParamKinds::default();
-    }
-    let identity = attr_identity(attrs);
-    let slot = attr_cache_slot(identity);
-    let (key, kinds) = checked.param_kinds.entries[slot];
-    if key == Some(identity) {
-        return kinds;
-    }
-    let mut bits = 0;
-    let mut groups = false;
-    for attr in attrs {
-        if is_group_ref(&attr.0) {
-            groups = true;
-        } else {
-            bits |= param_kind_bit(attr.0.trim());
-        }
-    }
-    if groups {
-        let mut texts = Vec::new();
-        for attr in attrs {
-            if let Some(number) = group_ref_number(&attr.0) {
-                collect_group_texts(module, number, 1, &mut texts);
-            }
-        }
-        for text in texts {
-            bits |= param_kind_bit(text);
-        }
-    }
-    let kinds = ParamKinds(bits);
-    checked.param_kinds.entries[slot] = (Some(identity), kinds);
-    kinds
-}
-
-/// The allockind mask of a function's or call's attributes. LLParser merges
-/// the groups over the attributes written directly, whatever their order, so
-/// the last group that has one wins. Each group is read once.
-fn allockind_mask(
-    module: &Module,
-    attrs: &[Attribute],
-    checked: &mut AttrCheckCache,
-) -> Option<u64> {
-    let mut direct = None;
-    let mut grouped = None;
-    for attr in attrs {
-        let text = attr.0.trim();
-        if let Some(number) = group_ref_number(text) {
-            let found = *checked.allockind_groups.entry(number).or_insert_with(|| {
-                let mut texts = Vec::new();
-                collect_group_texts(module, number, 1, &mut texts);
-                texts
-                    .iter()
-                    .rev()
-                    .find(|text| text.starts_with("allockind("))
-                    .and_then(|text| crate::attrs::parse_allockind(text))
-            });
-            grouped = found.or(grouped);
-        } else if text.starts_with("allockind(") {
-            direct = crate::attrs::parse_allockind(text).or(direct);
-        }
-    }
-    grouped.or(direct)
-}
-
-/// Verifier::verifyFunctionAttrs on `allockind`, for a function or a call
-/// returning `ret`. Like C++'s `CheckFailed`, every failure is reported.
-fn verify_allockind(
-    module: &Module,
-    attrs: &[Attribute],
-    ret: TypeId,
-    context: &str,
-    checked: &mut AttrCheckCache,
-    errors: &mut Vec<VerifyError>,
-) {
-    if attrs.is_empty() {
-        return;
-    }
-    let Some(mask) = allockind_mask(module, attrs, checked) else {
-        return;
-    };
-    let void_or_int = matches!(module.types.get(ret), Type::Void | Type::Int(_));
-    for message in crate::attrs::allockind_errors(mask, void_or_int) {
-        errors.push(without_dump(Error::verify(format!(
-            "{message} in {context}"
-        ))));
-    }
-}
-
-/// `Type::canLosslesslyBitCastTo`, for the `returned` attribute. Vectors of
-/// pointers have no primitive size in LLVM, so any two of them compare
-/// equal; llvm-rs has no `x86_amx` type.
-fn can_losslessly_bitcast(module: &Module, from: TypeId, to: TypeId) -> bool {
-    if from == to {
-        return true;
-    }
-    let size = |ty: TypeId| match module.types.get(ty) {
-        Type::Void | Type::Function { .. } => None,
-        Type::Vector {
-            elem,
-            len,
-            scalable,
-        } => Some(Some((
-            u64::from(primitive_scalar_bits(module, *elem)) * u64::from(*len),
-            *scalable,
-        ))),
-        _ => Some(None),
-    };
-    match (size(from), size(to)) {
-        (Some(Some(from)), Some(Some(to))) => from == to,
-        _ => false,
-    }
-}
-
-/// The parameter checks of `Verifier::verifyFunctionAttrs`, for a function
-/// or for the fixed arguments of a call: `immarg` only on intrinsics,
-/// `elementtype` only on intrinsics and inline asm, at most one parameter
-/// with each of nest, returned, sret, swiftself, swiftasync and swifterror,
-/// `returned` only where the value can be the return value, sret on the
-/// first or second parameter and inalloca on the last. Like C++'s `Check`,
-/// the first failure ends them. Returns the kinds of every parameter, for
-/// the variadic arguments of a call.
-#[allow(clippy::too_many_arguments)]
-fn verify_parameter_kinds<'a>(
-    module: &Module,
-    params: impl ExactSizeIterator<Item = (&'a [Attribute], TypeId)>,
-    ret: TypeId,
-    is_intrinsic: bool,
-    is_inline_asm: bool,
-    context: &str,
-    checked: &mut AttrCheckCache,
-    errors: &mut Vec<VerifyError>,
-) -> ParamKinds {
-    let count = params.len();
-    let mut seen = ParamKinds::default();
-    let mut failed = false;
-    for (index, (attrs, ty)) in params.enumerate() {
-        let kinds = param_kinds(module, attrs, checked);
-        if kinds == ParamKinds::default() {
-            continue;
-        }
-        if failed {
-            seen.0 |= kinds.0;
-            continue;
-        }
-        let twice = |kind| kinds.has(kind) && seen.has(kind);
-        let message = if !is_intrinsic && kinds.has(ParamKinds::IMMARG) {
-            Some("immarg attribute only applies to intrinsics")
-        } else if !is_intrinsic && !is_inline_asm && kinds.has(ParamKinds::ELEMENTTYPE) {
-            Some("Attribute 'elementtype' can only be applied to intrinsics and inline asm.")
-        } else if twice(ParamKinds::NEST) {
-            Some("More than one parameter has attribute nest!")
-        } else if twice(ParamKinds::RETURNED) {
-            Some("More than one parameter has attribute returned!")
-        } else if kinds.has(ParamKinds::RETURNED) && !can_losslessly_bitcast(module, ty, ret) {
-            Some("Incompatible argument and return types for 'returned' attribute")
-        } else if twice(ParamKinds::SRET) {
-            Some("Cannot have multiple 'sret' parameters!")
-        } else if kinds.has(ParamKinds::SRET) && index > 1 {
-            Some("Attribute 'sret' is not on first or second parameter!")
-        } else if twice(ParamKinds::SWIFTSELF) {
-            Some("Cannot have multiple 'swiftself' parameters!")
-        } else if twice(ParamKinds::SWIFTASYNC) {
-            Some("Cannot have multiple 'swiftasync' parameters!")
-        } else if twice(ParamKinds::SWIFTERROR) {
-            Some("Cannot have multiple 'swifterror' parameters!")
-        } else if kinds.has(ParamKinds::INALLOCA) && index + 1 != count {
-            Some("inalloca isn't on the last parameter!")
-        } else {
-            None
-        };
-        if let Some(message) = message {
-            errors.push(Error::verify(format!("{message} in {context}")));
-            failed = true;
-        }
-        seen.0 |= kinds.0;
-    }
-    seen
-}
-
-struct AttrSetCache<K: Copy + Eq> {
-    entries: [Option<K>; ATTR_CACHE_LEN],
-}
-
-impl<K: Copy + Eq> Default for AttrSetCache<K> {
-    fn default() -> Self {
-        Self {
-            entries: [None; ATTR_CACHE_LEN],
-        }
-    }
-}
-
-impl<K: Copy + Eq> AttrSetCache<K> {
-    fn contains(&self, key: K, slot: usize) -> bool {
-        self.entries[slot] == Some(key)
-    }
-
-    fn insert(&mut self, key: K, slot: usize) {
-        self.entries[slot] = Some(key);
-    }
-}
-
-#[derive(Default)]
-struct AttrCheckCache {
-    groups: FastHashSet<(AttrSlot, Option<u32>, u32)>,
-    sets: FastHashSet<(u32, usize)>,
-    group_effective: FastHashMap<u32, (Option<String>, Option<String>)>,
-    expanded: AttrSetCache<(AttrSlot, Option<TypeId>, usize, usize)>,
-    expanded_sets: AttrSetCache<(usize, usize, usize)>,
-    immarg_cache: [ImmargCacheEntry; IMMARG_CACHE_LEN],
-    captures_ret_only: AttrBoolCache,
-    element_type: AttrBoolCache,
-    param_kinds: AttrKindsCache,
-    /// The allockind mask each attribute group sets, if any.
-    allockind_groups: FastHashMap<u32, Option<u64>>,
-}
-
-fn verify_function_attributes(
-    module: &Module,
-    function: &Function,
-    ret: TypeId,
-    params: &[TypeId],
-    checked: &mut AttrCheckCache,
-    errors: &mut Vec<VerifyError>,
-) {
-    let before = errors.len();
-    verify_attribute_set(
-        module,
-        &function.attrs,
-        function.param_count(),
-        function,
-        None,
-        checked,
-        errors,
-    );
-    // An allocsize error ends verifyFunctionAttrs before it reads allockind.
-    let allocsize_failed = errors[before..]
-        .iter()
-        .any(|error| error.message.starts_with("'allocsize'"));
-    let context = format!("@{}", module.name(function.name));
-    verify_attribute_slot(
-        module,
-        &function.attrs,
-        AttrSlot::Function,
-        None,
-        &context,
-        checked,
-        errors,
-    );
-    verify_attribute_slot(
-        module,
-        &function.ret_attrs,
-        AttrSlot::Return,
-        Some(ret),
-        &context,
-        checked,
-        errors,
-    );
-    for (index, ty) in params.iter().enumerate() {
-        verify_attribute_slot(
-            module,
-            function.param_attrs(index),
-            AttrSlot::Param,
-            Some(*ty),
-            &context,
-            checked,
-            errors,
-        );
-        verify_captures_ret(
-            module,
-            function.param_attrs(index),
-            ret,
-            &context,
-            checked,
-            errors,
-        );
-    }
-    // Verifier::visitFunction checks `hasStructRetAttr` (sret on the first
-    // or second parameter) before the attributes themselves.
-    let sret = (0..params.len().min(2)).any(|index| {
-        param_kinds(module, function.param_attrs(index), checked).has(ParamKinds::SRET)
-    });
-    if sret && !module.types.get(ret).is_void() {
-        errors.push(Error::verify(format!(
-            "Invalid struct return type! in {context}"
-        )));
-    }
-    verify_parameter_kinds(
-        module,
-        params
-            .iter()
-            .enumerate()
-            .map(|(index, ty)| (function.param_attrs(index), *ty)),
-        ret,
-        module.name(function.name).starts_with("llvm."),
-        false,
-        &context,
-        checked,
-        errors,
-    );
-    if !allocsize_failed {
-        verify_allockind(module, &function.attrs, ret, &context, checked, errors);
-    }
-}
-
-/// Verifier::verifyFunctionAttrs: a parameter that is captured through the
-/// return value, beyond what it captures otherwise, needs a pointer return.
-fn verify_captures_ret(
-    module: &Module,
-    attrs: &[Attribute],
-    ret: TypeId,
-    context: &str,
-    checked: &mut AttrCheckCache,
-    errors: &mut Vec<VerifyError>,
-) {
-    if attrs.is_empty() {
-        return;
-    }
-    let ret_only = checked
-        .captures_ret_only
-        .get_or_insert_with(attr_identity(attrs), || {
-            effective_attribute(module, attrs, "captures")
-                .as_deref()
-                .is_some_and(captures_ret_only)
-        });
-    if ret_only && !matches!(module.types.get(ret), Type::Pointer(_)) {
-        errors.push(Error::verify(format!(
-            "Attribute 'captures(ret: ...)' requires a pointer return type in {context}"
-        )));
-    }
-}
-
-/// `capturesAnything(getRetComponents() & ~getOtherComponents())` for a
-/// `captures(...)` attribute as the parser accepted it.
-fn captures_ret_only(text: &str) -> bool {
-    let Some(inner) = text
-        .trim()
-        .strip_prefix("captures(")
-        .and_then(|rest| rest.strip_suffix(')'))
-    else {
-        return false;
-    };
-    // address_is_null, address (with address_is_null), read_provenance,
-    // provenance (with read_provenance).
-    let component = |word: &str| match word {
-        "address_is_null" => 1u8,
-        "address" => 3,
-        "read_provenance" => 4,
-        "provenance" => 12,
-        _ => 0,
-    };
-    let mut other = 0u8;
-    let mut ret = None::<u8>;
-    for part in inner.split(',') {
-        let part = part.trim();
-        if let Some(rest) = part.strip_prefix("ret:") {
-            ret = Some(component(rest.trim()));
-        } else if let Some(bits) = ret.as_mut() {
-            *bits |= component(part);
-        } else {
-            other |= component(part);
-        }
-    }
-    ret.is_some_and(|ret| ret & !other != 0)
-}
-
 fn verify_masked_memory_alignment(module: &Module, data: &CallData, errors: &mut Vec<VerifyError>) {
     let OperandKind::Function(id) = data.callee.kind() else {
         return;
@@ -2341,6 +1869,17 @@ fn verify_is_fpclass_mask(module: &Module, data: &CallData, errors: &mut Vec<Ver
         errors.push(without_dump(Error::verify(
             "unsupported bits for llvm.is.fpclass test mask",
         )));
+    }
+}
+
+/// Verifier::visitInstruction on a call: a function may return an opaque
+/// struct, but no instruction can have its value.
+fn verify_call_result(module: &Module, data: &CallData, errors: &mut Vec<VerifyError>) {
+    if module.types.is_valid(data.ret_ty)
+        && matches!(module.types.get(data.ret_ty), Type::Struct { .. })
+        && module.types.is_opaque(data.ret_ty)
+    {
+        errors.push(Error::verify("Instruction returns a non-scalar type!"));
     }
 }
 
@@ -2446,287 +1985,7 @@ fn call_signature_error(
     None
 }
 
-fn verify_call_attributes(
-    module: &Module,
-    data: &CallData,
-    context: &str,
-    checked: &mut AttrCheckCache,
-    errors: &mut Vec<VerifyError>,
-) {
-    verify_attribute_slot(
-        module,
-        &data.attrs,
-        AttrSlot::Call,
-        None,
-        context,
-        checked,
-        errors,
-    );
-    verify_attribute_slot(
-        module,
-        &data.ret_attrs,
-        AttrSlot::Return,
-        Some(data.ret_ty),
-        context,
-        checked,
-        errors,
-    );
-    // verifyFunctionAttrs checks the parameters of a variadic call's
-    // function type; the variadic arguments get only their own attribute
-    // checks.
-    let fixed = match module.types.get(data.fn_ty) {
-        Type::Function {
-            params,
-            varargs: true,
-            ..
-        } => params.len(),
-        _ => data.args.len(),
-    };
-    for (index, arg) in data.args.iter().enumerate() {
-        let Some(attrs) = data.arg_attrs.get(index) else {
-            continue;
-        };
-        verify_attribute_slot(
-            module,
-            attrs,
-            AttrSlot::Param,
-            Some(arg.ty),
-            context,
-            checked,
-            errors,
-        );
-        if index < fixed {
-            verify_captures_ret(module, attrs, data.ret_ty, context, checked, errors);
-        }
-    }
-    if data.arg_attrs.iter().any(|attrs| !attrs.is_empty()) {
-        verify_call_parameter_kinds(module, data, fixed, context, checked, errors);
-    }
-    verify_allockind(module, &data.attrs, data.ret_ty, context, checked, errors);
-    verify_immarg_operands(module, data, context, checked, errors);
-}
-
-/// `verifyFunctionAttrs` on a call's fixed arguments, then the checks
-/// `Verifier::visitCallBase` makes on its variadic ones.
-fn verify_call_parameter_kinds(
-    module: &Module,
-    data: &CallData,
-    fixed: usize,
-    context: &str,
-    checked: &mut AttrCheckCache,
-    errors: &mut Vec<VerifyError>,
-) {
-    // `getCalledFunction`: a direct callee whose type is the call's.
-    let callee_name = match data.callee.kind() {
-        OperandKind::Function(callee) => module
-            .functions
-            .try_get(callee)
-            .filter(|function| function.ty == data.fn_ty)
-            .map(|function| module.name(function.name)),
-        _ => None,
-    };
-    let is_inline_asm = matches!(
-        data.callee.kind(),
-        OperandKind::Const(callee) if matches!(
-            module.constants.try_get(callee).map(|constant| &constant.kind),
-            Some(ConstKind::InlineAsm(_))
-        )
-    );
-    let attrs_of = |index: usize| {
-        data.arg_attrs
-            .get(index)
-            .map_or(&[][..], |attrs| attrs.as_slice())
-    };
-    let fixed = fixed.min(data.args.len());
-    let mut seen = verify_parameter_kinds(
-        module,
-        data.args[..fixed]
-            .iter()
-            .enumerate()
-            .map(|(index, arg)| (attrs_of(index), arg.ty)),
-        data.ret_ty,
-        callee_name.is_some_and(|name| name.starts_with("llvm.")),
-        is_inline_asm,
-        context,
-        checked,
-        errors,
-    );
-    // A statepoint's variadic arguments carry the wrapped call's sret.
-    let statepoint = || {
-        callee_name.is_some_and(|name| {
-            name == "llvm.experimental.gc.statepoint"
-                || name.starts_with("llvm.experimental.gc.statepoint.")
-        })
-    };
-    for (index, arg) in data.args.iter().enumerate().skip(fixed) {
-        let kinds = param_kinds(module, attrs_of(index), checked);
-        let message = if kinds.has(ParamKinds::NEST) && seen.has(ParamKinds::NEST) {
-            Some("More than one parameter has attribute nest!")
-        } else if kinds.has(ParamKinds::RETURNED) && seen.has(ParamKinds::RETURNED) {
-            Some("More than one parameter has attribute returned!")
-        } else if kinds.has(ParamKinds::RETURNED)
-            && !can_losslessly_bitcast(module, arg.ty, data.ret_ty)
-        {
-            Some("Incompatible argument and return types for 'returned' attribute")
-        } else if kinds.has(ParamKinds::SRET) && !statepoint() {
-            Some("Attribute 'sret' cannot be used for vararg call arguments!")
-        } else if kinds.has(ParamKinds::INALLOCA) && index + 1 != data.args.len() {
-            Some("inalloca isn't on the last argument!")
-        } else {
-            None
-        };
-        if let Some(message) = message {
-            errors.push(Error::verify(format!("{message} in {context}")));
-            return;
-        }
-        seen.0 |= kinds.0 & (ParamKinds::NEST | ParamKinds::RETURNED);
-    }
-}
-
-fn immarg_info(
-    module: &Module,
-    attrs: &[Attribute],
-    checked: &mut AttrCheckCache,
-) -> (bool, Option<(i128, i128)>) {
-    if attrs.is_empty() {
-        return (false, None);
-    }
-    let identity = attr_identity(attrs);
-    let slot = attr_cache_slot(identity) & (IMMARG_CACHE_LEN - 1);
-    let cached = checked.immarg_cache[slot];
-    if cached.key == Some(identity) {
-        return (cached.immarg, cached.range);
-    }
-    let (immarg, range) = collect_immarg_info(module, attrs);
-    checked.immarg_cache[slot] = ImmargCacheEntry {
-        key: Some(identity),
-        immarg,
-        range,
-    };
-    (immarg, range)
-}
-
-fn collect_immarg_info(module: &Module, attrs: &[Attribute]) -> (bool, Option<(i128, i128)>) {
-    let mut immarg = false;
-    let mut range = None;
-    for attr in attrs {
-        scan_immarg_text(&attr.0, &mut immarg, &mut range);
-    }
-    for attr in attrs {
-        if let Some(number) = group_ref_number(&attr.0) {
-            scan_immarg_group(module, number, 0, &mut immarg, &mut range);
-        }
-    }
-    (immarg, range)
-}
-
-fn scan_immarg_text(text: &str, immarg: &mut bool, range: &mut Option<(i128, i128)>) {
-    if text.trim() == "immarg" {
-        *immarg = true;
-    }
-    if range.is_none()
-        && let Some((_, lower, upper)) = range_attribute_bounds(text)
-    {
-        *range = Some((lower, upper));
-    }
-}
-
-fn scan_immarg_group(
-    module: &Module,
-    number: u32,
-    depth: usize,
-    immarg: &mut bool,
-    range: &mut Option<(i128, i128)>,
-) {
-    if depth > 8 {
-        return;
-    }
-    let Some(Ok(parts)) = module.attr_group_parts(number) else {
-        return;
-    };
-    for part in parts {
-        match part.strip_prefix('#').map(str::parse) {
-            Some(Ok(number)) => scan_immarg_group(module, number, depth + 1, immarg, range),
-            _ => scan_immarg_text(part, immarg, range),
-        }
-    }
-}
-
-fn is_immediate_operand(module: &Module, operand: Operand) -> bool {
-    if matches!(module.types.get(operand.ty), Type::Vector { .. }) {
-        return false;
-    }
-    let OperandKind::Const(id) = operand.kind() else {
-        return false;
-    };
-    matches!(
-        module.constant(id).kind,
-        ConstKind::Int(_) | ConstKind::Float(_) | ConstKind::Float128(_)
-    )
-}
-
-fn verify_immarg_operands(
-    module: &Module,
-    data: &CallData,
-    context: &str,
-    checked: &mut AttrCheckCache,
-    errors: &mut Vec<VerifyError>,
-) {
-    let function = match data.callee.kind() {
-        OperandKind::Function(callee) => module.functions.try_get(callee),
-        _ => None,
-    };
-    let has_call_attrs = data.arg_attrs.iter().any(|attrs| !attrs.is_empty());
-    let has_callee_attrs = function.is_some_and(|function| {
-        (0..data.args.len()).any(|index| !function.param_attrs(index).is_empty())
-    });
-    if !has_call_attrs && !has_callee_attrs {
-        return;
-    }
-    for (index, arg) in data.args.iter().enumerate() {
-        let call_attrs = data
-            .arg_attrs
-            .get(index)
-            .map_or(&[][..], |attrs| attrs.as_slice());
-        let (call_immarg, call_range) = immarg_info(module, call_attrs, checked);
-        let callee_attrs = function.map_or(&[][..], |function| function.param_attrs(index));
-        let (callee_immarg, callee_range) = immarg_info(module, callee_attrs, checked);
-        if call_immarg && !callee_immarg {
-            errors.push(with_arg_dump(
-                Error::verify(format!(
-                    "immarg may not apply only to call sites in {context}"
-                )),
-                index,
-            ));
-        }
-        if (call_immarg || callee_immarg) && call_range.is_some() {
-            errors.push(Error::verify(format!(
-                "range for immarg cannot be specified at call-site in {context}"
-            )));
-        }
-        if (call_immarg || callee_immarg) && !is_immediate_operand(module, *arg) {
-            errors.push(with_arg_dump(
-                Error::verify(format!(
-                    "immarg operand has non-immediate parameter in {context}"
-                )),
-                index,
-            ));
-        }
-        let Some((lower, upper)) = callee_range.filter(|_| callee_immarg) else {
-            continue;
-        };
-        let Some(value) = signed_constant_value(module, *arg) else {
-            continue;
-        };
-        if value < lower || value >= upper {
-            errors.push(Error::verify(format!(
-                "immarg value {value} for arg {index} out of range [{lower},{upper}) in {context}"
-            )));
-        }
-    }
-}
-
-fn signed_constant_value(module: &Module, operand: Operand) -> Option<i128> {
+pub(crate) fn signed_constant_value(module: &Module, operand: Operand) -> Option<i128> {
     let OperandKind::Const(id) = operand.kind() else {
         return None;
     };
@@ -2746,566 +2005,6 @@ fn signed_constant_value(module: &Module, operand: Operand) -> Option<i128> {
     } else {
         Some((value | !((1u128 << bits) - 1)) as i128)
     }
-}
-
-fn range_attribute_bounds(text: &str) -> Option<(u32, i128, i128)> {
-    let inner = text.trim().strip_prefix("range(i")?.strip_suffix(')')?;
-    let (bitwidth, bounds) = inner.split_once(' ')?;
-    let (lower, upper) = bounds.split_once(',')?;
-    Some((
-        bitwidth.parse().ok()?,
-        lower.trim().parse().ok()?,
-        upper.trim().parse().ok()?,
-    ))
-}
-
-fn verify_attribute_slot(
-    module: &Module,
-    attrs: &[Attribute],
-    slot: AttrSlot,
-    ty: Option<TypeId>,
-    context: &str,
-    checked: &mut AttrCheckCache,
-    errors: &mut Vec<VerifyError>,
-) {
-    if attrs.is_empty() {
-        return;
-    }
-    let group = (attrs.len() == 1)
-        .then(|| attrs[0].0.trim().strip_prefix('#')?.parse::<u32>().ok())
-        .flatten();
-    let key = group.map(|group| (slot, ty, group));
-    let expanded_key = group
-        .is_none()
-        .then_some((slot, ty, attrs.as_ptr() as usize, attrs.len()));
-    if key.is_some_and(|key| checked.groups.contains(&key))
-        || expanded_key.is_some_and(|key| checked.expanded.contains(key, expanded_slot(key)))
-    {
-        return;
-    }
-    if let Some(key) = key
-        && let Some(Ok(parts)) = module.attr_group_parts(key.2)
-    {
-        let mut safe = true;
-        for part in parts {
-            if part.starts_with('#') {
-                safe = false;
-                break;
-            }
-            let name = part.split(['(', ' ', '=']).next().unwrap_or("");
-            if matches!(
-                name,
-                "builtin"
-                    | "safestack"
-                    | "mustprogress"
-                    | "align"
-                    | "immarg"
-                    | "memory"
-                    | "writable"
-                    | "initializes"
-                    | "allocalign"
-                    | "allocptr"
-                    | "range"
-            ) {
-                safe = false;
-                break;
-            }
-        }
-        if safe {
-            checked.groups.insert(key);
-            return;
-        }
-    }
-    let before = errors.len();
-    let mut texts = Vec::new();
-    collect_effective_attribute_texts(module, attrs, 0, &mut texts);
-    let immarg_incompatible = texts.contains(&"immarg")
-        && texts.iter().any(|text| {
-            let name = text.split(['(', ' ', '=']).next().unwrap_or("");
-            name != "immarg" && name != "range"
-        });
-    for text in texts {
-        let name = text.split(['(', ' ', '=']).next().unwrap_or("");
-        let parameter = matches!(slot, AttrSlot::Param);
-        let function_slot = matches!(slot, AttrSlot::Function | AttrSlot::Call);
-        match name {
-            "builtin" => {
-                if matches!(slot, AttrSlot::Function) {
-                    errors.push(Error::verify(format!(
-                        "Attribute 'builtin' can only be applied to a callsite in {context}"
-                    )));
-                } else if !function_slot {
-                    errors.push(Error::verify(format!(
-                        "'builtin' does not apply to this attribute position in {context}"
-                    )));
-                }
-            }
-            "safestack" | "mustprogress" if !matches!(slot, AttrSlot::Function) => {
-                errors.push(Error::verify(format!(
-                    "'{name}' is only valid on functions in {context}"
-                )));
-            }
-            "align" if matches!(slot, AttrSlot::Call) => {
-                errors.push(Error::verify(format!(
-                    "'align' does not apply to calls in {context}"
-                )));
-            }
-            "immarg" => {
-                if !parameter {
-                    errors.push(Error::verify(format!(
-                        "'immarg' is only valid on parameters in {context}"
-                    )));
-                }
-                if immarg_incompatible {
-                    errors.push(Error::verify(format!(
-                        "'immarg' is incompatible with other attributes except 'range' in {context}"
-                    )));
-                }
-            }
-            "memory" if matches!(slot, AttrSlot::Param | AttrSlot::Return) => {
-                let position = if parameter {
-                    "parameters"
-                } else {
-                    "return values"
-                };
-                errors.push(Error::verify(format!(
-                    "'memory' does not apply to {position} in {context}"
-                )));
-            }
-            "writable" if !parameter => errors.push(Error::verify(format!(
-                "'writable' is only valid on parameters in {context}"
-            ))),
-            "initializes" => {
-                if !parameter {
-                    errors.push(Error::verify(format!(
-                        "'initializes' is only valid on parameters in {context}"
-                    )));
-                } else if !ty.is_some_and(|ty| matches!(module.types.get(ty), Type::Pointer(_))) {
-                    errors.push(Error::verify(format!(
-                        "'initializes' requires a pointer parameter in {context}"
-                    )));
-                }
-            }
-            "allocalign" => {
-                if !parameter {
-                    errors.push(Error::verify(format!(
-                        "'allocalign' is only valid on parameters in {context}"
-                    )));
-                } else if !ty.is_some_and(|ty| matches!(module.types.get(ty), Type::Int(_))) {
-                    errors.push(Error::verify(format!(
-                        "'allocalign' requires an integer parameter in {context}"
-                    )));
-                }
-            }
-            "allocptr" => {
-                if !parameter {
-                    errors.push(Error::verify(format!(
-                        "'allocptr' is only valid on parameters in {context}"
-                    )));
-                } else if !ty.is_some_and(|ty| matches!(module.types.get(ty), Type::Pointer(_))) {
-                    errors.push(Error::verify(format!(
-                        "'allocptr' requires a pointer parameter in {context}"
-                    )));
-                }
-            }
-            "range" => {
-                if function_slot {
-                    errors.push(Error::verify(format!(
-                        "'range' is only valid on parameters and returns in {context}"
-                    )));
-                } else if let Some(bitwidth) = range_attribute_bitwidth(text) {
-                    let actual = ty.and_then(|ty| integer_or_vector_element_bits(module, ty));
-                    if actual != Some(bitwidth) {
-                        errors.push(Error::verify(format!(
-                            "'range' width i{bitwidth} does not match the annotated type in {context}"
-                        )));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    if errors.len() == before {
-        if let Some(key) = key {
-            checked.groups.insert(key);
-        }
-        if let Some(key) = expanded_key {
-            checked.expanded.insert(key, expanded_slot(key));
-        }
-    }
-}
-
-fn collect_effective_attribute_texts<'a>(
-    module: &'a Module,
-    attrs: &'a [Attribute],
-    depth: usize,
-    out: &mut Vec<&'a str>,
-) {
-    if depth > 8 {
-        return;
-    }
-    for attr in attrs {
-        if !is_group_ref(&attr.0) {
-            out.push(attr.0.trim());
-        }
-    }
-    for attr in attrs {
-        if let Some(number) = group_ref_number(&attr.0) {
-            collect_group_texts(module, number, depth + 1, out);
-        }
-    }
-}
-
-/// The texts of group `number` and of the groups it names, in the order of
-/// collect_effective_attribute_texts.
-fn collect_group_texts<'a>(module: &'a Module, number: u32, depth: usize, out: &mut Vec<&'a str>) {
-    if depth > 8 {
-        return;
-    }
-    let Some(Ok(parts)) = module.attr_group_parts(number) else {
-        return;
-    };
-    // Parts are trimmed.
-    out.extend(parts.clone().filter(|part| !part.starts_with('#')));
-    for part in parts {
-        if let Some(Ok(number)) = part.strip_prefix('#').map(str::parse) {
-            collect_group_texts(module, number, depth + 1, out);
-        }
-    }
-}
-fn range_attribute_bitwidth(text: &str) -> Option<u32> {
-    text.trim()
-        .strip_prefix("range(i")?
-        .split([' ', ','])
-        .next()?
-        .parse()
-        .ok()
-}
-
-fn integer_or_vector_element_bits(module: &Module, ty: TypeId) -> Option<u32> {
-    match module.types.get(ty) {
-        Type::Int(bits) => Some(*bits),
-        Type::Vector { elem, .. } => match module.types.get(*elem) {
-            Type::Int(bits) => Some(*bits),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn verify_attribute_set(
-    module: &Module,
-    attrs: &[Attribute],
-    param_count: usize,
-    function: &Function,
-    kind: Option<&str>,
-    checked: &mut AttrCheckCache,
-    errors: &mut Vec<VerifyError>,
-) {
-    if attrs.is_empty() {
-        return;
-    }
-    let group = (attrs.len() == 1)
-        .then(|| attrs[0].0.trim().strip_prefix('#')?.parse::<u32>().ok())
-        .flatten();
-    let expanded_key =
-        group
-            .is_none()
-            .then_some((attrs.as_ptr() as usize, attrs.len(), param_count));
-    if group.is_some_and(|group| checked.sets.contains(&(group, param_count)))
-        || expanded_key
-            .is_some_and(|key| checked.expanded_sets.contains(key, expanded_set_slot(key)))
-    {
-        return;
-    }
-    let before = errors.len();
-    if let Some(group) = group
-        && let Some(text) = module.attr_group_text(group)
-        && !text.contains("allocsize")
-        && !text.contains("vscale_range")
-        && !text.contains('#')
-    {
-        checked.sets.insert((group, param_count));
-        if let Some(key) = expanded_key {
-            checked.expanded_sets.insert(key, expanded_set_slot(key));
-        }
-        return;
-    }
-    let (allocsize, vscale) = if let Some(group) = group {
-        if let Some(cached) = checked.group_effective.get(&group) {
-            cached.clone()
-        } else {
-            let pair = effective_attribute_pair(module, attrs, "allocsize", "vscale_range");
-            checked.group_effective.insert(group, pair.clone());
-            pair
-        }
-    } else {
-        effective_attribute_pair(module, attrs, "allocsize", "vscale_range")
-    };
-    if allocsize.is_none() && vscale.is_none() {
-        if let Some(group) = group {
-            checked.sets.insert((group, param_count));
-        }
-        if let Some(key) = expanded_key {
-            checked.expanded_sets.insert(key, expanded_set_slot(key));
-        }
-        return;
-    }
-    let context = match kind {
-        Some(kind) => format!("{kind} in @{}", module.name(function.name)),
-        None => format!("@{}", module.name(function.name)),
-    };
-    if let Some(text) = allocsize
-        && let Some((element, count)) = parse_u32_pair(&text, "allocsize")
-    {
-        if element as usize >= param_count {
-            errors.push(Error::verify(format!(
-                "'allocsize' element size argument is out of bounds in {context}"
-            )));
-        }
-        if let Some(count) = count.filter(|value| *value != u32::MAX) {
-            if count as usize >= param_count {
-                errors.push(Error::verify(format!(
-                    "'allocsize' number of elements argument is out of bounds in {context}"
-                )));
-            }
-            if count == element {
-                errors.push(Error::verify(format!(
-                    "'allocsize' indices can't refer to the same parameter in {context}"
-                )));
-            }
-        }
-    }
-    if let Some(text) = vscale
-        && let Some((min, max)) = parse_u32_pair(&text, "vscale_range")
-    {
-        let max = max.unwrap_or(min);
-        if min == 0 && max != 0 {
-            errors.push(Error::verify(format!(
-                "'vscale_range' minimum must be greater than 0 in {context}"
-            )));
-        } else if min != 0 && !min.is_power_of_two() {
-            errors.push(Error::verify(format!(
-                "'vscale_range' minimum must be power-of-two value in {context}"
-            )));
-        }
-        if max != 0 {
-            if !max.is_power_of_two() {
-                errors.push(Error::verify(format!(
-                    "'vscale_range' maximum must be power-of-two value in {context}"
-                )));
-            }
-            if min > max {
-                errors.push(Error::verify(format!(
-                    "'vscale_range' minimum cannot be greater than maximum in {context}"
-                )));
-            }
-        }
-    }
-    if errors.len() == before {
-        if let Some(group) = group {
-            checked.sets.insert((group, param_count));
-        }
-        if let Some(key) = expanded_key {
-            checked.expanded_sets.insert(key, expanded_set_slot(key));
-        }
-    }
-}
-
-fn effective_attribute_pair(
-    module: &Module,
-    attrs: &[Attribute],
-    first_name: &str,
-    second_name: &str,
-) -> (Option<String>, Option<String>) {
-    let mut first = None;
-    let mut second = None;
-    collect_effective_attribute_pair(
-        module,
-        attrs,
-        first_name,
-        second_name,
-        0,
-        &mut first,
-        &mut second,
-    );
-    (first, second)
-}
-
-fn collect_effective_attribute_pair(
-    module: &Module,
-    attrs: &[Attribute],
-    first_name: &str,
-    second_name: &str,
-    depth: usize,
-    first: &mut Option<String>,
-    second: &mut Option<String>,
-) {
-    if depth > 8 {
-        return;
-    }
-    for attr in attrs {
-        if !is_group_ref(&attr.0) {
-            apply_effective_attribute_pair(&attr.0, first_name, second_name, first, second);
-        }
-    }
-    for attr in attrs {
-        if let Some(number) = group_ref_number(&attr.0) {
-            expand_effective_group_pair(
-                module,
-                number,
-                first_name,
-                second_name,
-                depth + 1,
-                first,
-                second,
-            );
-        }
-    }
-}
-
-fn expand_effective_group_pair(
-    module: &Module,
-    number: u32,
-    first_name: &str,
-    second_name: &str,
-    depth: usize,
-    first: &mut Option<String>,
-    second: &mut Option<String>,
-) {
-    if depth > 8 {
-        return;
-    }
-    let Some(Ok(parts)) = module.attr_group_parts(number) else {
-        return;
-    };
-    for part in parts {
-        match part.strip_prefix('#') {
-            None => {
-                apply_trimmed_effective_attribute_pair(part, first_name, second_name, first, second)
-            }
-            Some(number) => {
-                if let Ok(number) = number.parse() {
-                    expand_effective_group_pair(
-                        module,
-                        number,
-                        first_name,
-                        second_name,
-                        depth + 1,
-                        first,
-                        second,
-                    );
-                }
-            }
-        }
-    }
-}
-
-fn apply_effective_attribute_pair(
-    text: &str,
-    first_name: &str,
-    second_name: &str,
-    first: &mut Option<String>,
-    second: &mut Option<String>,
-) {
-    apply_trimmed_effective_attribute_pair(text.trim(), first_name, second_name, first, second);
-}
-
-fn apply_trimmed_effective_attribute_pair(
-    text: &str,
-    first_name: &str,
-    second_name: &str,
-    first: &mut Option<String>,
-    second: &mut Option<String>,
-) {
-    for (name, current) in [(first_name, first), (second_name, second)] {
-        let Some(rest) = text.strip_prefix(name) else {
-            continue;
-        };
-        if !rest.starts_with('(') {
-            continue;
-        }
-        if name == "vscale_range" && is_absent_vscale_range(text) {
-            continue;
-        }
-        *current = Some(text.to_string());
-    }
-}
-
-fn effective_attribute(module: &Module, attrs: &[Attribute], name: &str) -> Option<String> {
-    let mut current = None;
-    collect_effective_attribute(module, attrs, name, 0, &mut current);
-    current
-}
-
-fn collect_effective_attribute(
-    module: &Module,
-    attrs: &[Attribute],
-    name: &str,
-    depth: usize,
-    current: &mut Option<String>,
-) {
-    if depth > 8 {
-        return;
-    }
-    for attr in attrs {
-        if !is_group_ref(&attr.0) {
-            apply_effective_attribute(&attr.0, name, current);
-        }
-    }
-    for attr in attrs {
-        if let Some(number) = group_ref_number(&attr.0) {
-            expand_effective_group(module, number, name, depth + 1, current);
-        }
-    }
-}
-fn expand_effective_group(
-    module: &Module,
-    number: u32,
-    name: &str,
-    depth: usize,
-    current: &mut Option<String>,
-) {
-    if depth > 8 {
-        return;
-    }
-    let Some(Ok(parts)) = module.attr_group_parts(number) else {
-        return;
-    };
-    // Parts are trimmed; most are not references.
-    for part in parts {
-        match part.strip_prefix('#') {
-            None => apply_trimmed_effective_attribute(part, name, current),
-            Some(number) => {
-                if let Ok(number) = number.parse() {
-                    expand_effective_group(module, number, name, depth + 1, current);
-                }
-            }
-        }
-    }
-}
-fn is_group_ref(text: &str) -> bool {
-    text.trim_start().starts_with('#')
-}
-
-fn group_ref_number(text: &str) -> Option<u32> {
-    text.trim().strip_prefix('#')?.parse().ok()
-}
-fn apply_effective_attribute(text: &str, name: &str, current: &mut Option<String>) {
-    apply_trimmed_effective_attribute(text.trim(), name, current);
-}
-
-fn apply_trimmed_effective_attribute(text: &str, name: &str, current: &mut Option<String>) {
-    let Some(rest) = text.strip_prefix(name) else {
-        return;
-    };
-    if !rest.starts_with('(') {
-        return;
-    }
-    if name == "vscale_range" && is_absent_vscale_range(text) {
-        return;
-    }
-    *current = Some(text.to_string());
 }
 
 fn verify_function(
@@ -3730,17 +2429,10 @@ fn verify_inline_asm_call(
         let Some(arg) = data.args.get(arg_no) else {
             break;
         };
-        let element_type = data.arg_attrs.get(arg_no).is_some_and(|attrs| {
-            checked
-                .element_type
-                .get_or_insert_with(attr_identity(attrs), || {
-                    let mut texts = Vec::new();
-                    collect_effective_attribute_texts(module, attrs, 0, &mut texts);
-                    texts
-                        .iter()
-                        .any(|text| text.split(['(', ' ', '=']).next() == Some("elementtype"))
-                })
-        });
+        let element_type = data
+            .arg_attrs
+            .get(arg_no)
+            .is_some_and(|attrs| checked.facts(module, attrs).has(ELEMENTTYPE));
         if constraint.is_indirect {
             if !module.types.is_valid(arg.ty)
                 || !matches!(module.types.get(arg.ty), Type::Pointer(_))
@@ -3788,7 +2480,6 @@ fn verify_instruction(
             .get(local as usize)
             .map(|_| function.local_type(local))
     });
-    verify_inline_asm_call(module, function, inst_id, inst, checked, errors);
     match &inst.kind {
         InstKind::Binary { lhs, rhs, .. } => {
             check_operand(module, function, *lhs, errors, "operand");
@@ -4017,7 +2708,7 @@ fn verify_instruction(
             }
             verify_gep(module, result_ty, *source_ty, ptr.ty, indices, errors);
         }
-        InstKind::Call { data, .. } => {
+        InstKind::Call { tail, data } => {
             let CallData {
                 callee,
                 args,
@@ -4029,17 +2720,18 @@ fn verify_instruction(
             for arg in args {
                 check_operand(module, function, *arg, errors, "call argument");
             }
-            verify_attribute_set(
-                module,
-                &data.attrs,
-                args.len(),
-                function,
-                Some("a call"),
-                checked,
-                errors,
-            );
             if verify_call_signature(module, data, result_ty, errors) {
-                verify_call_attributes(module, data, "a call", checked, errors);
+                let call = Call {
+                    caller: function,
+                    data,
+                    tail: *tail,
+                };
+                if verify_call_attributes(module, &call, checked, errors) {
+                    verify_masked_memory_alignment(module, data, errors);
+                    verify_is_fpclass_mask(module, data, errors);
+                    verify_inline_asm_call(module, function, inst_id, inst, checked, errors);
+                    verify_call_result(module, data, errors);
+                }
             }
             for bundle in operand_bundles {
                 for input in &bundle.inputs {
@@ -4052,8 +2744,6 @@ fn verify_instruction(
                     );
                 }
             }
-            verify_masked_memory_alignment(module, data, errors);
-            verify_is_fpclass_mask(module, data, errors);
         }
         InstKind::CallBr {
             data,
@@ -4073,6 +2763,7 @@ fn verify_instruction(
             }
             // visitCallBrInst does not call visitCallBase, so C++ checks no
             // attribute of a callbr.
+            verify_inline_asm_call(module, function, inst_id, inst, checked, errors);
             verify_call_signature(module, data, result_ty, errors);
             for bundle in operand_bundles {
                 for input in &bundle.inputs {
@@ -4159,8 +2850,16 @@ fn verify_instruction(
                 check_operand(module, function, *arg, errors, "invoke argument");
             }
             if verify_call_signature(module, data, result_ty, errors) {
-                verify_call_attributes(module, data, "an invoke", checked, errors);
-                verify_is_fpclass_mask(module, data, errors);
+                let call = Call {
+                    caller: function,
+                    data,
+                    tail: TailKind::None,
+                };
+                if verify_call_attributes(module, &call, checked, errors) {
+                    verify_is_fpclass_mask(module, data, errors);
+                    verify_inline_asm_call(module, function, inst_id, inst, checked, errors);
+                    verify_call_result(module, data, errors);
+                }
                 if let OperandKind::Function(id) = callee.kind()
                     && let Some(target) = module.functions.try_get(id)
                     && !invokable_intrinsic(module.name(target.name))

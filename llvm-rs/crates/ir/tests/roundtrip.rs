@@ -7805,10 +7805,10 @@ fn verifier_dumps_print_an_instruction_argument_in_full_and_are_bounded() {
     let count = 200;
     let source = format!(
         "define void @f() {{\n  call void (...) @g({})\n  ret void\n}}\ndeclare void @g(...)\n",
-        vec!["i32 immarg 1"; count].join(", ")
+        vec!["i32 align 8 1"; count].join(", ")
     );
     let module = parse_module(&source).expect("parse");
-    let errors = verify_module(&module).expect_err("immarg on a call to a function");
+    let errors = verify_module(&module).expect_err("align on an integer");
     let dumped: usize = errors
         .iter()
         .flat_map(|error| &error.notes)

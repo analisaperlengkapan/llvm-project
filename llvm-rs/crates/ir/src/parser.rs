@@ -11307,11 +11307,6 @@ impl<'a> Parser<'a> {
             let ty = self.parse_type()?;
             self.reject_void(ty, type_span)?;
             self.expect_punct(')')?;
-            if name.as_ref() == "byval"
-                && matches!(self.module.types.get(ty), Type::Function { .. })
-            {
-                return Err(self.error("Attribute 'byval' does not support unsized types!"));
-            }
             let mut type_text = String::new();
             write_type(&mut type_text, &self.module.types, ty);
             self.module.register_attribute_type(type_text.clone(), ty);

@@ -28,6 +28,7 @@ mod sve;
 pub mod ty;
 pub mod value;
 pub mod verify;
+mod verify_attrs;
 mod verify_debug;
 
 pub use attrs::{

@@ -231,6 +231,50 @@ def byval_named_types(n):
 
 
 @shape(2000)
+def byval_struct_chain(n):
+    # Every type is the element of the next one. The verifier measures each
+    # `byval` type, which must not measure its elements again.
+    s = "%t0 = type { i32 }\n"
+    s += "".join(f"%t{k} = type {{ %t{k - 1}, i8 }}\n" for k in range(1, n))
+    return s + "".join(f"declare void @f{k}(ptr byval(%t{k}))\n" for k in range(n))
+
+
+@shape(2000)
+def wide_attribute_list_shared(n):
+    # A group of n attributes on n functions and n calls: the checks must
+    # read it once.
+    names = " ".join(f'"a{k}"="{k}"' for k in range(n))
+    s = f'attributes #0 = {{ nounwind "frame-pointer"="all" allocsize(0) {names} }}\n'
+    s += "".join(f"declare ptr @f{k}(i32) #0\n" for k in range(n))
+    s += "define void @main() {\n"
+    s += "".join(f"  %r{k} = call ptr @f{k}(i32 1) #0\n" for k in range(n))
+    return s + "  ret void\n}\n"
+
+
+@shape(2000)
+def alloc_variant_shared(n):
+    # Every function names the same variant, whose attributes are long.
+    features = ",".join(f"+f{k}" for k in range(n))
+    s = 'declare ptr @variant(i32) allockind("alloc,zeroed") '
+    s += f'"target-features"="{features}"\n'
+    return s + "".join(
+        f'declare ptr @f{k}(i32) allockind("alloc") "alloc-variant-zeroed"="variant"\n'
+        for k in range(n)
+    )
+
+
+@shape(2000)
+def inalloca_gep_chain(n):
+    # Every call passes the next element of one chain, whose alloca the
+    # verifier looks for.
+    s = "declare void @g(ptr inalloca(i8))\ndefine void @f() {\n  %p0 = alloca inalloca i8\n"
+    for k in range(1, n + 1):
+        s += f"  %p{k} = getelementptr inbounds i8, ptr %p{k - 1}, i64 0\n"
+        s += f"  call void @g(ptr inalloca(i8) %p{k})\n"
+    return s + "  ret void\n}\n"
+
+
+@shape(2000)
 def byval_inline_types(n):
     return "".join(
         f"define void @f{k}(ptr byval([{k + 1} x i8]) %p) {{\n  ret void\n}}\n"
