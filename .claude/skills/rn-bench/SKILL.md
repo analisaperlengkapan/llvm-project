@@ -1,6 +1,6 @@
 ---
 name: rn-bench
-description: Measure llvm-rs performance against the same-revision C++ oracle with the BENCHMARKING.md protocol (pinned CPU, warmups, /usr/bin/time RSS, noise check) and report it honestly. Use for any speed or memory claim, performance investigation, or before/after comparison.
+description: Measure llvm-rs performance against the same-revision C++ oracle with the BENCHMARKING.md protocol (ADR-0011: equal output first, instructions, heap, exact peak RSS, wall time with an interval) and report it honestly. Use for any speed or memory claim, performance investigation, or before/after comparison.
 ---
 
 # Benchmark llvm-rs
@@ -11,31 +11,33 @@ Read `docs/rust-native/BENCHMARKING.md` first. Rules:
   assertions, static). Never with a system or distro LLVM.
 - The machine must be quiet: no oracle build or test run in parallel.
 - Keep compiler speed and generated-code speed apart (ADR-0007).
+- A build or link option goes to both sides or to neither. Measure C++ with
+  it before proposing it: one that helps every program is not a gain of ours.
 
 ## Before/after for one change
 
 ```sh
 cd llvm-rs
-git stash && cargo xtask bench > /tmp/before.txt; git stash pop
-cargo xtask bench > /tmp/after.txt
+cargo xtask perf-guard <before> --report ../build/guard   # instructions, heap, RSS
+cargo xtask bench --revision <before>                     # wall time, both against C++
 ```
 
-Report median, min and max, and peak RSS for both, and the speedup. A
-difference under 2% is noise unless it repeats in three runs. Discard
-results flagged `NOISY`.
+Commit first: `<before>` is a revision, and both sides are built with the
+working tree's `dist` profile and layout step. Instructions, peak heap and peak RSS repeat, so
+a difference is a difference; the guard says INVALID when they do not. For
+wall time report the 95% interval of the speedup, and the verdict as printed:
+NO VERDICT means the machine was not quiet, not that nothing changed.
 
-Peak RSS from `/usr/bin/time` moves in coarse steps (384 KiB on the
-development host), so it cannot show a smaller change. For one, compare
-the peak heap from `valgrind --tool=massif` (deterministic), or the `Rss`
-of each mapping in `/proc/<pid>/smaps` at exit.
+Never quote `/usr/bin/time %M`: the kernel rounds it, by 384 KiB on the
+development host. `rn_measure.peak_rss_kib` counts the pages.
 
 ## Report the margin
 
 ADR-0007's gates are floors (amendment of 2026-12-12). Every report states:
 
 - the ratio against C++ and against the gate, for time and peak RSS;
-- what the corpus does not cover (the bench corpus has no metadata, for
-  example), and a realistic input when the change touches that part;
+- what the inputs do not cover (`bench-inputs/manifest.json` names them), and
+  a realistic input when the change touches that part;
 - the next lever the profile shows, with its expected gain. A met gate is
   not a reason to stop.
 
@@ -44,8 +46,10 @@ ADR-0007's gates are floors (amendment of 2026-12-12). Every report states:
 Only after a deliberate, reviewed improvement:
 
 ```sh
-cargo xtask bench --update     # rewrites docs/rust-native/status/perf-baseline.json
+cargo xtask bench --update     # rewrites docs/rust-native/status/perf-baseline.{json,md}
 ```
+
+It refuses a run that ADR-0011 does not allow to be quoted.
 
 Put the numbers in the commit message (rule R8).
 
