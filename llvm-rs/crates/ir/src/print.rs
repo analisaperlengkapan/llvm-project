@@ -236,6 +236,12 @@ pub(crate) fn dump_texts(module: &Module, request: DumpRequest) -> DumpTexts {
                     write_global_name(&mut text, module, global);
                     lines.push(text);
                 }
+                Dump::Constant(id) => {
+                    write_type(&mut text, &module.types, module.constant(id).ty);
+                    text.push(' ');
+                    write_constant(module, id, &mut text);
+                    lines.push(text);
+                }
                 Dump::NamedMetadata(index) => {
                     let Some((name, nodes)) = module.named_metadata.get(index as usize) else {
                         continue;

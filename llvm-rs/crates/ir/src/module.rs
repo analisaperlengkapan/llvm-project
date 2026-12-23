@@ -11749,6 +11749,28 @@ impl Module {
             .unwrap_or(64)
     }
 
+    /// `DataLayout::getAddressSizeInBits`: the index width of the address
+    /// space's pointers, or their width when the layout gives none.
+    pub(crate) fn address_bits(&self, addrspace: u32) -> u64 {
+        let spec = |wanted: u32| {
+            let layout = self.data_layout.as_deref()?;
+            layout.split('-').rev().find_map(|part| {
+                let (name, rest) = part.split_once(':')?;
+                (parse_pointer_addrspace(name)? == wanted).then_some(rest)
+            })
+        };
+        let Some(spec) = spec(addrspace).or_else(|| spec(0)) else {
+            return 64;
+        };
+        let mut fields = spec.split(':');
+        let size = fields.next();
+        fields
+            .nth(2)
+            .or(size)
+            .and_then(|bits| bits.parse().ok())
+            .unwrap_or(64)
+    }
+
     fn pointer_alignment(&self, addrspace: u32, preferred: bool) -> u64 {
         self.pointer_layout(addrspace)
             .map(|(_, abi, pref)| if preferred { pref } else { abi })

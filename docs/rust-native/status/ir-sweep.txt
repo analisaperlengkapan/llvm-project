@@ -2,10 +2,10 @@
 # Every IR file in llvm/test that llvm-rs and C++ LLVM treat differently.
 # upstream d049f49a2665
 # 49208 files, and 193 on which C++ gives no answer
-# same: 42634 (86.6%)
+# same: 42642 (86.7%)
 # text: 3743 (7.6%)
-# message: 888 (1.8%)
-# accepts: 220 (0.4%)
+# message: 889 (1.8%)
+# accepts: 211 (0.4%)
 # rejects: 1723 (3.5%)
 # crash: 0 (0.0%)
 text Analysis/AliasSet/guards.ll
@@ -1580,7 +1580,6 @@ accepts CodeGen/AVR/brind.ll
 message CodeGen/AVR/call.ll
 rejects CodeGen/AVR/cmp-sgt-i128.ll
 text CodeGen/AVR/ctlz.ll
-accepts CodeGen/AVR/ctors.ll
 text CodeGen/AVR/cttz.ll
 message CodeGen/AVR/exception-model.ll
 rejects CodeGen/AVR/expand-wide-mul.ll
@@ -5965,7 +5964,6 @@ text Transforms/OpenMP/no-change-preserve-analyses.ll
 text Transforms/OpenMP/parallel_deletion_remarks.ll
 text Transforms/OpenMP/preserve-function-analyses.ll
 text Transforms/OpenMP/single_threaded_execution.ll
-accepts Transforms/OpenMP/spirv_ctor.ll
 text Transforms/OpenMP/spmdization_constant_prop.ll
 text Transforms/OpenMP/spmdization_kernel_env_dep.ll
 text Transforms/OpenMP/value-simplify-openmp-opt.ll
@@ -6347,7 +6345,7 @@ message Verifier/global-ctors-2.ll
 message Verifier/global-ctors-dtors-uses.ll
 message Verifier/global-ctors.ll
 message Verifier/global-initializer-sized.ll
-accepts Verifier/global-var-too-big.ll
+message Verifier/global-var-too-big.ll
 message Verifier/guard-intrinsic.ll
 accepts Verifier/ident-meta1.ll
 accepts Verifier/ident-meta2.ll
@@ -6376,7 +6374,6 @@ accepts Verifier/issue176674.ll
 accepts Verifier/issue176674_1.ll
 accepts Verifier/issue176674_2.ll
 accepts Verifier/kcfi-operand-bundles.ll
-accepts Verifier/llvm.compiler_used-invalid-type.ll
 accepts Verifier/llvm.fptrunc.round.ll
 message Verifier/llvm.loop.align.ll
 message Verifier/llvm.loop.distribute.ll
@@ -6384,9 +6381,6 @@ message Verifier/llvm.loop.estimated_trip_count.ll
 message Verifier/llvm.loop.vectorize.ll
 message Verifier/llvm.loop.vectorize.predicate.ll
 message Verifier/llvm.loop.vectorize.scalable.ll
-accepts Verifier/llvm.used-invalid-init.ll
-accepts Verifier/llvm.used-invalid-init2.ll
-accepts Verifier/llvm.used-invalid-type.ll
 accepts Verifier/llvm.used-invalid-type2.ll
 message Verifier/llvm.vp.is.fpclass.ll
 accepts Verifier/logical-pointer-required-failure.ll
@@ -6439,7 +6433,6 @@ accepts Verifier/raw-sections.ll
 accepts Verifier/ref.ll
 accepts Verifier/reloc-none.ll
 accepts Verifier/resume.ll
-accepts Verifier/scalable-global-vars.ll
 accepts Verifier/scalable-vector-struct-gep.ll
 message Verifier/scalable-vector-struct-load.ll
 message Verifier/scalable-vector-struct-store.ll
@@ -6468,7 +6461,6 @@ accepts Verifier/tokenlike6.ll
 accepts Verifier/tokenlike7.ll
 message Verifier/unsized-types-load.ll
 message Verifier/unsized-types-store.ll
-accepts Verifier/used-uses.ll
 message Verifier/value-profile.ll
 accepts Verifier/variadic.ll
 accepts Verifier/vector-function-abi-variant.ll
