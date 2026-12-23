@@ -46,12 +46,24 @@ grows 5 to 10 times, a quadratic one about 64, and the second measurement
 keeps a noisy machine from failing the first kind. The limit of 8 is the
 ideal ratio for an 8x input; n log n (10.4 at N=1,000) and n^1.5 (22.6) both
 fail, and the worst measured shape is about 7.9x.
+
+A tool still over the limit after the second measurement fails at once when
+it is over --time-ceiling times the limit. In the narrow band below that,
+instructions decide: valgrind's cachegrind (--valgrind) counts what the tool
+executes at N and at 8N, on one CPU, and the same limit is applied to that
+count. The count is the same on every run, so a linear tool that takes
+somewhat more than 8 times as long because more of the larger module misses
+the cache passes. The count leaves out the kernel's work for the tool (page
+faults, zeroing fresh pages, reading files), which a tool can make quadratic
+with a linear count of its own instructions: that is what the ceiling is
+for. When valgrind cannot run, the time verdict stands.
 """
 
 from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -1468,15 +1480,60 @@ def best_of(
     return best, ""
 
 
+# Cachegrind without its cache simulation runs a tool about 20 to 50 times
+# slower; a run gets this many times --timeout.
+VALGRIND_SLOWDOWN = 50
+
+
+def instruction_count(
+    valgrind: str, command: list[str], reject: bool = False, *, timeout: float
+) -> tuple[int | None, str]:
+    """Instructions one run executes (cachegrind's `I refs`), or None and the
+    reason it could not be counted. Pinned to one CPU like `cpu_seconds`, so
+    the tool's thread pool, and with it the count, is the same on any host."""
+    with tempfile.TemporaryDirectory() as scratch:
+        full = [
+            valgrind,
+            "--tool=cachegrind",
+            "--cache-sim=no",
+            f"--cachegrind-out-file={Path(scratch) / 'cachegrind.out'}",
+            *command,
+        ]
+        try:
+            result = subprocess.run(
+                full,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=timeout * VALGRIND_SLOWDOWN,
+                preexec_fn=pin_to_one_cpu,
+            )
+        except FileNotFoundError:
+            return None, f"{valgrind} not found"
+        except subprocess.TimeoutExpired:
+            return None, f"timed out under valgrind after {timeout * VALGRIND_SLOWDOWN:.0f} s"
+    error = result.stderr.decode(errors="replace")
+    if result.returncode != (1 if reject else 0):
+        lines = error.strip().splitlines()
+        return None, f"exit {result.returncode} under valgrind: {lines[-1][:160] if lines else ''}"
+    match = re.search(r"I\s+refs:\s+([\d,]+)", error)
+    if not match:
+        return None, "no instruction count in valgrind's output"
+    return int(match.group(1).replace(",", "")), ""
+
+
 def measure(
     args, name: str, size: int, generate, rust_only: bool, reader_only: bool, runs: int
-) -> tuple[dict, dict, dict]:
+) -> tuple[dict, dict, dict, dict]:
+    """Times, errors and input sizes per tool, and the command each tool ran
+    with whether it must reject its input, for counting its instructions."""
     rust = args.rust_bin
     times: dict[str, float | None] = {}
     errors: dict[str, str] = {}
     input_bytes: dict[str, int] = {}
+    commands: dict[str, tuple[list[str], bool]] = {}
 
     def record(key, command, reject=False):
+        commands[key] = (command, reject)
         times[key], error = best_of(command, runs, args.timeout, reject)
         if error:
             errors[key] = error
@@ -1495,14 +1552,14 @@ def measure(
         record("rust dis -d", [str(rust / "llvm-dis-rust"), "-disable-output", str(bitcode)])
         if args.cxx_bin and not rust_only:
             record("C++ dis", [str(args.cxx_bin / "llvm-dis"), "-o", os.devnull, str(bitcode)])
-        return times, errors, input_bytes
+        return times, errors, input_bytes, commands
     source = args.out / f"{name}-{size}.ll"
     source.write_text(generated)
     if name in REJECTED:
         record("rust as", [str(rust / "llvm-as-rust"), "-o", os.devnull, str(source)], True)
         if args.cxx_bin and not rust_only:
             record("C++ as", [str(args.cxx_bin / "llvm-as"), "-o", os.devnull, str(source)], True)
-        return times, errors, input_bytes
+        return times, errors, input_bytes, commands
     rust_bc = source.with_suffix(".r.bc")
     cxx_bc = source.with_suffix(".c.bc")
 
@@ -1514,7 +1571,7 @@ def measure(
         )
         if "rust as" not in errors:
             record("rust dis -d", [str(rust / "llvm-dis-rust"), "-disable-output", str(rust_bc)])
-        return times, errors, input_bytes
+        return times, errors, input_bytes, commands
 
     record("rust as", [str(rust / "llvm-as-rust"), "-o", str(rust_bc), str(source)])
     record("rust as -nv", [str(rust / "llvm-as-rust"), "-disable-verify", "-o", os.devnull, str(source)])
@@ -1526,7 +1583,7 @@ def measure(
         if "C++ as" not in errors:
             record("C++ dis", [str(args.cxx_bin / "llvm-dis"), "-o", os.devnull, str(cxx_bc)])
             record("rust dis (C++)", [str(rust / "llvm-dis-rust"), "-o", os.devnull, str(cxx_bc)])
-    return times, errors, input_bytes
+    return times, errors, input_bytes, commands
 
 
 def positive_int(text: str) -> int:
@@ -1552,9 +1609,20 @@ def main() -> int:
         help="time per input byte: 8 allows none (default), 10 allows 25%%",
     )
     parser.add_argument(
+        "--time-ceiling",
+        type=float,
+        default=1.25,
+        help="over this many times the limit, time fails a tool whatever its instructions (default 1.25)",
+    )
+    parser.add_argument(
         "--min-ms", type=float, default=25.0, help="skip shapes faster than this at 8N"
     )
     parser.add_argument("--check", action="store_true", help="exit 1 on a failure or super-linear growth")
+    parser.add_argument(
+        "--valgrind",
+        default=os.environ.get("VALGRIND", "valgrind"),
+        help="valgrind, to count the instructions of a tool over the time limit",
+    )
     parser.add_argument("--list", action="store_true", help="list the shapes and exit")
     args = parser.parse_args()
     if args.list:
@@ -1571,10 +1639,10 @@ def main() -> int:
     for name, (base, generate, rust_only, reader_only) in SHAPES.items():
         if args.shape and name not in args.shape:
             continue
-        small, small_errors, small_bytes = measure(
+        small, small_errors, small_bytes, small_commands = measure(
             args, name, base, generate, rust_only, reader_only, args.runs
         )
-        large, large_errors, large_bytes = measure(
+        large, large_errors, large_bytes, large_commands = measure(
             args, name, base * 8, generate, rust_only, reader_only, args.runs
         )
 
@@ -1583,10 +1651,15 @@ def main() -> int:
             large_size = large_bytes.get(key, 0)
             return large_size / small_size if small_size and large_size else 1.0
 
-        def too_fast_growing() -> list[str]:
-            # Compare time and bytes by cross multiplication: a linear tool
-            # has large_time/small_time <= large_bytes/small_bytes, and
+        def over_limit(key: str, small_cost: float, large_cost: float, times: float = 1.0) -> bool:
+            # Compare cost and bytes by cross multiplication: a linear tool
+            # has large_cost/small_cost <= large_bytes/small_bytes, and
             # --max-growth 8 means no growth per byte.
+            return large_cost * small_bytes[key] > times * small_cost * large_bytes[key] * args.max_growth / 8.0 * (
+                1.0 + 1e-9
+            )
+
+        def too_fast_growing() -> list[str]:
             flagged = []
             for key in small:
                 small_time, large_time = small.get(key), large.get(key)
@@ -1600,10 +1673,7 @@ def main() -> int:
                     or not large_size
                 ):
                     continue
-                if (
-                    large_time * small_size
-                    > small_time * large_size * args.max_growth / 8.0 * (1.0 + 1e-9)
-                ):
+                if over_limit(key, small_time, large_time):
                     flagged.append(key)
             return flagged
 
@@ -1612,15 +1682,33 @@ def main() -> int:
             # first pair by pair: mixing the rounds (the best small time of
             # one, the best large time of the other) can make a linear tool
             # look super-linear.
-            again_small, _, _ = measure(
+            again_small, _, _, _ = measure(
                 args, name, base, generate, rust_only, reader_only, args.runs * 3
             )
-            again_large, _, _ = measure(
+            again_large, _, _, _ = measure(
                 args, name, base * 8, generate, rust_only, reader_only, args.runs * 3
             )
             for key in small:
                 if again_small.get(key) is not None and again_large.get(key) is not None:
                     small[key], large[key] = again_small[key], again_large[key]
+        # Tools still over the time limit, but not far: their instruction
+        # counts decide.
+        counts: dict[str, tuple[int, int]] = {}
+        uncounted: dict[str, str] = {}
+        if not small_errors and not large_errors:
+            for key in too_fast_growing():
+                if over_limit(key, small[key], large[key], args.time_ceiling):
+                    continue
+                small_count, small_error = instruction_count(
+                    args.valgrind, *small_commands[key], timeout=args.timeout
+                )
+                large_count, large_error = instruction_count(
+                    args.valgrind, *large_commands[key], timeout=args.timeout
+                )
+                if small_count and large_count:
+                    counts[key] = (small_count, large_count)
+                else:
+                    uncounted[key] = small_error or large_error or "no instructions counted"
         cells = []
         flagged = []
         for key in small:
@@ -1635,11 +1723,22 @@ def main() -> int:
                 # Not run at one size, because the input it reads failed.
                 continue
             growth = b / a if a > 0 else float("inf")
-            cells.append(f"{key} {a * 1000:.1f}->{b * 1000:.1f} ms ({growth:.1f}x)")
-            if key in too_fast_growing():
+            cell = f"{key} {a * 1000:.1f}->{b * 1000:.1f} ms ({growth:.1f}x)"
+            if key in counts:
+                ca, cb = counts[key]
+                cell += f"; instructions {ca / 1e6:.1f}M->{cb / 1e6:.1f}M ({cb / ca:.2f}x)"
+                if over_limit(key, ca, cb):
+                    flagged.append(
+                        f"{key} executes {cb / ca:.2f}x the instructions from N to 8N"
+                        f" for {input_growth(key):.2f}x input"
+                    )
+            elif key in too_fast_growing():
+                if key in uncounted:
+                    cell += f"; instructions not counted ({uncounted[key]}): the time verdict stands"
                 flagged.append(
                     f"{key} grows {growth:.0f}x from N to 8N for {input_growth(key):.2f}x input"
                 )
+            cells.append(cell)
         print(f"{name} [N={base}]" + ("  <<< " + "; ".join(flagged) if flagged else ""))
         for cell in cells:
             print(f"    {cell}")

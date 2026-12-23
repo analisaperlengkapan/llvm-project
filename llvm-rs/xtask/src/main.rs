@@ -8,6 +8,7 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -22,11 +23,23 @@ usage: cargo xtask <command> [args]
                   sets parallel links (default 12; use 2 on a 16 GB machine)
   diff            differential corpus against build/oracle-assert
   lit [args]      unmodified llvm/test with Rust tools swapped in (rn_lit.py; --check/--update)
-  bench [args]    tool performance against build/oracle-perf (rn_bench.py; --update/--check)
-  perf-guard <rev>  instructions and peak RSS, tools at <rev> vs the working tree
-                  (rn_perf_guard.py; needs valgrind and build/oracle-assert)
+  dist            the tools as they ship, in <target>/dist: the `dist` profile,
+                  linked again with the functions a run enters next to each
+                  other (rn_layout.py, ADR-0011)
+  bench [--revision REV]... [args]  full benchmark against build/oracle-perf
+                  (ADR-0011, rn_bench.py): every input of
+                  utils/rust-native/bench-inputs, the working tree and each
+                  REV built as `dist` builds it, and the C++ tools laid out
+                  the same way; --update writes
+                  docs/rust-native/status/perf-baseline.{json,md}
+  perf-guard <rev> [--report DIR]  rule R2 (ADR-0011): instructions, peak
+                  heap and peak RSS of the guard inputs, tools at <rev> vs the
+                  working tree, both built as `dist` builds them (rn_perf_guard.py;
+                  needs valgrind and build/oracle-assert); DIR gets the JSON
+                  and Markdown reports
   scale [--cxx] [args]  every tool linear in its input: each of ~60 shapes at N and
-                  8N (rn_scale.py; --check fails on more than 8x growth;
+                  8N (rn_scale.py; --check fails on more than 8x growth, needs
+                  valgrind to tell slow memory from more work;
                   --cxx adds C++ columns from build/oracle-perf)
   determinism     same output twice and with 1 vs N threads
   fuzz [target|all] [--seconds N] [--jobs N] [--keep-going] [--minimize FILE]
@@ -60,6 +73,7 @@ fn main() -> ExitCode {
         "oracle" => oracle(&rest),
         "diff" => diff(),
         "lit" => lit(&rest),
+        "dist" => dist(),
         "bench" => bench(&rest),
         "perf-guard" => perf_guard(&rest),
         "scale" => scale(&rest),
@@ -306,33 +320,162 @@ fn lit(args: &[OsString]) -> Result {
     python("rn_lit.py", &all)
 }
 
-/// The generated benchmark input (tests/bench.py), shared by bench and perf-guard.
-fn bench_corpus() -> Result<PathBuf> {
-    let corpus = repo_root().join("build/bench-corpus/mixed-1000.ll");
-    if !corpus.exists() {
-        fs::create_dir_all(corpus.parent().expect("corpus has a parent"))
-            .map_err(|error| error.to_string())?;
-        run(Command::new("python3")
-            .arg("-I")
-            .arg(workspace_root().join("tests/bench.py"))
-            .arg("--emit")
-            .arg(&corpus)
-            .arg("--emit-only"))?;
-    }
-    Ok(corpus)
+/// Where rn_measure.py writes the benchmark inputs (bench-inputs/manifest.json).
+fn bench_inputs_dir() -> PathBuf {
+    repo_root().join("build/bench-corpus")
 }
 
-fn bench(args: &[OsString]) -> Result {
+/// The tools `dist` builds and `rn_layout.py` lays out.
+const DIST_TOOLS: [&str; 2] = ["llvm-as-rust", "llvm-dis-rust"];
+
+/// The tools as they ship: `cargo xtask dist`.
+fn dist() -> Result {
+    let tools = dist_tools(&workspace_root(), &target_dir())?;
+    for tool in DIST_TOOLS {
+        println!("xtask dist: {}", tools.join(tool).display());
+    }
+    Ok(())
+}
+
+/// Builds the tools of `workspace` with the `dist` profile into `target` and
+/// links them twice (ADR-0011): `rn_layout.py` runs the first binaries on the
+/// training inputs, and the second link puts the functions they entered next
+/// to each other. Returns the directory of the tools.
+///
+/// The order is made for every build and never stored: a name changes with
+/// the code it belongs to, and the linker ignores a name it does not find.
+fn dist_tools(workspace: &Path, target: &Path) -> Result<PathBuf> {
+    let build = |subcommand: &str| {
+        let mut command = cargo();
+        command
+            .current_dir(workspace)
+            .env("CARGO_TARGET_DIR", target)
+            .args([subcommand, "--profile", DIST_PROFILE])
+            .args(["-p", "llvm-rust-tools"]);
+        command
+    };
+    // Also puts the first link back in place when a second one replaced it.
+    run(build("build").args(DIST_TOOLS.iter().flat_map(|tool| ["--bin", tool])))?;
+    let (bin, orders) = (target.join(DIST_PROFILE), target.join("layout"));
+    let layout = |subcommand: &str| {
+        python(
+            "rn_layout.py",
+            &[
+                subcommand.into(),
+                "--bin-dir".into(),
+                bin.clone().into(),
+                "--orders".into(),
+                orders.clone().into(),
+                "--inputs-dir".into(),
+                layout_inputs_dir().into(),
+            ],
+        )
+    };
+    layout("order")?;
+    for tool in DIST_TOOLS {
+        let path = orders.join(format!("{tool}.order"));
+        let order = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+        // Cargo sees the arguments, not the file: a new order needs a new name.
+        let mut hasher = DefaultHasher::new();
+        order.hash(&mut hasher);
+        let named = orders.join(format!("{tool}-{:016x}.order", hasher.finish()));
+        fs::write(&named, order).map_err(|error| format!("{}: {error}", named.display()))?;
+        let mut option = OsString::from("link-arg=--symbol-ordering-file=");
+        option.push(&named);
+        // The names in the file are of functions this very code entered, and
+        // `check` below counts any that got lost.
+        run(build("rustc")
+            .args(["--bin", tool, "--", "-C", "link-arg=-Xlinker", "-C"])
+            .arg(option)
+            .args(["-C", "link-arg=-Xlinker", "-C"])
+            .arg("link-arg=--no-warn-symbol-ordering"))?;
+    }
+    layout("check")?;
+    Ok(bin)
+}
+
+/// Where rn_layout.py writes the inputs it orders functions by.
+fn layout_inputs_dir() -> PathBuf {
+    bench_inputs_dir().join("layout")
+}
+
+/// The C++ tools of build/oracle-perf, laid out like the Rust tools and by
+/// the same linker (rustc's own lld): a comparison gives neither side a
+/// layout the other lacks (BENCHMARKING.md, optimisation parity).
+fn oracle_layout() -> Result<PathBuf> {
     oracle_bin("perf")?;
-    build_release_tools()?;
-    let corpus = bench_corpus()?;
+    let printed = |args: &[&str]| -> Result<String> {
+        let output = Command::new("rustc")
+            .current_dir(workspace_root())
+            .args(args)
+            .output()
+            .map_err(|error| format!("rustc: {error}"))?;
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    };
+    let sysroot = printed(&["--print", "sysroot"])?;
+    let host = printed(&["--print", "host-tuple"])?;
+    let (_, _, ninja) = cmake_and_generator()?;
+    let out = repo_root().join("build/oracle-perf-layout");
+    python(
+        "rn_layout.py",
+        &[
+            "oracle".into(),
+            "--build".into(),
+            repo_root().join("build/oracle-perf").into(),
+            "--out".into(),
+            out.clone().into(),
+            "--lld".into(),
+            Path::new(&sysroot)
+                .join("lib/rustlib")
+                .join(host)
+                .join("bin/gcc-ld")
+                .into(),
+            "--ninja".into(),
+            ninja.unwrap_or_else(|| "ninja".into()).into(),
+            "--inputs-dir".into(),
+            layout_inputs_dir().into(),
+        ],
+    )?;
+    Ok(out)
+}
+
+/// Full benchmark (ADR-0011): the working tree's tools and those of every
+/// `--revision`, all built as `dist` builds them, against build/oracle-perf
+/// laid out the same way.
+fn bench(args: &[OsString]) -> Result {
+    let oracle = oracle_layout()?;
+    let mut revisions = Vec::new();
+    let mut rest = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--revision" {
+            let rev = iter
+                .next()
+                .ok_or_else(|| format!("--revision needs a revision\n{USAGE}"))?;
+            revisions.push(rev.to_string_lossy().into_owned());
+        } else {
+            rest.push(arg.clone());
+        }
+    }
+    let head_bin = dist_tools(&workspace_root(), &target_dir())?;
     let mut all = vec![
-        OsString::from("--rust-bin"),
-        target_dir().join("release").into_os_string(),
-        OsString::from("--corpus"),
-        corpus.into_os_string(),
+        OsString::from("--oracle-bin"),
+        oracle.into_os_string(),
+        OsString::from("--oracle-build"),
+        repo_root().join("build/oracle-perf").into_os_string(),
+        OsString::from("--rust-profile"),
+        OsString::from(DIST_PROFILE),
+        OsString::from("--inputs-dir"),
+        bench_inputs_dir().into_os_string(),
     ];
-    all.extend_from_slice(args);
+    for rev in &revisions {
+        let (label, bin) = build_revision(rev)?;
+        all.push("--rust".into());
+        all.push(format!("{label}={}", bin.display()).into());
+    }
+    all.push("--rust".into());
+    all.push(format!("head={}", head_bin.display()).into());
+    all.extend(rest);
     python("rn_bench.py", &all)
 }
 
@@ -357,18 +500,59 @@ fn scale(args: &[OsString]) -> Result {
     python("rn_scale.py", &all)
 }
 
-/// Rule R2 perf guard: build the tools at `<rev>` in a scratch worktree and
-/// compare instructions and peak RSS with the working tree's tools.
-fn perf_guard(args: &[OsString]) -> Result {
-    let [rev] = args else {
-        return Err(format!("usage: cargo xtask perf-guard <base-rev>\n{USAGE}"));
-    };
-    let llvm_as = oracle_bin("assert")?.join("llvm-as");
-    build_release_tools()?;
-    let corpus = bench_corpus()?;
+/// The cargo profile every compared build uses (ADR-0011): the
+/// release-candidate profile (fat LTO, one codegen unit), so a comparison
+/// measures the binary that would ship, not the daily thin-LTO build.
+const DIST_PROFILE: &str = "dist";
 
+/// `base` with every `[profile.*]` table replaced by those of `head`, so a
+/// revision builds with another revision's profiles.
+fn with_profiles_of(base: &str, head: &str) -> String {
+    fn split(manifest: &str) -> (String, String) {
+        let (mut rest, mut profiles) = (String::new(), String::new());
+        let mut in_profile = false;
+        for line in manifest.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('[') {
+                in_profile = trimmed.starts_with("[profile.") || trimmed.starts_with("[profile]");
+            }
+            let out = if in_profile { &mut profiles } else { &mut rest };
+            out.push_str(line);
+            out.push('\n');
+        }
+        (rest, profiles)
+    }
+    let (mut rest, _) = split(base);
+    let (_, profiles) = split(head);
+    while rest.ends_with("\n\n") {
+        rest.pop();
+    }
+    rest.push('\n');
+    rest.push_str(&profiles);
+    rest
+}
+
+/// Builds the tools at `rev` with the working tree's profiles and layout step
+/// (ADR-0011: base and head built alike, or a profile change is measured as a
+/// code change). Returns a short label for the revision and the directory of its
+/// tools, `build/rev-tools/<label>`.
+///
+/// The target directory starts empty. Cargo takes the crates of two
+/// worktrees for the same ones and compares file times only, so a build of
+/// another revision that is newer than this one's files would be reused, and
+/// the comparison would measure one binary twice.
+fn build_revision(rev: &str) -> Result<(String, PathBuf)> {
     let root = repo_root();
-    let worktree = root.join("build/perf-guard-base");
+    let output = Command::new("git")
+        .current_dir(&root)
+        .args(["rev-parse", "--short=10", &format!("{rev}^{{commit}}")])
+        .output()
+        .map_err(|error| format!("git rev-parse: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("unknown revision {rev}"));
+    }
+    let label = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let worktree = root.join(format!("build/rev-{label}"));
     if worktree.exists() {
         run(Command::new("git")
             .current_dir(&root)
@@ -379,32 +563,75 @@ fn perf_guard(args: &[OsString]) -> Result {
         .current_dir(&root)
         .args(["worktree", "add", "--detach", "--quiet"])
         .arg(&worktree)
-        .arg(rev))?;
-    // A separate target directory, kept between runs, so repeated local
-    // comparisons against the same base rebuild little.
-    let base_target = root.join("build/llvm-rs-target-perf-base");
-    run(cargo()
-        .current_dir(worktree.join("llvm-rs"))
-        .env("CARGO_TARGET_DIR", &base_target)
-        .args(["build", "--release", "-p", "llvm-rust-tools"]))?;
-    let guard = python(
-        "rn_perf_guard.py",
-        &[
-            "--base-bin".into(),
-            base_target.join("release").into_os_string(),
-            "--head-bin".into(),
-            target_dir().join("release").into_os_string(),
-            "--corpus".into(),
-            corpus.into_os_string(),
-            "--llvm-as".into(),
-            llvm_as.into_os_string(),
-        ],
-    );
+        .arg(&label))?;
+    let base_manifest = worktree.join("llvm-rs/Cargo.toml");
+    let head_manifest = fs::read_to_string(workspace_root().join("Cargo.toml"))
+        .map_err(|error| format!("Cargo.toml: {error}"))?;
+    let base_text = fs::read_to_string(&base_manifest)
+        .map_err(|error| format!("{}: {error}", base_manifest.display()))?;
+    fs::write(&base_manifest, with_profiles_of(&base_text, &head_manifest))
+        .map_err(|error| format!("{}: {error}", base_manifest.display()))?;
+    let target = root.join("build/llvm-rs-target-rev");
+    if target.exists() {
+        fs::remove_dir_all(&target).map_err(|error| format!("{}: {error}", target.display()))?;
+    }
+    let built = dist_tools(&worktree.join("llvm-rs"), &target);
     run(Command::new("git")
         .current_dir(&root)
         .args(["worktree", "remove", "--force"])
         .arg(&worktree))?;
-    guard
+    let bin = built?;
+    // The next revision overwrites the target directory's tools.
+    let tools = root.join("build/rev-tools").join(&label);
+    fs::create_dir_all(&tools).map_err(|error| format!("{}: {error}", tools.display()))?;
+    for file in DIST_TOOLS.into_iter().chain(["layout.json"]) {
+        fs::copy(bin.join(file), tools.join(file))
+            .map_err(|error| format!("{file} of {label}: {error}"))?;
+    }
+    Ok((label, tools))
+}
+
+/// Rule R2 perf guard (ADR-0011): the tools at `<rev>` against the working
+/// tree's.
+fn perf_guard(args: &[OsString]) -> Result {
+    let (rev, report) = match args {
+        [rev] => (rev, None),
+        [rev, flag, dir] if flag == "--report" => (rev, Some(PathBuf::from(dir))),
+        _ => {
+            return Err(format!(
+                "usage: cargo xtask perf-guard <base-rev> [--report DIR]\n{USAGE}"
+            ));
+        }
+    };
+    let llvm_as = oracle_bin("assert")?.join("llvm-as");
+    let head_bin = dist_tools(&workspace_root(), &target_dir())?;
+    let (label, base_bin) = build_revision(&rev.to_string_lossy())?;
+    let mut all = vec![
+        "--base-revision".into(),
+        label.into(),
+        "--base-bin".into(),
+        base_bin.into_os_string(),
+        "--head-bin".into(),
+        head_bin.into_os_string(),
+        "--llvm-as".into(),
+        llvm_as.into_os_string(),
+        "--inputs-dir".into(),
+        bench_inputs_dir().into_os_string(),
+    ];
+    if let Some(dir) = report {
+        let dir = if dir.is_absolute() {
+            dir
+        } else {
+            workspace_root().join(dir)
+        };
+        // Fresh files: the Markdown report is appended to.
+        let _ = fs::remove_file(dir.join("perf-guard.md"));
+        all.push("--json".into());
+        all.push(dir.join("perf-guard.json").into_os_string());
+        all.push("--markdown".into());
+        all.push(dir.join("perf-guard.md").into_os_string());
+    }
+    python("rn_perf_guard.py", &all)
 }
 
 /// Rule R2: identical output across repeated runs and across thread counts.
@@ -821,6 +1048,19 @@ fn new_campaign_dir(artifacts: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_base_builds_with_the_heads_profiles() {
+        let base = "[workspace]\nmembers = [\"a\"]\n\n[profile.release]\nlto = \"thin\"\ncodegen-units = 16\n\n[profile.dev]\nopt-level = 0\n";
+        let head = "[workspace]\nmembers = [\"a\", \"b\"]\n\n[profile.release]\nlto = \"fat\"\n\n[profile.dist]\ninherits = \"release\"\ncodegen-units = 1\n";
+        let merged = with_profiles_of(base, head);
+        assert_eq!(
+            merged,
+            "[workspace]\nmembers = [\"a\"]\n\n[profile.release]\nlto = \"fat\"\n\n[profile.dist]\ninherits = \"release\"\ncodegen-units = 1\n"
+        );
+        // The working tree's own manifest keeps its non-profile tables.
+        assert_eq!(with_profiles_of(head, head), head);
+    }
 
     #[test]
     fn a_relative_target_dir_is_read_against_where_xtask_ran() {

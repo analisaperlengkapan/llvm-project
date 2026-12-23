@@ -25,7 +25,8 @@ Keep it short: details live in `docs/rust-native/`.
 - **R2: Every change passes the gate**: `cargo xtask ci` (fmt, clippy
   `-D warnings`, tests), the differential check, the lit ledger ratchet (no test
   that passed may fail), determinism (same output twice, 1 vs N threads),
-  the perf guard (no regression over 3%), the scaling probe (no tool grows
+  the perf guard (ADR-0011: no regression over 1% in instructions or
+  heap, 3% in peak RSS on the rustc input), the scaling probe (no tool grows
   faster than its input), and the unsafe ratchet (`unsafe_code`
   is forbidden; exceptions need an ADR). Changes reach `rust-native` only
   through pull requests from `rn/*` branches, merged once `gate` and
@@ -81,7 +82,8 @@ cd llvm-rs && cargo xtask ci                       # fmt, clippy, tests
 cargo xtask oracle                                 # build the C++ oracle (once)
 cargo xtask diff                                   # differential vs oracle
 cargo xtask lit --check                            # llvm/test ledger ratchet
-cargo xtask perf-guard <base-rev>                  # perf guard: instructions + RSS vs base (3%)
+cargo xtask dist                                   # the tools as they ship (dist profile + layout)
+cargo xtask perf-guard <base-rev>                  # perf guard (ADR-0011): instructions, heap 1%; RSS 3%
 cargo xtask scale --check                          # every tool linear: N vs 8N per construct
 cargo xtask bench                                  # wall time + RSS vs same-revision C++
 cargo xtask upstream-delta                         # upstream changes to port
