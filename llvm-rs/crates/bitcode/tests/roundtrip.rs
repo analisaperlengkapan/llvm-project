@@ -5963,3 +5963,30 @@ fn reader_checks_the_data_layout_before_function_bodies() {
         "{error}"
     );
 }
+
+/// `UpgradeFunctionAttributes` and the reader's walk over the calls drop
+/// what a type does not allow, and nothing else; the writer drops nothing.
+/// The expected text is `llvm-as -disable-verify | llvm-dis`'s.
+#[test]
+fn the_reader_drops_attributes_a_type_does_not_allow() {
+    let source = "\
+declare noalias signext align 8 i32 @f(i32 noalias align 8 swiftself, float range(i32 0, 5) inreg, <2 x ptr> align 8 nonnull)
+declare noundef inreg noext \"s\" void @g(ptr captures(ret: address), ptr nofpclass(nan) zeroext nest)
+define void @h(ptr %p) {
+  call noundef inreg \"s\" void @g(ptr captures(ret: address) %p, ptr nest signext %p)
+  %r = call noalias i32 @f(i32 nonnull 1, float inreg range(i32 0, 5) 0.0, <2 x ptr> align 8 zeroinitializer)
+  ret void
+}
+";
+    let mut module = parse_module(source).expect("parse");
+    let bytes = write_bitcode(&mut module).expect("write");
+    let printed = print_module(&read_bitcode(&bytes).expect("read"));
+    for expected in [
+        "declare signext i32 @f(i32 swiftself, float inreg, <2 x ptr> align 8)",
+        "declare inreg noext \"s\" void @g(ptr, ptr nest)",
+        "call inreg \"s\" void @g(ptr %p, ptr nest %p)",
+        "call i32 @f(i32 1, float inreg 0.0",
+    ] {
+        assert!(printed.contains(expected), "{expected}\n{printed}");
+    }
+}

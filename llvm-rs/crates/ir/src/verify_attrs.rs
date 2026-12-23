@@ -1012,6 +1012,74 @@ fn incompatible_kinds(module: &Module, facts: &AttrFacts, ty: TypeId) -> Kinds {
     facts.kinds & wrong
 }
 
+/// Drops attributes that a value's type does not allow, for the bitcode
+/// reader: C++ removes what `AttributeFuncs::typeIncompatible` names, and the
+/// `captures(ret: ...)` that older versions left where no pointer is
+/// returned (`UpgradeFunctionAttributes`, `UpgradeRetOnlyCaptures`).
+///
+/// Lists are known by address. The filter keeps each list it replaces, so
+/// that no later one takes its address.
+#[derive(Default)]
+pub struct AttributeFilter {
+    checked: AttrCheckCache,
+    replaced: FastHashMap<(ListKey, Kinds), [Arc<Vec<Attribute>>; 2]>,
+}
+
+impl AttributeFilter {
+    /// The attributes to use for the return value `ret`, if not `attrs`.
+    pub fn return_value(
+        &mut self,
+        module: &Module,
+        attrs: &Arc<Vec<Attribute>>,
+        ret: TypeId,
+    ) -> Option<Arc<Vec<Attribute>>> {
+        let facts = self.checked.facts(module, attrs);
+        self.without(attrs, incompatible_kinds(module, &facts, ret))
+    }
+
+    /// The attributes to use for an argument of type `ty` of a function that
+    /// returns `ret`, if not `attrs`.
+    pub fn argument(
+        &mut self,
+        module: &Module,
+        attrs: &Arc<Vec<Attribute>>,
+        ty: TypeId,
+        ret: TypeId,
+    ) -> Option<Arc<Vec<Attribute>>> {
+        let facts = self.checked.facts(module, attrs);
+        let mut wrong = incompatible_kinds(module, &facts, ty);
+        if facts.is(AttrFacts::RET_CAPTURES) && !matches!(module.types.get(ret), Type::Pointer(_)) {
+            wrong |= CAPTURES;
+        }
+        self.without(attrs, wrong)
+    }
+
+    fn without(
+        &mut self,
+        attrs: &Arc<Vec<Attribute>>,
+        kinds: Kinds,
+    ) -> Option<Arc<Vec<Attribute>>> {
+        if kinds == 0 {
+            return None;
+        }
+        let [_, kept] = self
+            .replaced
+            .entry((list_key(attrs), kinds))
+            .or_insert_with(|| {
+                let kept = attrs
+                    .iter()
+                    .filter(|attr| {
+                        attribute_kind(attribute_name(attr.0.trim()))
+                            .is_none_or(|kind| kinds >> kind & 1 == 0)
+                    })
+                    .cloned()
+                    .collect();
+                [attrs.clone(), Arc::new(kept)]
+            });
+        Some(kept.clone())
+    }
+}
+
 /// Where the errors of one function or call go. C++ prints the function or
 /// the call after a message, unless the check names no value.
 struct Report<'a> {
