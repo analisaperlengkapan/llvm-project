@@ -22,6 +22,8 @@ usage: cargo xtask <command> [args]
                   sets parallel links (default 12; use 2 on a 16 GB machine)
   diff            differential corpus against build/oracle-assert
   lit [args]      unmodified llvm/test with Rust tools swapped in (rn_lit.py; --check/--update)
+  sweep [args]    every IR file in llvm/test through llvm-as | llvm-dis, against
+                  build/oracle-assert (rn_sweep.py; --check/--update, --show STATE)
   bench [args]    tool performance against build/oracle-perf (rn_bench.py; --update/--check)
   perf-guard <rev>  instructions and peak RSS, tools at <rev> vs the working tree
                   (rn_perf_guard.py; needs valgrind and build/oracle-assert)
@@ -60,6 +62,7 @@ fn main() -> ExitCode {
         "oracle" => oracle(&rest),
         "diff" => diff(),
         "lit" => lit(&rest),
+        "sweep" => sweep(&rest),
         "bench" => bench(&rest),
         "perf-guard" => perf_guard(&rest),
         "scale" => scale(&rest),
@@ -307,6 +310,18 @@ fn lit(args: &[OsString]) -> Result {
 }
 
 /// The generated benchmark input (tests/bench.py), shared by bench and perf-guard.
+fn sweep(args: &[OsString]) -> Result {
+    build_release_tools()?;
+    let mut all: Vec<OsString> = vec![
+        "--oracle-bin".into(),
+        oracle_bin("assert")?.into_os_string(),
+        "--rust-bin".into(),
+        target_dir().join("release").into_os_string(),
+    ];
+    all.extend(args.iter().cloned());
+    python("rn_sweep.py", &all)
+}
+
 fn bench_corpus() -> Result<PathBuf> {
     let corpus = repo_root().join("build/bench-corpus/mixed-1000.ll");
     if !corpus.exists() {
