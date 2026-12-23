@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 319,
-   "PASS": 996,
+   "FAIL": 304,
+   "PASS": 1011,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 315,
-   "PASS": 818,
+   "FAIL": 300,
+   "PASS": 833,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -179,7 +179,7 @@
    "rust": true
   },
   "Assembler/2004-03-30-UnclosedFunctionCrash.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/2004-04-04-GetElementPtrIndexTypes.ll": {
@@ -215,7 +215,7 @@
    "rust": true
   },
   "Assembler/2006-09-28-CrashOnInvalid.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/2006-12-09-Cast-To-Bool.ll": {
@@ -287,7 +287,7 @@
    "rust": true
   },
   "Assembler/2008-02-18-IntPointerCrash.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/2008-07-10-APInt.ll": {
@@ -1211,7 +1211,7 @@
    "rust": true
   },
   "Assembler/invalid-attrgrp.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-byval-type2.ll": {
@@ -1455,7 +1455,7 @@
    "rust": true
   },
   "Assembler/invalid-fp80hex.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-generic-debug-node-tag-bad.ll": {
@@ -3835,7 +3835,7 @@
    "rust": true
   },
   "Verifier/RemoveDI/llvm.dbg.intrinsic-dbg-attachment.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/RemoveDI/llvm.dbg.value-expression.ll": {
@@ -3983,7 +3983,7 @@
    "rust": true
   },
   "Verifier/bitcast-address-space-through-gep-2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/bitcast-address-space-through-gep.ll": {
@@ -4487,15 +4487,15 @@
    "rust": true
   },
   "Verifier/global-ctors-2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/global-ctors-dtors-uses.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/global-ctors.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/global-initializer-sized.ll": {
@@ -4703,7 +4703,7 @@
    "rust": false
   },
   "Verifier/llvm.compiler_used-invalid-type.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/llvm.dbg.declare-address.ll": {
@@ -4787,15 +4787,15 @@
    "rust": false
   },
   "Verifier/llvm.used-invalid-init.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/llvm.used-invalid-init2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/llvm.used-invalid-type.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/llvm.used-invalid-type2.ll": {
@@ -5339,7 +5339,7 @@
    "rust": false
   },
   "Verifier/used-uses.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/va_arg-aggregate.ll": {

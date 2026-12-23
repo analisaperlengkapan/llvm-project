@@ -1254,7 +1254,6 @@ enum TokenKind<'a> {
     CStr(Cow<'a, [u8]>),
     Punct(char),
     Ellipsis,
-    Eol,
     Eof,
 }
 
@@ -1299,11 +1298,8 @@ impl<'a> Lexer<'a> {
             let start = self.pos;
             let byte = self.bytes[self.pos];
             match byte {
-                b' ' | b'\t' | b'\r' => self.pos += 1,
-                b'\n' => {
-                    self.pos += 1;
-                    return Ok(Some(self.token(TokenKind::Eol, start)));
-                }
+                // As in LLLexer, a line end is white space.
+                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
                 b';' => {
                     while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
                         self.pos += 1;
@@ -6753,7 +6749,6 @@ fn token_text(kind: &TokenKind<'_>) -> String {
         TokenKind::CStr(bytes) => format!("c{}", quote_bytes(bytes)),
         TokenKind::Punct(ch) => ch.to_string(),
         TokenKind::Ellipsis => "...".to_string(),
-        TokenKind::Eol => "\n".to_string(),
         TokenKind::Eof => String::new(),
     }
 }
@@ -7580,7 +7575,6 @@ impl<'a> Parser<'a> {
         let mut leading = true;
         let mut layout: Option<(String, Span)> = None;
         loop {
-            self.skip_eol();
             if leading
                 && !matches!(
                     self.peek_kind(),
@@ -7650,7 +7644,6 @@ impl<'a> Parser<'a> {
                             return Err(self.error("expected '=' after source_filename"));
                         }
                         self.module.source_filename = Some(self.expect_string()?);
-                        self.expect_eol()?;
                     }
                     "target" => {
                         self.advance();
@@ -7673,7 +7666,6 @@ impl<'a> Parser<'a> {
                         } else {
                             self.module.target_triple = Some(value);
                         }
-                        self.expect_eol()?;
                     }
                     "attributes" => {
                         let start = self.peek().span;
@@ -7704,12 +7696,10 @@ impl<'a> Parser<'a> {
                             }
                             self.expect_punct(')')?;
                         }
-                        self.skip_eol();
                         while let TokenKind::Str(bytes) = self.peek_kind() {
                             fragment.text.extend_from_slice(bytes);
                             fragment.text.push(b'\n');
                             self.advance();
-                            self.skip_eol();
                         }
                         if fragment.text.is_empty() {
                             return Err(self.error("module asm requires a string"));
@@ -7726,7 +7716,6 @@ impl<'a> Parser<'a> {
                     "declare" => self.parse_function(true)?,
                     "define" => self.parse_function(false)?,
                     "uselistorder" => self.parse_uselistorder(None)?,
-                    "uselistorder_bb" => self.skip_line(),
                     _ => return Err(self.error("expected top-level entity")),
                 },
                 TokenKind::Local(_) => self.parse_type_definition()?,
@@ -7734,11 +7723,8 @@ impl<'a> Parser<'a> {
                 TokenKind::Comdat(_) => self.parse_comdat()?,
                 TokenKind::Meta(_) => self.parse_metadata_line()?,
                 TokenKind::Punct('^') => self.parse_summary_line()?,
-                TokenKind::Punct('!') => self.skip_balanced_line(),
-                TokenKind::Eol => self.advance(),
-                other => {
-                    return Err(self.error(format!("unexpected token {other:?} at top level")));
-                }
+                TokenKind::Punct('!') => self.parse_metadata_line()?,
+                _ => return Err(self.error("expected top-level entity")),
             }
             self.release_consumed();
         }
@@ -7801,7 +7787,6 @@ impl<'a> Parser<'a> {
         };
         self.expect_punct(',')?;
         let indices = self.parse_uselistorder_indexes()?;
-        self.expect_eol()?;
         // ConstantData (integers, floats, null, undef, poison, zero) has no
         // use list in C++: `sortUseListOrder` ignores the directive.
         // Arrays and vectors of simple numbers are ConstantDataSequential.
@@ -8009,9 +7994,20 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_metadata_line(&mut self) -> Result<()> {
-        let token = self.take();
-        let TokenKind::Meta(name) = token.kind else {
-            unreachable!("metadata line starts with a metadata token");
+        let mut token = self.take();
+        let name = match token.kind {
+            TokenKind::Meta(name) => name,
+            // `! 0 = ...`: LLLexer reads `!` and the number apart.
+            _ => {
+                token = self.take();
+                match token.kind {
+                    TokenKind::Int(number) if !token.negative => {
+                        token.numeric = true;
+                        Cow::Owned(number.to_string())
+                    }
+                    _ => return Err(Error::parse_at("expected integer", token.span)),
+                }
+            }
         };
         if token.quoted {
             return Err(Error::parse_at(
@@ -8019,8 +8015,9 @@ impl<'a> Parser<'a> {
                 token.span,
             ));
         }
-        self.expect_punct('=')?;
-        self.skip_eol();
+        if !self.eat_punct('=') {
+            return Err(self.error("expected '=' here"));
+        }
         // Identical raw right-hand sides produce identical node contents, so a
         // repeated definition can share the first node without re-tokenizing.
         // Only node definitions are cached; strings and values are cheap to
@@ -8054,7 +8051,7 @@ impl<'a> Parser<'a> {
                 };
                 let line_end = self.redirect_metadata_line_run(suffix, line_end + 1, cached)?;
                 self.reset_to_line_end(line_end);
-                return self.expect_eol();
+                return Ok(());
             }
             self.parse_metadata_definition(number)?;
             if let Some((suffix, line_end)) = line
@@ -8085,9 +8082,12 @@ impl<'a> Parser<'a> {
                 ));
             }
         }
-        self.expect_eol()
+        Ok(())
     }
 
+    /// The rest of the line at `start` and where it ends, when the line holds
+    /// a whole definition that ends with it: its brackets are closed, and
+    /// the last one ends it.
     fn metadata_line_suffix(&self, start: usize) -> Option<(&'a str, usize)> {
         let source = self.lexer.source;
         let line_end = start + source[start..].find('\n')?;
@@ -8123,8 +8123,8 @@ impl<'a> Parser<'a> {
             match byte {
                 b';' => in_comment = true,
                 b'"' => in_string = true,
-                b'{' => depth += 1,
-                b'}' => {
+                b'{' | b'(' => depth += 1,
+                b'}' | b')' => {
                     depth -= 1;
                     if depth < 0 {
                         return None;
@@ -8140,7 +8140,7 @@ impl<'a> Parser<'a> {
     }
 
     fn metadata_line_ends_at(&self, line_end: usize) -> bool {
-        matches!(self.peek_kind(), TokenKind::Eol) && self.peek().span.start == line_end as u32
+        self.peek().span.start >= line_end as u32
     }
 
     fn reset_to_line_end(&mut self, line_end: usize) {
@@ -8209,7 +8209,6 @@ impl<'a> Parser<'a> {
     /// LLParser finds a second definition once it has parsed it: at the
     /// token after the definition.
     fn metadata_redefinition(&mut self) -> Error {
-        self.skip_eol();
         self.error("Metadata id is already used")
     }
 
@@ -8298,7 +8297,6 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         let metadata = if self.eat_ident("distinct") {
-            self.skip_eol();
             if let Some(error) = self.metadata_definition_error(true) {
                 return Err(error);
             }
@@ -8358,7 +8356,6 @@ impl<'a> Parser<'a> {
     fn parse_named_metadata_list(&mut self) -> Result<Vec<MetadataId>> {
         self.expect_punct('!')?;
         self.expect_punct('{')?;
-        self.skip_eol();
         let mut nodes = Vec::new();
         if self.eat_punct('}') {
             return Ok(nodes);
@@ -8409,9 +8406,7 @@ impl<'a> Parser<'a> {
                     .map_err(|_| Error::parse_at("invalid metadata number", token.span))?;
                 nodes.push(self.metadata_ref(number)?);
             }
-            self.skip_eol();
             if self.eat_metadata_comma() {
-                self.skip_eol();
                 if self.at_punct('}') {
                     return Err(self.error("expected a metadata node after ','"));
                 }
@@ -8465,7 +8460,6 @@ impl<'a> Parser<'a> {
         // Fields are usually written in the table's order: look for each
         // from the one after the last.
         let mut next = 0;
-        self.skip_eol();
         if !self.at_punct(')') {
             loop {
                 let label = self.parse_debug_field_label()?;
@@ -8487,14 +8481,11 @@ impl<'a> Parser<'a> {
                 }
                 seen |= 1 << index;
                 next = index + 1;
-                self.skip_eol();
                 let value = self.parse_debug_field(field)?;
                 values.push((field.name, value));
-                self.skip_eol();
                 if !self.eat_metadata_comma() {
                     break;
                 }
-                self.skip_eol();
             }
         }
         let close = self.peek().span;
@@ -8523,7 +8514,6 @@ impl<'a> Parser<'a> {
 
     /// `parseToken` with the text LLParser gives in a specialized node.
     fn expect_debug_punct(&mut self, ch: char) -> Result<()> {
-        self.skip_eol();
         if self.eat_punct(ch) {
             return Ok(());
         }
@@ -8778,18 +8768,15 @@ impl<'a> Parser<'a> {
     fn parse_debug_node_list(&mut self) -> Result<DebugFieldValue> {
         self.expect_debug_punct('{')?;
         let mut values = Vec::new();
-        self.skip_eol();
         if !self.at_punct('}') {
             loop {
                 match self.parse_debug_node_field("operands", true)? {
                     DebugFieldValue::Meta(id) => values.push(Some(id)),
                     _ => values.push(None),
                 }
-                self.skip_eol();
                 if !self.eat_metadata_comma() {
                     break;
                 }
-                self.skip_eol();
             }
         }
         if !self.eat_punct('}') {
@@ -8845,18 +8832,15 @@ impl<'a> Parser<'a> {
                 }
             }
             self.advance();
-            self.skip_eol();
             if !self.eat_punct('|') {
                 return Ok(DebugFieldValue::Int(flags));
             }
-            self.skip_eol();
         }
     }
 
     /// `LLParser::parseDIExpressionBody`, after the opening parenthesis.
     fn parse_debug_expression_elements(&mut self) -> Result<Vec<u64>> {
         let mut elements = Vec::new();
-        self.skip_eol();
         if !self.at_punct(')') {
             loop {
                 let value = match self.peek_kind() {
@@ -8882,11 +8866,9 @@ impl<'a> Parser<'a> {
                 };
                 elements.push(value);
                 self.advance();
-                self.skip_eol();
                 if !self.eat_metadata_comma() {
                     break;
                 }
-                self.skip_eol();
             }
         }
         self.expect_debug_punct(')')?;
@@ -8919,7 +8901,6 @@ impl<'a> Parser<'a> {
                 != debug_field(fields, "checksum").is_some()
         {
             // `tokError`: at the token after the node.
-            self.skip_eol();
             return Err(self.error("'checksumkind' and 'checksum' must be provided together"));
         }
         let kind = match tag {
@@ -9071,7 +9052,6 @@ impl<'a> Parser<'a> {
                 };
                 let is_unsigned = debug_bool(fields, "isUnsigned").unwrap_or(false);
                 if is_unsigned && signed_literal {
-                    self.skip_eol();
                     return Err(self.error("unsigned enumerator with negative value"));
                 }
                 if !is_unsigned && !signed_literal && value_high >> 63 != 0 {
@@ -9516,16 +9496,13 @@ impl<'a> Parser<'a> {
         operands: &mut Vec<MetadataOperand>,
     ) -> Result<()> {
         self.expect_punct('{')?;
-        self.skip_eol();
         operands.clear();
         if self.eat_punct('}') {
             return Ok(());
         }
         loop {
             operands.push(self.parse_metadata_operand(None)?);
-            self.skip_eol();
             if self.eat_metadata_comma() {
-                self.skip_eol();
                 if self.at_punct('}') {
                     return Err(self.error("expected a metadata operand after ','"));
                 }
@@ -9687,7 +9664,6 @@ impl<'a> Parser<'a> {
             if !self.eat_punct(',') {
                 break;
             }
-            self.skip_eol();
         }
         self.expect_punct(')')?;
         Ok(values)
@@ -10131,7 +10107,7 @@ impl<'a> Parser<'a> {
 
     fn parse_comdat(&mut self) -> Result<()> {
         let (name, span) = self.expect_comdat()?;
-        self.expect_punct('=')?;
+        self.expect_token('=', "expected '=' here")?;
         self.expect_ident_is("comdat")?;
         let selection = match self.expect_ident()?.as_str() {
             "any" => ComdatSelection::Any,
@@ -10153,17 +10129,19 @@ impl<'a> Parser<'a> {
                 span,
             ));
         }
-        self.expect_eol()
+        Ok(())
     }
 
     fn parse_type_definition(&mut self) -> Result<()> {
         let (name, _, _) = self.expect_local()?;
-        self.expect_punct('=')?;
-        self.expect_ident_is("type")?;
+        self.expect_token('=', "expected '=' after name")?;
+        if !self.eat_ident("type") {
+            return Err(self.error("expected 'type' after name"));
+        }
         if self.eat_ident("opaque") {
             let id = self.module.types.define_named_opaque(&name);
             self.module.register_named_type(id);
-            return self.expect_eol();
+            return Ok(());
         }
         let ty = self.parse_type()?;
         match self.module.types.get(ty).clone() {
@@ -10192,22 +10170,21 @@ impl<'a> Parser<'a> {
                 self.module.add_type_alias(symbol, ty);
             }
         }
-        self.expect_eol()
+        Ok(())
     }
 
     fn parse_attribute_group(&mut self, start: Span) -> Result<()> {
         let group = match self.peek_kind() {
             TokenKind::AttrGroup(value) => *value,
-            _ => return Err(self.error("expected an attribute group number")),
+            _ => return Err(self.error("expected attribute group id")),
         };
         self.advance();
-        self.expect_punct('=')?;
-        self.expect_punct('{')?;
+        self.expect_token('=', "expected '=' here")?;
+        self.expect_token('{', "expected '{' here")?;
         let mut attrs = Vec::new();
         self.group_type_keys = Some(Vec::new());
         let mut misplaced = None;
         loop {
-            self.skip_eol();
             if self.eat_punct('}') {
                 if let Some(error) = misplaced {
                     return Err(error);
@@ -10249,14 +10226,14 @@ impl<'a> Parser<'a> {
             attributes,
             keys,
         );
-        self.expect_eol()
+        Ok(())
     }
 
     fn parse_global(&mut self) -> Result<()> {
         let (name, span, quoted) = self.expect_global()?;
         let symbol = self.definition_symbol(&name, quoted, "global", span)?;
         let unnamed = is_unnamed_symbol(&name, quoted);
-        self.expect_punct('=')?;
+        self.expect_token('=', "expected '=' in global variable")?;
         let mut linkage = Linkage::External;
         let mut visibility = Visibility::Default;
         let mut dll_storage = DllStorageClass::None;
@@ -10397,22 +10374,14 @@ impl<'a> Parser<'a> {
             (value_ty, Some(aliasee))
         } else {
             let ty = self.parse_type()?;
-            let init = if self.at_eol() || self.at_punct(',') || self.at_eof() {
+            // LLParser::parseGlobal: a declaration has no initializer.
+            let init = if explicit_declaration {
                 None
             } else {
                 Some(self.parse_constant(ty)?)
             };
             (ty, init)
         };
-        if kind == GlobalKind::Variable {
-            match (&init, explicit_declaration) {
-                (Some(_), true) => {
-                    return Err(self.error("external global cannot have an initializer"));
-                }
-                (None, false) => return Err(self.error("expected value token")),
-                _ => {}
-            }
-        }
         let mut align = None;
         let mut section = None;
         let mut partition = None;
@@ -10425,23 +10394,24 @@ impl<'a> Parser<'a> {
         let mut attr_group = None;
         let mut inline_attrs: Vec<Attribute> = Vec::new();
         loop {
-            if self.at_eol() || self.at_eof() {
-                break;
-            }
-            if self.at_punct(',') {
+            // LLParser::parseGlobal: `, property` until there is no comma, and
+            // then attributes.
+            let unknown_property = if kind.is_alias() {
+                "unknown alias or ifunc property!"
+            } else {
+                "unknown global variable property!"
+            };
+            let after_comma = self.at_punct(',');
+            if after_comma {
                 self.advance();
-                if matches!(self.peek_kind(), TokenKind::Meta(_)) {
-                    let attachment = self.parse_metadata_attachment()?;
-                    append_metadata_attachment(&mut metadata, attachment);
-                }
-                continue;
             }
-            if matches!(self.peek_kind(), TokenKind::Meta(_)) {
+            if after_comma && matches!(self.peek_kind(), TokenKind::Meta(_)) {
                 let attachment = self.parse_metadata_attachment()?;
                 append_metadata_attachment(&mut metadata, attachment);
                 continue;
             }
             match self.peek_kind().clone() {
+                _ if !after_comma && !self.at_global_attribute() => break,
                 TokenKind::Str(_) => {
                     inline_attrs.push(self.parse_attribute_token()?);
                 }
@@ -10523,14 +10493,11 @@ impl<'a> Parser<'a> {
                             comdat = Some(symbol);
                         }
                     }
-                    other => {
-                        return Err(self.error(format!("unsupported global property `{other}`")));
-                    }
+                    _ => return Err(self.error(unknown_property)),
                 },
-                _ => return Err(self.error("unsupported global property")),
+                _ => return Err(self.error(unknown_property)),
             }
         }
-        self.expect_eol()?;
         dso_local |= visibility.implies_dso_local();
         if kind.is_alias() {
             if kind == GlobalKind::IFunc {
@@ -10774,7 +10741,6 @@ impl<'a> Parser<'a> {
         function.ret_attrs = into_attributes(ret_attrs);
         function.set_metadata(declaration_metadata);
         self.expect_punct('(')?;
-        self.skip_eol();
         let mut param_types = Vec::new();
         let mut varargs = false;
         // LLParser::parseArgumentList's CurValID, for declarations too.
@@ -10834,10 +10800,8 @@ impl<'a> Parser<'a> {
                 if !self.eat_punct(',') {
                     break;
                 }
-                self.skip_eol();
             }
         }
-        self.skip_eol();
         // parseArgumentList's message, after an argument or the ellipsis.
         if !self.eat_punct(')') {
             return Err(self.error("expected ')' at end of argument list"));
@@ -10907,11 +10871,7 @@ impl<'a> Parser<'a> {
         if !self.module.functions[function_id].is_placeholder {
             return Err(self.error(format!("invalid redefinition of function '{name}'")));
         }
-        if is_declaration {
-            if self.at_eol() {
-                self.advance();
-            }
-        } else {
+        if !is_declaration {
             self.expect_punct('{')?;
             self.current_function = Some(function_id);
             self.body_functions.push(function_id);
@@ -10971,6 +10931,16 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Whether an attribute of a global starts here: LLParser reads them after
+    /// the properties, without a comma.
+    fn at_global_attribute(&self) -> bool {
+        match self.peek_kind() {
+            TokenKind::Str(_) | TokenKind::AttrGroup(_) => true,
+            TokenKind::Ident(text) => crate::attrs::is_attribute_keyword(text),
+            _ => false,
+        }
+    }
+
     /// parseFnAttributeValuePairs and the clauses after it. Returns where a
     /// `builtin` was written (C++'s BuiltinLoc).
     fn parse_trailing_attrs(
@@ -10985,7 +10955,7 @@ impl<'a> Parser<'a> {
         let mut builtin = None;
         loop {
             let in_list = match self.peek_kind() {
-                TokenKind::AttrGroup(_) | TokenKind::Str(_) | TokenKind::Eol => true,
+                TokenKind::AttrGroup(_) | TokenKind::Str(_) => true,
                 TokenKind::Ident(text) => crate::attrs::is_attribute_keyword(text),
                 _ => false,
             };
@@ -10997,32 +10967,6 @@ impl<'a> Parser<'a> {
             }
             if self.at_eof() {
                 return Ok(builtin);
-            }
-            if self.at_eol() {
-                self.advance();
-                if !stop_at_brace {
-                    match self.peek_kind() {
-                        TokenKind::Ident(text) if crate::attrs::is_attribute_keyword(text) => {}
-                        TokenKind::Ident(text)
-                            if matches!(
-                                &**text,
-                                "personality"
-                                    | "section"
-                                    | "partition"
-                                    | "prefalign"
-                                    | "gc"
-                                    | "prefix"
-                                    | "prologue"
-                                    | "align"
-                                    | "addrspace"
-                                    | "unnamed_addr"
-                                    | "local_unnamed_addr"
-                                    | "comdat"
-                            ) => {}
-                        _ => return misplaced.map_or(Ok(builtin), Err),
-                    }
-                }
-                continue;
             }
             match self.peek_kind().clone() {
                 TokenKind::AttrGroup(value) => {
@@ -11141,18 +11085,14 @@ impl<'a> Parser<'a> {
                             }
                             // parseFnAttributeValuePairs stops at a keyword that
                             // is no attribute, as at the tokens below.
-                            _ if function.is_declaration => {
-                                return Err(self.error("expected top-level entity"));
-                            }
+                            _ if function.is_declaration => return Ok(builtin),
                             _ => return Err(self.error("expected '{' in function body")),
                         }
                     }
                 }
+                // What ends a declaration is for the top-level loop.
+                _ if function.is_declaration => return Ok(builtin),
                 TokenKind::Punct(',') if matches!(self.peek_kind_at(1), TokenKind::Meta(_)) => {
-                    if function.is_declaration {
-                        return Err(self
-                            .error("metadata attachments on a declaration must follow `declare`"));
-                    }
                     self.advance();
                     let attachment = self.parse_metadata_attachment()?;
                     // Copying the list for each attachment was quadratic:
@@ -11160,19 +11100,11 @@ impl<'a> Parser<'a> {
                     function.push_metadata(attachment);
                 }
                 TokenKind::Meta(_) => {
-                    if function.is_declaration {
-                        return Err(self
-                            .error("metadata attachments on a declaration must follow `declare`"));
-                    }
                     let attachment = self.parse_metadata_attachment()?;
                     function.push_metadata(attachment);
                 }
-                TokenKind::Punct('!') => self.skip_metadata_attachment(),
                 // parseFnAttributeValuePairs stops here; then parseDefine
-                // wants the body and the top-level loop the next entity.
-                _ if function.is_declaration => {
-                    return Err(self.error("expected top-level entity"));
-                }
+                // wants the body.
                 _ => return Err(self.error("expected '{' in function body")),
             }
         }
@@ -11358,9 +11290,9 @@ impl<'a> Parser<'a> {
         Ok(Attribute(name.into_owned()))
     }
 
-    /// `parseToken(ch, message)` in an attribute's arguments.
-    fn expect_attr_token(&mut self, ch: char, message: &str) -> Result<()> {
-        if !self.at_attr_punct(ch) {
+    /// `parseToken(ch, message)`.
+    fn expect_token(&mut self, ch: char, message: &str) -> Result<()> {
+        if !self.at_punct(ch) {
             return Err(self.error(message));
         }
         self.advance();
@@ -11369,7 +11301,6 @@ impl<'a> Parser<'a> {
 
     /// An APSInt token in an attribute's arguments: [`apsint`].
     fn take_attr_apsint(&mut self) -> Result<(u128, bool, u32)> {
-        self.skip_eol();
         let Some(value) = apsint(self.peek()) else {
             return Err(self.error("expected integer"));
         };
@@ -11379,8 +11310,7 @@ impl<'a> Parser<'a> {
 
     /// LLParser::parseRangeAttr, after the keyword.
     fn parse_range_attribute(&mut self) -> Result<Attribute> {
-        self.expect_attr_token('(', "expected '('")?;
-        self.skip_eol();
+        self.expect_token('(', "expected '('")?;
         let type_span = self.peek().span;
         let ty = self.parse_type()?;
         self.reject_void(ty, type_span)?;
@@ -11397,7 +11327,6 @@ impl<'a> Parser<'a> {
             ));
         }
         let bound = |parser: &mut Self| {
-            parser.skip_eol();
             let span = parser.peek().span;
             let (value, _, bits) = parser.take_attr_apsint()?;
             if bits > width {
@@ -11411,13 +11340,12 @@ impl<'a> Parser<'a> {
             Ok((value << unused) as i128 >> unused)
         };
         let lower = bound(self)?;
-        self.expect_attr_token(',', "expected ','")?;
+        self.expect_token(',', "expected ','")?;
         let upper = bound(self)?;
         if lower == upper && lower != 0 {
-            self.skip_eol();
             return Err(self.error("the range represent the empty set but limits aren't 0!"));
         }
-        self.expect_attr_token(')', "expected ')'")?;
+        self.expect_token(')', "expected ')'")?;
         let mut text = String::with_capacity(32);
         text.push_str("range(i");
         write_u64(&mut text, u64::from(width));
@@ -11431,16 +11359,15 @@ impl<'a> Parser<'a> {
 
     /// LLParser::parseInitializesAttr, after the keyword.
     fn parse_initializes_attribute(&mut self) -> Result<Attribute> {
-        self.expect_attr_token('(', "expected '('")?;
+        self.expect_token('(', "expected '('")?;
         let mut text = String::with_capacity(48);
         text.push_str("initializes(");
         // ConstantRangeList::isOrderedRanges.
         let mut ordered = true;
         let mut previous_upper = None;
         loop {
-            self.expect_attr_token('(', "expected '('")?;
+            self.expect_token('(', "expected '('")?;
             let bound = |parser: &mut Self| {
-                parser.skip_eol();
                 let span = parser.peek().span;
                 let (value, _, bits) = parser.take_attr_apsint()?;
                 // C++ asserts on an integer wider than 64 bits.
@@ -11453,13 +11380,12 @@ impl<'a> Parser<'a> {
                 Ok(value as u64 as i64)
             };
             let lower = bound(self)?;
-            self.expect_attr_token(',', "expected ','")?;
+            self.expect_token(',', "expected ','")?;
             let upper = bound(self)?;
             if lower == upper {
-                self.skip_eol();
                 return Err(self.error("the range should not represent the full or empty set!"));
             }
-            self.expect_attr_token(')', "expected ')'")?;
+            self.expect_token(')', "expected ')'")?;
             ordered &= lower < upper && previous_upper.is_none_or(|previous| lower > previous);
             if previous_upper.replace(upper).is_some() {
                 text.push_str(", ");
@@ -11469,14 +11395,13 @@ impl<'a> Parser<'a> {
             text.push_str(", ");
             write_i128(&mut text, i128::from(upper));
             text.push(')');
-            if !self.at_attr_punct(',') {
+            if !self.at_punct(',') {
                 break;
             }
             self.advance();
         }
-        self.expect_attr_token(')', "expected ')'")?;
+        self.expect_token(')', "expected ')'")?;
         if !ordered {
-            self.skip_eol();
             return Err(self.error("Invalid (unordered or overlapping) range list"));
         }
         text.push(')');
@@ -11486,10 +11411,10 @@ impl<'a> Parser<'a> {
     /// The arguments of LLParser::parseAllocSizeArguments, which must differ,
     /// or of parseVScaleRangeArguments.
     fn parse_attribute_pair(&mut self, must_differ: bool) -> Result<(u32, Option<u32>)> {
-        self.expect_attr_token('(', "expected '('")?;
+        self.expect_token('(', "expected '('")?;
         let (first, _) = self.take_attr_u32()?;
         let mut second = None;
-        if self.at_attr_punct(',') {
+        if self.at_punct(',') {
             self.advance();
             let (value, span) = self.take_attr_u32()?;
             if must_differ && value == first {
@@ -11500,13 +11425,12 @@ impl<'a> Parser<'a> {
             }
             second = Some(value);
         }
-        self.expect_attr_token(')', "expected ')'")?;
+        self.expect_token(')', "expected ')'")?;
         Ok((first, second))
     }
 
     /// LLParser::parseUInt32 in an attribute's arguments.
     fn take_attr_u32(&mut self) -> Result<(u32, Span)> {
-        self.skip_eol();
         let span = self.peek().span;
         let Some((value, false, _)) = apsint(self.peek()) else {
             return Err(self.error("expected integer"));
@@ -11522,7 +11446,6 @@ impl<'a> Parser<'a> {
         out.push('(');
         let mut depth = 1usize;
         loop {
-            self.skip_eol();
             if self.at_eof() {
                 return Err(self.error("unterminated attribute argument list"));
             }
@@ -11546,28 +11469,20 @@ impl<'a> Parser<'a> {
     // ends as white space there; the text keeps consume_balanced_text's
     // spelling, which the printer and the bitcode writer read.
 
-    /// Skips line ends and reports whether the next token is `ch`.
-    fn at_attr_punct(&mut self, ch: char) -> bool {
-        self.skip_eol();
-        self.at_punct(ch)
-    }
-
-    /// Skips line ends and reports whether the next token is one of `words`.
-    fn at_attr_word(&mut self, words: &[&str]) -> bool {
-        self.skip_eol();
+    /// Whether the next token is one of `words`.
+    fn at_attr_word(&self, words: &[&str]) -> bool {
         matches!(self.peek_kind(), TokenKind::Ident(word) if words.contains(&&**word))
     }
 
     /// Appends the next token to `text` and consumes it.
     fn take_attr_arg(&mut self, text: &mut String) {
-        self.skip_eol();
         let token = self.take();
         push_attr_arg(text, &token.kind);
     }
 
     /// `parseToken(ch, message)`: the message points at the token found.
     fn expect_attr_punct(&mut self, ch: char, message: &str, text: &mut String) -> Result<()> {
-        if !self.at_attr_punct(ch) {
+        if !self.at_punct(ch) {
             return Err(self.error(message));
         }
         self.take_attr_arg(text);
@@ -11577,7 +11492,6 @@ impl<'a> Parser<'a> {
     /// `parseUInt64`, with getLimitedValue's clamp; returns the value and
     /// where it was.
     fn take_attr_u64(&mut self, text: &mut String) -> Result<(u64, Span)> {
-        self.skip_eol();
         let token = self.peek();
         let Some((value, false, _)) = apsint(token) else {
             return Err(self.error("expected integer"));
@@ -11597,7 +11511,7 @@ impl<'a> Parser<'a> {
             self.parse_denormal_fpenv_entry(text)?;
             has_default = true;
         }
-        let has_comma = self.at_attr_punct(',');
+        let has_comma = self.at_punct(',');
         if has_comma {
             self.take_attr_arg(text);
         }
@@ -11607,7 +11521,6 @@ impl<'a> Parser<'a> {
             }
             let ty = self.parse_type()?;
             if !matches!(self.module.types.get(ty), Type::Float(FloatKind::Float)) {
-                self.skip_eol();
                 return Err(self.error("expected float:"));
             }
             push_attr_arg(text, &TokenKind::Ident(Cow::Borrowed("float")));
@@ -11626,7 +11539,7 @@ impl<'a> Parser<'a> {
             return Err(self.error(EXPECTED));
         }
         self.take_attr_arg(text);
-        if self.at_attr_punct('|') {
+        if self.at_punct('|') {
             self.take_attr_arg(text);
             if !self.at_attr_word(KINDS) {
                 return Err(self.error(EXPECTED));
@@ -11639,7 +11552,6 @@ impl<'a> Parser<'a> {
     /// Whether the next token is one LLLexer returns as `lltok::Type`: a
     /// primitive type keyword or an integer type.
     fn at_lexer_type(&mut self) -> bool {
-        self.skip_eol();
         let TokenKind::Ident(word) = self.peek_kind() else {
             return false;
         };
@@ -11686,7 +11598,6 @@ impl<'a> Parser<'a> {
             } else if !seen_test && matches!(apsint(self.peek()), Some((_, false, _))) {
                 let (value, _) = self.take_attr_u64(text)?;
                 if value == 0 || value & !ALL_FLAGS != 0 {
-                    self.skip_eol();
                     return Err(self.error("invalid mask value for 'nofpclass'"));
                 }
                 self.expect_attr_punct(')', "expected ')'", text)?;
@@ -11696,7 +11607,7 @@ impl<'a> Parser<'a> {
                 return Err(self.error("expected nofpclass test mask"));
             }
             self.take_attr_arg(text);
-            if self.at_attr_punct(')') {
+            if self.at_punct(')') {
                 let mask = text[open..]
                     .split_whitespace()
                     .filter_map(crate::attrs::fp_class_mask)
@@ -11727,7 +11638,6 @@ impl<'a> Parser<'a> {
                 self.take_attr_arg(text);
                 self.expect_attr_punct(':', "expected ':'", text)?;
                 if seen_ret {
-                    self.skip_eol();
                     return Err(self.error("duplicate 'ret' location"));
                 }
                 seen_ret = true;
@@ -11737,7 +11647,6 @@ impl<'a> Parser<'a> {
             if self.at_attr_word(&["none"]) {
                 self.take_attr_arg(text);
                 if seen_component {
-                    self.skip_eol();
                     return Err(self.error(NONE_WITH_OTHER));
                 }
                 captures_nothing = true;
@@ -11755,7 +11664,7 @@ impl<'a> Parser<'a> {
                 captures_nothing = false;
             }
             seen_component = true;
-            if self.at_attr_punct(')') {
+            if self.at_punct(')') {
                 self.take_attr_arg(text);
                 // C++ keeps the components, not how they were written.
                 if let Some((other, ret)) = crate::attrs::parse_captures(text) {
@@ -11794,7 +11703,6 @@ impl<'a> Parser<'a> {
     /// LLParser::parseOptionalStackAlignment: `(` uint32 `)`.
     fn parse_stack_alignment_args(&mut self, text: &mut String) -> Result<()> {
         self.expect_attr_punct('(', "expected '('", text)?;
-        self.skip_eol();
         let (alignment, span) = self.take_attr_u64(text)?;
         if alignment > u64::from(u32::MAX) {
             return Err(Error::parse_at("expected 32-bit integer (too large)", span));
@@ -11831,7 +11739,7 @@ impl<'a> Parser<'a> {
         let paren = self.peek().span;
         self.advance();
         let (alignment, _) = self.take_attr_u64(&mut String::new())?;
-        if !self.at_attr_punct(')') {
+        if !self.at_punct(')') {
             return Err(Error::parse_at("expected ')'", paren));
         }
         self.advance();
@@ -11953,7 +11861,6 @@ impl<'a> Parser<'a> {
         let mut pending_record_spans: Vec<Option<(u32, bool)>> = Vec::new();
         let mut seen_uselistorder = false;
         loop {
-            self.skip_eol();
             if self.at_punct('}') {
                 if !pending_debug_records.is_empty() {
                     // LLParser reads the `}` as the instruction the record
@@ -11967,17 +11874,10 @@ impl<'a> Parser<'a> {
                 if let Some(error) = self.lex_error.take() {
                     return Err(error);
                 }
-                return Err(self.error("unterminated function body"));
+                return Err(self.error("found end of file when expecting more instructions"));
             }
-            if let TokenKind::Ident(text) = self.peek_kind()
-                && (&**text == "uselistorder" || &**text == "uselistorder_bb")
-            {
-                let is_order = &**text == "uselistorder";
-                if is_order {
-                    self.parse_uselistorder(Some(function))?;
-                } else {
-                    self.skip_line();
-                }
+            if self.at_ident("uselistorder") {
+                self.parse_uselistorder(Some(function))?;
                 seen_uselistorder = true;
                 continue;
             }
@@ -12048,13 +11948,12 @@ impl<'a> Parser<'a> {
             let (kind, result_ty) = self.parse_instruction(function)?;
             let mut parsed = Vec::new();
             let mut debug_span = None;
-            loop {
-                if self.at_punct(',') {
-                    self.advance();
-                }
-                self.skip_eol();
+            // LLParser::parseInstructionMetadata. `eat_punct` has left the
+            // comma before it.
+            while self.at_punct(',') {
+                self.advance();
                 if !matches!(self.peek_kind(), TokenKind::Meta(_)) {
-                    break;
+                    return Err(self.error("expected metadata after comma"));
                 }
                 let span = self.peek().span;
                 let attachment = self.parse_metadata_attachment()?;
@@ -12179,9 +12078,6 @@ impl<'a> Parser<'a> {
                     function.set_local_name_is_slot(local, true);
                 }
                 function.set_inst_result(inst_id, Some(local));
-            }
-            if self.at_eol() {
-                self.advance();
             }
         }
     }
@@ -12684,10 +12580,9 @@ impl<'a> Parser<'a> {
         let quoted = token.quoted;
         match token.kind {
             TokenKind::Int(value) => {
-                let bits =
-                    self.module.types.get(ty).int_bits().ok_or_else(|| {
-                        self.error("integer constant used with a non-integer type")
-                    })?;
+                let bits = self.module.types.get(ty).int_bits().ok_or_else(|| {
+                    Error::parse_at("integer/byte constant must have integer/byte type", span)
+                })?;
                 if bits > 128 && value != 0 {
                     return Err(self.error(format!(
                         "integer constants wider than 128 bits are not supported (found i{bits})"
@@ -12699,7 +12594,12 @@ impl<'a> Parser<'a> {
             TokenKind::Float(text) => {
                 let kind = match self.module.types.get(ty) {
                     Type::Float(kind) => *kind,
-                    _ => return Err(self.error("floating constant used with a non-float type")),
+                    _ => {
+                        return Err(Error::parse_at(
+                            "floating-point constant invalid for type",
+                            span,
+                        ));
+                    }
                 };
                 let bits = parse_float_bits(&text, kind)
                     .ok_or_else(|| self.error(format!("invalid floating literal `{text}`")))?;
@@ -12730,6 +12630,14 @@ impl<'a> Parser<'a> {
                 )))
             }
             TokenKind::Global(name) => {
+                if self.module.types.is_valid(ty)
+                    && !matches!(self.module.types.get(ty), Type::Pointer(_))
+                {
+                    return Err(Error::parse_at(
+                        "global variable reference must have pointer type",
+                        span,
+                    ));
+                }
                 let symbol = self.reference_symbol(&name, quoted, span)?;
                 if self.module.global_named(symbol).is_none()
                     && self.module.name(symbol).starts_with("llvm.")
@@ -12807,7 +12715,6 @@ impl<'a> Parser<'a> {
                         _ => return Err(self.error("splat constant used with a non-vector type")),
                     };
                     self.expect_punct('(')?;
-                    self.skip_eol();
                     let value_ty = self.parse_type()?;
                     if value_ty != elem_ty {
                         return Err(self.error("splat element type does not match the vector"));
@@ -12857,7 +12764,6 @@ impl<'a> Parser<'a> {
                 }
                 if &*text == "ptrauth" {
                     self.expect_punct('(')?;
-                    self.skip_eol();
                     let mut operands = Vec::new();
                     loop {
                         let operand_ty = self.parse_type()?;
@@ -13027,10 +12933,7 @@ impl<'a> Parser<'a> {
                 format!("local value %{name} is not a constant"),
                 span,
             )),
-            other => Err(Error::parse_at(
-                format!("expected a constant, found {other:?}"),
-                span,
-            )),
+            _ => Err(Error::parse_at("expected value token", span)),
         }
     }
 
@@ -13063,16 +12966,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_const_insertelement(&mut self, result_ty: TypeId, span: Span) -> Result<ConstId> {
-        self.skip_eol();
         self.expect_punct('(')?;
         let vector_ty = self.parse_type()?;
         let vector = self.parse_constant(vector_ty)?;
         self.expect_punct(',')?;
-        self.skip_eol();
         let value_ty = self.parse_type()?;
         let value = self.parse_constant(value_ty)?;
         self.expect_punct(',')?;
-        self.skip_eol();
         let index_ty = self.parse_type()?;
         let index = self.parse_constant(index_ty)?;
         self.expect_punct(')')?;
@@ -13158,17 +13058,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_const_shufflevector(&mut self, result_ty: TypeId, span: Span) -> Result<ConstId> {
-        self.skip_eol();
         self.expect_punct('(')?;
-        self.skip_eol();
         let lhs_ty = self.parse_type()?;
         let lhs = self.parse_constant(lhs_ty)?;
         self.expect_punct(',')?;
-        self.skip_eol();
         let rhs_ty = self.parse_type()?;
         let rhs = self.parse_constant(rhs_ty)?;
         self.expect_punct(',')?;
-        self.skip_eol();
         let mask_ty = self.parse_type()?;
         let mask = self.parse_constant(mask_ty)?;
         self.expect_punct(')')?;
@@ -13329,12 +13225,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_const_extractelement(&mut self, result_ty: TypeId, span: Span) -> Result<ConstId> {
-        self.skip_eol();
         self.expect_punct('(')?;
         let vector_ty = self.parse_type()?;
         let vector = self.parse_constant(vector_ty)?;
         self.expect_punct(',')?;
-        self.skip_eol();
         let index_ty = self.parse_type()?;
         let index_id = self.parse_constant(index_ty)?;
         self.expect_punct(')')?;
@@ -13466,7 +13360,6 @@ impl<'a> Parser<'a> {
         if !matches!(self.module.types.get(result_ty), Type::Pointer(_)) {
             return Err(Error::parse_at("blockaddress must produce a pointer", span));
         }
-        self.skip_eol();
         self.expect_punct('(')?;
         let (name, name_span, quoted) = self.expect_global()?;
         let symbol = self.reference_symbol(&name, quoted, name_span)?;
@@ -13529,11 +13422,9 @@ impl<'a> Parser<'a> {
         }
         let flags = self.parse_gep_flags();
         let inrange = if self.eat_ident("inrange") {
-            self.skip_eol();
             self.expect_punct('(')?;
             let lower = self.expect_int()? as i128;
             self.expect_punct(',')?;
-            self.skip_eol();
             let upper = self.expect_int()? as i128;
             self.expect_punct(')')?;
             Some((lower, upper))
@@ -13543,7 +13434,6 @@ impl<'a> Parser<'a> {
         self.expect_punct('(')?;
         let source_ty = self.parse_type()?;
         self.expect_punct(',')?;
-        self.skip_eol();
         let ptr_ty = self.parse_type()?;
         if !is_pointer(&self.module.types, ptr_ty) {
             return Err(Error::parse_at(
@@ -13615,12 +13505,10 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.skip_eol();
         self.expect_punct('(')?;
         let lhs_ty = self.parse_type()?;
         let lhs = self.parse_constant(lhs_ty)?;
         self.expect_punct(',')?;
-        self.skip_eol();
         let rhs_ty = self.parse_type()?;
         let rhs = self.parse_constant(rhs_ty)?;
         self.expect_punct(')')?;
@@ -13647,16 +13535,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_const_cast(&mut self, result_ty: TypeId, op: CastOp, span: Span) -> Result<ConstId> {
-        self.skip_eol();
         self.expect_punct('(')?;
-        self.skip_eol();
         let value_ty = self.parse_type()?;
         let value = self.parse_constant(value_ty)?;
-        self.skip_eol();
         self.expect_ident_is("to")?;
-        self.skip_eol();
         let declared_ty = self.parse_type()?;
-        self.skip_eol();
         self.expect_punct(')')?;
         // At the constant expression's keyword, like LLParser's ID.Loc.
         self.check_cast(op, value_ty, declared_ty, span)?;
@@ -14119,11 +14002,9 @@ impl<'a> Parser<'a> {
 
     fn parse_block_ref(&mut self, function: &mut Function) -> Result<BlockId> {
         // LLParser's lexer reads a line break as space, here as anywhere.
-        self.skip_eol();
         self.expect_ident_is("label")?;
         // LLParser::parseTypeAndValue: the lexer reads a line break as
         // space, so a missing label is reported at the next token.
-        self.skip_eol();
         let token = self.take();
         let (name, slot) = match token.kind {
             TokenKind::Local(name) => {
@@ -14467,7 +14348,7 @@ impl<'a> Parser<'a> {
     fn parse_instruction(&mut self, function: &mut Function) -> Result<(InstKind, Option<TypeId>)> {
         let mnemonic = match self.peek_kind() {
             TokenKind::Ident(text) => text.clone(),
-            other => return Err(self.error(format!("expected an instruction, found {other:?}"))),
+            _ => return Err(self.error("expected instruction opcode")),
         };
         if let Some(op) = BinOp::parse(&mnemonic) {
             self.advance();
@@ -14598,8 +14479,7 @@ impl<'a> Parser<'a> {
                     }
                     // Only metadata may follow `addrspace(N),`. LLParser
                     // reports it at the next token, past a line break.
-                    if saw_addrspace || self.at_eol() || self.at_eof() {
-                        self.skip_eol();
+                    if saw_addrspace {
                         return Err(self.error("expected metadata after comma"));
                     }
                     if self.eat_ident("align") {
@@ -14916,11 +14796,9 @@ impl<'a> Parser<'a> {
                 let cond_ty = self.parse_type()?;
                 let cond = self.parse_value_forward(function, cond_ty)?;
                 self.expect_punct(',')?;
-                self.skip_eol();
                 let ty = self.parse_type()?;
                 let on_true = self.parse_value_forward(function, ty)?;
                 self.expect_punct(',')?;
-                self.skip_eol();
                 let ty2 = self.parse_type()?;
                 let on_false = self.parse_value_forward(function, ty2)?;
                 Ok((
@@ -14984,10 +14862,8 @@ impl<'a> Parser<'a> {
                 }
                 let mut cases = Vec::new();
                 let mut seen = FastHashSet::default();
-                self.skip_eol();
                 if !self.eat_punct(']') {
                     loop {
-                        self.skip_eol();
                         let case_loc = self.peek().span;
                         let case_ty = self.parse_type()?;
                         let case_value = self.parse_constant(case_ty)?;
@@ -15007,7 +14883,6 @@ impl<'a> Parser<'a> {
                             ));
                         }
                         cases.push((case_value, block));
-                        self.skip_eol();
                         if self.at_punct(']') {
                             break;
                         }
@@ -15156,13 +15031,11 @@ impl<'a> Parser<'a> {
                 let first_ty =
                     self.require_operand_type(first, first_ty, "shufflevector first vector")?;
                 self.expect_punct(',')?;
-                self.skip_eol();
                 let second_ty = self.parse_type()?;
                 let second = self.parse_value_forward(function, second_ty)?;
                 let second_ty =
                     self.require_operand_type(second, second_ty, "shufflevector second vector")?;
                 self.expect_punct(',')?;
-                self.skip_eol();
                 let mask_ty = self.parse_type()?;
                 let mask = self.parse_value_forward(function, mask_ty)?;
                 let mask_ty = self.require_operand_type(mask, mask_ty, "shufflevector mask")?;
@@ -15407,13 +15280,11 @@ impl<'a> Parser<'a> {
     /// `LLParser::parseIndexList`.
     fn parse_aggregate_indices(&mut self) -> Result<Vec<u32>> {
         let mut indices = Vec::new();
-        self.skip_eol();
         if !self.at_punct(',') {
             return Err(self.error("expected ',' as start of index list"));
         }
         // `eat_punct` leaves the comma before a metadata attachment.
         while self.eat_punct(',') {
-            self.skip_eol();
             let Some((value, _)) = self.debug_integer().filter(|(_, negative)| !negative) else {
                 return Err(self.error("expected integer"));
             };
@@ -15422,7 +15293,6 @@ impl<'a> Parser<'a> {
                 .ok_or_else(|| self.error("expected 32-bit integer (too large)"))?;
             self.advance();
             indices.push(index);
-            self.skip_eol();
         }
         // `!name` is one token to LLLexer, and `!0` is a `!`.
         if self.at_punct(',')
@@ -15489,17 +15359,13 @@ impl<'a> Parser<'a> {
 
     fn parse_callbr(&mut self, function: &mut Function) -> Result<(InstKind, Option<TypeId>)> {
         let call = self.parse_call_common(function, "callbr", TailKind::None)?;
-        self.skip_eol();
         self.expect_ident_is("to")?;
         let default_dest = self.parse_block_ref(function)?;
-        self.skip_eol();
         self.expect_punct('[')?;
-        self.skip_eol();
         let mut indirect_dests = Vec::new();
         if !self.eat_punct(']') {
             loop {
                 indirect_dests.push(self.parse_block_ref(function)?);
-                self.skip_eol();
                 if !self.eat_punct(',') {
                     break;
                 }
@@ -15538,10 +15404,8 @@ impl<'a> Parser<'a> {
 
     fn parse_invoke(&mut self, function: &mut Function) -> Result<(InstKind, Option<TypeId>)> {
         let call = self.parse_call_common(function, "invoke", TailKind::None)?;
-        self.skip_eol();
         self.expect_ident_is("to")?;
         let normal_dest = self.parse_block_ref(function)?;
-        self.skip_eol();
         self.expect_ident_is("unwind")?;
         let unwind_dest = self.parse_block_ref(function)?;
         if let Some(error) = call.arg_error {
@@ -15577,12 +15441,12 @@ impl<'a> Parser<'a> {
     fn parse_landingpad(&mut self, function: &mut Function) -> Result<(InstKind, Option<TypeId>)> {
         self.advance();
         let ty = self.parse_type()?;
-        self.skip_eol();
-        let cleanup = self.eat_ident("cleanup");
+        let cleanup = !self.is_label_start() && self.eat_ident("cleanup");
         let mut clauses = Vec::new();
         loop {
-            self.skip_eol();
-            let clause = if self.eat_ident("catch") {
+            let clause = if self.is_label_start() {
+                break;
+            } else if self.eat_ident("catch") {
                 LandingPadClause::Catch
             } else if self.eat_ident("filter") {
                 LandingPadClause::Filter
@@ -15604,9 +15468,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_parent_pad(&mut self, function: &mut Function) -> Result<Option<Operand>> {
-        self.skip_eol();
         self.expect_ident_is("within")?;
-        self.skip_eol();
         if self.eat_ident("none") {
             return Ok(None);
         }
@@ -15615,11 +15477,8 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_unwind_dest(&mut self, function: &mut Function) -> Result<Option<BlockId>> {
-        self.skip_eol();
         self.expect_ident_is("unwind")?;
-        self.skip_eol();
         if self.eat_ident("to") {
-            self.skip_eol();
             self.expect_ident_is("caller")?;
             return Ok(None);
         }
@@ -15629,16 +15488,13 @@ impl<'a> Parser<'a> {
     fn parse_catchswitch(&mut self, function: &mut Function) -> Result<(InstKind, Option<TypeId>)> {
         self.advance();
         let parent_pad = self.parse_parent_pad(function)?;
-        self.skip_eol();
         self.expect_punct('[')?;
         let mut handlers = Vec::new();
         loop {
-            self.skip_eol();
             if self.eat_punct(']') {
                 break;
             }
             handlers.push(self.parse_block_ref(function)?);
-            self.skip_eol();
             if self.eat_punct(']') {
                 break;
             }
@@ -15659,17 +15515,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_pad_args(&mut self, function: &mut Function) -> Result<Vec<Operand>> {
-        self.skip_eol();
         self.expect_punct('[')?;
         let mut args = Vec::new();
         loop {
-            self.skip_eol();
             if self.eat_punct(']') {
                 break;
             }
             let ty = self.parse_type()?;
             args.push(self.parse_value_forward(function, ty)?);
-            self.skip_eol();
             if self.eat_punct(']') {
                 break;
             }
@@ -15708,11 +15561,9 @@ impl<'a> Parser<'a> {
 
     fn parse_catchret(&mut self, function: &mut Function) -> Result<(InstKind, Option<TypeId>)> {
         self.advance();
-        self.skip_eol();
         self.expect_ident_is("from")?;
         let ty = self.module.types.intern(Type::Token);
         let catch_pad = self.parse_value_forward(function, ty)?;
-        self.skip_eol();
         self.expect_ident_is("to")?;
         let successor = self.parse_block_ref(function)?;
         Ok((
@@ -15726,7 +15577,6 @@ impl<'a> Parser<'a> {
 
     fn parse_cleanupret(&mut self, function: &mut Function) -> Result<(InstKind, Option<TypeId>)> {
         self.advance();
-        self.skip_eol();
         self.expect_ident_is("from")?;
         let ty = self.module.types.intern(Type::Token);
         let cleanup_pad = self.parse_value_forward(function, ty)?;
@@ -15838,7 +15688,6 @@ impl<'a> Parser<'a> {
         let mut callee = self.parse_callee(function, callee_addrspace)?;
         self.queue_callee_addrspace(callee, callee_addrspace, self.peek().span)?;
         self.expect_punct('(')?;
-        self.skip_eol();
         let mut args = Vec::new();
         let mut arg_attrs: Vec<Arc<Vec<Attribute>>> = Vec::new();
         let mut varargs = false;
@@ -15882,7 +15731,6 @@ impl<'a> Parser<'a> {
                 if !self.eat_punct(',') {
                     break;
                 }
-                self.skip_eol();
             }
         }
         if arg_error.is_none()
@@ -15897,7 +15745,6 @@ impl<'a> Parser<'a> {
         while arg_attrs.len() < args.len() {
             arg_attrs.push(empty_attributes());
         }
-        self.skip_eol();
         // parseParameterList's messages: an argument not followed by `)`
         // wants a comma; the ellipsis must end the list.
         if !self.eat_punct(')') {
@@ -16054,27 +15901,16 @@ impl<'a> Parser<'a> {
         let done = |misplaced: Option<Error>| misplaced.map_or(Ok(()), Err);
         loop {
             match self.peek_kind().clone() {
-                TokenKind::Eol | TokenKind::Eof => return done(misplaced),
-                TokenKind::Punct('}') => return done(misplaced),
                 TokenKind::AttrGroup(value) => {
                     self.advance();
                     attrs.push(group_reference_attribute(value));
                 }
+                // The label of the next block may look like an attribute.
+                _ if self.is_label_start() => return done(misplaced),
                 TokenKind::Str(_) => attrs.push(self.parse_attribute_token()?),
                 TokenKind::Ident(text) if crate::attrs::is_attribute_keyword(&text) => {
                     attrs.push(self.parse_placed_attribute(AttrPlace::Function, &mut misplaced)?);
                 }
-                TokenKind::Punct(',') if matches!(self.peek_kind_at(1), TokenKind::Meta(_)) => {
-                    return done(misplaced);
-                }
-                TokenKind::Punct(',') => {
-                    if let Some(error) = misplaced.take() {
-                        return Err(error);
-                    }
-                    self.advance();
-                }
-                TokenKind::Meta(_) => return done(misplaced),
-                TokenKind::Punct('!') => self.skip_line(),
                 _ => return done(misplaced),
             }
         }
@@ -16086,14 +15922,12 @@ impl<'a> Parser<'a> {
             return Ok(bundles);
         }
         self.expect_punct('[')?;
-        self.skip_eol();
         if self.eat_punct(']') {
             return Ok(bundles);
         }
         loop {
             let tag = self.expect_name_string()?;
             self.expect_punct('(')?;
-            self.skip_eol();
             let mut inputs = Vec::new();
             if !self.at_punct(')') {
                 loop {
@@ -16115,19 +15949,14 @@ impl<'a> Parser<'a> {
                     if !self.eat_punct(',') {
                         break;
                     }
-                    self.skip_eol();
                 }
             }
-            self.skip_eol();
             self.expect_punct(')')?;
             bundles.push(OperandBundle { tag, inputs });
-            self.skip_eol();
             if !self.eat_punct(',') {
                 break;
             }
-            self.skip_eol();
         }
-        self.skip_eol();
         self.expect_punct(']')?;
         Ok(bundles)
     }
@@ -16229,11 +16058,6 @@ impl<'a> Parser<'a> {
         } else {
             self.peek().clone()
         }
-    }
-
-    #[inline(always)]
-    fn at_eol(&self) -> bool {
-        matches!(self.peek_kind(), TokenKind::Eol)
     }
 
     #[inline(always)]
@@ -16494,30 +16318,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn expect_eol(&mut self) -> Result<()> {
-        if self.at_eol() {
-            self.advance();
-            Ok(())
-        } else if self.at_eof() {
-            Ok(())
-        } else {
-            Err(self.error("expected end of line"))
-        }
-    }
-
-    #[inline(always)]
-    fn skip_eol(&mut self) {
-        while self.at_eol() {
-            self.advance();
-        }
-    }
-
-    fn skip_line(&mut self) {
-        while !self.at_eol() && !self.at_eof() {
-            self.advance();
-        }
-    }
-
     fn parse_summary_line(&mut self) -> Result<()> {
         self.advance();
         let slot = u32::try_from(self.expect_int()?)
@@ -16529,12 +16329,10 @@ impl<'a> Parser<'a> {
             "flags" => {
                 self.summary_text.flags = self.expect_u64("summary flags")?;
                 self.summary_text.saw_flags = true;
-                self.skip_eol();
             }
             "blockcount" => {
                 self.summary_text.block_count = self.expect_u64("summary block count")?;
                 self.summary_text.saw_block_count = true;
-                self.skip_eol();
             }
             "module" => self.parse_summary_module(slot)?,
             "gv" => self.parse_summary_gv(slot)?,
@@ -16571,7 +16369,6 @@ impl<'a> Parser<'a> {
         self.summary_text
             .modules
             .push((slot, SummaryModule { path, hash }));
-        self.skip_eol();
         Ok(())
     }
 
@@ -16616,7 +16413,6 @@ impl<'a> Parser<'a> {
             name,
             summaries,
         });
-        self.skip_eol();
         Ok(())
     }
 
@@ -17228,7 +17024,6 @@ impl<'a> Parser<'a> {
             inline_bits,
             wpd,
         });
-        self.skip_eol();
         Ok(())
     }
 
@@ -17353,7 +17148,6 @@ impl<'a> Parser<'a> {
             name,
             entries,
         });
-        self.skip_eol();
         Ok(())
     }
 
@@ -17654,22 +17448,6 @@ impl<'a> Parser<'a> {
         crate::summary::global_guid(name, linkage, self.module.source_filename.as_deref())
     }
 
-    fn skip_balanced_line(&mut self) {
-        let mut depth = 0i32;
-        while !self.at_eof() {
-            match self.peek_kind() {
-                TokenKind::Eol if depth == 0 => {
-                    self.advance();
-                    return;
-                }
-                TokenKind::Punct('(' | '[' | '{' | '<') => depth += 1,
-                TokenKind::Punct(')' | ']' | '}' | '>') => depth -= 1,
-                _ => {}
-            }
-            self.advance();
-        }
-    }
-
     fn parse_metadata_attachment(&mut self) -> Result<MetadataAttachment> {
         let token = self.take();
         let kind = match token.kind {
@@ -17717,25 +17495,6 @@ impl<'a> Parser<'a> {
             ));
         }
         Ok(MetadataAttachment { kind, node })
-    }
-
-    fn skip_metadata_attachment(&mut self) {
-        if matches!(self.peek_kind(), TokenKind::Meta(_)) {
-            self.advance();
-        }
-        match self.peek_kind() {
-            TokenKind::Meta(_) => {
-                self.advance();
-                if self.at_punct('(') {
-                    self.skip_balanced_group();
-                }
-            }
-            TokenKind::Punct('!') => {
-                self.advance();
-                self.skip_balanced_group();
-            }
-            _ => {}
-        }
     }
 
     fn skip_balanced_group(&mut self) {
