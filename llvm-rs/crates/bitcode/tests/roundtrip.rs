@@ -1828,6 +1828,66 @@ declare void @f(ptr byval({ {}, %"with space" }))
 }
 
 #[test]
+fn attribute_groups_are_numbered_as_in_cxx() {
+    // `SlotTracker`: variables, then functions, then calls. The expected
+    // numbers are `llvm-as | llvm-dis`'s.
+    let source = r#"
+@g = global i8 0 #7
+@h = global i8 0 #6
+@i = global i8 0, !x !0 #7
+declare void @d() #9
+define void @f() #6 {
+  call void @d() #5
+  call void @d() #3
+  ret void
+}
+attributes #3 = { "a3" }
+attributes #5 = { "a5" }
+attributes #6 = { "a6" }
+attributes #7 = { "a7" }
+attributes #9 = { "a9" }
+!0 = !{}
+"#;
+    let mut module = parse_module(source).expect("parse");
+    let bytes = write_bitcode(&mut module).expect("write");
+    for module in [module, read_bitcode(&bytes).expect("read")] {
+        let printed = print_module(&module);
+        for expected in [
+            "@g = global i8 0 #0",
+            "@h = global i8 0 #1",
+            "@i = global i8 0, !x !0 #0",
+            "declare void @d() #2",
+            "define void @f() #1 {",
+            "call void @d() #3",
+            "call void @d() #4",
+            "attributes #0 = { \"a7\" }",
+            "attributes #3 = { \"a5\" }",
+        ] {
+            assert!(printed.contains(expected), "{expected}\n{printed}");
+        }
+    }
+}
+
+#[test]
+fn a_replaced_call_leaves_no_attribute_group() {
+    // The upgrade replaces the first call and drops its attributes.
+    let source = "\
+declare i32 @llvm.nvvm.abs.i(i32)
+declare void @d()
+define i32 @f(i32 %x) {
+  %r = call i32 @llvm.nvvm.abs.i(i32 %x) #4
+  call void @d() #6
+  ret i32 %r
+}
+attributes #4 = { \"a4\" }
+attributes #6 = { \"a6\" }
+";
+    let printed = print_module(&parse_module(source).expect("parse"));
+    assert!(!printed.contains("\"a4\""), "{printed}");
+    assert!(printed.contains("{ \"a6\" }"), "{printed}");
+}
+
+#[test]
 fn typed_attribute_does_not_expand_unrelated_type_graph() {
     let mut source = String::from(
         "declare void @take(ptr byval(i8))\n%t0 = type { i8, i8 }\nattributes #0 = { memory(argmem: read) }\ndefine void @use() #0 { ret void }\n",

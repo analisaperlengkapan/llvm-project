@@ -455,30 +455,23 @@ fn print_module_into(
     // Attribute text comes from untrusted IR. RandomState prevents an input
     // from choosing colliding bodies for every group.
     let mut group_positions: HashMap<String, u32> = HashMap::with_capacity(groups.len());
-    let mut referenced = FastHashSet::default();
+    // The groups that calls name, in the order of the calls.
+    let mut call_groups = Vec::new();
+    let mut seen_groups = FastHashSet::default();
     for id in &ordered_functions {
         let function = &module.functions[*id];
-        if let Some(raw) = function.attr_group() {
-            referenced.insert(raw);
-        } else {
-            for attr in function.attrs.iter() {
-                if let Some(raw) = attr
-                    .0
-                    .trim()
-                    .strip_prefix('#')
-                    .and_then(|id| id.parse().ok())
-                {
-                    referenced.insert(raw);
-                }
-            }
-        }
-        for (_, inst) in function.insts.iter() {
+        let insts = function
+            .blocks_in_order()
+            .flat_map(|(_, block)| &block.insts);
+        for inst in insts {
             if let InstKind::Call { data, .. }
             | InstKind::CallBr { data, .. }
-            | InstKind::Invoke { data, .. } = &inst.kind
+            | InstKind::Invoke { data, .. } = &function.insts[*inst].kind
             {
                 if let Some(raw) = data.attr_group {
-                    referenced.insert(raw);
+                    if seen_groups.insert(raw) {
+                        call_groups.push(raw);
+                    }
                 } else {
                     for attr in data.attrs.iter() {
                         if let Some(raw) = attr
@@ -486,17 +479,36 @@ fn print_module_into(
                             .trim()
                             .strip_prefix('#')
                             .and_then(|id| id.parse().ok())
+                            && seen_groups.insert(raw)
                         {
-                            referenced.insert(raw);
+                            call_groups.push(raw);
                         }
                     }
                 }
             }
         }
     }
-    for (_, global) in module.globals.iter() {
-        if let Some(raw) = global.attr_group {
-            referenced.insert(raw);
+    // Numbered as `SlotTracker` does: the groups of the variables, then those
+    // of the functions, then those of the calls.
+    let mut variable_groups = FastHashSet::default();
+    for id in module.ordered_globals() {
+        if let Some(raw) = module.globals[id].attr_group
+            && variable_groups.insert(raw)
+            && let Some(text) = module.attr_group_text(raw)
+        {
+            let (text, comment) = group_body_and_comment_cached(
+                text,
+                module
+                    .attr_group_attributes(raw)
+                    .map(|attrs| attrs.as_slice()),
+            );
+            let printed = *group_positions.entry(text.clone()).or_insert_with(|| {
+                let index = group_texts.len() as u32;
+                group_texts.push(text);
+                group_comments_text.push(comment);
+                index
+            });
+            group_map.insert(raw, printed);
         }
     }
     for id in &ordered_functions {
@@ -560,14 +572,17 @@ fn print_module_into(
             }
         }
     }
-    for (raw, text) in groups {
-        if !referenced.contains(raw) || group_map.contains_key(raw) {
+    for raw in call_groups {
+        if group_map.contains_key(&raw) {
             continue;
         }
+        let Some(text) = module.attr_group_text(raw) else {
+            continue;
+        };
         let (text, comment) = group_body_and_comment_cached(
             text,
             module
-                .attr_group_attributes(*raw)
+                .attr_group_attributes(raw)
                 .map(|attrs| attrs.as_slice()),
         );
         let printed = *group_positions.entry(text.clone()).or_insert_with(|| {
@@ -576,7 +591,7 @@ fn print_module_into(
             group_comments_text.push(comment);
             index
         });
-        group_map.insert(*raw, printed);
+        group_map.insert(raw, printed);
     }
 
     let (ordered_metadata, metadata_ids) = metadata_numbering(module);
@@ -4084,6 +4099,7 @@ fn print_global(
         out.push_str(", align ");
         write_i128(out, i128::from(align));
     }
+    write_global_attachments(module, global, cache, out);
     if let Some(group) = global.attr_group {
         out.push_str(" #");
         write_u64(
@@ -4091,7 +4107,6 @@ fn print_global(
             u64::from(group_map.get(&group).copied().unwrap_or(group)),
         );
     }
-    write_global_attachments(module, global, cache, out);
     out.push('\n');
 }
 
