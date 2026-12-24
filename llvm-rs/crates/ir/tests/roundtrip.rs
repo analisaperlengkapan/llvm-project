@@ -3999,6 +3999,36 @@ fn inline_metadata_tuples_follow_depth_first_order() {
 }
 
 #[test]
+fn deeply_nested_types_parse_without_recursion() {
+    // C++ reads 20,000 nested arrays on its 8 MiB main stack; a test thread
+    // has 2 MiB, so a parser that recurses per level cannot pass this.
+    const DEPTH: usize = 20_000;
+    for (open, close) in [
+        ("[1 x ", "]"),
+        ("{ ", " }"),
+        ("<{ ", " }>"),
+        ("{ i8, [2 x ", "], i8 }"),
+        ("target(\"x\", ", ", 1)"),
+        ("void (", ")*"),
+    ] {
+        let ty = format!("{}i32{}", open.repeat(DEPTH), close.repeat(DEPTH));
+        let source = format!("declare void @f({ty})\n");
+        let module = parse_module(&source).unwrap_or_else(|error| panic!("{open}: {error}"));
+        // A typed pointer is an opaque one, so only its last level is kept.
+        let expected = if open == "void (" { "ptr" } else { &ty };
+        let printed = print_module(&module);
+        assert!(
+            printed.contains(&format!("declare void @f({expected})")),
+            "{open}"
+        );
+        // The error is found at the innermost level and returned through none.
+        let source = format!("declare void @f({}foo", open.repeat(DEPTH));
+        let error = parse_module(&source).expect_err(open);
+        assert!(error.to_string().contains("expected type"), "{open}");
+    }
+}
+
+#[test]
 fn nested_inline_metadata_tuples_are_numbered() {
     let source = r#"
 !root = !{!0}
