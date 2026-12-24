@@ -4029,6 +4029,39 @@ fn deeply_nested_types_parse_without_recursion() {
 }
 
 #[test]
+fn memory_intrinsic_spellings_that_upgrade_to_one_merge() {
+    // Both declarations become `@llvm.memcpy.p0.p0.i64`, which has no
+    // alignment operand. The calls of the second one kept the old signature
+    // and were rejected: "Expected 4, but got 5".
+    let source = r#"
+declare void @llvm.memcpy.p0i8.p0i8.a0.i64(ptr, ptr, i64, i32, i1)
+declare void @llvm.memcpy.p0i8.p0i8.a1.i64(ptr, ptr, i64, i32, i1)
+define void @f(ptr %a, ptr %b) {
+  call void @llvm.memcpy.p0i8.p0i8.a0.i64(ptr %a, ptr %b, i64 8, i32 1, i1 false)
+  call void @llvm.memcpy.p0i8.p0i8.a1.i64(ptr %a, ptr %b, i64 8, i32 4, i1 false)
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    let lines = |prefix: &str| {
+        printed
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with(prefix))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(lines("declare").len(), 1, "{printed}");
+    assert_eq!(
+        lines("call"),
+        [
+            "call void @llvm.memcpy.p0.p0.i64(ptr align 1 %a, ptr align 1 %b, i64 8, i1 false)",
+            "call void @llvm.memcpy.p0.p0.i64(ptr align 4 %a, ptr align 4 %b, i64 8, i1 false)",
+        ],
+        "{printed}"
+    );
+}
+
+#[test]
 fn nested_inline_metadata_tuples_are_numbered() {
     let source = r#"
 !root = !{!0}

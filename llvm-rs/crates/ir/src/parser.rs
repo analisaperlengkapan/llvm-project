@@ -3522,6 +3522,10 @@ fn mem_intrinsic_name(name: &str) -> Option<(String, bool)> {
 pub fn upgrade_mem_intrinsics(module: &mut Module) {
     let function_ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
     let mut upgraded = Vec::new();
+    // The declarations that `existing` ones replace. Their uses change in one
+    // walk of the module, not one walk each. An `existing` one that has the
+    // old signature is upgraded in its own turn.
+    let mut merged = Vec::new();
     for id in function_ids {
         if !module.functions[id].is_declaration {
             continue;
@@ -3544,7 +3548,8 @@ pub fn upgrade_mem_intrinsics(module: &mut Module) {
             if let Some(existing) = module.function_named(symbol)
                 && existing != id
             {
-                module.merge_function(id, existing);
+                module.retire_function(id);
+                merged.push((id, existing));
                 upgraded.push((existing, old_ty, is_memset));
                 continue;
             }
@@ -3561,7 +3566,8 @@ pub fn upgrade_mem_intrinsics(module: &mut Module) {
         if let Some(existing) = module.function_named(symbol)
             && existing != id
         {
-            module.merge_function(id, existing);
+            module.retire_function(id);
+            merged.push((id, existing));
             upgraded.push((existing, new_ty, is_memset));
             continue;
         }
@@ -3590,6 +3596,7 @@ pub fn upgrade_mem_intrinsics(module: &mut Module) {
     if upgraded.is_empty() {
         return;
     }
+    module.redirect_functions(&merged);
     let upgraded: FastHashMap<FuncId, (TypeId, bool)> = upgraded
         .into_iter()
         .map(|(id, ty, is_memset)| (id, (ty, is_memset)))
@@ -3698,6 +3705,10 @@ fn bf16_vector_type(module: &mut Module, ty: TypeId) -> Option<TypeId> {
 pub fn upgrade_bf16_intrinsics(module: &mut Module) {
     let function_ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
     let mut upgraded = Vec::new();
+    // The declarations that `existing` ones replace. Their uses change in one
+    // walk of the module, not one walk each. An `existing` one that has the
+    // old signature is upgraded in its own turn.
+    let mut merged = Vec::new();
     for id in function_ids {
         if !module.functions[id].is_declaration {
             continue;
@@ -3734,7 +3745,8 @@ pub fn upgrade_bf16_intrinsics(module: &mut Module) {
         if let Some(existing) = module.function_named(symbol)
             && existing != id
         {
-            module.merge_function(id, existing);
+            module.retire_function(id);
+            merged.push((id, existing));
             upgraded.push((existing, new_ty, new_params));
             continue;
         }
@@ -3748,6 +3760,7 @@ pub fn upgrade_bf16_intrinsics(module: &mut Module) {
     if upgraded.is_empty() {
         return;
     }
+    module.redirect_functions(&merged);
     let upgraded: FastHashMap<FuncId, (TypeId, Vec<TypeId>)> = upgraded
         .into_iter()
         .map(|(id, ty, params)| (id, (ty, params)))
