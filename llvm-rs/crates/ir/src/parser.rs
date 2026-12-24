@@ -7362,6 +7362,10 @@ struct Parser<'a> {
     zero_constants: FastHashMap<ConstId, bool>,
     use_orders: FastHashMap<UseKey, UseOrder>,
     uselistorder: Vec<UseListOrder>,
+    /// Uses of each block of the current function, by block index, counted at
+    /// its first `uselistorder label`. Only directives can follow that one,
+    /// so the counts hold until the body ends.
+    block_uses: Option<Vec<usize>>,
     record_uses: bool,
     /// LLVM uniques constant expressions, so a repeated expression is one
     /// value whose operands are used once. Only modules with `uselistorder`
@@ -7443,6 +7447,7 @@ impl<'a> Parser<'a> {
             zero_constants: FastHashMap::default(),
             use_orders: FastHashMap::default(),
             uselistorder: Vec::new(),
+            block_uses: None,
             record_uses: true,
             intern_exprs: false,
             const_exprs: FastHashMap::default(),
@@ -7756,7 +7761,13 @@ impl<'a> Parser<'a> {
             self.apply_uselistorder(key, &indices, span)?;
         }
         if label && let (Some(function), Some(block)) = (function.as_deref(), block) {
-            check_use_count(block_use_count(function, block), indices.len(), span)?;
+            // The directive itself can create the block, after the counting:
+            // such a block has no uses.
+            let uses = self
+                .block_uses
+                .get_or_insert_with(|| block_use_counts(function));
+            let count = uses.get(block.index()).copied().unwrap_or(0);
+            check_use_count(count, indices.len(), span)?;
         }
         self.uselistorder.push(UseListOrder {
             key,
@@ -11809,6 +11820,7 @@ impl<'a> Parser<'a> {
 
     fn parse_body(&mut self, function: &mut Function) -> Result<()> {
         self.block_ids.clear_for_reuse();
+        self.block_uses = None;
         let mut current: Option<BlockId> = None;
         let mut current_terminated = false;
         let mut pending_debug_records = Vec::new();
@@ -17562,13 +17574,14 @@ fn check_use_count(count: usize, indexes: usize, span: Span) -> Result<()> {
     Ok(())
 }
 
-/// Uses of a block when LLParser reaches `uselistorder label`: one per
-/// terminator operand that names it. A `blockaddress` of this function is
-/// still a placeholder then (it is resolved when the function ends), and a
-/// phi keeps its blocks outside the operand list, so neither counts.
-fn block_use_count(function: &Function, block: BlockId) -> usize {
-    let mut count = 0;
-    let mut add = |dest: BlockId| count += usize::from(dest == block);
+/// Uses of each block, by block index, when LLParser reaches `uselistorder
+/// label`: one per terminator operand that names it. A `blockaddress` of this
+/// function is still a placeholder then (it is resolved when the function
+/// ends), and a phi keeps its blocks outside the operand list, so neither
+/// counts.
+fn block_use_counts(function: &Function) -> Vec<usize> {
+    let mut counts = vec![0; function.blocks.len()];
+    let mut add = |dest: BlockId| counts[dest.index()] += 1;
     for (_, current) in function.blocks_in_order() {
         let Some(&last) = current.insts.last() else {
             continue;
@@ -17628,7 +17641,7 @@ fn block_use_count(function: &Function, block: BlockId) -> usize {
             _ => {}
         }
     }
-    count
+    counts
 }
 
 #[cfg(test)]

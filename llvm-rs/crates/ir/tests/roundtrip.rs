@@ -8632,6 +8632,12 @@ fn uselistorder_label_counts_terminator_uses() {
             "error: parse error: wrong number of indexes, expected 2",
         ),
         (
+            // The second directive creates its block after the uses of the
+            // first one's block were counted.
+            "a:\n  br i1 %c, label %b, label %b\nb:\n  ret ptr null\n  uselistorder label %b, { 1, 0 }\n  uselistorder label %z, { 1, 0 }",
+            "error: parse error: value has no uses",
+        ),
+        (
             "a:\n  br label %b\nb:\n  ret ptr null\n  uselistorder label %b, { 1, 0 }",
             "error: parse error: value only has one use",
         ),
@@ -8658,4 +8664,13 @@ fn uselistorder_label_counts_terminator_uses() {
     )
     .expect("three uses of %b");
     assert_eq!(module.use_list_orders.len(), 1);
+    // Block numbers restart in each function, and so do the counts.
+    let error = parse_module(
+        "define void @f(i1 %c) {\na:\n  br i1 %c, label %b, label %b\nb:\n  ret void\n  uselistorder label %b, { 1, 0 }\n}\ndefine void @g() {\na:\n  br label %b\nb:\n  ret void\n  uselistorder label %b, { 1, 0 }\n}\n",
+    )
+    .expect_err("one use of %b in @g");
+    assert!(
+        error.to_string().contains("value only has one use"),
+        "{error}"
+    );
 }
