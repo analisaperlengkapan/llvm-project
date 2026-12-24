@@ -35,29 +35,29 @@ pub fn unescape_name(text: &str) -> Option<String> {
 
 /// Decodes LLVM `\XX` and `\\` escapes from a lexed metadata identifier.
 pub fn unescape_lexed_name(text: &str) -> String {
-    let bytes = text.as_bytes();
+    decode_name_bytes(&unescape_lexed_bytes(text.as_bytes()))
+}
+
+/// Decodes the escapes of a lexed string as `UnEscapeLexed` does: `\\` and
+/// `\XX`. Any other `\` stands for itself.
+pub fn unescape_lexed_bytes(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
-    let mut idx = 0;
-    while idx < bytes.len() {
-        if bytes[idx] != b'\\' {
-            out.push(bytes[idx]);
-            idx += 1;
-            continue;
-        }
-        if idx + 1 < bytes.len() && bytes[idx + 1] == b'\\' {
-            out.push(b'\\');
-            idx += 2;
-        } else if idx + 2 < bytes.len()
-            && let (Some(high), Some(low)) = (hex_value(bytes[idx + 1]), hex_value(bytes[idx + 2]))
-        {
-            out.push((high << 4) | low);
-            idx += 3;
-        } else {
-            out.push(b'\\');
-            idx += 1;
-        }
+    let mut rest = bytes;
+    while let Some((&first, tail)) = rest.split_first() {
+        let (byte, next) = match *tail {
+            [b'\\', ref tail @ ..] if first == b'\\' => (b'\\', tail),
+            [high, low, ref tail @ ..] if first == b'\\' => {
+                match (hex_value(high), hex_value(low)) {
+                    (Some(high), Some(low)) => ((high << 4) | low, tail),
+                    _ => (first, &rest[1..]),
+                }
+            }
+            _ => (first, tail),
+        };
+        out.push(byte);
+        rest = next;
     }
-    decode_name_bytes(&out)
+    out
 }
 
 /// Writes a metadata identifier using LLVM's `!name` escaping rules.
@@ -100,6 +100,11 @@ pub fn unescape_bytes(text: &str) -> Option<Vec<u8>> {
         }
         if idx + 1 >= bytes.len() {
             return None;
+        }
+        if bytes[idx + 1] == b'\\' {
+            out.push(b'\\');
+            idx += 2;
+            continue;
         }
         let high = hex_value(bytes[idx + 1])?;
         if idx + 2 >= bytes.len() {

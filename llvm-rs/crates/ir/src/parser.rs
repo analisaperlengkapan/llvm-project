@@ -31,7 +31,9 @@ use crate::module::{
     MetadataId, MetadataOperand, Module, ThreadLocal, UseListOrder as ModuleUseListOrder,
     UseListTarget, canonicalize_section_name, operand_const_id,
 };
-use crate::names::{decode_name_bytes, quote_bytes, unescape_lexed_name, write_quoted_bytes};
+use crate::names::{
+    decode_name_bytes, quote_bytes, unescape_lexed_bytes, unescape_lexed_name, write_quoted_bytes,
+};
 use crate::summary::{
     AllocInfo, CallsiteInfo, GlobalSummary, ImportType, MibInfo, ModuleSummary, RefKind,
     SummaryCall, SummaryFlags, SummaryKind, SummaryModule, SummaryRef, TypeIdCompatibleVtable,
@@ -1520,66 +1522,28 @@ impl<'a> Lexer<'a> {
 
     fn read_quoted(&mut self, start: usize) -> Result<Cow<'a, [u8]>> {
         debug_assert_eq!(self.bytes[self.pos], b'"');
-        let bytes = self.bytes;
         let content_start = self.pos + 1;
-        let mut cursor = content_start;
-        while cursor < bytes.len() {
-            match bytes[cursor] {
-                b'"' => {
-                    self.pos = cursor + 1;
-                    return Ok(Cow::Borrowed(&bytes[content_start..cursor]));
-                }
-                b'\\' => break,
-                _ => cursor += 1,
-            }
-        }
-        if cursor >= bytes.len() {
-            return Err(Error::parse_at(
-                "unterminated string",
-                Span::new(start, bytes.len()),
-            ));
-        }
-        self.pos = content_start;
-        let mut out = bytes[content_start..cursor].to_vec();
-        self.pos = cursor;
-        loop {
-            if self.pos >= bytes.len() {
-                return Err(Error::parse_at(
-                    "unterminated string",
-                    Span::new(start, self.pos),
-                ));
-            }
-            let byte = bytes[self.pos];
-            self.pos += 1;
+        let mut escapes = false;
+        // `LLLexer::ReadString`: the first `"` ends a string, even after `\`.
+        for (offset, &byte) in self.bytes[content_start..].iter().enumerate() {
             match byte {
-                b'"' => return Ok(Cow::Owned(out)),
-                b'\\' if self.peek_byte() == Some(b'\\') => {
-                    self.pos += 1;
-                    out.push(b'\\');
+                b'"' => {
+                    self.pos = content_start + offset + 1;
+                    let content = &self.bytes[content_start..content_start + offset];
+                    return Ok(if escapes {
+                        Cow::Owned(unescape_lexed_bytes(content))
+                    } else {
+                        Cow::Borrowed(content)
+                    });
                 }
-                b'\\' if self.peek_byte() == Some(b'"') => {
-                    self.pos += 1;
-                    out.push(b'"');
-                }
-                b'\\' => {
-                    if self.pos + 1 >= bytes.len() {
-                        return Err(Error::parse_at(
-                            "truncated hex escape",
-                            Span::new(start, self.pos),
-                        ));
-                    }
-                    let high = hex_value(bytes[self.pos]).ok_or_else(|| {
-                        Error::parse_at("invalid hex escape", Span::new(self.pos, self.pos + 1))
-                    })?;
-                    let low = hex_value(bytes[self.pos + 1]).ok_or_else(|| {
-                        Error::parse_at("invalid hex escape", Span::new(self.pos + 1, self.pos + 2))
-                    })?;
-                    self.pos += 2;
-                    out.push((high << 4) | low);
-                }
-                other => out.push(other),
+                b'\\' => escapes = true,
+                _ => {}
             }
         }
+        Err(Error::parse_at(
+            "unterminated string",
+            Span::new(start, self.bytes.len()),
+        ))
     }
 
     #[inline(always)]
@@ -1679,15 +1643,6 @@ const IDENT_CHAR: [bool; 256] = build_ident_table();
 
 fn is_name_char(byte: u8) -> bool {
     byte == b'\\' || IDENT_CHAR[byte as usize]
-}
-
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn is_float_literal(text: &str) -> bool {
@@ -8357,20 +8312,13 @@ impl<'a> Parser<'a> {
         }
         let mut depth = 0i32;
         let mut in_string = false;
-        let mut escaped = false;
         let mut in_comment = false;
         for byte in suffix.bytes() {
             if in_comment {
                 continue;
             }
             if in_string {
-                if escaped {
-                    escaped = false;
-                } else if byte == b'\\' {
-                    escaped = true;
-                } else if byte == b'"' {
-                    in_string = false;
-                }
+                in_string = byte != b'"';
                 continue;
             }
             match byte {

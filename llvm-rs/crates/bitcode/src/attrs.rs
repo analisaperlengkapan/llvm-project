@@ -883,13 +883,15 @@ fn string_attribute_kind(text: &str) -> Option<Vec<u8>> {
     escapes_are_valid(&rest.as_bytes()[1..rest.len() - 1]).then_some(kind)
 }
 
-/// Whether `unescape_bytes` accepts `bytes`: every `\` starts two hex digits.
+/// Whether `unescape_bytes` accepts `bytes`: a second `\` or two hex digits
+/// follow every `\`.
 fn escapes_are_valid(bytes: &[u8]) -> bool {
     let mut index = 0;
     while let Some(offset) = bytes[index..].iter().position(|&byte| byte == b'\\') {
         let at = index + offset;
-        match bytes.get(at + 1..at + 3) {
-            Some([high, low]) if high.is_ascii_hexdigit() && low.is_ascii_hexdigit() => {
+        match bytes.get(at + 1..).unwrap_or_default() {
+            [b'\\', ..] => index = at + 2,
+            [high, low, ..] if high.is_ascii_hexdigit() && low.is_ascii_hexdigit() => {
                 index = at + 3;
             }
             _ => return false,

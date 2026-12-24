@@ -2021,6 +2021,25 @@ attributes #6 = { \"a6\" }
 }
 
 #[test]
+fn a_backslash_in_a_string_attribute_roundtrips() {
+    // `UnEscapeLexed`: the first `"` ends a string, `\\` is one backslash,
+    // and one that starts no escape stands for itself. The expected text is
+    // `llvm-as | llvm-dis`'s.
+    let source = r#"
+declare void @f(ptr "k1"="a\\b" "k2"="\41\\" "k3"="a\22b" "k4"="\" "k5"="a\\22" "k6"="\0Ay\qz")
+"#;
+    let expected = r#""k1"="a\\b" "k2"="A\\" "k3"="a\22b" "k4"="\\" "k5"="a\\22" "k6"="\0Ay\\qz")"#;
+    let mut module = parse_module(source).expect("parse");
+    assert!(print_module(&module).contains(expected));
+    let bytes = write_bitcode(&mut module).expect("write");
+    let mut read = read_bitcode(&bytes).expect("read");
+    let printed = print_module(&read);
+    assert!(printed.contains(expected), "{printed}");
+    write_bitcode(&mut read).expect("write again");
+    parse_module(&printed).expect("parse what was printed");
+}
+
+#[test]
 fn typed_attribute_does_not_expand_unrelated_type_graph() {
     let mut source = String::from(
         "declare void @take(ptr byval(i8))\n%t0 = type { i8, i8 }\nattributes #0 = { memory(argmem: read) }\ndefine void @use() #0 { ret void }\n",
