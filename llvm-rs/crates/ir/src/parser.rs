@@ -2060,6 +2060,9 @@ fn encode_f64_nan(sign: bool, bits: u64, kind: FloatKind) -> u128 {
     }
 }
 
+/// The largest power of five in a limb.
+pub(crate) const FIVE_POW_13: u32 = 5u32.pow(13);
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct BigUint {
     limbs: Vec<u32>,
@@ -2113,6 +2116,14 @@ impl BigUint {
 
     pub(crate) fn mul_small(&mut self, factor: u32) {
         self.mul_small_add(factor, 0);
+    }
+
+    /// Multiplies by 5^`exponent`.
+    pub(crate) fn mul_pow5(&mut self, exponent: usize) {
+        for _ in 0..exponent / 13 {
+            self.mul_small(FIVE_POW_13);
+        }
+        self.mul_small(5u32.pow((exponent % 13) as u32));
     }
 
     /// Divides by `divisor`, rounding down, and returns the remainder.
@@ -2239,14 +2250,6 @@ impl BigUint {
     }
 }
 
-fn pow5(exponent: usize) -> BigUint {
-    let mut value = BigUint::from_u128(1);
-    for _ in 0..exponent {
-        value.mul_small(5);
-    }
-    value
-}
-
 fn div_rem(num: &BigUint, den: &BigUint) -> (u128, BigUint) {
     let mut remainder = num.clone();
     let mut shift = remainder.bit_len().saturating_sub(den.bit_len());
@@ -2301,7 +2304,24 @@ fn parse_decimal_exponent(text: &str) -> Option<i64> {
     Some(if negative { -value } else { value })
 }
 
-fn parse_decimal_parts(text: &str) -> Option<(BigUint, i64)> {
+/// How many significant decimal digits a value needs to compare as itself
+/// with every float of `kind` and every midpoint of two of them.
+///
+/// Such a number is `m * 2^e` with `m < 2^(precision + 1)`. The most digits
+/// are those of `m * 5^-e` for the lowest `e`, that of a midpoint of two
+/// subnormals: 768 for binary64 and 11564 for binary128.
+fn significant_digits(kind: FloatKind) -> Option<usize> {
+    let (precision, _, min_exp) = decimal_layout(kind)?;
+    let precision = usize::try_from(precision).ok()?;
+    let twos = precision + usize::try_from(-min_exp).ok()?;
+    // log10(2) < 0.302 and log10(5) < 0.699.
+    Some(((precision + 1) * 302 + twos * 699) / 1000 + 2)
+}
+
+/// The significand and the decimal exponent of a decimal literal, for a
+/// float that `max_digits` digits tell from every other
+/// ([`significant_digits`]).
+fn parse_decimal_parts(text: &str, max_digits: usize) -> Option<(BigUint, i64)> {
     let (mantissa, exponent) = match text.split_once(['e', 'E']) {
         Some((mantissa, exponent)) => (mantissa, parse_decimal_exponent(exponent)?),
         None => (text, 0),
@@ -2313,23 +2333,45 @@ fn parse_decimal_parts(text: &str) -> Option<(BigUint, i64)> {
     if integer.is_empty() && fraction.is_empty() {
         return None;
     }
-    let mut first_nonzero = None;
+    let mut nonzero: Option<(usize, usize)> = None;
     for (index, byte) in integer.bytes().chain(fraction.bytes()).enumerate() {
         if !byte.is_ascii_digit() {
             return None;
         }
-        if first_nonzero.is_none() && byte != b'0' {
-            first_nonzero = Some(index);
+        if byte != b'0' {
+            nonzero = Some((nonzero.map_or(index, |(first, _)| first), index + 1));
         }
     }
-    let Some(first_nonzero) = first_nonzero else {
+    let Some((first, last)) = nonzero else {
         return Some((BigUint::zero(), 0));
     };
+    // Multiplying the significand by ten costs its length, so a long literal
+    // would cost its length squared. Digits past the ones that matter count
+    // only as "more than what is read".
+    let kept = (last - first).min(max_digits);
+    let digits = integer
+        .bytes()
+        .chain(fraction.bytes())
+        .skip(first)
+        .take(kept)
+        .map(|byte| u32::from(byte - b'0'));
+    let mut end = first + kept;
+    let dropped = (end < last).then_some(1);
+    end += usize::from(end < last);
     let mut significand = BigUint::zero();
-    for byte in integer.bytes().chain(fraction.bytes()).skip(first_nonzero) {
-        significand.mul_small_add(10, u32::from(byte - b'0'));
+    let mut group = 0;
+    let mut group_size = 1;
+    for digit in digits.chain(dropped) {
+        group = group * 10 + digit;
+        group_size *= 10;
+        if group_size == 1_000_000_000 {
+            significand.mul_small_add(group_size, group);
+            group = 0;
+            group_size = 1;
+        }
     }
-    let exp10 = exponent.saturating_sub(fraction.len() as i64);
+    significand.mul_small_add(group_size, group);
+    let exp10 = exponent.saturating_add(integer.len() as i64 - end as i64);
     Some((significand, exp10))
 }
 
@@ -2379,9 +2421,7 @@ fn parse_decimal_bits(
     }
     let (quotient, mut exponent, residual) = if exp10 >= 0 {
         let mut integer = significand;
-        for _ in 0..usize::try_from(exp10).ok()? {
-            integer.mul_small(5);
-        }
+        integer.mul_pow5(usize::try_from(exp10).ok()?);
         let bits = integer.bit_len();
         let exponent = exp10 + bits as i64 - 1;
         if bits > precision as usize {
@@ -2402,7 +2442,8 @@ fn parse_decimal_bits(
     } else {
         let exponent10 = usize::try_from(exp10.unsigned_abs()).ok()?;
         let exponent10_i64 = i64::try_from(exponent10).ok()?;
-        let denominator = pow5(exponent10);
+        let mut denominator = BigUint::from_u128(1);
+        denominator.mul_pow5(exponent10);
         let numerator = significand;
         let mut fraction_exponent = numerator.bit_len() as i64 - denominator.bit_len() as i64;
         let ordered = if fraction_exponent >= 0 {
@@ -2542,7 +2583,7 @@ pub(crate) fn parse_float_bits(text: &str, kind: FloatKind) -> Option<u128> {
             _ => encode_f64(f64::from_bits(bits as u64), kind),
         });
     }
-    let (significand, exp10) = parse_decimal_parts(unsigned)?;
+    let (significand, exp10) = parse_decimal_parts(unsigned, significant_digits(kind)?)?;
     parse_decimal_bits(negative, significand, exp10, kind)
 }
 
