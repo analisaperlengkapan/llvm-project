@@ -7767,6 +7767,17 @@ impl<'a> Parser<'a> {
         addrspace
     }
 
+    /// `Type::isFirstClassType`. A struct is opaque up to its definition.
+    fn is_first_class_type(&self, ty: TypeId) -> bool {
+        match self.module.types.get(ty) {
+            Type::Void | Type::Function { .. } => false,
+            Type::Struct { name: Some(_), .. } => {
+                self.module.types.is_defined(ty) && !self.module.types.is_opaque(ty)
+            }
+            _ => true,
+        }
+    }
+
     fn alignment(&mut self, ty: TypeId, preferred: bool) -> u64 {
         let index = ty as usize;
         if self.align_cache.len() <= index {
@@ -7775,10 +7786,7 @@ impl<'a> Parser<'a> {
         let (abi, pref) = match self.align_cache[index] {
             Some(align) => align,
             None => {
-                let align = (
-                    self.module.abi_alignment(ty),
-                    self.module.preferred_alignment(ty),
-                );
+                let align = self.module.type_alignments(ty);
                 self.align_cache[index] = Some(align);
                 align
             }
@@ -13202,7 +13210,7 @@ impl<'a> Parser<'a> {
                 flags,
                 inrange,
                 source_ty,
-            } => self.finish_const_gep(ty, flags, inrange, source_ty, operands)?,
+            } => self.finish_const_gep(ty, flags, inrange, source_ty, span, operands)?,
             OpenConstantKind::ExtractElement => {
                 self.finish_const_extractelement(ty, span, operands)?
             }
@@ -14241,15 +14249,30 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// What a getelementptr with indices steps through needs a size.
+    fn check_gep_base(&self, source_ty: TypeId, span: Span) -> Result<()> {
+        if self.module.is_sized_type(source_ty) {
+            return Ok(());
+        }
+        Err(Error::parse_at(
+            "base element of getelementptr must be sized",
+            span,
+        ))
+    }
+
     fn finish_const_gep(
         &mut self,
         result_ty: TypeId,
         flags: u32,
         inrange: Option<(i128, i128)>,
         source_ty: TypeId,
+        span: Span,
         operands: usize,
     ) -> Result<ConstId> {
         self.expect_punct(')')?;
+        if self.open_operands.len() > operands + 1 {
+            self.check_gep_base(source_ty, span)?;
+        }
         let ptr = self.open_operands[operands];
         let mut indices: Vec<GepIndex> = self
             .open_operands
@@ -15277,13 +15300,12 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let atomic = self.eat_ident("atomic");
                 let volatile = self.eat_ident("volatile");
+                let ty_span = self.peek().span;
                 let ty = self.parse_type()?;
-                if !self.module.is_sized_type(ty) {
-                    return Err(self.error("load of unsized type"));
-                }
                 if !self.eat_punct(',') {
                     return Err(self.error("expected comma after load's type"));
                 }
+                let ptr_span = self.peek().span;
                 let ptr_ty = self.parse_type()?;
                 let ptr = self.parse_value_forward(function, ptr_ty)?;
                 let (syncscope, ordering) = if atomic {
@@ -15297,10 +15319,22 @@ impl<'a> Parser<'a> {
                     (SyncScope::System, AtomicOrdering::NotAtomic)
                 };
                 let mut align = self.parse_optional_align()?;
+                if !self.is_first_class_type(ty) {
+                    return Err(Error::parse_at(
+                        "load operand must be a pointer to a first class type",
+                        ptr_span,
+                    ));
+                }
                 if atomic && align.is_none() {
                     return Err(self.error("atomic load requires an explicit alignment"));
                 }
                 if align.is_none() {
+                    if !self.module.is_sized_type(ty) {
+                        return Err(Error::parse_at(
+                            "loading unsized types is not allowed",
+                            ty_span,
+                        ));
+                    }
                     align = Some(self.alignment(ty, false));
                 }
                 Ok((
@@ -15319,10 +15353,8 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let atomic = self.eat_ident("atomic");
                 let volatile = self.eat_ident("volatile");
+                let value_span = self.peek().span;
                 let ty = self.parse_type()?;
-                if !self.module.is_sized_type(ty) {
-                    return Err(self.error("store of unsized type"));
-                }
                 let value = self.parse_value_forward(function, ty)?;
                 self.expect_punct(',')?;
                 let ptr_ty = self.parse_type()?;
@@ -15338,10 +15370,22 @@ impl<'a> Parser<'a> {
                     (SyncScope::System, AtomicOrdering::NotAtomic)
                 };
                 let mut align = self.parse_optional_align()?;
+                if !self.is_first_class_type(ty) {
+                    return Err(Error::parse_at(
+                        "store operand must be a first class value",
+                        value_span,
+                    ));
+                }
                 if atomic && align.is_none() {
                     return Err(self.error("atomic store requires an explicit alignment"));
                 }
                 if align.is_none() {
+                    if !self.module.is_sized_type(ty) {
+                        return Err(Error::parse_at(
+                            "storing unsized types is not allowed",
+                            value_span,
+                        ));
+                    }
                     align = Some(self.alignment(ty, false));
                 }
                 Ok((
@@ -15367,10 +15411,8 @@ impl<'a> Parser<'a> {
                 let ptr_ty = self.parse_type()?;
                 let ptr = self.parse_value_forward(function, ptr_ty)?;
                 self.expect_punct(',')?;
+                let ty_span = self.peek().span;
                 let ty = self.parse_type()?;
-                if !self.module.is_sized_type(ty) {
-                    return Err(self.error("atomicrmw of unsized type"));
-                }
                 let value = self.parse_value_forward(function, ty)?;
                 let syncscope = self.parse_syncscope()?;
                 let ordering = self.parse_atomic_ordering()?;
@@ -15383,6 +15425,9 @@ impl<'a> Parser<'a> {
                     );
                 }
                 let explicit_align = self.parse_optional_align()?;
+                if !self.module.is_sized_type(ty) {
+                    return Err(Error::parse_at("atomicrmw of unsized type", ty_span));
+                }
                 let inferred = explicit_align
                     .is_none()
                     .then(|| self.atomic_implicit_alignment(ty))
@@ -15409,10 +15454,8 @@ impl<'a> Parser<'a> {
                 let ptr_ty = self.parse_type()?;
                 let ptr = self.parse_value_forward(function, ptr_ty)?;
                 self.expect_punct(',')?;
+                let ty_span = self.peek().span;
                 let ty = self.parse_type()?;
-                if !self.module.is_sized_type(ty) {
-                    return Err(self.error("cmpxchg of unsized type"));
-                }
                 let cmp = self.parse_value_forward(function, ty)?;
                 self.expect_punct(',')?;
                 let new_ty = self.parse_type()?;
@@ -15432,6 +15475,9 @@ impl<'a> Parser<'a> {
                     return Err(self.error("invalid cmpxchg failure ordering"));
                 }
                 let explicit_align = self.parse_optional_align()?;
+                if !self.module.is_sized_type(ty) {
+                    return Err(Error::parse_at("cmpxchg of unsized type", ty_span));
+                }
                 let inferred = explicit_align
                     .is_none()
                     .then(|| self.atomic_implicit_alignment(ty))
@@ -15467,6 +15513,7 @@ impl<'a> Parser<'a> {
                 if !self.eat_punct(',') {
                     return Err(self.error("expected comma after getelementptr's type"));
                 }
+                let ptr_span = self.peek().span;
                 let ptr_ty = self.parse_type()?;
                 let ptr = self.parse_value_forward(function, ptr_ty)?;
                 let mut indices = Vec::new();
@@ -15474,6 +15521,9 @@ impl<'a> Parser<'a> {
                     let idx_ty = self.parse_type()?;
                     let value = self.parse_value_forward(function, idx_ty)?;
                     indices.push(GepIndex { ty: idx_ty, value });
+                }
+                if !indices.is_empty() {
+                    self.check_gep_base(source_ty, ptr_span)?;
                 }
                 let result_ty = match self.module.types.get(ptr_ty) {
                     Type::Vector { .. } => ptr_ty,

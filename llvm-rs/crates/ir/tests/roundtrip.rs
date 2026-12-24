@@ -4186,6 +4186,84 @@ fn a_folded_getelementptr_callee_is_a_use() {
 }
 
 #[test]
+fn a_struct_has_no_size_before_its_definition() {
+    // LLParser needs the size of a type for an alignment that is not written
+    // and for the indices of a getelementptr, at the instruction.
+    let module = |ty: &str, inst: &str| {
+        format!(
+            "{ty}@g = external global i8\ndefine void @f(ptr %p) {{\n  {inst}\n  ret void\n}}\n"
+        )
+    };
+    let late = "%w = type { i32, %late }\n";
+    let opaque = "%w = type { i32, %late }\n%late = type opaque\n";
+    for inst in [
+        "load %w, ptr %p, align 4",
+        "store %w zeroinitializer, ptr %p, align 4",
+        "alloca %w, align 4",
+        "alloca %late, align 4",
+        "getelementptr %w, ptr %p",
+    ] {
+        let source = module(late, inst) + "%late = type { i8 }\n";
+        roundtrip(&source);
+        // Without a definition, the verifier rejects it.
+        let parsed = parse_module(&module(opaque, inst)).expect(inst);
+        assert!(verify_module(&parsed).is_err(), "{inst}");
+    }
+    for (inst, message, column) in [
+        ("load %w, ptr %p", "loading unsized types is not allowed", 8),
+        (
+            "load %late, ptr %p, align 4",
+            "load operand must be a pointer to a first class type",
+            15,
+        ),
+        (
+            "store %w zeroinitializer, ptr %p",
+            "storing unsized types is not allowed",
+            9,
+        ),
+        ("alloca %w", "Cannot allocate unsized type", 10),
+        // The operands are read first.
+        (
+            "cmpxchg ptr %p, %w, i32 0 seq_cst seq_cst",
+            "expected value token",
+            21,
+        ),
+        (
+            "atomicrmw xchg ptr %p, %w zeroinitializer seq_cst",
+            "atomicrmw of unsized type",
+            26,
+        ),
+        (
+            "getelementptr %w, ptr %p, i64 1",
+            "base element of getelementptr must be sized",
+            21,
+        ),
+        (
+            "store ptr getelementptr (%w, ptr @g, i64 1), ptr %p",
+            "base element of getelementptr must be sized",
+            13,
+        ),
+    ] {
+        for (types, line) in [(late, 4), (opaque, 5)] {
+            let source = module(types, inst)
+                + if types == late {
+                    "%late = type { i8 }\n"
+                } else {
+                    ""
+                };
+            let error = parse_module(&source).expect_err(inst);
+            let rendered = error.render("t.ll", &source);
+            assert!(
+                rendered.starts_with(&format!(
+                    "t.ll:{line}:{column}: error: parse error: {message}"
+                )),
+                "{inst}: {rendered}"
+            );
+        }
+    }
+}
+
+#[test]
 fn memory_intrinsic_spellings_that_upgrade_to_one_merge() {
     // Both declarations become `@llvm.memcpy.p0.p0.i64`, which has no
     // alignment operand. The calls of the second one kept the old signature

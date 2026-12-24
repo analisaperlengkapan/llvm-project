@@ -26,7 +26,7 @@ use crate::constant::ConstKind;
 use crate::function::{FuncId, Function, LocalId};
 use crate::inst::{Attribute, CallData, CastOp, InstKind, TailKind};
 use crate::linkage::Linkage;
-use crate::module::{LayoutCache, Module};
+use crate::module::Module;
 use crate::names::unescape_lexed_name;
 use crate::ty::{Type, TypeId};
 use crate::value::{Operand, OperandKind};
@@ -868,7 +868,6 @@ struct TypeMeasure {
 #[derive(Default)]
 pub(crate) struct TypeMeasures {
     done: FastHashMap<TypeId, TypeMeasure>,
-    layout: LayoutCache,
 }
 
 impl TypeMeasures {
@@ -906,7 +905,7 @@ impl TypeMeasures {
                 },
                 ..TypeMeasure::default()
             };
-            measure.size = module.type_alloc_size_cached(ty, &mut self.layout);
+            measure.size = module.type_alloc_size(ty);
             self.done.insert(ty, measure);
         }
         self.done.get(&ty).copied().unwrap_or_default()
