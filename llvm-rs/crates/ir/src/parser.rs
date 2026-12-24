@@ -17972,6 +17972,7 @@ impl<'a> Parser<'a> {
         let modules: Vec<SummaryModule> = modules.into_iter().map(|(_, module)| module).collect();
 
         let mut slot_guids: FastHashMap<u32, u64> = FastHashMap::default();
+        let mut attached_guids = FastHashMap::default();
         for gv in &text.gvs {
             let guid = if let Some(guid) = gv.guid {
                 guid
@@ -17982,7 +17983,7 @@ impl<'a> Parser<'a> {
                     .first()
                     .map(|summary| summary.flags.linkage)
                     .unwrap_or(Linkage::External);
-                self.summary_guid_for_name(&name, linkage)
+                self.summary_guid_for_name(&name, linkage, &mut attached_guids)
             } else {
                 gv.slot as u64
             };
@@ -18227,25 +18228,30 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn summary_guid_for_name(&mut self, name: &str, linkage: Linkage) -> u64 {
+    /// The GUID of a summary entry that gives only a name. `attached` keeps
+    /// what the `!guid` attachment of each name says, as many entries may
+    /// share a name.
+    fn summary_guid_for_name(
+        &mut self,
+        name: &str,
+        linkage: Linkage,
+        attached: &mut FastHashMap<Symbol, Option<u64>>,
+    ) -> u64 {
         let symbol = self.module.intern(name);
-        if let Some(global) = self.module.global_named(symbol) {
-            if let Some(guid) = self
-                .module
-                .guid_attachment(self.module.globals[global].metadata())
+        let module = &self.module;
+        let guid = *attached.entry(symbol).or_insert_with(|| {
+            let attachments = if let Some(global) = module.global_named(symbol) {
+                module.globals[global].metadata()
+            } else {
+                module.functions[module.function_named(symbol)?].metadata()
+            };
+            module
+                .guid_attachment(attachments)
                 .filter(|guid| *guid != 0)
-            {
-                return guid;
-            }
-        } else if let Some(function) = self.module.function_named(symbol)
-            && let Some(guid) = self
-                .module
-                .guid_attachment(self.module.functions[function].metadata())
-                .filter(|guid| *guid != 0)
-        {
-            return guid;
-        }
-        crate::summary::global_guid(name, linkage, self.module.source_filename.as_deref())
+        });
+        guid.unwrap_or_else(|| {
+            crate::summary::global_guid(name, linkage, module.source_filename.as_deref())
+        })
     }
 
     fn parse_metadata_attachment(&mut self) -> Result<MetadataAttachment> {
