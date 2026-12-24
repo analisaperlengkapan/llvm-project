@@ -6236,6 +6236,7 @@ fn upgrade_lifetime_intrinsics(module: &mut Module) {
         if function.is_declaration {
             continue;
         }
+        let mut known = FastHashMap::default();
         let block_ids: Vec<BlockId> = function.blocks_in_order().map(|(id, _)| id).collect();
         for block in block_ids {
             for &inst in &function.blocks[block].insts {
@@ -6256,7 +6257,8 @@ fn upgrade_lifetime_intrinsics(module: &mut Module) {
                 if data.args.len() != 2 {
                     continue;
                 }
-                let Some(ptr) = lifetime_base_pointer(module, function, data.args[1]) else {
+                let Some(ptr) = lifetime_base_pointer(module, function, data.args[1], &mut known)
+                else {
                     removed.push((function_id, block, inst));
                     continue;
                 };
@@ -6401,40 +6403,53 @@ fn reconcile_lifetime_declarations(module: &mut Module) {
     module.merge_functions(&merges);
 }
 
+/// The alloca that `operand` points into through casts and zero offsets.
+/// `known` keeps the answer for every pointer walked in this function, as many
+/// calls can share one chain.
 fn lifetime_base_pointer(
     module: &Module,
     function: &Function,
     operand: Operand,
+    known: &mut FastHashMap<LocalId, Option<Operand>>,
 ) -> Option<Operand> {
     let mut current = operand;
-    let mut seen = FastHashSet::default();
-    loop {
-        let OperandKind::Local(local) = current.kind() else {
-            return None;
+    let mut path = Vec::new();
+    let base = loop {
+        let OperandKind::Local(id) = current.kind() else {
+            break None;
         };
-        if !seen.insert(local) {
-            return None;
+        if let Some(&base) = known.get(&id) {
+            break base;
         }
-        let local = function.local(local);
+        let local = function.local(id);
         if local.is_param() {
-            return None;
+            break None;
         }
-        let inst = local.def()?;
-        match &function.insts[inst].kind {
+        let Some(inst) = local.def() else {
+            break None;
+        };
+        current = match &function.insts[inst].kind {
             InstKind::Cast {
                 op: CastOp::BitCast | CastOp::AddrSpaceCast,
                 value,
                 ..
-            } => current = *value,
+            } => *value,
             InstKind::Gep { ptr, indices, .. }
                 if indices.iter().all(|index| zero_gep_index(module, index)) =>
             {
-                current = *ptr;
+                *ptr
             }
-            InstKind::Alloca { .. } => return Some(current),
-            _ => return None,
-        }
+            InstKind::Alloca { .. } => break Some(current),
+            _ => break None,
+        };
+        // A cycle ends here: its members have no base.
+        known.insert(id, None);
+        path.push(id);
+    };
+    for id in path {
+        known.insert(id, base);
     }
+    base
 }
 
 fn zero_gep_index(module: &Module, index: &GepIndex) -> bool {
