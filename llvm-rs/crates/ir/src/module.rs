@@ -9441,9 +9441,10 @@ impl Module {
         };
         let mut current = source_ty;
         for (position, index) in indices.iter_mut().enumerate() {
-            let current_ty = (current != INVALID_TYPE).then(|| self.types.get(current).clone());
+            let in_struct =
+                current != INVALID_TYPE && matches!(self.types.get(current), Type::Struct { .. });
             #[allow(clippy::collapsible_if)]
-            if position > 0 && matches!(current_ty, Some(Type::Struct { .. })) {
+            if position > 0 && in_struct {
                 if let Some((elem_ty, scalar)) = self.scalar_from_splat(index.ty, index.value) {
                     index.ty = elem_ty;
                     index.value = Operand::constant(elem_ty, scalar);
