@@ -455,39 +455,6 @@ fn print_module_into(
     // Attribute text comes from untrusted IR. RandomState prevents an input
     // from choosing colliding bodies for every group.
     let mut group_positions: HashMap<String, u32> = HashMap::with_capacity(groups.len());
-    // The groups that calls name, in the order of the calls.
-    let mut call_groups = Vec::new();
-    let mut seen_groups = FastHashSet::default();
-    for id in &ordered_functions {
-        let function = &module.functions[*id];
-        let insts = function
-            .blocks_in_order()
-            .flat_map(|(_, block)| &block.insts);
-        for inst in insts {
-            if let InstKind::Call { data, .. }
-            | InstKind::CallBr { data, .. }
-            | InstKind::Invoke { data, .. } = &function.insts[*inst].kind
-            {
-                if let Some(raw) = data.attr_group {
-                    if seen_groups.insert(raw) {
-                        call_groups.push(raw);
-                    }
-                } else {
-                    for attr in data.attrs.iter() {
-                        if let Some(raw) = attr
-                            .0
-                            .trim()
-                            .strip_prefix('#')
-                            .and_then(|id| id.parse().ok())
-                            && seen_groups.insert(raw)
-                        {
-                            call_groups.push(raw);
-                        }
-                    }
-                }
-            }
-        }
-    }
     // Numbered as `SlotTracker` does: the groups of the variables, then those
     // of the functions, then those of the calls.
     let mut variable_groups = FastHashSet::default();
@@ -572,12 +539,16 @@ fn print_module_into(
             }
         }
     }
-    for raw in call_groups {
-        if group_map.contains_key(&raw) {
-            continue;
-        }
+    // The walk ends once every group has its number: most modules name them all
+    // early, and only an unused group makes it read every call.
+    let mut unnumbered: FastHashSet<u32> = groups
+        .iter()
+        .map(|(raw, _)| *raw)
+        .filter(|raw| !group_map.contains_key(raw))
+        .collect();
+    let mut number_call_group = |raw: u32| {
         let Some(text) = module.attr_group_text(raw) else {
-            continue;
+            return;
         };
         let (text, comment) = group_body_and_comment_cached(
             text,
@@ -592,6 +563,36 @@ fn print_module_into(
             index
         });
         group_map.insert(raw, printed);
+    };
+    let calls = ordered_functions.iter().flat_map(|id| {
+        let function = &module.functions[*id];
+        function
+            .blocks_in_order()
+            .flat_map(|(_, block)| &block.insts)
+            .filter_map(|inst| match &function.insts[*inst].kind {
+                InstKind::Call { data, .. }
+                | InstKind::CallBr { data, .. }
+                | InstKind::Invoke { data, .. } => Some(data),
+                _ => None,
+            })
+    });
+    for data in calls {
+        if unnumbered.is_empty() {
+            break;
+        }
+        if let Some(raw) = data.attr_group {
+            if unnumbered.remove(&raw) {
+                number_call_group(raw);
+            }
+            continue;
+        }
+        for attr in data.attrs.iter() {
+            if let Some(raw) = parse_group_ref(&attr.0)
+                && unnumbered.remove(&raw)
+            {
+                number_call_group(raw);
+            }
+        }
     }
 
     let (ordered_metadata, metadata_ids) = metadata_numbering(module);
