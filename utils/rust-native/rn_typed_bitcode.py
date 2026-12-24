@@ -44,6 +44,16 @@ whose `.ll` files are `llvm-dis` output from the C++ oracle):
   implicit_section  three version 1 declarations sharing an attribute list
                     with "implicit-section-name"="sec", which C++ turns into
                     their section in every module version
+  old_global_variables
+                    version 0 DIGlobalVariables of a global @g and of i32 7,
+                    in a compile unit's list
+  old_global_variables_null
+                    the same list with null elements, on which C++ asserts
+  shared_unit_lists two compile units that share the list of an old subprogram
+                    without a unit, and a list of imports local to it
+  forward_struct_in_signature
+                    %a = type { void (%a*)* } with types numbered as LLVM 3.x
+                    did: %a* comes three types before %a
 In every pointer variant the lowest pointer slot of the type table is an
 unrelated i64*, so a reader that takes the element type from the opaque
 pointer type instead of the pointer's own type ID reads i64.
@@ -70,6 +80,10 @@ import sys
 # Block IDs, record codes and type codes from LLVMBitCodes.h.
 MODULE_BLOCK, CONSTANTS_BLOCK, FUNCTION_BLOCK, TYPE_BLOCK_NEW = 8, 11, 12, 17
 METADATA_BLOCK, METADATA_NODE, TYPE_METADATA, INST_CALL = 15, 3, 16, 34
+METADATA_STRING_OLD, METADATA_VALUE, METADATA_NAME, METADATA_NAMED_NODE = 1, 2, 4, 10
+METADATA_BASIC_TYPE, METADATA_FILE = 15, 16
+METADATA_SUBROUTINE_TYPE, METADATA_COMPILE_UNIT, METADATA_SUBPROGRAM = 19, 20, 21
+METADATA_GLOBAL_VAR, METADATA_IMPORTED_ENTITY = 27, 31
 MODULE_VERSION, MODULE_GLOBALVAR, MODULE_FUNCTION = 1, 7, 8
 TYPE_NUMENTRY, TYPE_VOID, TYPE_INTEGER, TYPE_POINTER = 1, 2, 7, 8
 TYPE_ARRAY, TYPE_VECTOR, TYPE_STRUCT_ANON, TYPE_FUNCTION = 11, 12, 18, 21
@@ -556,6 +570,106 @@ def x86_intrcc_declaration(param) -> bytes:
     return module(body)
 
 
+def old_global_variables(elements) -> bytes:
+    """A list of global variables of a compile unit; element 5 is "a", which
+    describes @g, 6 is "b", the constant 7, and 0 is null. The reader puts each variable
+    into a DIGlobalVariableExpression and must keep its place in the list."""
+    def body(w):
+        w.types([(TYPE_INTEGER, [32]), (TYPE_POINTER, [0, 0])])
+        w.record(MODULE_GLOBALVAR, [1, 0, 2, 0, 0, 0])  # initialized with value 1
+        w.enter(CONSTANTS_BLOCK, 4)
+        w.record(CST_SETTYPE, [0])
+        for value in (7, 2, 3):  # values 1 to 3
+            w.record(CST_INTEGER, [value << 1])
+        w.end()
+        w.enter(METADATA_BLOCK, 3)
+        w.record(METADATA_VALUE, [1, 0])  # !0, @g
+        w.record(METADATA_VALUE, [0, 1])  # !1, i32 7
+        w.record(METADATA_STRING_OLD, list(b"a"))  # !2
+        w.record(METADATA_STRING_OLD, list(b"b"))  # !3
+        # [distinct, scope, name, linkage name, file, line, type, local,
+        # definition, value, declaration]; references are the number plus 1.
+        w.record(METADATA_GLOBAL_VAR, [1, 0, 3, 0, 0, 0, 14, 0, 1, 1, 0])  # !4
+        w.record(METADATA_GLOBAL_VAR, [1, 0, 4, 0, 0, 0, 14, 0, 1, 2, 0])  # !5
+        w.record(METADATA_NODE, elements)  # !6
+        w.record(METADATA_FILE, [0, 3, 4])  # !7
+        w.record(METADATA_COMPILE_UNIT, [1, 12, 8, 0, 0, 0, 0, 0, 1, 0, 0, 0, 7, 0])  # !8
+        w.record(METADATA_NAME, list(b"llvm.dbg.cu"))
+        w.record(METADATA_NAMED_NODE, [8])
+        w.record(METADATA_VALUE, [0, 2])  # !9
+        w.record(METADATA_STRING_OLD, list(b"Debug Info Version"))  # !10
+        w.record(METADATA_VALUE, [0, 3])  # !11
+        w.record(METADATA_NODE, [10, 11, 12])  # !12
+        w.record(METADATA_BASIC_TYPE, [0, 0x24, 3, 32, 0, 5])  # !13, a DW_ATE_signed
+        w.record(METADATA_NAME, list(b"llvm.module.flags"))
+        w.record(METADATA_NAMED_NODE, [12])
+        w.end()
+        w.enter(VALUE_SYMTAB_BLOCK, 4)
+        w.record(VST_ENTRY, [0, *b"g"])
+        w.end()
+
+    return module(body)
+
+
+def shared_unit_lists() -> bytes:
+    """Two compile units with the same lists of subprograms and of imports.
+    The last unit gets the subprogram, and the import, which is local to it,
+    leaves both units' lists for its retained nodes, once per unit."""
+    def body(w):
+        w.types([(TYPE_INTEGER, [32])])
+        w.enter(CONSTANTS_BLOCK, 4)
+        w.record(CST_SETTYPE, [0])
+        w.record(CST_INTEGER, [2 << 1])
+        w.record(CST_INTEGER, [3 << 1])
+        w.end()
+        w.enter(METADATA_BLOCK, 3)
+        w.record(METADATA_STRING_OLD, list(b"f"))  # !0
+        w.record(METADATA_STRING_OLD, list(b"Debug Info Version"))  # !1
+        w.record(METADATA_VALUE, [0, 0])  # !2
+        w.record(METADATA_VALUE, [0, 1])  # !3
+        w.record(METADATA_NODE, [3, 2, 4])  # !4
+        w.record(METADATA_FILE, [0, 1, 1])  # !5
+        w.record(METADATA_NODE, [0])  # !6
+        w.record(METADATA_SUBROUTINE_TYPE, [0, 0, 7])  # !7
+        # [distinct, scope, name, linkage name, file, line, type, local,
+        # definition, scope line, ...]; no unit.
+        w.record(METADATA_SUBPROGRAM, [1, 6, 1, 0, 6, 1, 8, 0, 1, 1] + [0] * 9)  # !8
+        w.record(METADATA_NODE, [9])  # !9
+        # [distinct, tag, scope, entity, line, name, file]
+        w.record(METADATA_IMPORTED_ENTITY, [1, 8, 9, 9, 1, 1, 6])  # !10
+        w.record(METADATA_NODE, [11])  # !11
+        for _ in range(2):  # !12 and !13
+            w.record(METADATA_COMPILE_UNIT, [1, 12, 6, 0, 0, 0, 0, 0, 1, 0, 0, 10, 0, 12])
+        for name, nodes in [
+            (b"llvm.module.flags", [4]),
+            (b"llvm.dbg.cu", [12, 13]),
+            (b"subprogram", [8]),
+            (b"list", [11]),
+        ]:
+            w.record(METADATA_NAME, list(name))
+            w.record(METADATA_NAMED_NODE, nodes)
+        w.end()
+
+    return module(body)
+
+
+def forward_struct_in_signature() -> bytes:
+    def body(w):
+        w.enter(TYPE_BLOCK_NEW, 4)
+        w.record(TYPE_NUMENTRY, [6])
+        w.record(TYPE_VOID, [])
+        w.record(TYPE_POINTER, [4, 0])  # %a*
+        w.record(TYPE_FUNCTION, [0, 0, 1])
+        w.record(TYPE_POINTER, [2, 0])
+        w.record(TYPE_STRUCT_NAME, list(b"a"))
+        w.record(TYPE_STRUCT_NAMED, [0, 3])
+        w.record(TYPE_POINTER, [4, 0])
+        w.end()
+        w.record(MODULE_GLOBALVAR, [5, 0, 0, 0, 0, 0])
+
+    return module(body)
+
+
 FIXTURES = {
     "store": lambda: pointer_fixture("store"),
     "load": lambda: pointer_fixture("load"),
@@ -574,6 +688,10 @@ FIXTURES = {
     "x86_intrcc_two_pointers": lambda: x86_intrcc_declaration("pointers"),
     "x86_intrcc_int_arg": lambda: x86_intrcc_declaration("int"),
     "implicit_section": lambda: implicit_section_shared_list(3),
+    "shared_unit_lists": shared_unit_lists,
+    "forward_struct_in_signature": forward_struct_in_signature,
+    "old_global_variables": lambda: old_global_variables([5, 6, 5]),
+    "old_global_variables_null": lambda: old_global_variables([0, 5, 0, 6, 5]),
 }
 SHAPES = {
     "shared_vector_index": shared_vector_index,

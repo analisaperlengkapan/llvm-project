@@ -582,6 +582,43 @@ needs no test.
 - **Reason:** ADR-0010 exception 1.
 - **Upstream:** not reported yet. Found in review of the attribute checks.
 
+## D-0024: old switch with a case range that is huge or ends at the maximum
+
+- **Input:** `llvm-dis` on a function whose `SWITCH` record has the 2012
+  format with case ranges (magic `0x4B5`) and one case for a range of either
+  kind:
+  - 2^21 or more values. The file takes 88 bytes.
+  - Any number of values, the last one the largest of the type, such as 255
+    to 255 for an i8.
+- **C++** (oracle at upstream b20d3c89ef9d): `parseFunctionBody` adds one case
+  for each value of a range.
+  - For 2^21 values `llvm-dis` needs 469 MiB.
+  - Its loop is `for (; Low.ule(High); ++Low)`. If `High` is the largest value
+    of the type, `++Low` starts again at 0 and the loop does not end: the i8
+    range still ran after 5 s, and the i1 range 0 to 1 stops with
+    `LLVM ERROR: out of memory`.
+- **Rust:** ends a range at its last value, and reads up to 2^20 values in all
+  ranges of a module together. It rejects a module with more: `switch case
+  ranges are too large`. The changes that wrote this format were reverted, as
+  a comment in `parseFunctionBody` says.
+- **Reason:** ADR-0010 exception 3.
+- **Upstream:** not reported yet. Found in the audit of the reader's running
+  time.
+
+## D-0025: null in a list of a compile unit
+
+- **Input:** `llvm-dis` on a module whose compile unit has a null element in
+  its list of globals, imports or enums, such as
+  `llvm-rs/crates/bitcode/tests/fixtures/typed_pointer_old_global_variables_null.bc`.
+- **C++** (oracle at upstream b20d3c89ef9d): `upgradeOneCULocalsList` casts
+  each element, which fails the assertion `isa<> used on a null pointer`.
+  Without assertions it reads through the null pointer.
+- **Rust:** reads the module without its debug info, as for all debug info
+  that the verifier rejects.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in the audit of the reader's running
+  time.
+
 ## Closed
 
 None yet.

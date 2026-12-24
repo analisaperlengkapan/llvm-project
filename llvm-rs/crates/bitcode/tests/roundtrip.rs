@@ -4732,6 +4732,69 @@ fn typed_pointer_records_take_the_element_type_of_their_own_pointer() {
 }
 
 #[test]
+fn compile_units_that_share_lists_read_as_in_cxx() {
+    // `upgradeCUSubprograms` gives the subprogram the last unit (it got the
+    // first), and `upgradeCULocals` gives each unit a new list of imports and
+    // the subprogram the import once per unit (the shared list was changed in
+    // place). From `rn_typed_bitcode.py`; the `.ll` file is the C++ oracle's.
+    compare_with_cxx_output("typed_pointer_shared_unit_lists");
+}
+
+#[test]
+fn a_named_struct_is_found_before_its_record() {
+    // `%a = type { void (%a*)* }`: only a struct right after the pointer to
+    // it was found ("unsupported forward type index"). From
+    // `rn_typed_bitcode.py`; the `.ll` file is the C++ oracle's.
+    compare_with_cxx_output("typed_pointer_forward_struct_in_signature");
+}
+
+/// Reads the fixture `name`.bc and expects the text of `name`.ll.
+fn compare_with_cxx_output(name: &str) {
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let bytes = fs::read(fixtures.join(format!("{name}.bc"))).expect("fixture");
+    let expected = fs::read_to_string(fixtures.join(format!("{name}.ll"))).expect("C++ output");
+    let printed = print_module(&read_bitcode(&bytes).expect("read"));
+    // Without the module's name, which the tools give it.
+    let body = |text: &str| {
+        text.lines()
+            .filter(|line| !line.starts_with("; ModuleID") && !line.starts_with("source_filename"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(body(&printed).trim(), body(&expected).trim(), "{name}");
+}
+
+#[test]
+fn an_old_global_variable_gets_one_expression() {
+    // Version 0 `DIGlobalVariable`s of `@g` and of a constant, the first
+    // twice in the list of the compile unit. C++ gives each variable one
+    // `DIGlobalVariableExpression` (`GlobalVariableExpression` in
+    // `MetadataLoader`), which the attachment and the list share; each place
+    // had an expression of its own. From `rn_typed_bitcode.py
+    // old_global_variables`; the `.ll` file is the C++ oracle's.
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let print = |name: &str| {
+        let bytes = fs::read(fixtures.join(name)).expect("fixture");
+        print_module(&read_bitcode(&bytes).expect("read"))
+    };
+    let body = |text: &str| {
+        text.lines()
+            .skip_while(|line| !line.starts_with('@'))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let expected = fs::read_to_string(fixtures.join("typed_pointer_old_global_variables.ll"))
+        .expect("C++ output");
+    let printed = print("typed_pointer_old_global_variables.bc");
+    assert_eq!(body(&printed), body(&expected));
+    // divergence D-0025: a null element makes the debug info invalid, so the
+    // reader drops it.
+    let printed = print("typed_pointer_old_global_variables_null.bc");
+    assert!(printed.contains("@g = global i32 7, !guid !0"), "{printed}");
+    assert!(!printed.contains("!llvm.dbg.cu"), "{printed}");
+}
+
+#[test]
 fn a_shared_zero_aggregate_is_checked_once() {
     // 64 nested `[2 x ...]` levels of zero, each level one constant that the
     // next uses twice: checking every path for zero took 2^64 steps, where

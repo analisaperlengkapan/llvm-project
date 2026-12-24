@@ -647,7 +647,7 @@ fn print_module_into(
     }
     let has_later_sections = !module.functions.is_empty()
         || !module.attr_groups().is_empty()
-        || !module.metadata_nodes.is_empty()
+        || !ordered_metadata.is_empty()
         || !module.named_metadata.is_empty();
     if (!globals.is_empty() || !aliases.is_empty() || !ifuncs.is_empty()) && has_later_sections {
         out.push('\n');
@@ -882,12 +882,15 @@ fn write_value_summary(
     slots: &FastHashMap<u64, u32>,
     type_slots: &FastHashMap<u64, u32>,
 ) {
-    let _ = write!(
-        out,
-        "{}: (module: ^{}, flags: (",
-        value.kind.name(),
-        value.module
-    );
+    let _ = write!(out, "{}: (module: ^", value.kind.name());
+    match value.module {
+        // A module that the index does not have.
+        u32::MAX => out.push_str("-1"),
+        module => {
+            let _ = write!(out, "{module}");
+        }
+    }
+    out.push_str(", flags: (");
     write_summary_flags(out, value.flags);
     out.push(')');
     match &value.kind {
