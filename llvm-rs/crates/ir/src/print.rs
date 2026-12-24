@@ -1,5 +1,6 @@
 //! Deterministic textual LLVM IR printer.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
@@ -277,12 +278,7 @@ fn write_pointer_operand_type(out: &mut String, addrspace: u32) {
 
 /// `Metadata::print`: a numbered node as `!N = <node>`, anything else
 /// (a string, a value, an expression) as it is written as an operand.
-fn write_metadata_dump(
-    module: &Module,
-    id: MetadataId,
-    ids: &FastHashMap<MetadataId, u32>,
-    out: &mut String,
-) {
+fn write_metadata_dump(module: &Module, id: MetadataId, ids: &MetadataNumbers, out: &mut String) {
     let numbered = match module.metadata(id) {
         Metadata::Debug(node) => !matches!(
             node.kind,
@@ -1337,19 +1333,23 @@ fn write_summary_flags(out: &mut String, flags: SummaryFlags) {
     );
 }
 
-fn metadata_numbering(module: &Module) -> (Vec<MetadataId>, FastHashMap<MetadataId, u32>) {
+fn metadata_numbering(module: &Module) -> (Vec<MetadataId>, MetadataNumbers) {
     let ordered = module.ordered_metadata();
     let mut ids = FastHashMap::with_capacity_and_hasher(ordered.len(), Default::default());
     for (index, id) in ordered.iter().enumerate() {
         ids.insert(*id, index as u32);
     }
-    (ordered, ids)
+    let numbers = MetadataNumbers {
+        numbers: ids,
+        constants: RefCell::default(),
+    };
+    (ordered, numbers)
 }
 
 fn print_metadata(
     module: &Module,
     ordered: &[MetadataId],
-    ids: &FastHashMap<MetadataId, u32>,
+    ids: &MetadataNumbers,
     has_previous: bool,
     out: &mut String,
     emit: &mut dyn FnMut(&str) -> std::io::Result<()>,
@@ -1390,7 +1390,7 @@ fn write_named_metadata(
     module: &Module,
     name: Symbol,
     nodes: &[MetadataId],
-    ids: &FastHashMap<MetadataId, u32>,
+    ids: &MetadataNumbers,
     out: &mut String,
 ) {
     out.push('!');
@@ -1411,12 +1411,7 @@ fn write_named_metadata(
     out.push('}');
 }
 
-fn write_metadata_node(
-    module: &Module,
-    id: MetadataId,
-    ids: &FastHashMap<MetadataId, u32>,
-    out: &mut String,
-) {
+fn write_metadata_node(module: &Module, id: MetadataId, ids: &MetadataNumbers, out: &mut String) {
     let Metadata::Node { operands, .. } = module.metadata(id) else {
         write_metadata_inline(module, id, ids, out);
         return;
@@ -1461,7 +1456,7 @@ fn debug_value_sep(out: &mut String, first: &mut bool) {
 fn write_debug_ref(
     module: &Module,
     value: Option<MetadataId>,
-    ids: &FastHashMap<MetadataId, u32>,
+    ids: &MetadataNumbers,
     out: &mut String,
 ) {
     match value {
@@ -1479,7 +1474,7 @@ fn write_debug_ref(
 fn write_debug_string(
     module: &Module,
     value: Option<MetadataId>,
-    ids: &FastHashMap<MetadataId, u32>,
+    ids: &MetadataNumbers,
     out: &mut String,
 ) {
     if let Some(id) = value
@@ -1524,7 +1519,7 @@ fn debug_constant_int(module: &Module, id: MetadataId) -> Option<i128> {
 fn write_debug_int_or_meta(
     module: &Module,
     value: Option<MetadataId>,
-    ids: &FastHashMap<MetadataId, u32>,
+    ids: &MetadataNumbers,
     out: &mut String,
 ) {
     // The reader keeps a negative constant sign-extended past its width.
@@ -1566,7 +1561,7 @@ fn debug_generic_bound_constant(module: &Module, id: MetadataId) -> Option<i64> 
 fn write_debug_signed_or_meta(
     module: &Module,
     value: Option<MetadataId>,
-    ids: &FastHashMap<MetadataId, u32>,
+    ids: &MetadataNumbers,
     out: &mut String,
 ) {
     match value.and_then(|id| i64::try_from(debug_constant_int(module, id)?).ok()) {
@@ -1656,7 +1651,7 @@ fn write_di_flags(out: &mut String, value: u64) {
 fn write_debug_record(
     module: &Module,
     record: &DebugRecord,
-    ids: &FastHashMap<MetadataId, u32>,
+    ids: &MetadataNumbers,
     out: &mut String,
 ) {
     out.push_str("#dbg_");
@@ -1694,7 +1689,7 @@ fn write_debug_record(
 fn write_debug_location(
     module: &Module,
     location: &DebugLocation,
-    ids: &FastHashMap<MetadataId, u32>,
+    ids: &MetadataNumbers,
     out: &mut String,
 ) {
     out.push_str("!DILocation(line: ");
@@ -1723,12 +1718,7 @@ fn write_debug_location(
     out.push(')');
 }
 
-fn write_debug_node(
-    module: &Module,
-    node: &DebugNode,
-    ids: &FastHashMap<MetadataId, u32>,
-    out: &mut String,
-) {
+fn write_debug_node(module: &Module, node: &DebugNode, ids: &MetadataNumbers, out: &mut String) {
     out.push('!');
     out.push_str(node.tag());
     out.push('(');
@@ -3008,12 +2998,7 @@ fn write_debug_node(
     out.push(')');
 }
 
-fn write_metadata_inline(
-    module: &Module,
-    id: MetadataId,
-    ids: &FastHashMap<MetadataId, u32>,
-    out: &mut String,
-) {
+fn write_metadata_inline(module: &Module, id: MetadataId, ids: &MetadataNumbers, out: &mut String) {
     match module.metadata(id) {
         Metadata::String(text) => {
             out.push('!');
@@ -3022,7 +3007,7 @@ fn write_metadata_inline(
         Metadata::Value { ty, value } => {
             write_type(out, &module.types, *ty);
             out.push(' ');
-            write_constant(module, *value, out);
+            write_constant_iter(module, *value, out, &mut ids.constants.borrow_mut());
         }
         Metadata::LocalValue {
             function,
@@ -5765,10 +5750,7 @@ fn write_shuffle_mask(
             out.push_str(" poison");
         }
         ConstKind::Aggregate(values)
-            if !values.is_empty()
-                && !values
-                    .iter()
-                    .all(|value| cache.constants.is_zero(module, *value)) =>
+            if !values.is_empty() && !cache.constants.is_zero(module, id) =>
         {
             print_elements(out, values, &mut cache.constants);
         }
@@ -5792,7 +5774,7 @@ fn write_shuffle_mask(
 /// What printing a module computes once and reuses for every value: the
 /// metadata numbering, and what printing constants caches.
 struct PrintCache<'a> {
-    metadata_ids: FastHashMap<MetadataId, u32>,
+    metadata_ids: MetadataNumbers,
     /// Type text by id: one function signature or struct literal is printed
     /// once per operand otherwise.
     types: FastHashMap<TypeId, String>,
@@ -5805,6 +5787,21 @@ struct PrintCache<'a> {
     use_list_orders: FastHashMap<FuncId, Vec<UseListOrder>>,
     /// Instructions whose text `instruction_texts` collects.
     capture: Option<&'a mut InstructionCapture>,
+}
+
+/// The number of each metadata node that has one, and what printing the
+/// constants in metadata caches: many nodes may share a constant.
+#[derive(Default)]
+struct MetadataNumbers {
+    numbers: FastHashMap<MetadataId, u32>,
+    constants: RefCell<ConstantCache>,
+}
+
+impl MetadataNumbers {
+    #[inline]
+    fn get(&self, id: &MetadataId) -> Option<&u32> {
+        self.numbers.get(id)
+    }
 }
 
 /// What printing constants computes once per module, because many users,
@@ -5838,7 +5835,7 @@ impl ConstantCache {
         let constant = module.constant(id);
         let ConstKind::Aggregate(elems) = &constant.kind else {
             let form = AggregateForm {
-                zero: is_zero_constant(module, id),
+                zero: is_zero_scalar(module, id),
                 uniform_vector: false,
             };
             self.aggregate_forms.insert(id, form);
@@ -5848,7 +5845,7 @@ impl ConstantCache {
             .iter()
             .any(|elem| matches!(module.constant(*elem).kind, ConstKind::Aggregate(_)))
         {
-            let zero = elems.iter().all(|elem| is_zero_constant(module, *elem));
+            let zero = elems.iter().all(|elem| is_zero_scalar(module, *elem));
             let uniform_vector = !elems.is_empty()
                 && matches!(module.types.get(constant.ty), Type::Vector { .. })
                 && {
@@ -5873,7 +5870,7 @@ impl ConstantCache {
             let constant = module.constant(id);
             let ConstKind::Aggregate(elems) = &constant.kind else {
                 let form = AggregateForm {
-                    zero: is_zero_constant(module, id),
+                    zero: is_zero_scalar(module, id),
                     uniform_vector: false,
                 };
                 self.aggregate_forms.insert(id, form);
@@ -5881,11 +5878,10 @@ impl ConstantCache {
             };
             if expanded {
                 let zero = elems.iter().all(|elem| match module.constant(*elem).kind {
-                    ConstKind::Aggregate(_) => self
-                        .aggregate_forms
-                        .get(elem)
-                        .map_or_else(|| is_zero_constant(module, *elem), |form| form.zero),
-                    _ => is_zero_constant(module, *elem),
+                    ConstKind::Aggregate(_) => {
+                        self.aggregate_forms.get(elem).is_some_and(|form| form.zero)
+                    }
+                    _ => is_zero_scalar(module, *elem),
                 });
                 let uniform_vector = !elems.is_empty()
                     && matches!(module.types.get(constant.ty), Type::Vector { .. })
@@ -5919,11 +5915,11 @@ impl ConstantCache {
         self.aggregate_forms[&id]
     }
 
-    /// `is_zero_constant`, with each aggregate's answer kept.
+    /// Whether `id` is all zero, with each aggregate's answer kept.
     fn is_zero(&mut self, module: &Module, id: ConstId) -> bool {
         match module.constant(id).kind {
             ConstKind::Aggregate(_) => self.aggregate_form(module, id).zero,
-            _ => is_zero_constant(module, id),
+            _ => is_zero_scalar(module, id),
         }
     }
 }
@@ -5967,7 +5963,7 @@ fn write_constant_iter(module: &Module, id: ConstId, out: &mut String, cache: &m
                 }
                 OperandKind::Local(_) => out.push_str("%<local>"),
                 OperandKind::Metadata(id) => {
-                    write_metadata_inline(module, id, &FastHashMap::default(), out)
+                    write_metadata_inline(module, id, &MetadataNumbers::default(), out)
                 }
             },
             ConstantTask::TypedOperand(ty, operand) => {
@@ -6447,21 +6443,16 @@ fn scalable_splat_value(
     Some((module.constant(value_id).ty, value_id))
 }
 
-fn is_zero_constant(module: &Module, id: ConstId) -> bool {
-    let mut seen = FastHashSet::default();
-    let mut stack = vec![id];
-    while let Some(id) = stack.pop() {
-        if !seen.insert(id) {
-            continue;
-        }
-        match &module.constant(id).kind {
-            ConstKind::Int(0) | ConstKind::Null | ConstKind::ZeroInitializer => {}
-            ConstKind::Float(0) | ConstKind::Float128(0) => {}
-            ConstKind::Aggregate(elems) => stack.extend(elems.iter().copied()),
-            _ => return false,
-        }
-    }
-    true
+/// Whether a constant that is not an aggregate is zero.
+fn is_zero_scalar(module: &Module, id: ConstId) -> bool {
+    matches!(
+        module.constant(id).kind,
+        ConstKind::Int(0)
+            | ConstKind::Null
+            | ConstKind::ZeroInitializer
+            | ConstKind::Float(0)
+            | ConstKind::Float128(0)
+    )
 }
 
 fn byte_array_bytes(module: &Module, elems: &[ConstId]) -> Option<Vec<u8>> {
