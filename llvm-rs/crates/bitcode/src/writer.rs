@@ -5928,7 +5928,16 @@ impl NameTrie {
 #[derive(Default)]
 struct NameReferences {
     tokens: NameTrie,
+    /// Types that attributes hold a key for, not a name.
+    types: FastHashSet<TypeId>,
     summary: FastHashSet<String>,
+}
+
+impl NameReferences {
+    fn add_attributes(&mut self, module: &Module, text: &str) {
+        add_percent_tokens(text, &mut self.tokens);
+        self.types.extend(module.attribute_key_types(text));
+    }
 }
 
 fn add_percent_tokens(text: &str, tokens: &mut NameTrie) {
@@ -5944,15 +5953,15 @@ fn add_percent_tokens(text: &str, tokens: &mut NameTrie) {
 fn collect_name_references(module: &Module) -> NameReferences {
     let mut references = NameReferences::default();
     for (_, text) in module.attr_groups() {
-        add_percent_tokens(text, &mut references.tokens);
+        references.add_attributes(module, text);
     }
     for function in module.functions.values() {
         for attr in function.ret_attrs.iter().chain(function.attrs.iter()) {
-            add_percent_tokens(&attr.0, &mut references.tokens);
+            references.add_attributes(module, &attr.0);
         }
         for index in 0..function.param_count() {
             for attr in function.param_attrs(index) {
-                add_percent_tokens(&attr.0, &mut references.tokens);
+                references.add_attributes(module, &attr.0);
             }
         }
         for inst in function.insts.values() {
@@ -5963,11 +5972,11 @@ fn collect_name_references(module: &Module) -> NameReferences {
                 _ => continue,
             };
             for attr in data.ret_attrs.iter().chain(data.attrs.iter()) {
-                add_percent_tokens(&attr.0, &mut references.tokens);
+                references.add_attributes(module, &attr.0);
             }
             for attrs in &data.arg_attrs {
                 for attr in attrs.iter() {
-                    add_percent_tokens(&attr.0, &mut references.tokens);
+                    references.add_attributes(module, &attr.0);
                 }
             }
         }
@@ -6004,7 +6013,8 @@ fn unused_opaque_type(
             let name = name.as_deref().expect("named struct");
             let references = names.get_or_insert_with(|| collect_name_references(module));
             let needle = format!("%{name}");
-            !(references.tokens.contains_prefix(needle.as_bytes())
+            !(references.types.contains(&id)
+                || references.tokens.contains_prefix(needle.as_bytes())
                 || references.summary.contains(&needle)
                 || references.summary.contains(name))
         }

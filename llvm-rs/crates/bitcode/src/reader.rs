@@ -3082,14 +3082,7 @@ impl Reader {
                     pointee
                 };
                 let filled = filled.get_or_insert_with(|| attrs[..index].to_vec());
-                let mut text = String::with_capacity(attr.0.len() + 16);
-                text.push_str(&attr.0);
-                text.push('(');
-                llvm_rust_ir::ty::write_type(&mut text, &self.module.types, ty);
-                self.module
-                    .register_attribute_type(text[attr.0.len() + 1..].to_string(), ty);
-                text.push(')');
-                filled.push(Attribute(text));
+                filled.push(self.module.type_attribute(&attr.0, ty));
             } else if let Some(filled) = filled.as_mut() {
                 filled.push(attr.clone());
             }
@@ -3708,19 +3701,17 @@ impl Reader {
                     if attrs.iter().any(|attr| attr.0.starts_with("elementtype")) {
                         continue;
                     }
-                    let mut text = String::from("elementtype(");
-                    llvm_rust_ir::ty::write_type(&mut text, &self.module.types, *pointee);
-                    text.push(')');
-                    let mut attrs = attrs.clone();
-                    attrs.push(Attribute(text));
-                    updates.push((function_id, inst_id, *index, Arc::new(attrs)));
+                    updates.push((function_id, inst_id, *index, *pointee));
                 }
             }
-            for (function_id, inst_id, index, attrs) in updates {
+            for (function_id, inst_id, index, pointee) in updates {
+                let attr = self.module.type_attribute("elementtype", pointee);
                 match &mut self.module.functions[function_id].insts[inst_id].kind {
                     InstKind::Call { data, .. }
                     | InstKind::CallBr { data, .. }
-                    | InstKind::Invoke { data, .. } => data.arg_attrs[index] = attrs,
+                    | InstKind::Invoke { data, .. } => {
+                        Arc::make_mut(&mut data.arg_attrs[index]).push(attr);
+                    }
                     _ => {}
                 }
             }
@@ -3925,11 +3916,8 @@ impl Reader {
                         let pointee = pointee.ok_or_else(|| {
                             Error::bitcode("Missing param element type for x86_intrcc upgrade")
                         })?;
-                        let mut text = String::from("byval(");
-                        llvm_rust_ir::ty::write_type(&mut text, &self.module.types, pointee);
-                        text.push(')');
                         let mut filled = attrs.as_ref().clone();
-                        filled.push(Attribute(text));
+                        filled.push(self.module.type_attribute("byval", pointee));
                         Some(Arc::new(filled))
                     };
                     // The entry keeps `attrs` alive, so its address stays
@@ -4150,7 +4138,7 @@ impl Reader {
     /// with opaque pointers has no element type, so an indirect operand
     /// without `elementtype` is an error there.
     fn upgrade_inline_asm_elementtypes(
-        &self,
+        &mut self,
         callee: Operand,
         arg_type_ids: &ArgTypeIds,
         arg_attrs: &mut [Arc<Vec<Attribute>>],
@@ -4161,8 +4149,9 @@ impl Reader {
         let ConstKind::InlineAsm(asm) = &self.module.constant(id).kind else {
             return Ok(());
         };
+        let constraints = parse_constraints(&asm.constraints);
         let mut arg_no = 0;
-        for constraint in parse_constraints(&asm.constraints) {
+        for constraint in constraints {
             if !constraint.has_arg() {
                 continue;
             }
@@ -4179,10 +4168,7 @@ impl Reader {
                 let element = self
                     .ptr_element_type_by_id(type_id)
                     .ok_or_else(|| Error::bitcode("Missing element type for inline asm upgrade"))?;
-                let mut text = String::from("elementtype(");
-                llvm_rust_ir::ty::write_type(&mut text, &self.module.types, element);
-                text.push(')');
-                Arc::make_mut(attrs).push(Attribute(text));
+                Arc::make_mut(attrs).push(self.module.type_attribute("elementtype", element));
             }
             arg_no += 1;
         }
@@ -4694,11 +4680,7 @@ impl Reader {
             let Some(ty) = ty else {
                 continue;
             };
-            let mut text = String::from(*name);
-            text.push('(');
-            llvm_rust_ir::ty::write_type(&mut text, &self.module.types, ty);
-            text.push(')');
-            attr.0 = text;
+            *attr = self.module.type_attribute(name, ty);
         }
         let fixed = Arc::new(fixed);
         self.fixed_param_attrs.insert(cache_key, Arc::clone(&fixed));

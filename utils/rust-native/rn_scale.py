@@ -1561,6 +1561,31 @@ def shared_wide_attribute_list(n):
     return s + f'  ret void\n}}\nattributes #0 = {{ "long"="{"x" * (64 * n)}" }}\n'
 
 
+@shape(2000, reader_only=True)
+def long_attribute_types(n):
+    """N attributes that name one type with N parameters.
+
+    The text of each attribute held the whole spelling. `llvm-dis` prints it
+    at each of them, so its output is quadratic, in C++ too.
+    """
+    s = '%t = type target("a"' + ", i8" * n + ")\n"
+    return s + "".join(f"declare void @f{10000 + k}(ptr sret(%t))\n" for k in range(n))
+
+
+@shape(1000, reader_only=True)
+def doubling_attribute_types(n):
+    """Attributes for a chain of N types that each name the last one twice.
+
+    A spelling doubles with each step: only the first few can be written out.
+    """
+    # The name is empty: measuring a spelling must count the rest of it.
+    s = '%t10000 = type target("")\n'
+    for k in range(10001, 10000 + n):
+        s += f'%t{k} = type target("", %t{k - 1}, %t{k - 1})\n'
+        s += f"declare void @f{k}(ptr sret(%t{k}))\n"
+    return s
+
+
 # Nesting that C++ LLVM reads with one stack frame per level, and crashes on.
 @shape(4000, rust_only=True)
 def nested_metadata(n):

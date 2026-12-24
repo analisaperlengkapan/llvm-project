@@ -11,13 +11,16 @@ use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, ConstantPool};
 use crate::debug::{DebugKind, DebugNode};
 use crate::function::{BlockId, FuncId, Function, LOCAL_SLOT_PREFIX, LocalId};
 use crate::inst::{
-    BinOp, CastOp, FastMath, FcmpPred, GepIndex, IcmpPred, InstId, InstKind, Instruction, IntFlags,
-    MetadataAttachment,
+    Attribute, BinOp, CastOp, FastMath, FcmpPred, GepIndex, IcmpPred, InstId, InstKind,
+    Instruction, IntFlags, MetadataAttachment,
 };
 use crate::layout::{LayoutSpecs, TypeLayouts};
 use crate::linkage::{Linkage, Visibility};
 use crate::summary::ModuleSummary;
-use crate::ty::{FloatKind, INVALID_TYPE, Type, TypeId, TypeTable, write_u64};
+use crate::ty::{
+    ATTRIBUTE_TYPE_KEY, FloatKind, INVALID_TYPE, Type, TypeId, TypeTable, write_attribute_type,
+    write_u64,
+};
 use crate::value::{Operand, OperandKind};
 
 /// Handle to a global variable.
@@ -974,6 +977,9 @@ pub struct Module {
     /// number of live attributes that use it. Group bodies are replaced
     /// wholesale, so their spellings are released with the group.
     attribute_types: FastHashMap<String, (TypeId, u32)>,
+    /// Whether an attribute holds a key for its type instead of a spelling
+    /// ([`crate::ty::write_attribute_type`]).
+    pub(crate) has_attribute_type_keys: bool,
     /// The type spellings each attribute group contributed, by group id.
     attr_group_type_keys: FastHashMap<u32, Vec<String>>,
     attr_groups: Vec<(u32, String)>,
@@ -1075,10 +1081,43 @@ impl Module {
 
     /// Records the type handle for a canonical type-attribute spelling.
     pub fn register_attribute_type(&mut self, text: String, ty: TypeId) {
+        self.has_attribute_type_keys |= text.starts_with(ATTRIBUTE_TYPE_KEY);
         self.attribute_types
             .entry(text)
             .and_modify(|(_, count)| *count += 1)
             .or_insert((ty, 1));
+    }
+
+    /// The types that attribute text holds keys for.
+    pub fn attribute_key_types(&self, text: &str) -> Vec<TypeId> {
+        if !self.has_attribute_type_keys {
+            return Vec::new();
+        }
+        crate::parser::split_attribute_body(text)
+            .into_iter()
+            .filter_map(|attr| Some(self.attribute_type_key(attr)?.1))
+            .collect()
+    }
+
+    /// The attribute `name(ty)`, with its type recorded.
+    pub fn type_attribute(&mut self, name: &str, ty: TypeId) -> Attribute {
+        let mut text = String::with_capacity(name.len() + 16);
+        text.push_str(name);
+        text.push('(');
+        write_attribute_type(&mut text, &self.types, ty);
+        self.register_attribute_type(text[name.len() + 1..].to_string(), ty);
+        text.push(')');
+        Attribute(text)
+    }
+
+    /// The name and the type of an attribute that holds a key for its type
+    /// ([`write_attribute_type`]).
+    pub(crate) fn attribute_type_key<'a>(&self, attr: &'a str) -> Option<(&'a str, TypeId)> {
+        let (name, key) = attr.strip_suffix(')')?.split_once('(')?;
+        if !key.starts_with(ATTRIBUTE_TYPE_KEY) {
+            return None;
+        }
+        Some((name, self.attribute_type(key)?))
     }
 
     /// Returns the type handle recorded for a type-attribute spelling.

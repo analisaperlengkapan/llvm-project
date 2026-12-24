@@ -1828,6 +1828,38 @@ declare void @f(ptr byval({ {}, %"with space" }))
 }
 
 #[test]
+fn a_long_attribute_type_is_printed_in_full() {
+    // An attribute keeps a key for such a type; the text must never show it.
+    // As `llvm-as -disable-verify | llvm-dis` prints it.
+    let long = format!("target(\"a\"{})", ", i8".repeat(200));
+    let named = format!("%{}", "n".repeat(300));
+    let source = format!(
+        r#"{named} = type {{ i32 }}
+
+@g = global i8 0 #0
+
+declare void @r(ptr sret({long}) align 8, ptr byval({named}))
+
+; Function Attrs: nounwind
+define void @f(ptr %a) #1 {{
+  call void @r(ptr sret({long}) align 8 %a, ptr byval({named}) %a)
+  call void asm sideeffect "", "*m"(ptr elementtype({long}) %a)
+  ret void
+}}
+
+attributes #0 = {{ "x"="(type 2)" }}
+attributes #1 = {{ nounwind "k"="sret(type 1)" }}
+"#
+    );
+    let mut module = parse_module(&source).expect("parse");
+    let printed = print_module(&module);
+    assert!(printed.ends_with(&source), "{printed}");
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(print_module(&read), printed);
+}
+
+#[test]
 fn attribute_groups_are_numbered_as_in_cxx() {
     // `SlotTracker`: variables, then functions, then calls. The expected
     // numbers are `llvm-as | llvm-dis`'s.
@@ -1866,6 +1898,107 @@ attributes #9 = { "a9" }
             assert!(printed.contains(expected), "{expected}\n{printed}");
         }
     }
+}
+
+#[test]
+fn an_attribute_type_is_not_spelled_out() {
+    // The spelling of `%t60` has 2^60 types. An empty name must not make a
+    // type count for nothing when the spelling is measured.
+    for name in ["a", ""] {
+        let mut source = format!("%t0 = type target(\"{name}\")\n");
+        for k in 1..=60 {
+            writeln!(
+                source,
+                "%t{k} = type target(\"{name}\", %t{0}, %t{0})",
+                k - 1
+            )
+            .expect("write alias");
+        }
+        source.push_str("declare void @f(ptr sret(%t60))\n");
+        let mut module = parse_module(&source).expect("parse");
+        verify_module(&module).expect("verify");
+        let bytes = write_bitcode(&mut module).expect("write");
+        let mut read = read_bitcode(&bytes).expect("read");
+        verify_module(&read).expect("verify what was read");
+        let again = write_bitcode(&mut read).expect("write again");
+        assert!(bytes.len() < 1024 && again.len() < 1024);
+    }
+}
+
+#[test]
+fn a_type_that_only_an_attribute_names_is_written() {
+    // The writer drops named types without a body that nothing uses.
+    let name = "n".repeat(300);
+    for (body, attribute) in [
+        ("{}", "byval"),
+        ("opaque", "elementtype"),
+        ("opaque", "preallocated"),
+    ] {
+        let source = format!(
+            "%{name} = type {body}\ndeclare void @f(ptr {attribute}(%{name}))\n\
+             define void @g() #0 {{\n  ret void\n}}\n\
+             %m{name} = type {body}\n\
+             attributes #0 = {{ preallocated(%m{name}) }}\n"
+        );
+        let mut module = parse_module(&source).expect("parse");
+        let bytes = write_bitcode(&mut module).expect("write");
+        let printed = print_module(&read_bitcode(&bytes).expect("read"));
+        assert!(
+            printed.contains(&format!("(ptr {attribute}(%{name}))")),
+            "{printed}"
+        );
+        assert!(
+            printed.contains(&format!("{{ preallocated(%m{name}) }}")),
+            "{printed}"
+        );
+    }
+}
+
+#[test]
+fn verifier_messages_spell_a_long_attribute_type() {
+    let long = format!("target(\"a\"{})", ", i8".repeat(200));
+    for ty in [&long, "{ i8 }"] {
+        let module = parse_module(&format!("declare void @f(i32 byval({ty}))\n")).expect("parse");
+        let errors = verify_module(&module).expect_err("byval on an integer");
+        let error = errors[0].to_string();
+        assert!(
+            error.contains(&format!("'byval({ty})' applied to incompatible type")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn an_attribute_names_an_unnamed_struct_by_its_number() {
+    // The reader numbers such structs last. The attributes were spelled
+    // before that, with the name the reader had given: `%"\00unnamed_type_1"`,
+    // which no parser accepts.
+    let source = "\
+%0 = type { i32 }
+%1 = type { [2 x %0] }
+
+declare void @f(ptr sret(%1), ptr byval([2 x %0]))
+
+define void @g(ptr %p) {
+  call void @f(ptr sret(%1) %p, ptr byval([2 x %0]) %p)
+  ret void
+}
+";
+    let mut module = parse_module(source).expect("parse");
+    let bytes = write_bitcode(&mut module).expect("write");
+    let printed = print_module(&read_bitcode(&bytes).expect("read"));
+    for line in ["declare void @f(", "  call void @f("] {
+        let line = printed
+            .lines()
+            .find(|text| text.starts_with(line))
+            .expect(line);
+        assert!(
+            line.contains("sret(%0)") && line.contains("byval([2 x %1])"),
+            "{printed}"
+        );
+    }
+    let again = parse_module(&printed).expect("parse what was printed");
+    assert!(print_module(&again).ends_with(&printed), "{printed}");
 }
 
 #[test]

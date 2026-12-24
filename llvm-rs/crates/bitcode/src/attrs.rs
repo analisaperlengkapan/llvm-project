@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use llvm_rust_ir::attrs::{captures_text, fp_class_mask, fp_class_names};
 use llvm_rust_ir::names::{unescape_bytes, write_quoted_bytes};
-use llvm_rust_ir::ty::{write_i128, write_type, write_u64};
+use llvm_rust_ir::ty::{write_attribute_type, write_i128, write_u64};
 use llvm_rust_ir::{Attribute, Module, TypeId, TypeTable};
 use llvm_rust_support::{Error, FastHashMap, Result};
 
@@ -1614,7 +1614,7 @@ pub(crate) fn decode_attribute_group(
                     let mut text = String::with_capacity(name.len() + 16);
                     text.push_str(name);
                     text.push('(');
-                    write_type(&mut text, types, ty);
+                    write_attribute_type(&mut text, types, ty);
                     named_types.push((text[name.len() + 1..].to_string(), ty));
                     text.push(')');
                     attrs.push(Attribute(text));

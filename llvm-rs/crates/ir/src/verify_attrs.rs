@@ -28,6 +28,7 @@ use crate::inst::{Attribute, CallData, CastOp, InstKind, TailKind};
 use crate::linkage::Linkage;
 use crate::module::Module;
 use crate::names::unescape_lexed_name;
+use crate::print::printed_attribute;
 use crate::ty::{Type, TypeId};
 use crate::value::{Operand, OperandKind};
 use crate::verify::{
@@ -1160,8 +1161,8 @@ fn verify_parameter_attrs(
         texts
             .get_or_insert_with(|| checked.effective(module, attrs))
             .first(kinds)
-            .unwrap_or("")
-            .to_string()
+            .map(|text| printed_attribute(module, text))
+            .unwrap_or_default()
     };
     if facts.is(AttrFacts::BAD_BOOL) {
         verify_bool_strings(&checked.effective(module, attrs), report);
@@ -1238,7 +1239,7 @@ where
             let list = checked.effective(module, self.ret_attrs);
             report.fail(format!(
                 "Attribute '{}' does not apply to function return values",
-                list.first(misplaced).unwrap_or("")
+                printed_attribute(module, list.first(misplaced).unwrap_or(""))
             ));
             return self.param_kinds(module, checked);
         }
@@ -1371,7 +1372,7 @@ fn verify_fn_attrs<'a, P>(
     verify_bool_strings(&list, report);
     let misplaced = facts.kinds & !FN_KINDS;
     if misplaced != 0 {
-        let text = list.first(misplaced).unwrap_or("");
+        let text = printed_attribute(module, list.first(misplaced).unwrap_or(""));
         return report.fail(format!("Attribute '{text}' does not apply to functions!"));
     }
     if let Some((_, message)) = FN_CONFLICTS

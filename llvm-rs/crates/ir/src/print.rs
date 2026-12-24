@@ -700,7 +700,9 @@ fn print_module_into(
             None => inline_comment.as_deref(),
         };
         if let Some(text) = comment {
-            let _ = writeln!(out, "; Function Attrs: {text}");
+            out.push_str("; Function Attrs: ");
+            write_attributes(out, module, text);
+            out.push('\n');
         }
         if function.is_declaration {
             let name = module.name(function.name);
@@ -739,7 +741,9 @@ fn print_module_into(
             out.push_str("\n\n");
         }
         for (group, text) in group_texts.iter().enumerate() {
-            let _ = writeln!(out, "attributes #{group} = {{ {text} }}");
+            let _ = write!(out, "attributes #{group} = {{ ");
+            write_attributes(out, module, text);
+            out.push_str(" }\n");
         }
     }
     print_metadata(
@@ -3294,6 +3298,45 @@ fn body_and_comment_from_attribute_slice(attrs: &[crate::Attribute]) -> (String,
     (body, (!comment.is_empty()).then_some(comment))
 }
 
+/// Writes attribute text, with the spelling of each type that an attribute
+/// holds a key for.
+#[inline]
+fn write_attributes(out: &mut String, module: &Module, text: &str) {
+    if module.has_attribute_type_keys {
+        write_attributes_with_type_keys(out, module, text);
+    } else {
+        out.push_str(text);
+    }
+}
+
+/// [`write_attributes`] for one attribute in a message.
+pub(crate) fn printed_attribute(module: &Module, text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    write_attributes(&mut out, module, text);
+    out
+}
+
+#[cold]
+fn write_attributes_with_type_keys(out: &mut String, module: &Module, text: &str) {
+    for (index, attr) in crate::parser::split_attribute_body(text)
+        .into_iter()
+        .enumerate()
+    {
+        if index > 0 {
+            out.push(' ');
+        }
+        match module.attribute_type_key(attr) {
+            Some((name, ty)) => {
+                out.push_str(name);
+                out.push('(');
+                write_type(out, &module.types, ty);
+                out.push(')');
+            }
+            None => out.push_str(attr),
+        }
+    }
+}
+
 fn sorted_attribute_text(attrs: &[crate::Attribute]) -> String {
     sorted_attribute_text_and_comment(attrs).0
 }
@@ -4174,7 +4217,7 @@ fn print_function(
     }
     write_optional_calling_conv(out, function.calling_conv);
     for attr in function.ret_attrs.iter() {
-        out.push_str(&attr.0);
+        write_attributes(out, module, &attr.0);
         out.push(' ');
     }
     write_type_cached(out, &module.types, ret, cache);
@@ -4189,7 +4232,7 @@ fn print_function(
         let attrs = sorted_attribute_text(function.param_attrs(index));
         if !attrs.is_empty() {
             out.push(' ');
-            out.push_str(&attrs);
+            write_attributes(out, module, &attrs);
         }
         if function.local_name(index as u32).is_some() {
             out.push_str(" %");
@@ -4231,7 +4274,7 @@ fn print_function(
                 }
             } else if !is_group_attribute(&attr.0) && !attr.0.starts_with('"') {
                 out.push(' ');
-                out.push_str(&attr.0);
+                write_attributes(out, module, &attr.0);
             }
         }
     }
@@ -5373,7 +5416,7 @@ fn write_call(
     out.push(' ');
     write_optional_calling_conv(out, calling_conv);
     for attr in ret_attrs {
-        out.push_str(&attr.0);
+        write_attributes(out, module, &attr.0);
         out.push(' ');
     }
     let callee_addrspace = match callee.kind() {
@@ -5410,7 +5453,7 @@ fn write_call(
         out.push(' ');
         if let Some(attrs) = arg_attrs.get(index) {
             for attr in attrs.iter() {
-                out.push_str(&attr.0);
+                write_attributes(out, module, &attr.0);
                 out.push(' ');
             }
         }
@@ -5440,7 +5483,7 @@ fn write_call(
                     write_u64(out, u64::from(*group));
                 }
             } else {
-                out.push_str(&attr.0);
+                write_attributes(out, module, &attr.0);
             }
         }
     }

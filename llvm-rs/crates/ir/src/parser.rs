@@ -37,7 +37,7 @@ use crate::summary::{
     SummaryCall, SummaryFlags, SummaryKind, SummaryModule, SummaryRef, TypeIdCompatibleVtable,
     TypeIdSummary, ValueSummary, WpdByArg, WpdResolution,
 };
-use crate::ty::{FloatKind, INVALID_TYPE, Type, TypeId, write_i128, write_type, write_u64};
+use crate::ty::{FloatKind, INVALID_TYPE, Type, TypeId, write_i128, write_u64};
 use crate::value::{Operand, OperandKind};
 
 /// Parser error. Kept as an alias so callers can use the shared error type.
@@ -11707,18 +11707,11 @@ impl<'a> Parser<'a> {
             let ty = self.parse_type()?;
             self.reject_void(ty, type_span)?;
             self.expect_punct(')')?;
-            let mut type_text = String::new();
-            write_type(&mut type_text, &self.module.types, ty);
-            self.module.register_attribute_type(type_text.clone(), ty);
+            let attr = self.module.type_attribute(&name, ty);
             if let Some(keys) = &mut self.group_type_keys {
-                keys.push(type_text.clone());
+                keys.push(attr.0[name.len() + 1..attr.0.len() - 1].to_string());
             }
-            let mut text = String::with_capacity(name.len() + type_text.len() + 2);
-            text.push_str(&name);
-            text.push('(');
-            text.push_str(&type_text);
-            text.push(')');
-            return Ok(Attribute(text));
+            return Ok(attr);
         }
         if name.as_ref() == "nocapture" {
             return Ok(Attribute(crate::attrs::captures_text(0, 0)));
