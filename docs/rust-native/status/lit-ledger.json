@@ -1,7 +1,7 @@
 {
  "schema": 1,
  "generated_by": "utils/rust-native/rn_lit.py",
- "upstream_base": "d049f49a266580bcf95fc2bec6722dfdc89bbe88",
+ "upstream_base": "0bff4544448614be0a7165112d600827e284a0b0",
  "substitutions": {
   "llvm-as": "llvm-as-rust",
   "llvm-dis": "llvm-dis-rust"
@@ -13,13 +13,13 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 368,
-   "PASS": 947,
+   "FAIL": 369,
+   "PASS": 949,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 364,
+   "FAIL": 365,
    "PASS": 769,
    "UNSUPPORTED": 33,
    "XFAIL": 1
@@ -985,6 +985,14 @@
   "Assembler/generic-debug-node.ll": {
    "code": "PASS",
    "rust": true
+  },
+  "Assembler/gep-canonicalization-error.ll": {
+   "code": "PASS",
+   "rust": false
+  },
+  "Assembler/gep-canonicalization.ll": {
+   "code": "PASS",
+   "rust": false
   },
   "Assembler/getelementptr.ll": {
    "code": "PASS",
@@ -5007,6 +5015,10 @@
    "rust": false
   },
   "Verifier/nonnull-metadata.ll": {
+   "code": "FAIL",
+   "rust": true
+  },
+  "Verifier/nonnull.ll": {
    "code": "FAIL",
    "rust": true
   },
