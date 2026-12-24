@@ -3,10 +3,10 @@
 # upstream b780aab865ff
 # 49391 files, and 193 on which C++ gives no answer
 # same: 43317 (87.7%)
-# text: 3840 (7.8%)
+# text: 3841 (7.8%)
 # message: 852 (1.7%)
 # accepts: 214 (0.4%)
-# rejects: 1168 (2.4%)
+# rejects: 1167 (2.4%)
 # crash: 0 (0.0%)
 text Analysis/AliasSet/guards.ll
 text Analysis/AliasSet/intrinsics.ll
@@ -5141,7 +5141,7 @@ rejects Transforms/InstCombine/fmul.ll
 text Transforms/InstCombine/fold-zext-of-deinterleave.ll
 rejects Transforms/InstCombine/fp-floor-ceil.ll
 text Transforms/InstCombine/fpclass-from-dom-cond.ll
-rejects Transforms/InstCombine/freeze-integer-intrinsics.ll
+text Transforms/InstCombine/freeze-integer-intrinsics.ll
 rejects Transforms/InstCombine/fsh.ll
 rejects Transforms/InstCombine/gep-canonicalize-constant-indices.ll
 rejects Transforms/InstCombine/get_active_lane_mask.ll
