@@ -9489,6 +9489,50 @@ fn implicit_bit_counts_are_declared_per_call_like_llparser() {
 }
 
 #[test]
+fn an_undeclared_intrinsic_may_be_called_by_two_spellings() {
+    // The declaration for `@llvm.ctlz` has the other spelling's name.
+    let printed = roundtrip(
+        "define void @f() {\n  %a = call i32 @llvm.ctlz(i32 1, i1 false)\n  %b = call i64 @llvm.ctlz.i32(i64 1, i1 false)\n  ret void\n}\n",
+    );
+    assert_eq!(
+        body_lines(&printed),
+        [
+            "define void @f() {",
+            "  %a = call i32 @llvm.ctlz.i32(i32 1, i1 false)",
+            "  %b = call i64 @llvm.ctlz.i64(i64 1, i1 false)",
+            "declare i32 @llvm.ctlz.i32(i32, i1 immarg)",
+            "declare i64 @llvm.ctlz.i64(i64, i1 immarg)",
+        ],
+        "{printed}"
+    );
+}
+
+#[test]
+fn implicit_scalable_intrinsics_are_declared_per_call_like_llparser() {
+    // One undeclared short name called with several types: each type gets its
+    // own declaration, in the order C++ prints them.
+    let printed = roundtrip(
+        "define void @f() {\n  %a = call i64 @llvm.vscale()\n  %b = call i8 @llvm.vscale()\n  %c = call i64 @llvm.vscale()\n  %d = call <vscale x 4 x i32> @llvm.stepvector()\n  %e = call <2 x i8> @llvm.stepvector()\n  ret void\n}\n",
+    );
+    assert_eq!(
+        body_lines(&printed),
+        [
+            "define void @f() {",
+            "  %a = call i64 @llvm.vscale.i64()",
+            "  %b = call i8 @llvm.vscale.i8()",
+            "  %c = call i64 @llvm.vscale.i64()",
+            "  %d = call <vscale x 4 x i32> @llvm.stepvector.nxv4i32()",
+            "  %e = call <2 x i8> @llvm.stepvector.v2i8()",
+            "declare <2 x i8> @llvm.stepvector.v2i8()",
+            "declare <vscale x 4 x i32> @llvm.stepvector.nxv4i32()",
+            "declare i64 @llvm.vscale.i64()",
+            "declare i8 @llvm.vscale.i8()",
+        ],
+        "{printed}"
+    );
+}
+
+#[test]
 fn implicit_bit_count_errors_match_llparser() {
     // An implicit call whose signature is neither valid nor upgradable gets
     // `Intrinsic::isSignatureValid`'s message at the reference. Using the
