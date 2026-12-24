@@ -540,7 +540,9 @@ struct Writer<'a> {
     attr_groups: Vec<u64>,
     paramattr_groups: Vec<(u32, Arc<Vec<Attribute>>)>,
     paramattr_group_ids: FastHashMap<(u32, Arc<Vec<Attribute>>), u64>,
-    paramattr_group_ptr_ids: FastHashMap<(u32, usize), u64>,
+    /// The lists long enough to be worth it, by address: each entry keeps its
+    /// list, so that the address stays that list's.
+    paramattr_group_ptr_ids: FastHashMap<(u32, usize), (u64, Arc<Vec<Attribute>>)>,
     paramattr_lists: Vec<Arc<[u64]>>,
     paramattr_list_ids: FastHashMap<Arc<[u64]>, u32>,
     local_values: Vec<u32>,
@@ -1369,32 +1371,33 @@ impl<'a> Writer<'a> {
             if attrs.is_empty() {
                 continue;
             }
-            // Only wide lists are expensive to hash again. Keeping the
-            // pointer index to them avoids a table entry for every narrow
+            // Only long lists are expensive to hash again. Keeping the
+            // pointer index to them avoids a table entry for every short
             // list, which dominated peak memory on large modules.
-            let cache_pointer = attrs.len() > 8;
+            let long = attrs.len() > 8 || attrs.iter().any(|attr| attr.0.len() > 64);
             let ptr_key = (index, Arc::as_ptr(&attrs) as usize);
-            let cached = cache_pointer
-                .then(|| self.paramattr_group_ptr_ids.get(&ptr_key).copied())
+            let cached = long
+                .then(|| self.paramattr_group_ptr_ids.get(&ptr_key))
                 .flatten();
-            let group = if let Some(id) = cached {
-                id
+            let group = if let Some((id, _)) = cached {
+                *id
             } else {
-                let key = (index, Arc::clone(&attrs));
-                if let Some(id) = self.paramattr_group_ids.get(&key) {
-                    *id
-                } else {
-                    let id = self.paramattr_groups.len() as u64 + 1;
-                    self.paramattr_group_ids.insert(key.clone(), id);
-                    self.paramattr_groups.push(key);
-                    // Only a retained allocation can be keyed by address.
-                    // A content hit leaves `attrs` temporary and its address
-                    // reusable by the next list.
-                    if cache_pointer {
-                        self.paramattr_group_ptr_ids.insert(ptr_key, id);
+                // A list nothing else holds is not seen again.
+                let shared = Arc::strong_count(&attrs) > 1;
+                let key = (index, attrs);
+                let id = match self.paramattr_group_ids.get(&key) {
+                    Some(id) => *id,
+                    None => {
+                        let id = self.paramattr_groups.len() as u64 + 1;
+                        self.paramattr_group_ids.insert(key.clone(), id);
+                        self.paramattr_groups.push(key.clone());
+                        id
                     }
-                    id
+                };
+                if long && shared {
+                    self.paramattr_group_ptr_ids.insert(ptr_key, (id, key.1));
                 }
+                id
             };
             #[cfg(test)]
             if index == function_attr_index() {
