@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 304,
-   "PASS": 1011,
+   "FAIL": 302,
+   "PASS": 1013,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 300,
-   "PASS": 833,
+   "FAIL": 298,
+   "PASS": 835,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -1539,7 +1539,7 @@
    "rust": true
   },
   "Assembler/invalid-mdnode-vector.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-mdnode-vector2.ll": {
@@ -2271,7 +2271,7 @@
    "rust": true
   },
   "Bitcode/DIGlobalVariableExpression2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Bitcode/DIImportedEntity_backward.ll": {

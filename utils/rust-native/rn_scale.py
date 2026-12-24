@@ -70,6 +70,7 @@ import tempfile
 import time
 from pathlib import Path
 
+import rn_bitcode_shapes
 import rn_typed_bitcode
 
 SHAPES = {}
@@ -1445,6 +1446,165 @@ def implicit_section_shared_list(n):
     """N declarations share one attribute list of "implicit-section-name" and
     N string attributes: the reader must strip the section once per list."""
     return rn_typed_bitcode.implicit_section_shared_list(n)
+
+
+@shape(1000)
+def memcpy_declaration_merges(n):
+    """N memcpy spellings with an alignment operand that upgrade to one."""
+    s = "".join(
+        f"declare void @llvm.memcpy.p0i8.p0i8.a{k}.i64(ptr, ptr, i64, i32, i1)\n"
+        for k in range(n)
+    )
+    s += "define void @f(ptr %a, ptr %b) {\n"
+    for k in range(n):
+        s += f"  call void @llvm.memcpy.p0i8.p0i8.a{k}.i64(ptr %a, ptr %b, i64 8, i32 1, i1 false)\n"
+    return s + "  ret void\n}\n"
+
+
+@shape(2000)
+def struct_chain_allocas(n):
+    """A chain of N structs, each in the next, and one alloca of each."""
+    s = "%t0 = type { i32 }\n"
+    s += "".join(f"%t{k} = type {{ %t{k - 1}, i8 }}\n" for k in range(1, n))
+    s += "define void @f() {\n"
+    s += "".join(f"  %a{k} = alloca %t{k}\n" for k in range(n))
+    return s + "  ret void\n}\n"
+
+
+@shape(2000)
+def wide_struct_alignment(n):
+    """N allocas of one N-field struct."""
+    s = "%t = type { " + ", ".join(["i32"] * n) + " }\n"
+    s += "define void @f() {\n"
+    s += "".join(f"  %a{k} = alloca %t\n" for k in range(n))
+    return s + "  ret void\n}\n"
+
+
+@shape(1000)
+def long_datalayout_queries(n):
+    """N specifications in the layout string and N entities that ask it."""
+    s = 'target datalayout = "e' + "".join(f"-i{k + 65}:64" for k in range(n)) + '"\n'
+    s += "define void @f(ptr %p) {\n"
+    for k in range(n):
+        s += f"  %a{k} = alloca i{k + 65}\n  call void @g{k}()\n"
+    s += "  ret void\n}\n"
+    return s + "".join(f"declare void @g{k}()\n" for k in range(n))
+
+
+@shape(20000)
+def float_literal_digits(n):
+    """One literal with N digits, and one with N zeros at its end."""
+    return f"@a = global double 1.{'3' * n}\n@b = global double 1{'0' * 30}.{'0' * n}\n"
+
+
+@shape(2000)
+def lifetime_pointer_chain(n):
+    """N lifetime calls on the end of a chain of N zero offsets."""
+    s = "declare void @llvm.lifetime.start.p0(i64, ptr)\n"
+    s += "define void @f() {\n  %g0 = alloca [4 x i32]\n"
+    s += "".join(
+        f"  %g{k} = getelementptr i32, ptr %g{k - 1}, i64 0\n" for k in range(1, n)
+    )
+    call = f"  call void @llvm.lifetime.start.p0(i64 4, ptr %g{n - 1})\n"
+    return s + call * n + "  ret void\n}\n"
+
+
+@shape(2000)
+def wide_struct_constant_geps(n):
+    """N constant addresses in one global of N fields."""
+    s = "%s = type { " + ", ".join(["i32"] * n) + " }\n@g = global %s zeroinitializer\n"
+    return s + "".join(
+        f"@p{k} = global ptr getelementptr (%s, ptr @g, i32 0, i32 {k})\n" for k in range(n)
+    )
+
+
+@shape(1000)
+def stores_of_an_incomplete_struct(n):
+    """N accesses to a struct of N fields whose last field is defined last,
+    each after the definition of another type."""
+    s = "%w = type { " + "i32, " * n + "%late }\n"
+    for k in range(n):
+        s += f"define void @f{k}(ptr %p) {{\n  store %w zeroinitializer, ptr %p, align 4\n"
+        s += "  %a = load %w, ptr %p, align 4\n  %b = alloca %w, align 4\n  ret void\n}\n"
+        s += f"%t{k} = type {{ i32 }}\n@g{k} = external global %w\n"
+    return s + "%late = type { i8 }\n"
+
+
+@shape(2000)
+def late_bool_compares(n):
+    """N types before i1 in the type table, and N comparisons."""
+    s = "".join(f"@g{k} = global [{k + 1} x i8] zeroinitializer\n" for k in range(n))
+    s += "define void @f(i32 %a) {\n"
+    s += "".join(f"  %c{k} = icmp eq i32 %a, {k}\n" for k in range(n))
+    return s + "  ret void\n}\n"
+
+
+@shape(2000)
+def summary_name_attachments(n):
+    """N summary entries that name one global of N attachments."""
+    s = "@g = global i32 0" + "".join(f", !k{k} !0" for k in range(n)) + "\n!0 = !{}\n"
+    s += '^0 = module: (path: "m", hash: (0, 0, 0, 0, 0))\n'
+    flags = (
+        "linkage: external, visibility: default, notEligibleToImport: 0, live: 0,"
+        " dsoLocal: 0, canAutoHide: 0, importType: definition"
+    )
+    variable = f"(module: ^0, flags: ({flags}), varFlags: (readonly: 0, writeonly: 0, constant: 0))"
+    return s + "".join(
+        f'^{k + 1} = gv: (name: "g", summaries: (variable: {variable}))\n' for k in range(n)
+    )
+
+
+@shape(4000)
+def shared_wide_attribute_list(n):
+    """N calls of one group whose text grows with N."""
+    s = "declare void @g()\ndefine void @f() {\n" + "  call void @g() #0\n" * n
+    return s + f'  ret void\n}}\nattributes #0 = {{ "long"="{"x" * (64 * n)}" }}\n'
+
+
+# Nesting that C++ LLVM reads with one stack frame per level, and crashes on.
+@shape(4000, rust_only=True)
+def nested_metadata(n):
+    """N tuples, N locations and N lists of a generic node, each in the next."""
+    location = "!DILocation(line: 1, scope: !1, inlinedAt: "
+    return (
+        "!named = !{!0, !2, !3}\n!0 = " + "!{" * n + "}" * n + "\n"
+        "!1 = distinct !DISubprogram(name: \"f\", type: !4, unit: !6)\n"
+        "!2 = !{" + location * n + "null" + ")" * n + "}\n"
+        "!3 = !{" + "!GenericDINode(tag: 1, operands: {" * n + "})" * n + "}\n"
+        "!4 = !DISubroutineType(types: !5)\n!5 = !{null}\n"
+        "!6 = distinct !DICompileUnit(language: DW_LANG_C99, file: !7)\n"
+        '!7 = !DIFile(filename: "a", directory: "b")\n'
+        '!llvm.dbg.cu = !{!6}\n!llvm.module.flags = !{!8}\n'
+        '!8 = !{i32 2, !"Debug Info Version", i32 3}\n'
+    )
+
+
+@shape(4000, rust_only=True)
+def nested_constants(n):
+    """N of each constant expression, each an operand of the next."""
+    s = "@g = global i8 0\n"
+    base = "ptrtoint (ptr @g to i64)"
+    for k, (ty, head, tail) in enumerate([
+        ("ptr", "getelementptr (i8, ptr ", ", i64 1)"),
+        ("ptr", "getelementptr (i8, ptr @g, i64 ptrtoint (ptr ", " to i64))"),
+        ("i64", "add (i64 ", ", i64 1)"),
+        ("i64", f"sub (i64 {base}, i64 ", ")"),
+        ("i64", "ptrtoint (ptr inttoptr (i32 trunc (i64 ", " to i32) to ptr) to i64)"),
+        ("ptr", "ptrauth (ptr @g, i32 0, i64 1, ptr ", ")"),
+        (
+            "i64",
+            "extractelement (<vscale x 2 x i64> insertelement"
+            " (<vscale x 2 x i64> poison, i64 ",
+            ", i32 1), i32 0)",
+        ),
+    ]):
+        inner = "@g" if ty == "ptr" else base
+        s += f"@p{k} = global {ty} " + head * n + inner + tail * n + "\n"
+    return s
+
+
+for generator, base in rn_bitcode_shapes.SHAPES:
+    shape(base)(generator)
 
 
 def pin_to_one_cpu() -> None:
