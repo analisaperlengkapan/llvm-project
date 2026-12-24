@@ -12758,7 +12758,7 @@ fn retarget_operand_type(types: &TypeTable, operand: &mut Operand, expected: Typ
     Ok(())
 }
 
-fn operand_const_id(operand: Operand) -> Option<ConstId> {
+pub(crate) fn operand_const_id(operand: Operand) -> Option<ConstId> {
     match operand.kind() {
         OperandKind::Const(id) => Some(id),
         _ => None,

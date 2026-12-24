@@ -29,7 +29,7 @@ use crate::linkage::{Linkage, Visibility};
 use crate::module::{
     CodeModel, ComdatSelection, DllStorageClass, Global, GlobalId, GlobalKind, Metadata,
     MetadataId, MetadataOperand, Module, ThreadLocal, UseListOrder as ModuleUseListOrder,
-    UseListTarget, canonicalize_section_name,
+    UseListTarget, canonicalize_section_name, operand_const_id,
 };
 use crate::names::{decode_name_bytes, quote_bytes, unescape_lexed_name, write_quoted_bytes};
 use crate::summary::{
@@ -1332,12 +1332,12 @@ impl<'a> Lexer<'a> {
                 }
                 b'!' => {
                     self.pos += 1;
-                    if self.peek_byte() == Some(b'{') {
-                        return Ok(Some(self.token(TokenKind::Punct('!'), start)));
-                    }
                     if self.peek_byte() == Some(b'"') {
                         let bytes = self.read_quoted(start)?;
                         return Ok(Some(self.token(TokenKind::MetaStr(bytes), start)));
+                    }
+                    if !self.peek_byte().is_some_and(is_name_char) {
+                        return Ok(Some(self.token(TokenKind::Punct('!'), start)));
                     }
                     let name = self.read_sigil_name(start)?;
                     return Ok(Some(self.meta_token(name, start)));
@@ -7099,7 +7099,7 @@ impl<'a> TokenWindow<'a> {
     }
 }
 
-enum DebugFieldValue {
+enum DebugFieldValue<'a> {
     Null,
     Meta(MetadataId),
     Str(Vec<u8>),
@@ -7113,12 +7113,72 @@ enum DebugFieldValue {
     Signed(i64),
     WideSigned(i128),
     MetaList(Vec<Option<MetadataId>>),
+    /// A node written in the field and read up to its first operand or field.
+    /// The finished node takes its place, so no list of fields holds one.
+    Open(Box<OpenNode<'a>>),
 }
 
-fn debug_field<'a>(
-    fields: &'a [(&str, DebugFieldValue)],
+/// A metadata node whose operands or fields are still being read.
+enum OpenNode<'a> {
+    Tuple {
+        operands: Vec<MetadataOperand>,
+        /// The last operand is complete: a comma or the end follows.
+        after: bool,
+    },
+    Debug(OpenDebugNode<'a>),
+}
+
+/// A specialized node whose fields are still being read.
+struct OpenDebugNode<'a> {
+    tag: Cow<'a, str>,
+    span: Span,
+    distinct: bool,
+    table: &'static [Field],
+    values: Vec<(&'a str, DebugFieldValue<'a>)>,
+    /// The fields already read, by their place in the table.
+    seen: u32,
+    /// Fields are usually written in the table's order: look for each from
+    /// the one after the last.
+    next: usize,
+    /// The last field is complete: a comma or the end follows.
+    after: bool,
+    /// The operands read so far of a list field, and whether the last one is
+    /// complete.
+    list: Option<Vec<Option<MetadataId>>>,
+    after_operand: bool,
+}
+
+impl OpenNode<'_> {
+    /// Takes the node just read as the operand or field it was read for.
+    fn accept(&mut self, id: MetadataId) {
+        match self {
+            OpenNode::Tuple { operands, after } => {
+                operands.push(MetadataOperand::Inline(id));
+                *after = true;
+            }
+            OpenNode::Debug(node) => {
+                if let Some(list) = &mut node.list {
+                    list.push(Some(id));
+                    node.after_operand = true;
+                } else {
+                    let field = &node.table[node.next - 1];
+                    node.values.push((field.name, DebugFieldValue::Meta(id)));
+                    node.after = true;
+                }
+            }
+        }
+    }
+}
+
+enum OperandStart<'a> {
+    Operand(MetadataOperand),
+    Open(Box<OpenNode<'a>>),
+}
+
+fn debug_field<'f, 'a>(
+    fields: &'f [(&str, DebugFieldValue<'a>)],
     name: &str,
-) -> Option<&'a DebugFieldValue> {
+) -> Option<&'f DebugFieldValue<'a>> {
     fields
         .iter()
         .find_map(|(field, value)| (*field == name).then_some(value))
@@ -7347,6 +7407,47 @@ impl AggregateFrame {
     }
 }
 
+/// A constant whose operands or elements are still being read.
+struct OpenConstant {
+    kind: OpenConstantKind,
+    /// The type the constant is used as, which may be `INVALID_TYPE`.
+    ty: TypeId,
+    span: Span,
+    /// Where its operands start in `Parser::open_operands`.
+    operands: usize,
+    /// The written type of the operand being read.
+    operand_ty: TypeId,
+    uses: Option<UseScope>,
+}
+
+enum OpenConstantKind {
+    Aggregate(AggregateFrame),
+    Gep {
+        flags: u32,
+        inrange: Option<(i128, i128)>,
+        source_ty: TypeId,
+    },
+    ExtractElement,
+    InsertElement,
+    ShuffleVector,
+    Splat,
+    Ptrauth,
+    NoCfi,
+    DsoLocalEquivalent,
+    Cast(CastOp),
+    Binary {
+        op: BinOp,
+        flags: u32,
+    },
+}
+
+/// What was there when a constant with its own use frame started.
+#[derive(Clone, Copy)]
+struct UseScope {
+    constants: usize,
+    results: usize,
+}
+
 /// The use-list ranks of one value, indexed by use creation order.
 ///
 /// A new use gets rank zero and shifts every existing rank up; the ranks are
@@ -7476,7 +7577,7 @@ struct Parser<'a> {
     debug_node_cache: FastHashMap<u64, MetadataId>,
     empty_di_expression: Option<MetadataId>,
     di_expression_cache: FastHashMap<&'a str, MetadataId>,
-    debug_fields: Vec<(&'a str, DebugFieldValue)>,
+    debug_fields: Vec<(&'a str, DebugFieldValue<'a>)>,
     /// Stacks (nested nodes push above their parent and pop when done) of
     /// field and flag-name positions, parallel to `debug_fields`.
     metadata_operand_scratch: Vec<MetadataOperand>,
@@ -7533,6 +7634,11 @@ struct Parser<'a> {
     use_frames: Vec<Vec<UseKey>>,
     /// Constants returned by the frames under the current one.
     frame_results: Vec<ConstId>,
+    /// The constants being read, each inside the one before it, and the
+    /// operands read so far. Nested constants are kept here, so the nesting
+    /// depth of the input does not use the thread's stack.
+    open_constants: Vec<OpenConstant>,
+    open_operands: Vec<Operand>,
     /// Uses of the constants built so far, in the order LLVM creates them:
     /// a constant's operand uses follow those of the constants inside it.
     pending_uses: Vec<UseKey>,
@@ -7610,6 +7716,8 @@ impl<'a> Parser<'a> {
             const_exprs: FastHashMap::default(),
             use_frames: Vec::new(),
             frame_results: Vec::new(),
+            open_constants: Vec::new(),
+            open_operands: Vec::new(),
             pending_uses: Vec::new(),
             saw_debug_record: false,
             saw_debug_intrinsic: false,
@@ -8490,141 +8598,291 @@ impl<'a> Parser<'a> {
         (self.module.metadata(existing) == metadata).then_some(existing)
     }
 
+    /// The nodes of `LLParser::parseNamedMetadata`: numbers, and expressions,
+    /// which are the only nodes it reads in place.
     fn parse_named_metadata_list(&mut self) -> Result<Vec<MetadataId>> {
-        self.expect_punct('!')?;
+        if !self.eat_punct('!') {
+            return Err(self.error("Expected '!' here"));
+        }
         self.expect_punct('{')?;
         let mut nodes = Vec::new();
         if self.eat_punct('}') {
             return Ok(nodes);
         }
         loop {
-            if self.at_debug_tag() {
-                let token = self.take();
-                let TokenKind::Meta(name) = token.kind else {
-                    unreachable!("debug tag token changed");
-                };
-                let (node, _) = self.parse_debug_node(&name, token.span, false)?;
-                let hash = hash_debug_entry(&node);
-                if let Some(hash) = hash
-                    && let Some(existing) = self.cached_debug_node(hash, &node)
-                {
-                    nodes.push(existing);
-                    continue;
+            let token = self.take();
+            // LLLexer reads `!` apart from what follows it, a name aside.
+            let after_bang = Span {
+                start: token.span.start + 1,
+                end: token.span.end,
+            };
+            match token.kind {
+                TokenKind::Meta(name) if token.numeric => {
+                    let number = name.parse::<u32>().map_err(|_| {
+                        Error::parse_at("expected 32-bit integer (too large)", after_bang)
+                    })?;
+                    nodes.push(self.metadata_ref(number)?);
                 }
-                let id = self.module.add_metadata(node);
-                if let Some(hash) = hash {
-                    self.debug_node_cache.entry(hash).or_insert(id);
+                TokenKind::Meta(name) if name == "DIExpression" => {
+                    let (node, _) = self.parse_debug_node(name, token.span, false)?;
+                    let hash = hash_debug_entry(&node);
+                    let existing = hash.and_then(|hash| self.cached_debug_node(hash, &node));
+                    nodes.push(existing.unwrap_or_else(|| {
+                        let id = self.add_inline_node(node, true);
+                        if let Some(hash) = hash {
+                            self.debug_node_cache.entry(hash).or_insert(id);
+                        }
+                        id
+                    }));
                 }
-                self.mark_metadata_resolved(id);
-                nodes.push(id);
-            } else if self.at_punct('!') {
-                let (node, resolved) = self.parse_metadata_node_with_resolution(false)?;
-                let id = self.module.add_metadata(node);
-                if resolved {
-                    self.mark_metadata_resolved(id);
-                }
-                nodes.push(id);
-            } else {
-                let token = self.take();
-                let TokenKind::Meta(name) = token.kind else {
+                TokenKind::Meta(name) if name == "DIArgList" => {
                     return Err(Error::parse_at(
-                        "named metadata entries must be metadata nodes",
-                        token.span,
-                    ));
-                };
-                if !token.numeric {
-                    return Err(Error::parse_at(
-                        "named metadata entries must be metadata nodes",
+                        "found DIArgList outside of function",
                         token.span,
                     ));
                 }
-                let number = name
-                    .parse::<u32>()
-                    .map_err(|_| Error::parse_at("invalid metadata number", token.span))?;
-                nodes.push(self.metadata_ref(number)?);
-            }
-            if self.eat_metadata_comma() {
-                if self.at_punct('}') {
-                    return Err(self.error("expected a metadata node after ','"));
+                // `! 0`.
+                TokenKind::Punct('!') => nodes.push(self.parse_metadata_number()?),
+                TokenKind::MetaStr(_) => {
+                    return Err(Error::parse_at("expected integer", after_bang));
                 }
-                continue;
+                _ => return Err(Error::parse_at("Expected '!' here", token.span)),
             }
-            self.expect_punct('}')?;
-            break;
+            if !self.eat_metadata_comma() {
+                break;
+            }
+        }
+        if !self.eat_punct('}') {
+            return Err(self.error("expected end of metadata node"));
         }
         Ok(nodes)
+    }
+
+    /// `LLParser::parseMDNodeID`, after a `!` that the lexer read apart from
+    /// the number.
+    fn parse_metadata_number(&mut self) -> Result<MetadataId> {
+        let token = self.take();
+        match token.kind {
+            TokenKind::Int(value) if !token.negative => {
+                let number = u32::try_from(value).map_err(|_| {
+                    Error::parse_at("expected 32-bit integer (too large)", token.span)
+                })?;
+                self.metadata_ref(number)
+            }
+            _ => Err(Error::parse_at("expected integer", token.span)),
+        }
     }
 
     /// `LLParser::parseSpecializedMDNode`, from the token after the node's
     /// name. The caller has checked `tag` with [`debug::is_tag`].
     fn parse_debug_node(
         &mut self,
-        tag: &str,
+        tag: Cow<'a, str>,
         tag_span: Span,
         distinct: bool,
     ) -> Result<(Metadata, bool)> {
+        match self.parse_debug_node_without_fields(&tag, tag_span, distinct)? {
+            Some(metadata) => Ok((metadata, true)),
+            None => {
+                let node = self.open_debug_node(tag, tag_span, distinct);
+                self.parse_open_node(node)
+            }
+        }
+    }
+
+    /// Reads the rest of `node`. The nodes around the one being read are kept
+    /// in a list, so the nesting depth of the input does not use the thread's
+    /// stack. Returns whether every operand is a resolved node, too.
+    fn parse_open_node(&mut self, mut node: OpenNode<'a>) -> Result<(Metadata, bool)> {
+        let mut outer = Vec::new();
+        loop {
+            let nested = match &mut node {
+                OpenNode::Tuple { operands, after } => self.read_tuple_operands(operands, after)?,
+                OpenNode::Debug(debug) => self.read_debug_fields(debug)?,
+            };
+            if let Some(nested) = nested {
+                outer.push(std::mem::replace(&mut node, *nested));
+                continue;
+            }
+            let (metadata, resolved) = match &mut node {
+                OpenNode::Tuple { operands, .. } => {
+                    let operands = std::mem::take(operands);
+                    let resolved = self.metadata_operands_resolved(&operands);
+                    let distinct = false;
+                    (Metadata::Node { distinct, operands }, resolved)
+                }
+                OpenNode::Debug(debug) => (self.finish_debug_node(debug)?, true),
+            };
+            let Some(parent) = outer.pop() else {
+                return Ok((metadata, resolved));
+            };
+            node = parent;
+            node.accept(self.add_inline_node(metadata, resolved));
+        }
+    }
+
+    fn add_inline_node(&mut self, metadata: Metadata, resolved: bool) -> MetadataId {
+        let id = self.module.add_metadata(metadata);
+        if resolved {
+            self.mark_metadata_resolved(id);
+        }
+        id
+    }
+
+    /// Reads a specialized node up to its first field, or all of it when it
+    /// has no fields.
+    fn parse_debug_node_without_fields(
+        &mut self,
+        tag: &str,
+        span: Span,
+        distinct: bool,
+    ) -> Result<Option<Metadata>> {
         if !distinct && matches!(tag, "DICompileUnit" | "DIAssignID") {
             let parens = if tag == "DIAssignID" { "()" } else { "" };
             return Err(Error::parse_at(
                 format!("missing 'distinct', required for !{tag}{parens}"),
-                tag_span,
+                span,
             ));
         }
         self.expect_debug_punct('(')?;
-        if tag == "DIExpression" {
+        let kind = if tag == "DIExpression" {
             let elements = self.parse_debug_expression_elements()?;
-            return Ok((
-                Metadata::Debug(Box::new(DebugNode {
-                    distinct,
-                    kind: DebugKind::Expression { elements },
-                })),
-                true,
-            ));
-        }
-        if tag == "DIAssignID" {
+            DebugKind::Expression { elements }
+        } else if tag == "DIAssignID" {
             self.expect_debug_punct(')')?;
-            let kind = DebugKind::AssignId;
-            return Ok((
-                Metadata::Debug(Box::new(DebugNode { distinct, kind })),
-                true,
-            ));
-        }
-        let table = debug_fields::fields(tag);
+            DebugKind::AssignId
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(Metadata::Debug(Box::new(DebugNode {
+            distinct,
+            kind,
+        }))))
+    }
+
+    /// A specialized node before its first field.
+    #[inline(always)]
+    fn open_debug_node(&mut self, tag: Cow<'a, str>, span: Span, distinct: bool) -> OpenNode<'a> {
+        let table = debug_fields::fields(&tag);
         let mut values = std::mem::take(&mut self.debug_fields);
         values.clear();
-        // The fields already read, by their place in the table.
-        let mut seen = 0u32;
-        // Fields are usually written in the table's order: look for each
-        // from the one after the last.
-        let mut next = 0;
-        if !self.at_punct(')') {
-            loop {
-                let label = self.parse_debug_field_label()?;
-                let found = (next..table.len())
-                    .chain(0..next)
-                    .find(|&index| table[index].name == label.0);
-                let Some(index) = found else {
-                    return Err(Error::parse_at(
-                        format!("invalid field '{}'", label.0),
-                        label.1,
-                    ));
-                };
-                let field = &table[index];
-                if seen & (1 << index) != 0 {
-                    return Err(Error::parse_at(
-                        format!("field '{}' cannot be specified more than once", field.name),
-                        label.1,
-                    ));
-                }
-                seen |= 1 << index;
-                next = index + 1;
-                let value = self.parse_debug_field(field)?;
-                values.push((field.name, value));
+        OpenNode::Debug(OpenDebugNode {
+            tag,
+            span,
+            distinct,
+            table,
+            values,
+            seen: 0,
+            next: 0,
+            after: false,
+            list: None,
+            after_operand: false,
+        })
+    }
+
+    /// Reads the fields of `node` up to its end, or up to a node written
+    /// inside it, which it returns.
+    fn read_debug_fields(
+        &mut self,
+        node: &mut OpenDebugNode<'a>,
+    ) -> Result<Option<Box<OpenNode<'a>>>> {
+        let table = node.table;
+        let mut after = node.after;
+        if node.list.is_some() {
+            if let Some(nested) = self.read_debug_node_list(node)? {
+                return Ok(Some(nested));
+            }
+            after = true;
+        }
+        loop {
+            if after {
                 if !self.eat_metadata_comma() {
-                    break;
+                    return Ok(None);
+                }
+            } else if self.at_punct(')') {
+                return Ok(None);
+            }
+            let label = self.parse_debug_field_label()?;
+            let found = (node.next..table.len())
+                .chain(0..node.next)
+                .find(|&index| table[index].name == label.0);
+            let Some(index) = found else {
+                return Err(Error::parse_at(
+                    format!("invalid field '{}'", label.0),
+                    label.1,
+                ));
+            };
+            let field = &table[index];
+            if node.seen & (1 << index) != 0 {
+                return Err(Error::parse_at(
+                    format!("field '{}' cannot be specified more than once", field.name),
+                    label.1,
+                ));
+            }
+            node.seen |= 1 << index;
+            node.next = index + 1;
+            if matches!(field.ty, FieldType::NodeList) {
+                self.expect_debug_punct('{')?;
+                node.list = Some(Vec::new());
+                node.after_operand = false;
+                if let Some(nested) = self.read_debug_node_list(node)? {
+                    return Ok(Some(nested));
+                }
+            } else {
+                match self.start_debug_field(field)? {
+                    DebugFieldValue::Open(nested) => return Ok(Some(nested)),
+                    value => node.values.push((field.name, value)),
                 }
             }
+            after = true;
         }
+    }
+
+    /// `MDFieldList` (parseMDNodeVector) after its `{`: reads operands up to
+    /// the end of the list, which becomes the field's value, or up to a node
+    /// written inside it.
+    fn read_debug_node_list(
+        &mut self,
+        node: &mut OpenDebugNode<'a>,
+    ) -> Result<Option<Box<OpenNode<'a>>>> {
+        let list = node.list.get_or_insert_default();
+        let after = &mut node.after_operand;
+        loop {
+            let ends = if *after {
+                !self.eat_metadata_comma()
+            } else {
+                self.at_punct('}')
+            };
+            if ends {
+                if !self.eat_punct('}') {
+                    return Err(self.error("expected end of metadata node"));
+                }
+                let list = DebugFieldValue::MetaList(std::mem::take(list));
+                node.list = None;
+                node.values.push((node.table[node.next - 1].name, list));
+                return Ok(None);
+            }
+            *after = false;
+            match self.parse_debug_node_field("operands", true)? {
+                DebugFieldValue::Meta(id) => list.push(Some(id)),
+                DebugFieldValue::Open(nested) => return Ok(Some(nested)),
+                _ => list.push(None),
+            }
+            *after = true;
+        }
+    }
+
+    /// Reads the end of a specialized node and builds it.
+    fn finish_debug_node(&mut self, node: &mut OpenDebugNode<'a>) -> Result<Metadata> {
+        let OpenDebugNode {
+            ref tag,
+            span,
+            distinct,
+            table,
+            ref mut values,
+            seen,
+            ..
+        } = *node;
         let close = self.peek().span;
         self.expect_debug_punct(')')?;
         // REQUIRE_FIELD: at the closing parenthesis, in the table's order.
@@ -8639,14 +8897,14 @@ impl<'a> Parser<'a> {
         let metadata = if tag == "DILocation" {
             Metadata::Location {
                 distinct,
-                location: self.build_debug_location(&values),
+                location: self.build_debug_location(values),
             }
         } else {
-            let kind = self.build_debug_kind(tag, tag_span, distinct, &values)?;
+            let kind = self.build_debug_kind(tag, span, distinct, values)?;
             Metadata::Debug(Box::new(DebugNode { distinct, kind }))
         };
-        self.debug_fields = values;
-        Ok((metadata, true))
+        self.debug_fields = std::mem::take(values);
+        Ok(metadata)
     }
 
     /// `parseToken` with the text LLParser gives in a specialized node.
@@ -8674,7 +8932,7 @@ impl<'a> Parser<'a> {
     }
 
     /// `LLParser::parseMDField` for each type of field.
-    fn parse_debug_field(&mut self, field: &Field) -> Result<DebugFieldValue> {
+    fn start_debug_field(&mut self, field: &Field) -> Result<DebugFieldValue<'a>> {
         let name = field.name;
         match field.ty {
             FieldType::Unsigned(limit) => self.parse_debug_unsigned(name, limit),
@@ -8706,7 +8964,7 @@ impl<'a> Parser<'a> {
             }
             FieldType::Node => self.parse_debug_node_field(name, true),
             FieldType::NonNullNode => self.parse_debug_node_field(name, false),
-            FieldType::NodeList => self.parse_debug_node_list(),
+            FieldType::NodeList => unreachable!("a list field is read operand by operand"),
             FieldType::SignedOrNode if self.debug_integer().is_some() => {
                 self.parse_debug_signed(name, i64::MIN, i64::MAX)
             }
@@ -8795,7 +9053,7 @@ impl<'a> Parser<'a> {
     }
 
     /// `MDUnsignedField`.
-    fn parse_debug_unsigned(&mut self, name: &str, limit: u64) -> Result<DebugFieldValue> {
+    fn parse_debug_unsigned(&mut self, name: &str, limit: u64) -> Result<DebugFieldValue<'a>> {
         let Some((value, false)) = self.debug_integer() else {
             return Err(self.error("expected unsigned integer"));
         };
@@ -8809,7 +9067,12 @@ impl<'a> Parser<'a> {
     }
 
     /// `MDSignedField`.
-    fn parse_debug_signed(&mut self, name: &str, min: i64, max: i64) -> Result<DebugFieldValue> {
+    fn parse_debug_signed(
+        &mut self,
+        name: &str,
+        min: i64,
+        max: i64,
+    ) -> Result<DebugFieldValue<'a>> {
         let Some((value, negative)) = self.debug_integer() else {
             return Err(self.error("expected signed integer"));
         };
@@ -8830,7 +9093,7 @@ impl<'a> Parser<'a> {
     }
 
     /// `MDAPSIntField`, once [`Self::debug_integer`] has seen an integer.
-    fn take_debug_integer(&mut self) -> Result<DebugFieldValue> {
+    fn take_debug_integer(&mut self) -> Result<DebugFieldValue<'a>> {
         let negative = self.peek().negative;
         let value = match self.peek_kind() {
             TokenKind::Int(value) => {
@@ -8876,7 +9139,11 @@ impl<'a> Parser<'a> {
     }
 
     /// `MDField`.
-    fn parse_debug_node_field(&mut self, name: &str, allow_null: bool) -> Result<DebugFieldValue> {
+    fn parse_debug_node_field(
+        &mut self,
+        name: &str,
+        allow_null: bool,
+    ) -> Result<DebugFieldValue<'a>> {
         if self.at_ident("null") {
             if !allow_null {
                 return Err(self.error(format!("'{name}' cannot be null")));
@@ -8895,35 +9162,17 @@ impl<'a> Parser<'a> {
         if !starts_metadata {
             return Err(self.error("expected metadata operand"));
         }
-        Ok(match self.parse_metadata_operand(None)? {
-            MetadataOperand::Null => DebugFieldValue::Null,
-            MetadataOperand::Inline(id) | MetadataOperand::Node(id) => DebugFieldValue::Meta(id),
+        Ok(match self.start_metadata_operand(None)? {
+            OperandStart::Operand(MetadataOperand::Null) => DebugFieldValue::Null,
+            OperandStart::Operand(MetadataOperand::Inline(id) | MetadataOperand::Node(id)) => {
+                DebugFieldValue::Meta(id)
+            }
+            OperandStart::Open(node) => DebugFieldValue::Open(node),
         })
     }
 
-    /// `MDFieldList`: parseMDNodeVector.
-    fn parse_debug_node_list(&mut self) -> Result<DebugFieldValue> {
-        self.expect_debug_punct('{')?;
-        let mut values = Vec::new();
-        if !self.at_punct('}') {
-            loop {
-                match self.parse_debug_node_field("operands", true)? {
-                    DebugFieldValue::Meta(id) => values.push(Some(id)),
-                    _ => values.push(None),
-                }
-                if !self.eat_metadata_comma() {
-                    break;
-                }
-            }
-        }
-        if !self.eat_punct('}') {
-            return Err(self.error("expected end of metadata node"));
-        }
-        Ok(DebugFieldValue::MetaList(values))
-    }
-
     /// A `Dwarf*Field` or `*KindField`: a name of its family or a number.
-    fn parse_debug_named(&mut self, name: &str, named: &NamedField) -> Result<DebugFieldValue> {
+    fn parse_debug_named(&mut self, name: &str, named: &NamedField) -> Result<DebugFieldValue<'a>> {
         if let Some((value, _)) = self.debug_integer() {
             if value == Some(0) && !named.zero {
                 return Err(self.error(
@@ -8949,7 +9198,7 @@ impl<'a> Parser<'a> {
         in_family: fn(&str) -> bool,
         parse: fn(&str) -> Option<u64>,
         what: &str,
-    ) -> Result<DebugFieldValue> {
+    ) -> Result<DebugFieldValue<'a>> {
         let mut flags = 0;
         loop {
             if let Some((value, false)) = self.debug_integer() {
@@ -9588,10 +9837,11 @@ impl<'a> Parser<'a> {
             if name == "DIArgList" {
                 return Err(self.error("expected metadata type"));
             }
-            let tag = name.to_string();
-            let tag_span = self.peek().span;
-            self.advance();
-            return self.parse_debug_node(&tag, tag_span, distinct);
+            let token = self.take();
+            let TokenKind::Meta(tag) = token.kind else {
+                unreachable!("debug tag token changed");
+            };
+            return self.parse_debug_node(tag, token.span, distinct);
         }
         self.expect_punct('!')?;
         let mut operands = Vec::new();
@@ -9632,7 +9882,9 @@ impl<'a> Parser<'a> {
         &mut self,
         operands: &mut Vec<MetadataOperand>,
     ) -> Result<()> {
-        self.expect_punct('{')?;
+        if !self.eat_punct('{') {
+            return Err(self.error("expected '{' here"));
+        }
         operands.clear();
         if self.eat_punct('}') {
             return Ok(());
@@ -9651,12 +9903,55 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// Reads the operands of a tuple up to its end, or up to a node written
+    /// inside it, which it returns.
+    fn read_tuple_operands(
+        &mut self,
+        operands: &mut Vec<MetadataOperand>,
+        after: &mut bool,
+    ) -> Result<Option<Box<OpenNode<'a>>>> {
+        loop {
+            if *after {
+                if !self.eat_metadata_comma() {
+                    self.expect_punct('}')?;
+                    return Ok(None);
+                }
+                if self.at_punct('}') {
+                    return Err(self.error("expected a metadata operand after ','"));
+                }
+                *after = false;
+            }
+            match self.start_metadata_operand(None)? {
+                OperandStart::Operand(operand) => operands.push(operand),
+                OperandStart::Open(nested) => return Ok(Some(nested)),
+            }
+            *after = true;
+        }
+    }
+
     fn parse_metadata_operand(
         &mut self,
-        mut function: Option<&mut Function>,
+        function: Option<&mut Function>,
     ) -> Result<MetadataOperand> {
+        match self.start_metadata_operand(function)? {
+            OperandStart::Operand(operand) => Ok(operand),
+            OperandStart::Open(node) => {
+                let (metadata, resolved) = self.parse_open_node(*node)?;
+                Ok(MetadataOperand::Inline(
+                    self.add_inline_node(metadata, resolved),
+                ))
+            }
+        }
+    }
+
+    /// Reads a metadata operand, or a node written in its place up to the
+    /// first operand or field of that node.
+    fn start_metadata_operand(
+        &mut self,
+        mut function: Option<&mut Function>,
+    ) -> Result<OperandStart<'a>> {
         if self.eat_ident("null") {
-            return Ok(MetadataOperand::Null);
+            return Ok(OperandStart::Operand(MetadataOperand::Null));
         }
         if matches!(self.peek_kind(), TokenKind::MetaStr(_)) {
             let token = self.take();
@@ -9668,7 +9963,7 @@ impl<'a> Parser<'a> {
                 None => self.module.add_metadata_string(bytes.into_owned()),
             };
             self.mark_metadata_resolved(id);
-            return Ok(MetadataOperand::Inline(id));
+            return Ok(OperandStart::Operand(MetadataOperand::Inline(id)));
         }
         if matches!(self.peek_kind(), TokenKind::Meta(_)) {
             let token = self.take();
@@ -9693,7 +9988,7 @@ impl<'a> Parser<'a> {
                             kind: DebugKind::ArgList { values },
                         })));
                     self.mark_metadata_resolved(id);
-                    return Ok(MetadataOperand::Inline(id));
+                    return Ok(OperandStart::Operand(MetadataOperand::Inline(id)));
                 }
                 if debug::is_tag(&name) {
                     let expression_text = if &*name == "DIExpression" && self.at_punct('(') {
@@ -9715,7 +10010,7 @@ impl<'a> Parser<'a> {
                         }
                         self.expect_punct(')')?;
                         self.mark_metadata_resolved(id);
-                        return Ok(MetadataOperand::Inline(id));
+                        return Ok(OperandStart::Operand(MetadataOperand::Inline(id)));
                     }
                     if &*name == "DIExpression"
                         && self.at_punct('(')
@@ -9728,30 +10023,43 @@ impl<'a> Parser<'a> {
                             self.di_expression_cache.insert(text, id);
                         }
                         self.mark_metadata_resolved(id);
-                        return Ok(MetadataOperand::Inline(id));
+                        return Ok(OperandStart::Operand(MetadataOperand::Inline(id)));
                     }
-                    let (node, _) = self.parse_debug_node(&name, span, false)?;
+                    let node = self.parse_debug_node_without_fields(&name, span, false)?;
+                    let Some(node) = node else {
+                        let node = self.open_debug_node(name, span, false);
+                        return Ok(OperandStart::Open(Box::new(node)));
+                    };
                     let id = self.module.add_metadata(node);
                     if let Some(text) = expression_text {
                         self.di_expression_cache.insert(text, id);
                     }
                     self.mark_metadata_resolved(id);
-                    return Ok(MetadataOperand::Inline(id));
+                    return Ok(OperandStart::Operand(MetadataOperand::Inline(id)));
                 }
                 return Err(Error::parse_at("expected metadata type", span));
             }
             let number = name
                 .parse::<u32>()
                 .map_err(|_| Error::parse_at("invalid metadata number", span))?;
-            return Ok(MetadataOperand::Node(self.metadata_ref(number)?));
+            let id = self.metadata_ref(number)?;
+            return Ok(OperandStart::Operand(MetadataOperand::Node(id)));
         }
-        if self.at_punct('!') {
-            let (node, resolved) = self.parse_metadata_node_with_resolution(false)?;
-            let id = self.module.add_metadata(node);
-            if resolved {
-                self.mark_metadata_resolved(id);
+        if self.eat_punct('!') {
+            if !self.eat_punct('{') {
+                let id = self.parse_metadata_number()?;
+                return Ok(OperandStart::Operand(MetadataOperand::Node(id)));
             }
-            return Ok(MetadataOperand::Inline(id));
+            let operands = Vec::new();
+            if self.eat_punct('}') {
+                let distinct = false;
+                let id = self.add_inline_node(Metadata::Node { distinct, operands }, true);
+                return Ok(OperandStart::Operand(MetadataOperand::Inline(id)));
+            }
+            return Ok(OperandStart::Open(Box::new(OpenNode::Tuple {
+                operands,
+                after: false,
+            })));
         }
         let ty = self.parse_type()?;
         if matches!(self.peek_kind(), TokenKind::Local(_)) {
@@ -9777,14 +10085,14 @@ impl<'a> Parser<'a> {
                 local,
             });
             self.mark_metadata_resolved(id);
-            return Ok(MetadataOperand::Inline(id));
+            return Ok(OperandStart::Operand(MetadataOperand::Inline(id)));
         }
         // ValueAsMetadata is not a use of the value; only the operands of a
         // constant built here are.
         let value = self.parse_constant_inner(ty)?;
         let id = self.module.add_metadata(Metadata::Value { ty, value });
         self.mark_metadata_resolved(id);
-        Ok(MetadataOperand::Inline(id))
+        Ok(OperandStart::Operand(MetadataOperand::Inline(id)))
     }
 
     fn parse_debug_arg_list(
@@ -9792,17 +10100,32 @@ impl<'a> Parser<'a> {
         mut function: Option<&mut Function>,
     ) -> Result<Vec<MetadataId>> {
         let mut values = Vec::new();
-        while !self.at_punct(')') {
+        if self.eat_punct(')') {
+            return Ok(values);
+        }
+        loop {
+            // LLParser::parseValueAsMetadata: a type and a value, no node.
+            let no_type = match self.peek_kind() {
+                TokenKind::Meta(_) | TokenKind::MetaStr(_) => true,
+                TokenKind::Punct(ch) => matches!(ch, '!' | ')' | ','),
+                TokenKind::Ident(text) => &**text == "null",
+                _ => false,
+            };
+            if no_type {
+                return Err(self.error("expected value-as-metadata operand"));
+            }
             let operand = self.parse_metadata_operand(function.as_deref_mut())?;
             let (MetadataOperand::Inline(id) | MetadataOperand::Node(id)) = operand else {
-                return Err(self.error("DIArgList values cannot be null"));
+                return Err(self.error("expected value-as-metadata operand"));
             };
             values.push(id);
-            if !self.eat_punct(',') {
+            if !self.eat_metadata_comma() {
                 break;
             }
         }
-        self.expect_punct(')')?;
+        if !self.eat_punct(')') {
+            return Err(self.error("expected ')' here"));
+        }
         Ok(values)
     }
 
@@ -12720,18 +13043,231 @@ impl<'a> Parser<'a> {
     /// that is built uses its operands, and it makes those uses after the
     /// constants nested in it.
     fn parse_constant_inner(&mut self, ty: TypeId) -> Result<ConstId> {
-        if !self.intern_exprs {
-            return self.parse_constant_value(ty);
+        let uses = self.open_uses();
+        let outer = self.open_constants.len();
+        if let Some(id) = self.start_constant(ty)? {
+            return Ok(self.close_uses(uses, id));
         }
-        let before = self.module.constants.len();
-        let results = self.frame_results.len();
+        self.open_constants[outer].uses = uses;
+        self.parse_open_constants(outer)
+    }
+
+    /// Reads the constants in `open_constants` from `outer` on, and returns
+    /// the first of them.
+    #[inline(never)]
+    fn parse_open_constants(&mut self, outer: usize) -> Result<ConstId> {
+        loop {
+            let mut id = match self.parse_open_operand_type()? {
+                Some(ty) => {
+                    // An aggregate right inside another one makes its uses
+                    // with it.
+                    let nested = matches!(
+                        self.open_constants.last(),
+                        Some(OpenConstant {
+                            kind: OpenConstantKind::Aggregate(_),
+                            ..
+                        })
+                    ) && matches!(self.peek_kind(), TokenKind::Punct('[' | '<' | '{'));
+                    let uses = if nested { None } else { self.open_uses() };
+                    let depth = self.open_constants.len();
+                    let Some(id) = self.start_constant(ty)? else {
+                        self.open_constants[depth].uses = uses;
+                        continue;
+                    };
+                    self.close_uses(uses, id)
+                }
+                None => self.finish_open_constant()?,
+            };
+            loop {
+                if self.open_constants.len() == outer {
+                    return Ok(id);
+                }
+                if self.add_open_operand(id)? {
+                    break;
+                }
+                id = self.finish_open_constant()?;
+            }
+        }
+    }
+
+    /// Leaves a constant in `open_constants` for its operands to be read.
+    fn open_constant(&mut self, kind: OpenConstantKind, ty: TypeId, span: Span) {
+        self.open_constants.push(OpenConstant {
+            kind,
+            ty,
+            span,
+            operands: self.open_operands.len(),
+            operand_ty: INVALID_TYPE,
+            uses: None,
+        });
+    }
+
+    /// Reads the type before the next operand of the innermost open constant,
+    /// or the end of an aggregate without elements.
+    fn parse_open_operand_type(&mut self) -> Result<Option<TypeId>> {
+        let top = self.open_constants.len() - 1;
+        let open = &self.open_constants[top];
+        let ty = match &open.kind {
+            OpenConstantKind::Aggregate(frame) => {
+                if frame.values.is_empty() && self.eat_punct(frame.close()) {
+                    let OpenConstantKind::Aggregate(frame) = &self.open_constants[top].kind else {
+                        unreachable!("the innermost constant is an aggregate");
+                    };
+                    if matches!(frame.opener, AggregateOpener::PackedStruct) {
+                        self.expect_punct('>')?;
+                    }
+                    return Ok(None);
+                }
+                let ty = self.parse_type()?;
+                if let OpenConstantKind::Aggregate(frame) = &mut self.open_constants[top].kind {
+                    frame.note_element_type(ty, &self.module.types);
+                }
+                return Ok(Some(ty));
+            }
+            OpenConstantKind::NoCfi | OpenConstantKind::DsoLocalEquivalent => open.ty,
+            OpenConstantKind::Splat => {
+                let vector_ty = open.ty;
+                let ty = self.parse_type()?;
+                if !matches!(self.module.types.get(vector_ty), Type::Vector { elem, .. } if *elem == ty)
+                {
+                    return Err(self.error("splat element type does not match the vector"));
+                }
+                ty
+            }
+            OpenConstantKind::Gep { .. } => {
+                let base = open.operands == self.open_operands.len();
+                let span = open.span;
+                let ty = self.parse_type()?;
+                if base && !self.is_pointer_or_vector(ty) {
+                    return Err(Error::parse_at(
+                        "getelementptr constant expression base must be a pointer",
+                        span,
+                    ));
+                }
+                ty
+            }
+            _ => self.parse_type()?,
+        };
+        self.open_constants[top].operand_ty = ty;
+        Ok(Some(ty))
+    }
+
+    /// Gives the innermost open constant its next operand, and reads the comma
+    /// after it. Returns whether another operand follows.
+    fn add_open_operand(&mut self, id: ConstId) -> Result<bool> {
+        let open = self
+            .open_constants
+            .last_mut()
+            .expect("a constant is being read");
+        let arity = match &mut open.kind {
+            OpenConstantKind::Aggregate(frame) => {
+                frame.values.push(id);
+                return Ok(self.eat_punct(','));
+            }
+            OpenConstantKind::Gep { .. } | OpenConstantKind::Ptrauth => usize::MAX,
+            OpenConstantKind::InsertElement | OpenConstantKind::ShuffleVector => 3,
+            OpenConstantKind::ExtractElement | OpenConstantKind::Binary { .. } => 2,
+            OpenConstantKind::Splat
+            | OpenConstantKind::NoCfi
+            | OpenConstantKind::DsoLocalEquivalent
+            | OpenConstantKind::Cast(_) => 1,
+        };
+        let operand = Operand::constant(open.operand_ty, id);
+        let first = open.operands;
+        self.open_operands.push(operand);
+        self.record_constant_use(id);
+        if arity == usize::MAX {
+            return Ok(self.eat_punct(','));
+        }
+        if self.open_operands.len() - first == arity {
+            return Ok(false);
+        }
+        self.expect_punct(',')?;
+        Ok(true)
+    }
+
+    /// Reads the end of the innermost open constant and builds it.
+    fn finish_open_constant(&mut self) -> Result<ConstId> {
+        let OpenConstant {
+            kind,
+            ty,
+            span,
+            operands,
+            uses,
+            ..
+        } = self.open_constants.pop().expect("a constant is being read");
+        let id = match kind {
+            OpenConstantKind::Aggregate(frame) => self.finish_aggregate_constant(frame)?,
+            OpenConstantKind::Gep {
+                flags,
+                inrange,
+                source_ty,
+            } => self.finish_const_gep(ty, flags, inrange, source_ty, operands)?,
+            OpenConstantKind::ExtractElement => {
+                self.finish_const_extractelement(ty, span, operands)?
+            }
+            OpenConstantKind::InsertElement => {
+                self.finish_const_insertelement(ty, span, operands)?
+            }
+            OpenConstantKind::ShuffleVector => {
+                self.finish_const_shufflevector(ty, span, operands)?
+            }
+            OpenConstantKind::Splat => self.finish_const_splat(ty, operands)?,
+            OpenConstantKind::Ptrauth => self.finish_const_ptrauth(ty, operands)?,
+            OpenConstantKind::NoCfi | OpenConstantKind::DsoLocalEquivalent => {
+                let no_cfi = matches!(kind, OpenConstantKind::NoCfi);
+                self.finish_const_global_marker(ty, no_cfi, span, operands)?
+            }
+            OpenConstantKind::Cast(op) => self.finish_const_cast(ty, op, span, operands)?,
+            OpenConstantKind::Binary { op, flags } => {
+                self.finish_const_binary(ty, op, flags, span, operands)?
+            }
+        };
+        Ok(self.close_uses(uses, id))
+    }
+
+    /// Takes the operands from `first` on of the constant just closed: their
+    /// written types and values.
+    fn take_open_operands<const N: usize>(&mut self, first: usize) -> [(TypeId, ConstId); N] {
+        let operands = &self.open_operands[first..];
+        let taken = std::array::from_fn(|index| {
+            let operand = operands[index];
+            let id = operand_const_id(operand).expect("a constant's operands are constants");
+            (operand.ty, id)
+        });
+        self.open_operands.truncate(first);
+        taken
+    }
+
+    /// Starts the uses of a constant, when they are counted per constant.
+    #[inline(always)]
+    fn open_uses(&mut self) -> Option<UseScope> {
+        if !self.intern_exprs {
+            return None;
+        }
         self.use_frames.push(Vec::new());
-        let result = self.parse_constant_value(ty);
+        Some(UseScope {
+            constants: self.module.constants.len(),
+            results: self.frame_results.len(),
+        })
+    }
+
+    #[inline(always)]
+    fn close_uses(&mut self, uses: Option<UseScope>, id: ConstId) -> ConstId {
+        match uses {
+            Some(uses) => self.close_use_scope(uses, id),
+            None => id,
+        }
+    }
+
+    /// Counts the uses `id` makes of its operands if it is new, and returns
+    /// the equal expression built before it if there is one.
+    fn close_use_scope(&mut self, uses: UseScope, mut id: ConstId) -> ConstId {
         let frame = self.use_frames.pop().expect("use frame");
-        let mut id = result?;
         // A fold can return one of the constants just parsed inside this one.
-        let mut built = id.index() >= before && !self.frame_results[results..].contains(&id);
-        self.frame_results.truncate(results);
+        let mut built =
+            id.index() >= uses.constants && !self.frame_results[uses.results..].contains(&id);
+        self.frame_results.truncate(uses.results);
         if built {
             match &self.module.constant(id).kind {
                 ConstKind::Expr(expr) => {
@@ -12765,7 +13301,7 @@ impl<'a> Parser<'a> {
         } else {
             self.frame_results.push(id);
         }
-        Ok(id)
+        id
     }
 
     fn constant_use_key(&self, id: ConstId) -> Option<UseKey> {
@@ -12833,11 +13369,13 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn parse_constant_value(&mut self, ty: TypeId) -> Result<ConstId> {
+    /// Reads a constant without operands, or leaves one with operands in
+    /// `open_constants` at the first of them and returns `None`.
+    fn start_constant(&mut self, ty: TypeId) -> Result<Option<ConstId>> {
         let token = self.take();
         let span = token.span;
         let quoted = token.quoted;
-        match token.kind {
+        Ok(Some(match token.kind {
             TokenKind::Int(value) => {
                 let bits = self.module.types.get(ty).int_bits().ok_or_else(|| {
                     Error::parse_at("integer/byte constant must have integer/byte type", span)
@@ -12848,7 +13386,7 @@ impl<'a> Parser<'a> {
                     )));
                 }
                 let value = mask_int(value, bits);
-                Ok(self.module.const_int(ty, value))
+                self.module.const_int(ty, value)
             }
             TokenKind::Float(text) => {
                 let kind = match self.module.types.get(ty) {
@@ -12862,31 +13400,30 @@ impl<'a> Parser<'a> {
                 };
                 let bits = parse_float_bits(&text, kind)
                     .ok_or_else(|| self.error(format!("invalid floating literal `{text}`")))?;
-                Ok(match kind {
+                match kind {
                     FloatKind::Fp128 | FloatKind::PpcFp128 | FloatKind::X86Fp80 => {
                         self.module.const_float128(ty, bits)
                     }
                     _ => self.module.const_float_bits(ty, bits as u64),
-                })
+                }
             }
             TokenKind::CStr(bytes) => {
                 self.check_string_constant_type(ty, bytes.len(), span)?;
-                Ok(self
-                    .module
-                    .add_constant(Constant::new(ty, ConstKind::String(bytes.into_owned()))))
+                self.module
+                    .add_constant(Constant::new(ty, ConstKind::String(bytes.into_owned())))
             }
-            TokenKind::MetaStr(bytes) => Ok(self.module.add_constant(Constant::new(
+            TokenKind::MetaStr(bytes) => self.module.add_constant(Constant::new(
                 ty,
                 ConstKind::MetadataString(bytes.into_owned()),
-            ))),
+            )),
             TokenKind::Meta(name) => {
                 if self.at_punct('(') {
                     self.skip_balanced_group();
                 }
-                Ok(self.module.add_constant(Constant::new(
+                self.module.add_constant(Constant::new(
                     ty,
                     ConstKind::MetadataString(name.into_owned().into_bytes()),
-                )))
+                ))
             }
             TokenKind::Global(name) => {
                 if self.module.types.is_valid(ty)
@@ -12917,7 +13454,7 @@ impl<'a> Parser<'a> {
                     }
                     ConstKind::Function(self.module.function_or_insert(symbol))
                 };
-                Ok(self.module.add_constant(Constant::new(ty, kind)))
+                self.module.add_constant(Constant::new(ty, kind))
             }
             TokenKind::Ident(text) => {
                 if self.module.types.is_valid(ty)
@@ -12941,188 +13478,52 @@ impl<'a> Parser<'a> {
                         text.push_str(&format!("(0x{payload:X})"));
                     }
                     if let Some(bits) = parse_float_bits(&text, kind) {
-                        return Ok(match kind {
+                        return Ok(Some(match kind {
                             FloatKind::Fp128 | FloatKind::PpcFp128 | FloatKind::X86Fp80 => {
                                 self.module.const_float128(ty, bits)
                             }
                             _ => self.module.const_float_bits(ty, bits as u64),
-                        });
+                        }));
                     }
                 }
-                if &*text == "getelementptr" {
-                    return self.parse_const_gep(ty, span);
-                }
-                if &*text == "extractelement" {
-                    return self.parse_const_extractelement(ty, span);
-                }
-                if &*text == "insertelement" {
-                    return self.parse_const_insertelement(ty, span);
-                }
-                if &*text == "shufflevector" {
-                    return self.parse_const_shufflevector(ty, span);
-                }
-                if &*text == "blockaddress" {
-                    return self.parse_const_blockaddress(ty, span);
-                }
-                if &*text == "splat" {
-                    let (len, elem_ty, scalable) = match self.module.types.get(ty) {
-                        Type::Vector {
-                            len,
-                            elem,
-                            scalable,
-                        } => (*len, *elem, *scalable),
-                        _ => return Err(self.error("splat constant used with a non-vector type")),
-                    };
-                    self.expect_punct('(')?;
-                    let value_ty = self.parse_type()?;
-                    if value_ty != elem_ty {
-                        return Err(self.error("splat element type does not match the vector"));
+                let open = match &*text {
+                    "getelementptr" => Some(self.open_const_gep(ty, span)?),
+                    "extractelement" => Some(OpenConstantKind::ExtractElement),
+                    "insertelement" => Some(OpenConstantKind::InsertElement),
+                    "shufflevector" => Some(OpenConstantKind::ShuffleVector),
+                    "blockaddress" => {
+                        return self.parse_const_blockaddress(ty, span).map(Some);
                     }
-                    let value = self.parse_constant(value_ty)?;
-                    self.expect_punct(')')?;
-                    if self.is_zero_constant(value) {
-                        if matches!(self.module.types.get(elem_ty), Type::Pointer(_)) {
-                            return Ok(self.module.const_null(ty));
+                    "splat" => {
+                        if !matches!(self.module.types.get(ty), Type::Vector { .. }) {
+                            return Err(self.error("splat constant used with a non-vector type"));
                         }
-                        return Ok(self.module.const_zero(ty));
+                        Some(OpenConstantKind::Splat)
                     }
-                    if matches!(self.module.constant(value).kind, ConstKind::Poison) {
-                        return Ok(self.module.const_poison(ty));
-                    }
-                    if matches!(self.module.constant(value).kind, ConstKind::Undef) {
-                        return Ok(self.module.const_undef(ty));
-                    }
-                    if scalable {
-                        let poison = self.module.const_poison(ty);
-                        let i64_ty = self.module.types.int(64);
-                        let zero = self.module.const_int(i64_ty, 0);
-                        let insert = self.module.add_constant(Constant::new(
-                            ty,
-                            ConstKind::Expr(ConstExpr::InsertElement {
-                                vector: Operand::constant(ty, poison),
-                                value: Operand::constant(elem_ty, value),
-                                index: Operand::constant(i64_ty, zero),
-                            }),
-                        ));
-                        let i32_ty = self.module.types.int(32);
-                        let mask_ty = self.module.types.vector(i32_ty, len, true);
-                        let mask = self.module.const_zero(mask_ty);
-                        let shuffle = self.module.add_constant(Constant::new(
-                            ty,
-                            ConstKind::Expr(ConstExpr::ShuffleVector {
-                                lhs: Operand::constant(ty, insert),
-                                rhs: Operand::constant(ty, poison),
-                                mask: Operand::constant(mask_ty, mask),
-                            }),
-                        ));
-                        return Ok(shuffle);
-                    }
-                    let elems = vec![value; len as usize];
-                    let id = self.const_aggregate(ty, elems);
-                    return Ok(id);
-                }
-                if &*text == "ptrauth" {
-                    self.expect_punct('(')?;
-                    let mut operands = Vec::new();
-                    loop {
-                        let operand_ty = self.parse_type()?;
-                        let value = self.parse_constant(operand_ty)?;
-                        operands.push(Operand::constant(operand_ty, value));
-                        if !self.eat_punct(',') {
-                            break;
-                        }
-                    }
-                    self.expect_punct(')')?;
-                    if operands.len() > 5 {
-                        return Err(self.error("too many operands in constant ptrauth expression"));
-                    }
-                    if !matches!(self.module.types.get(operands[0].ty), Type::Pointer(_)) {
-                        return Err(self.error("constant ptrauth base pointer must be a pointer"));
-                    }
-                    if operands.len() > 1 {
-                        let key = operands[1];
-                        let is_i32 = matches!(self.module.types.get(key.ty), Type::Int(32));
-                        let is_int = matches!(
-                            key.kind(),
-                            OperandKind::Const(id)
-                                if matches!(self.module.constant(id).kind, ConstKind::Int(_))
-                        );
-                        if !is_i32 || !is_int {
-                            return Err(self.error("constant ptrauth key must be i32 constant"));
-                        }
-                    }
-                    if operands.len() > 2 {
-                        let disc = operands[2];
-                        let is_i64 = matches!(self.module.types.get(disc.ty), Type::Int(64));
-                        let is_int = matches!(
-                            disc.kind(),
-                            OperandKind::Const(id)
-                                if matches!(self.module.constant(id).kind, ConstKind::Int(_))
-                        );
-                        if !is_i64 || !is_int {
-                            return Err(self.error(
-                                "constant ptrauth integer discriminator must be i64 constant",
-                            ));
-                        }
-                    }
-                    if operands.len() > 3
-                        && !matches!(self.module.types.get(operands[3].ty), Type::Pointer(_))
-                    {
-                        return Err(
-                            self.error("constant ptrauth address discriminator must be a pointer")
-                        );
-                    }
-                    if operands.len() > 4
-                        && !matches!(self.module.types.get(operands[4].ty), Type::Pointer(_))
-                    {
-                        return Err(
-                            self.error("constant ptrauth deactivation symbol must be a pointer")
-                        );
-                    }
-                    if operands.len() < 3 {
-                        let i64_ty = self.module.types.int(64);
-                        let zero = self.module.const_int(i64_ty, 0);
-                        operands.push(Operand::constant(i64_ty, zero));
-                    }
-                    if operands.len() < 4 {
-                        let null = self.module.add_constant(Constant::new(ty, ConstKind::Null));
-                        operands.push(Operand::constant(ty, null));
-                    }
-                    let id = self.module.add_constant(Constant::new(
-                        ty,
-                        ConstKind::Expr(ConstExpr::Ptrauth { operands }),
-                    ));
-                    return Ok(id);
-                }
-                if &*text == "no_cfi" || &*text == "dso_local_equivalent" {
-                    let value = self.parse_constant(ty)?;
+                    "ptrauth" => Some(OpenConstantKind::Ptrauth),
+                    "no_cfi" => Some(OpenConstantKind::NoCfi),
+                    "dso_local_equivalent" => Some(OpenConstantKind::DsoLocalEquivalent),
+                    _ => match CastOp::parse(&text) {
+                        Some(op) => Some(OpenConstantKind::Cast(op)),
+                        None => BinOp::parse(&text).map(|op| OpenConstantKind::Binary {
+                            op,
+                            flags: self.parse_const_binary_flags(),
+                        }),
+                    },
+                };
+                if let Some(mut kind) = open {
                     if !matches!(
-                        self.module.constant(value).kind,
-                        ConstKind::Function(_) | ConstKind::Global(_)
+                        kind,
+                        OpenConstantKind::NoCfi | OpenConstantKind::DsoLocalEquivalent
                     ) {
-                        return Err(Error::parse_at(
-                            format!("{text} requires a global value"),
-                            span,
-                        ));
+                        self.expect_punct('(')?;
                     }
-                    let expr = if &*text == "no_cfi" {
-                        ConstExpr::NoCfi {
-                            value: Operand::constant(ty, value),
-                        }
-                    } else {
-                        ConstExpr::DsoLocalEquivalent {
-                            value: Operand::constant(ty, value),
-                        }
-                    };
-                    return Ok(self
-                        .module
-                        .add_constant(Constant::new(ty, ConstKind::Expr(expr))));
-                }
-                if let Some(op) = CastOp::parse(&text) {
-                    return self.parse_const_cast(ty, op, span);
-                }
-                if let Some(op) = BinOp::parse(&text) {
-                    return self.parse_const_binary(ty, op, span);
+                    if let OpenConstantKind::Gep { source_ty, .. } = &mut kind {
+                        *source_ty = self.parse_type()?;
+                        self.expect_punct(',')?;
+                    }
+                    self.open_constant(kind, ty, span);
+                    return Ok(None);
                 }
                 let kind = match &*text {
                     "true"
@@ -13171,29 +13572,30 @@ impl<'a> Parser<'a> {
                             if matches!(self.module.types.get(*elem), Type::Pointer(_))
                     )
                 {
-                    return Ok(self.module.const_null(ty));
+                    return Ok(Some(self.module.const_null(ty)));
                 }
-                Ok(self.module.add_constant(Constant::new(ty, kind)))
+                self.module.add_constant(Constant::new(ty, kind))
             }
-            TokenKind::Punct('[') => {
-                self.parse_aggregate_constant(ty, AggregateOpener::Array, span)
+            TokenKind::Punct(bracket @ ('[' | '<' | '{')) => {
+                let opener = match bracket {
+                    '[' => AggregateOpener::Array,
+                    '{' => AggregateOpener::Struct,
+                    _ if self.eat_punct('{') => AggregateOpener::PackedStruct,
+                    _ => AggregateOpener::Vector,
+                };
+                let first = self.peek().span;
+                let frame = AggregateFrame::new(ty, opener, span, first);
+                self.open_constant(OpenConstantKind::Aggregate(frame), ty, span);
+                return Ok(None);
             }
-            TokenKind::Punct('<') => {
-                if self.eat_punct('{') {
-                    self.parse_aggregate_constant(ty, AggregateOpener::PackedStruct, span)
-                } else {
-                    self.parse_aggregate_constant(ty, AggregateOpener::Vector, span)
-                }
+            TokenKind::Local(name) => {
+                return Err(Error::parse_at(
+                    format!("local value %{name} is not a constant"),
+                    span,
+                ));
             }
-            TokenKind::Punct('{') => {
-                self.parse_aggregate_constant(ty, AggregateOpener::Struct, span)
-            }
-            TokenKind::Local(name) => Err(Error::parse_at(
-                format!("local value %{name} is not a constant"),
-                span,
-            )),
-            _ => Err(Error::parse_at("expected value token", span)),
-        }
+            _ => return Err(Error::parse_at("expected value token", span)),
+        }))
     }
 
     /// LLParser builds `c"..."` as `[N x i8]` (`[N x b8]` for an array of
@@ -13224,17 +13626,158 @@ impl<'a> Parser<'a> {
         ))
     }
 
-    fn parse_const_insertelement(&mut self, result_ty: TypeId, span: Span) -> Result<ConstId> {
-        self.expect_punct('(')?;
-        let vector_ty = self.parse_type()?;
-        let vector = self.parse_constant(vector_ty)?;
-        self.expect_punct(',')?;
-        let value_ty = self.parse_type()?;
-        let value = self.parse_constant(value_ty)?;
-        self.expect_punct(',')?;
-        let index_ty = self.parse_type()?;
-        let index = self.parse_constant(index_ty)?;
+    fn finish_const_splat(&mut self, ty: TypeId, operands: usize) -> Result<ConstId> {
         self.expect_punct(')')?;
+        let [(elem_ty, value)] = self.take_open_operands(operands);
+        let Type::Vector { len, scalable, .. } = *self.module.types.get(ty) else {
+            return Err(self.error("splat constant used with a non-vector type"));
+        };
+        if self.is_zero_constant(value) {
+            if matches!(self.module.types.get(elem_ty), Type::Pointer(_)) {
+                return Ok(self.module.const_null(ty));
+            }
+            return Ok(self.module.const_zero(ty));
+        }
+        if matches!(self.module.constant(value).kind, ConstKind::Poison) {
+            return Ok(self.module.const_poison(ty));
+        }
+        if matches!(self.module.constant(value).kind, ConstKind::Undef) {
+            return Ok(self.module.const_undef(ty));
+        }
+        if scalable {
+            let poison = self.module.const_poison(ty);
+            let i64_ty = self.module.types.int(64);
+            let zero = self.module.const_int(i64_ty, 0);
+            let insert = self.module.add_constant(Constant::new(
+                ty,
+                ConstKind::Expr(ConstExpr::InsertElement {
+                    vector: Operand::constant(ty, poison),
+                    value: Operand::constant(elem_ty, value),
+                    index: Operand::constant(i64_ty, zero),
+                }),
+            ));
+            let i32_ty = self.module.types.int(32);
+            let mask_ty = self.module.types.vector(i32_ty, len, true);
+            let mask = self.module.const_zero(mask_ty);
+            let shuffle = self.module.add_constant(Constant::new(
+                ty,
+                ConstKind::Expr(ConstExpr::ShuffleVector {
+                    lhs: Operand::constant(ty, insert),
+                    rhs: Operand::constant(ty, poison),
+                    mask: Operand::constant(mask_ty, mask),
+                }),
+            ));
+            return Ok(shuffle);
+        }
+        let elems = vec![value; len as usize];
+        let id = self.const_aggregate(ty, elems);
+        Ok(id)
+    }
+
+    fn finish_const_ptrauth(&mut self, ty: TypeId, operands: usize) -> Result<ConstId> {
+        let mut operands = self.open_operands.split_off(operands);
+        self.expect_punct(')')?;
+        if operands.len() > 5 {
+            return Err(self.error("too many operands in constant ptrauth expression"));
+        }
+        if !matches!(self.module.types.get(operands[0].ty), Type::Pointer(_)) {
+            return Err(self.error("constant ptrauth base pointer must be a pointer"));
+        }
+        if operands.len() > 1 {
+            let key = operands[1];
+            let is_i32 = matches!(self.module.types.get(key.ty), Type::Int(32));
+            let is_int = matches!(
+                key.kind(),
+                OperandKind::Const(id)
+                    if matches!(self.module.constant(id).kind, ConstKind::Int(_))
+            );
+            if !is_i32 || !is_int {
+                return Err(self.error("constant ptrauth key must be i32 constant"));
+            }
+        }
+        if operands.len() > 2 {
+            let disc = operands[2];
+            let is_i64 = matches!(self.module.types.get(disc.ty), Type::Int(64));
+            let is_int = matches!(
+                disc.kind(),
+                OperandKind::Const(id)
+                    if matches!(self.module.constant(id).kind, ConstKind::Int(_))
+            );
+            if !is_i64 || !is_int {
+                return Err(
+                    self.error("constant ptrauth integer discriminator must be i64 constant")
+                );
+            }
+        }
+        if operands.len() > 3 && !matches!(self.module.types.get(operands[3].ty), Type::Pointer(_))
+        {
+            return Err(self.error("constant ptrauth address discriminator must be a pointer"));
+        }
+        if operands.len() > 4 && !matches!(self.module.types.get(operands[4].ty), Type::Pointer(_))
+        {
+            return Err(self.error("constant ptrauth deactivation symbol must be a pointer"));
+        }
+        if operands.len() < 3 {
+            let i64_ty = self.module.types.int(64);
+            let zero = self.module.const_int(i64_ty, 0);
+            operands.push(Operand::constant(i64_ty, zero));
+        }
+        if operands.len() < 4 {
+            let null = self.module.add_constant(Constant::new(ty, ConstKind::Null));
+            operands.push(Operand::constant(ty, null));
+        }
+        let id = self.module.add_constant(Constant::new(
+            ty,
+            ConstKind::Expr(ConstExpr::Ptrauth { operands }),
+        ));
+        Ok(id)
+    }
+
+    fn finish_const_global_marker(
+        &mut self,
+        ty: TypeId,
+        no_cfi: bool,
+        span: Span,
+        operands: usize,
+    ) -> Result<ConstId> {
+        let [(_, value)] = self.take_open_operands(operands);
+        let keyword = if no_cfi {
+            "no_cfi"
+        } else {
+            "dso_local_equivalent"
+        };
+        if !matches!(
+            self.module.constant(value).kind,
+            ConstKind::Function(_) | ConstKind::Global(_)
+        ) {
+            return Err(Error::parse_at(
+                format!("{keyword} requires a global value"),
+                span,
+            ));
+        }
+        let expr = if no_cfi {
+            ConstExpr::NoCfi {
+                value: Operand::constant(ty, value),
+            }
+        } else {
+            ConstExpr::DsoLocalEquivalent {
+                value: Operand::constant(ty, value),
+            }
+        };
+        Ok(self
+            .module
+            .add_constant(Constant::new(ty, ConstKind::Expr(expr))))
+    }
+
+    fn finish_const_insertelement(
+        &mut self,
+        result_ty: TypeId,
+        span: Span,
+        operands: usize,
+    ) -> Result<ConstId> {
+        self.expect_punct(')')?;
+        let [(vector_ty, vector), (value_ty, value), (index_ty, index)] =
+            self.take_open_operands(operands);
         let (len, elem, scalable) = match self.module.types.get(vector_ty) {
             Type::Vector {
                 len,
@@ -13316,17 +13859,14 @@ impl<'a> Parser<'a> {
         Ok(self.const_aggregate(vector_ty, lanes))
     }
 
-    fn parse_const_shufflevector(&mut self, result_ty: TypeId, span: Span) -> Result<ConstId> {
-        self.expect_punct('(')?;
-        let lhs_ty = self.parse_type()?;
-        let lhs = self.parse_constant(lhs_ty)?;
-        self.expect_punct(',')?;
-        let rhs_ty = self.parse_type()?;
-        let rhs = self.parse_constant(rhs_ty)?;
-        self.expect_punct(',')?;
-        let mask_ty = self.parse_type()?;
-        let mask = self.parse_constant(mask_ty)?;
+    fn finish_const_shufflevector(
+        &mut self,
+        result_ty: TypeId,
+        span: Span,
+        operands: usize,
+    ) -> Result<ConstId> {
         self.expect_punct(')')?;
+        let [(lhs_ty, lhs), (rhs_ty, rhs), (mask_ty, mask)] = self.take_open_operands(operands);
         if lhs_ty != rhs_ty {
             return Err(Error::parse_at(
                 "shufflevector operands must have the same type",
@@ -13483,14 +14023,14 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_const_extractelement(&mut self, result_ty: TypeId, span: Span) -> Result<ConstId> {
-        self.expect_punct('(')?;
-        let vector_ty = self.parse_type()?;
-        let vector = self.parse_constant(vector_ty)?;
-        self.expect_punct(',')?;
-        let index_ty = self.parse_type()?;
-        let index_id = self.parse_constant(index_ty)?;
+    fn finish_const_extractelement(
+        &mut self,
+        result_ty: TypeId,
+        span: Span,
+        operands: usize,
+    ) -> Result<ConstId> {
         self.expect_punct(')')?;
+        let [(vector_ty, vector), (index_ty, index_id)] = self.take_open_operands(operands);
         let (len, elem, scalable) = match self.module.types.get(vector_ty) {
             Type::Vector {
                 len,
@@ -13665,15 +14205,19 @@ impl<'a> Parser<'a> {
         flags
     }
 
-    fn parse_const_gep(&mut self, result_ty: TypeId, span: Span) -> Result<ConstId> {
-        let is_pointer = |types: &crate::ty::TypeTable, ty: TypeId| {
-            matches!(types.get(ty), Type::Pointer(_))
-                || matches!(
-                    types.get(ty),
-                    Type::Vector { elem, .. } if matches!(types.get(*elem), Type::Pointer(_))
-                )
-        };
-        if self.module.types.is_valid(result_ty) && !is_pointer(&self.module.types, result_ty) {
+    /// Whether `ty` is a pointer or a vector of pointers.
+    fn is_pointer_or_vector(&self, ty: TypeId) -> bool {
+        let types = &self.module.types;
+        match types.get(ty) {
+            Type::Pointer(_) => true,
+            Type::Vector { elem, .. } => matches!(types.get(*elem), Type::Pointer(_)),
+            _ => false,
+        }
+    }
+
+    /// Reads a constant getelementptr up to its `(`.
+    fn open_const_gep(&mut self, result_ty: TypeId, span: Span) -> Result<OpenConstantKind> {
+        if self.module.types.is_valid(result_ty) && !self.is_pointer_or_vector(result_ty) {
             return Err(Error::parse_at(
                 "getelementptr constant expression must produce a pointer",
                 span,
@@ -13690,28 +14234,33 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        self.expect_punct('(')?;
-        let source_ty = self.parse_type()?;
-        self.expect_punct(',')?;
-        let ptr_ty = self.parse_type()?;
-        if !is_pointer(&self.module.types, ptr_ty) {
-            return Err(Error::parse_at(
-                "getelementptr constant expression base must be a pointer",
-                span,
-            ));
-        }
-        let ptr_const = self.parse_constant(ptr_ty)?;
-        let ptr = Operand::constant(ptr_ty, ptr_const);
-        let mut indices = Vec::new();
-        while self.eat_punct(',') {
-            let index_ty = self.parse_type()?;
-            let index = self.parse_constant(index_ty)?;
-            indices.push(GepIndex {
-                ty: index_ty,
-                value: Operand::constant(index_ty, index),
-            });
-        }
+        Ok(OpenConstantKind::Gep {
+            flags,
+            inrange,
+            source_ty: INVALID_TYPE,
+        })
+    }
+
+    fn finish_const_gep(
+        &mut self,
+        result_ty: TypeId,
+        flags: u32,
+        inrange: Option<(i128, i128)>,
+        source_ty: TypeId,
+        operands: usize,
+    ) -> Result<ConstId> {
         self.expect_punct(')')?;
+        let ptr = self.open_operands[operands];
+        let mut indices: Vec<GepIndex> = self
+            .open_operands
+            .drain(operands..)
+            .skip(1)
+            .map(|value| GepIndex {
+                ty: value.ty,
+                value,
+            })
+            .collect();
+        let ptr_const = operand_const_id(ptr).expect("a constant's operands are constants");
         let zero_offset = inrange.is_none()
             && indices.iter().all(|index| match index.value.kind() {
                 OperandKind::Const(id) => {
@@ -13753,7 +14302,7 @@ impl<'a> Parser<'a> {
         )))
     }
 
-    fn parse_const_binary(&mut self, result_ty: TypeId, op: BinOp, span: Span) -> Result<ConstId> {
+    fn parse_const_binary_flags(&mut self) -> u32 {
         let mut flags = 0;
         loop {
             if self.eat_ident("nuw") || self.eat_ident("exact") {
@@ -13764,13 +14313,19 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.expect_punct('(')?;
-        let lhs_ty = self.parse_type()?;
-        let lhs = self.parse_constant(lhs_ty)?;
-        self.expect_punct(',')?;
-        let rhs_ty = self.parse_type()?;
-        let rhs = self.parse_constant(rhs_ty)?;
+        flags
+    }
+
+    fn finish_const_binary(
+        &mut self,
+        result_ty: TypeId,
+        op: BinOp,
+        flags: u32,
+        span: Span,
+        operands: usize,
+    ) -> Result<ConstId> {
         self.expect_punct(')')?;
+        let [(lhs_ty, lhs), (rhs_ty, rhs)] = self.take_open_operands(operands);
         let result_ty = if self.module.types.is_valid(result_ty) {
             if lhs_ty != result_ty || rhs_ty != result_ty {
                 return Err(Error::parse_at(
@@ -13793,10 +14348,14 @@ impl<'a> Parser<'a> {
         )))
     }
 
-    fn parse_const_cast(&mut self, result_ty: TypeId, op: CastOp, span: Span) -> Result<ConstId> {
-        self.expect_punct('(')?;
-        let value_ty = self.parse_type()?;
-        let value = self.parse_constant(value_ty)?;
+    fn finish_const_cast(
+        &mut self,
+        result_ty: TypeId,
+        op: CastOp,
+        span: Span,
+        operands: usize,
+    ) -> Result<ConstId> {
+        let [(value_ty, value)] = self.take_open_operands(operands);
         self.expect_ident_is("to")?;
         let declared_ty = self.parse_type()?;
         self.expect_punct(')')?;
@@ -13924,60 +14483,6 @@ impl<'a> Parser<'a> {
         self.zero_constants.get(&id).copied().unwrap_or(false)
     }
 
-    /// LLParser's parseValID for `[`, `<`, `<{` and `{` followed by
-    /// convertValIDToValue: each element is parsed with its own written
-    /// type, and the built aggregate is checked when it closes, so the
-    /// errors and their order match. `open` is the opening bracket, already
-    /// taken (with the `{` of a packed struct).
-    fn parse_aggregate_constant(
-        &mut self,
-        ty: TypeId,
-        opener: AggregateOpener,
-        open: Span,
-    ) -> Result<ConstId> {
-        let first = self.peek().span;
-        let mut stack = vec![AggregateFrame::new(ty, opener, open, first)];
-        loop {
-            let frame = stack.last().expect("aggregate frame");
-            if frame.values.is_empty() && self.eat_punct(frame.close()) {
-                if matches!(frame.opener, AggregateOpener::PackedStruct) {
-                    self.expect_punct('>')?;
-                }
-                if let Some(root) = self.pop_aggregate_frame(&mut stack, true)? {
-                    return Ok(root);
-                }
-                continue;
-            }
-            let elem_ty = self.parse_type()?;
-            let frame = stack.last_mut().expect("aggregate frame");
-            frame.note_element_type(elem_ty, &self.module.types);
-            let open = self.peek().span;
-            let opener = match self.peek_kind() {
-                TokenKind::Punct('[') => Some(AggregateOpener::Array),
-                TokenKind::Punct('{') => Some(AggregateOpener::Struct),
-                TokenKind::Punct('<') => Some(AggregateOpener::Vector),
-                _ => None,
-            };
-            if let Some(mut opener) = opener {
-                self.take();
-                if matches!(opener, AggregateOpener::Vector) && self.eat_punct('{') {
-                    opener = AggregateOpener::PackedStruct;
-                }
-                let first = self.peek().span;
-                stack.push(AggregateFrame::new(elem_ty, opener, open, first));
-                continue;
-            }
-            let value = self.parse_constant_inner(elem_ty)?;
-            let frame = stack.last_mut().expect("aggregate frame");
-            frame.values.push(value);
-            if !self.eat_punct(',')
-                && let Some(root) = self.pop_aggregate_frame(&mut stack, false)?
-            {
-                return Ok(root);
-            }
-        }
-    }
-
     /// LLParser's checks on a parsed aggregate: parseValID's element checks,
     /// then convertValIDToValue's against the written type.
     fn check_aggregate_frame(&self, frame: &AggregateFrame) -> Result<()> {
@@ -14081,42 +14586,30 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// Closes the top frame unless `closed` is already true, attaches it to
-    /// its parent, and repeats while the parent has no following comma.
-    fn pop_aggregate_frame(
-        &mut self,
-        stack: &mut Vec<AggregateFrame>,
-        mut closed: bool,
-    ) -> Result<Option<ConstId>> {
-        loop {
-            let frame = stack.pop().expect("aggregate frame");
-            if !closed {
-                self.expect_punct(frame.close())?;
-                if matches!(frame.opener, AggregateOpener::PackedStruct) {
-                    self.expect_punct('>')?;
-                }
+    /// Reads the end of an aggregate and builds it. LLParser's parseValID and
+    /// convertValIDToValue parse each element with its own written type and
+    /// check the built aggregate when it closes; the errors and their order
+    /// match. The end of an aggregate without elements has been read.
+    fn finish_aggregate_constant(&mut self, frame: AggregateFrame) -> Result<ConstId> {
+        if !frame.values.is_empty() {
+            self.expect_punct(frame.close())?;
+            if matches!(frame.opener, AggregateOpener::PackedStruct) {
+                self.expect_punct('>')?;
             }
-            self.check_aggregate_frame(&frame)?;
-            let (id, created) = match (frame.opener, frame.values.is_empty()) {
-                (AggregateOpener::Array, true) => (self.module.const_poison(frame.ty), false),
-                (AggregateOpener::Vector, true) => (self.module.const_undef(frame.ty), false),
-                (AggregateOpener::Struct | AggregateOpener::PackedStruct, true) => {
-                    (self.module.const_zero(frame.ty), false)
-                }
-                (_, false) => self.const_aggregate_created(frame.ty, frame.values),
-            };
-            if created {
-                self.record_aggregate_uses(id);
-            }
-            let Some(parent) = stack.last_mut() else {
-                return Ok(Some(id));
-            };
-            parent.values.push(id);
-            if self.eat_punct(',') {
-                return Ok(None);
-            }
-            closed = false;
         }
+        self.check_aggregate_frame(&frame)?;
+        let (id, created) = match (frame.opener, frame.values.is_empty()) {
+            (AggregateOpener::Array, true) => (self.module.const_poison(frame.ty), false),
+            (AggregateOpener::Vector, true) => (self.module.const_undef(frame.ty), false),
+            (AggregateOpener::Struct | AggregateOpener::PackedStruct, true) => {
+                (self.module.const_zero(frame.ty), false)
+            }
+            (_, false) => self.const_aggregate_created(frame.ty, frame.values),
+        };
+        if created {
+            self.record_aggregate_uses(id);
+        }
+        Ok(id)
     }
 
     fn parse_value(&mut self, function: &mut Function, ty: TypeId) -> Result<Operand> {
@@ -14427,9 +14920,7 @@ impl<'a> Parser<'a> {
                 Ok(Operand::constant(ty, constant))
             }
             TokenKind::Ident(text) if &*text == "getelementptr" => {
-                let span = self.peek().span;
-                self.advance();
-                let constant = self.parse_const_gep(INVALID_TYPE, span)?;
+                let constant = self.parse_constant(INVALID_TYPE)?;
                 let ty = self.module.constant(constant).ty;
                 Ok(Operand::constant(ty, constant))
             }
