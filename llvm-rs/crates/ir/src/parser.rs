@@ -7280,6 +7280,61 @@ impl UseOrder {
     }
 }
 
+/// The first token of a type.
+#[derive(Clone, Copy)]
+enum TypeStart {
+    /// The token is a whole type, before any suffixes.
+    Type(TypeId),
+    /// `[`, `<`, `{`, or `t` for `target`.
+    Open(char),
+}
+
+/// A type whose nested types are still being read.
+enum OpenType {
+    Array {
+        len: u64,
+    },
+    Vector {
+        size: u128,
+        size_span: Span,
+        scalable: bool,
+    },
+    Struct {
+        fields: Vec<TypeId>,
+        packed: bool,
+    },
+    Function {
+        return_type: TypeId,
+        params: Vec<TypeId>,
+    },
+    Target {
+        name: String,
+        types: Vec<TypeId>,
+    },
+}
+
+/// The types around the one being read. Most compound types hold only types
+/// of one token, so the innermost one does not need the list's allocation.
+#[derive(Default)]
+struct OpenTypes {
+    innermost: Option<OpenType>,
+    outer: Vec<OpenType>,
+}
+
+impl OpenTypes {
+    #[inline]
+    fn push(&mut self, ty: OpenType) {
+        if let Some(outer) = self.innermost.replace(ty) {
+            self.outer.push(outer);
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<OpenType> {
+        std::mem::replace(&mut self.innermost, self.outer.pop())
+    }
+}
+
 struct Parser<'a> {
     lexer: Lexer<'a>,
     tokens: TokenWindow<'a>,
@@ -12167,23 +12222,33 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_target_type(&mut self) -> Result<TypeId> {
+    /// Reads `("name"` and the parameters of a target type.
+    fn parse_target_type(&mut self, open: &mut OpenTypes) -> Result<Option<TypeId>> {
         self.expect_punct('(')?;
         let name = self.expect_string()?;
-        let mut types = Vec::new();
+        self.parse_target_params(name, Vec::new(), open)
+    }
+
+    /// Reads a target type from its next `,` or `)`, or leaves it in `open`
+    /// when a type parameter comes next.
+    fn parse_target_params(
+        &mut self,
+        name: String,
+        types: Vec<TypeId>,
+        open: &mut OpenTypes,
+    ) -> Result<Option<TypeId>> {
         let mut ints = Vec::new();
-        let mut saw_int = false;
         while self.eat_punct(',') {
             if let TokenKind::Int(value) = self.peek_kind() {
                 let value = u32::try_from(*value)
                     .map_err(|_| self.error("target type integer parameter is out of range"))?;
                 self.advance();
                 ints.push(value);
-                saw_int = true;
-            } else if saw_int {
+            } else if !ints.is_empty() {
                 return Err(self.error("expected uint32 param"));
             } else {
-                types.push(self.parse_type()?);
+                open.push(OpenType::Target { name, types });
+                return Ok(None);
             }
         }
         self.expect_punct(')')?;
@@ -12205,14 +12270,58 @@ impl<'a> Parser<'a> {
         if let Some(message) = error {
             return Err(self.error(message));
         }
-        Ok(self.module.types.intern(Type::Target {
+        Ok(Some(self.module.types.intern(Type::Target {
             name: Arc::from(name.as_str()),
             types,
             ints,
-        }))
+        })))
     }
 
     fn parse_type(&mut self) -> Result<TypeId> {
+        // Nearly every type is one token.
+        match self.parse_type_start()? {
+            TypeStart::Type(ty) if !self.at_type_suffix() => Ok(ty),
+            start => self.parse_compound_type(start),
+        }
+    }
+
+    /// Whether `*`, `addrspace(n)*` or a parameter list follows a type.
+    #[inline(always)]
+    fn at_type_suffix(&self) -> bool {
+        match self.peek_kind() {
+            TokenKind::Punct(punct) => matches!(punct, '*' | '('),
+            TokenKind::Ident(text) => &**text == "addrspace",
+            _ => false,
+        }
+    }
+
+    /// Reads the rest of a type. The types around the one being read are kept
+    /// in a list, so the nesting depth of the input does not use the thread's
+    /// stack.
+    #[inline(never)]
+    fn parse_compound_type(&mut self, mut start: TypeStart) -> Result<TypeId> {
+        let mut open = OpenTypes::default();
+        loop {
+            let mut head = match start {
+                TypeStart::Type(ty) => Some(ty),
+                TypeStart::Open(token) => self.parse_type_open(token, &mut open)?,
+            };
+            while let Some(base) = head {
+                let Some(ty) = self.parse_type_suffixes(base, &mut open)? else {
+                    break;
+                };
+                let Some(outer) = open.pop() else {
+                    return Ok(ty);
+                };
+                head = self.parse_type_tail(outer, ty, &mut open)?;
+            }
+            start = self.parse_type_start()?;
+        }
+    }
+
+    /// Reads a type of one token, or the token that opens a compound type.
+    #[inline(always)]
+    fn parse_type_start(&mut self) -> Result<TypeStart> {
         let token = self.take();
         let span = token.span;
         let base = match token.kind {
@@ -12221,7 +12330,7 @@ impl<'a> Parser<'a> {
                 "label" => self.module.types.intern(Type::Label),
                 "token" => self.module.types.intern(Type::Token),
                 "x86_mmx" => self.module.types.x86_mmx(),
-                "target" => self.parse_target_type()?,
+                "target" => return Ok(TypeStart::Open('t')),
                 "metadata" => self.module.types.intern(Type::Metadata),
                 "opaque" => self.module.types.intern(Type::Opaque),
                 "ptr" => {
@@ -12270,55 +12379,140 @@ impl<'a> Parser<'a> {
                     .type_alias(symbol)
                     .unwrap_or_else(|| self.module.types.named(&name))
             }
-            TokenKind::Punct('[') => {
-                let len = self.expect_int()? as u64;
-                self.expect_ident_is("x")?;
-                let elem = self.parse_type()?;
-                self.expect_punct(']')?;
-                self.module.types.array(elem, len)
-            }
-            TokenKind::Punct('<') => {
-                if self.eat_punct('{') {
-                    let fields = self.parse_struct_fields('}')?;
-                    self.expect_punct('>')?;
-                    self.module.types.intern(Type::Struct {
-                        fields,
-                        packed: true,
-                        name: None,
-                    })
-                } else {
-                    let scalable = self.eat_ident("vscale");
-                    if scalable {
-                        self.expect_ident_is("x")?;
-                    }
-                    let size_span = self.peek().span;
-                    let size = self.expect_int()?;
-                    self.expect_ident_is("x")?;
-                    let elem = self.parse_type()?;
-                    self.expect_punct('>')?;
-                    // LLParser::parseArrayVectorType checks these after `>`.
-                    if size == 0 {
-                        return Err(Error::parse_at("zero element vector is illegal", size_span));
-                    }
-                    let Ok(len) = u32::try_from(size) else {
-                        return Err(Error::parse_at("size too large for vector", size_span));
-                    };
-                    self.module.types.vector(elem, len, scalable)
-                }
-            }
-            TokenKind::Punct('{') => {
-                let fields = self.parse_struct_fields('}')?;
-                self.module.types.intern(Type::Struct {
-                    fields,
-                    packed: false,
-                    name: None,
-                })
-            }
+            TokenKind::Punct(open @ ('[' | '<' | '{')) => return Ok(TypeStart::Open(open)),
             _ => {
                 return Err(Error::parse_at("expected type", span));
             }
         };
-        let mut base = base;
+        Ok(TypeStart::Type(base))
+    }
+
+    /// Reads a compound type after its first token up to its first nested
+    /// type, and leaves it in `open`; or all of it when it has none.
+    fn parse_type_open(&mut self, token: char, open: &mut OpenTypes) -> Result<Option<TypeId>> {
+        match token {
+            '[' => {
+                let len = self.expect_int()? as u64;
+                self.expect_ident_is("x")?;
+                open.push(OpenType::Array { len });
+                Ok(None)
+            }
+            '{' => self.parse_struct_head(false, open),
+            '<' if self.eat_punct('{') => self.parse_struct_head(true, open),
+            '<' => {
+                let scalable = self.eat_ident("vscale");
+                if scalable {
+                    self.expect_ident_is("x")?;
+                }
+                let size_span = self.peek().span;
+                let size = self.expect_int()?;
+                self.expect_ident_is("x")?;
+                open.push(OpenType::Vector {
+                    size,
+                    size_span,
+                    scalable,
+                });
+                Ok(None)
+            }
+            _ => self.parse_target_type(open),
+        }
+    }
+
+    /// Reads the fields of a struct after its `{` up to the first one.
+    fn parse_struct_head(&mut self, packed: bool, open: &mut OpenTypes) -> Result<Option<TypeId>> {
+        if self.eat_punct('}') {
+            return self.finish_struct(Vec::new(), packed).map(Some);
+        }
+        open.push(OpenType::Struct {
+            fields: Vec::new(),
+            packed,
+        });
+        Ok(None)
+    }
+
+    /// Builds a struct after its `}`.
+    fn finish_struct(&mut self, fields: Vec<TypeId>, packed: bool) -> Result<TypeId> {
+        if packed {
+            self.expect_punct('>')?;
+        }
+        Ok(self.module.types.intern(Type::Struct {
+            fields,
+            packed,
+            name: None,
+        }))
+    }
+
+    /// Reads what follows `ty` in the type around it. That type is finished,
+    /// or goes back to `open` when another nested type follows.
+    fn parse_type_tail(
+        &mut self,
+        outer: OpenType,
+        ty: TypeId,
+        open: &mut OpenTypes,
+    ) -> Result<Option<TypeId>> {
+        let finished = match outer {
+            OpenType::Array { len } => {
+                self.expect_punct(']')?;
+                self.module.types.array(ty, len)
+            }
+            OpenType::Vector {
+                size,
+                size_span,
+                scalable,
+            } => {
+                self.expect_punct('>')?;
+                // LLParser::parseArrayVectorType checks these after `>`.
+                if size == 0 {
+                    return Err(Error::parse_at("zero element vector is illegal", size_span));
+                }
+                let Ok(len) = u32::try_from(size) else {
+                    return Err(Error::parse_at("size too large for vector", size_span));
+                };
+                self.module.types.vector(ty, len, scalable)
+            }
+            OpenType::Struct { mut fields, packed } => {
+                fields.push(ty);
+                if self.eat_punct(',') {
+                    open.push(OpenType::Struct { fields, packed });
+                    return Ok(None);
+                }
+                self.expect_punct('}')?;
+                self.finish_struct(fields, packed)?
+            }
+            OpenType::Function {
+                return_type,
+                mut params,
+            } => {
+                params.push(ty);
+                let mut varargs = false;
+                if self.eat_punct(',') {
+                    varargs = self.eat_ellipsis();
+                    if !varargs {
+                        open.push(OpenType::Function {
+                            return_type,
+                            params,
+                        });
+                        return Ok(None);
+                    }
+                }
+                self.expect_punct(')')?;
+                self.module.types.function(return_type, params, varargs)
+            }
+            OpenType::Target { name, mut types } => {
+                types.push(ty);
+                return self.parse_target_params(name, types, open);
+            }
+        };
+        Ok(Some(finished))
+    }
+
+    /// Reads the `*`, `addrspace(n)*` and parameter lists after a type, or
+    /// leaves a function type in `open` when its first parameter follows.
+    fn parse_type_suffixes(
+        &mut self,
+        mut base: TypeId,
+        open: &mut OpenTypes,
+    ) -> Result<Option<TypeId>> {
         // Opaque pointers make repeated typed-pointer stars collapse to one
         // `ptr`, while a literal `ptr` must not be followed by `*`.
         let mut typed_pointer = false;
@@ -12348,42 +12542,21 @@ impl<'a> Parser<'a> {
             }
             if matches!(self.peek_kind(), TokenKind::Punct('(')) {
                 self.advance();
-                let mut params = Vec::new();
-                let mut varargs = false;
-                if !self.at_punct(')') {
-                    loop {
-                        if self.eat_ellipsis() {
-                            varargs = true;
-                            break;
-                        }
-                        params.push(self.parse_type()?);
-                        if !self.eat_punct(',') {
-                            break;
-                        }
-                    }
+                let varargs = self.eat_ellipsis();
+                if !varargs && !self.at_punct(')') {
+                    open.push(OpenType::Function {
+                        return_type: base,
+                        params: Vec::new(),
+                    });
+                    return Ok(None);
                 }
                 self.expect_punct(')')?;
-                base = self.module.types.function(base, params, varargs);
+                base = self.module.types.function(base, Vec::new(), varargs);
                 continue;
             }
             break;
         }
-        Ok(base)
-    }
-
-    fn parse_struct_fields(&mut self, close: char) -> Result<Vec<TypeId>> {
-        let mut fields = Vec::new();
-        if self.eat_punct(close) {
-            return Ok(fields);
-        }
-        loop {
-            fields.push(self.parse_type()?);
-            if !self.eat_punct(',') {
-                break;
-            }
-        }
-        self.expect_punct(close)?;
-        Ok(fields)
+        Ok(Some(base))
     }
 
     fn parse_addrspace(&mut self, value: u128) -> Result<u32> {
