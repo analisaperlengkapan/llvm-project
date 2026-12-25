@@ -13,7 +13,7 @@ cd llvm-rs
 cargo xtask ci                              # fmt, clippy -D warnings, tests, determinism, audit
 cargo xtask diff                            # differential corpus vs build/oracle-assert
 cargo xtask lit --check                     # no regression in status/lit-ledger.json
-cargo xtask perf-guard rust-native         # instructions + peak RSS vs the base branch (>3% = regression)
+cargo xtask perf-guard rust-native         # ADR-0011: instructions, heap (>1%) and rustc-input peak RSS (>3%) vs the base branch
 cargo xtask scale --check                   # every tool linear in its input (N vs 8N per construct)
 ```
 
