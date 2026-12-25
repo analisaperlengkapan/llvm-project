@@ -7762,17 +7762,26 @@ impl<'a> Parser<'a> {
     #[inline(always)]
     fn ensure(&mut self, lookahead: usize) {
         while self.tokens.len() < lookahead && !self.finished {
-            match self.lexer.next_token() {
-                Ok(Some(token)) => self.tokens.push(token),
-                Ok(None) => {
-                    self.tokens.push(self.lexer.eof_token());
-                    self.finished = true;
-                }
-                Err(error) => {
-                    self.lex_error = Some(error);
-                    self.tokens.push(self.lexer.eof_token());
-                    self.finished = true;
-                }
+            self.read_token();
+        }
+    }
+
+    /// Adds the next token to the window, unless the input has ended.
+    #[inline(always)]
+    fn read_token(&mut self) {
+        if self.finished {
+            return;
+        }
+        match self.lexer.next_token() {
+            Ok(Some(token)) => self.tokens.push(token),
+            Ok(None) => {
+                self.tokens.push(self.lexer.eof_token());
+                self.finished = true;
+            }
+            Err(error) => {
+                self.lex_error = Some(error);
+                self.tokens.push(self.lexer.eof_token());
+                self.finished = true;
             }
         }
     }
@@ -16858,15 +16867,26 @@ impl<'a> Parser<'a> {
     fn advance(&mut self) {
         if self.tokens.len() > 1 {
             self.tokens.pop_front();
+            self.read_token();
+        } else {
+            self.fill_window();
         }
+    }
+
+    /// Fills the window when it does not hold two tokens: the input has
+    /// ended, or its first tokens are being read.
+    #[cold]
+    #[inline(never)]
+    fn fill_window(&mut self) {
         self.ensure(2);
     }
 
     #[inline(always)]
     fn take(&mut self) -> Token<'a> {
         if self.tokens.len() > 1 {
+            // One token of the two is left, so one is missing.
             let token = self.tokens.pop_front();
-            self.ensure(2);
+            self.read_token();
             token
         } else {
             self.peek().clone()
