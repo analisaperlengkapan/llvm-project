@@ -2981,30 +2981,15 @@ fn split_attr_tokens(text: &str) -> Vec<String> {
     out
 }
 
-fn merge_intrinsic_attrs(existing: Vec<Attribute>, add: &str, is_function: bool) -> Vec<Attribute> {
+/// The attributes in the text of an intrinsic's attribute list, in LLVM's
+/// order and each once.
+fn intrinsic_attributes(text: &str, is_function: bool) -> Vec<Attribute> {
     let mut seen = FastHashSet::default();
-    let mut attrs: Vec<Attribute> = existing
+    let mut attrs: Vec<Attribute> = split_attr_tokens(text)
         .into_iter()
-        .filter(|attr| !attr.0.trim().starts_with('#'))
-        .filter(|attr| seen.insert(attribute_key(&attr.0).to_string()))
+        .filter(|token| seen.insert(attribute_key(token).to_string()))
+        .map(Attribute)
         .collect();
-    for token in split_attr_tokens(add) {
-        let key = attribute_key(&token);
-        if key == "captures" {
-            attrs.retain(|attr| attribute_key(&attr.0) != "nocapture");
-            seen.clear_for_reuse();
-            seen.extend(attrs.iter().map(|attr| attribute_key(&attr.0).to_string()));
-        }
-        if is_function && key == "memory" {
-            attrs.retain(|attr| !is_memory_attribute(&attr.0));
-            seen.clear_for_reuse();
-            seen.extend(attrs.iter().map(|attr| attribute_key(&attr.0).to_string()));
-        }
-        if !seen.insert(key.to_string()) {
-            continue;
-        }
-        attrs.push(Attribute(token));
-    }
     if is_function && let Some(memory) = canonical_memory_attribute(&attrs) {
         attrs.retain(|attr| !is_memory_attribute(&attr.0));
         attrs.push(Attribute(memory));
@@ -6390,18 +6375,18 @@ fn zero_gep_index(module: &Module, index: &GepIndex) -> bool {
     }
 }
 
+/// The attributes `UpgradeIntrinsicFunction` gives every declaration of a
+/// known intrinsic whose signature is valid: the intrinsic's own. Whatever
+/// the declaration was written with is gone before the verifier runs.
 pub fn upgrade_intrinsic_declarations(module: &mut Module) {
     let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
-    let mut empty_merged: FastHashMap<(&'static str, bool), Arc<Vec<Attribute>>> =
-        FastHashMap::default();
-    let mut merge = |existing: Vec<Attribute>, add: &'static str, is_function: bool| {
-        if existing.is_empty() {
-            Arc::clone(empty_merged.entry((add, is_function)).or_insert_with(|| {
-                into_attributes(merge_intrinsic_attrs(Vec::new(), add, is_function))
-            }))
-        } else {
-            into_attributes(merge_intrinsic_attrs(existing, add, is_function))
-        }
+    let mut lists: FastHashMap<(&'static str, bool), Arc<Vec<Attribute>>> = FastHashMap::default();
+    let mut list = |text: &'static str, is_function: bool| {
+        Arc::clone(
+            lists
+                .entry((text, is_function))
+                .or_insert_with(|| into_attributes(intrinsic_attributes(text, is_function))),
+        )
     };
     for id in ids {
         let function = &module.functions[id];
@@ -6412,50 +6397,63 @@ pub fn upgrade_intrinsic_declarations(module: &mut Module) {
         let Some(info) = crate::intrinsics::attributes_for(name) else {
             continue;
         };
-        // UpgradeIntrinsicFunction replaces a declaration's attributes with
-        // the intrinsic's own when its signature is valid. For ctlz and cttz
-        // the declaration keeps none of the attributes it was written with,
-        // so a `noundef` beside the flag's `immarg` does not survive.
-        let bit_count = bit_count_base(name)
-            .and_then(|base| bit_count_canonical_name(module, base, function.ty))
-            .is_some();
-        if bit_count {
-            let function = &mut module.functions[id];
-            function.attrs = empty_attributes();
-            function.ret_attrs = empty_attributes();
-            function.set_attr_group(None);
-            for index in 0..function.param_count() {
+        if !crate::verify::intrinsic_signature_is_valid(module, function) {
+            continue;
+        }
+        // A range has the width of the type it is on (IntrinsicEmitter's
+        // `ArgType->getScalarSizeInBits()`); the table has it for i32.
+        let slot_type = |arg_no: u32| {
+            let Type::Function { ret, params, .. } = module.types.get(function.ty) else {
+                return None;
+            };
+            match arg_no {
+                0 => Some(*ret),
+                _ => params.get(arg_no as usize - 1).copied(),
+            }
+        };
+        let ranges: Vec<(u32, Arc<Vec<Attribute>>)> = info
+            .args
+            .iter()
+            .filter_map(|(arg_no, set)| {
+                let arg_no = u32::from(*arg_no);
+                let text = crate::intrinsics::arg_attr_text(*set);
+                text.contains("range(i32 ").then_some(())?;
+                let ty = slot_type(arg_no)?;
+                let scalar = match module.types.get(ty) {
+                    Type::Vector { elem, .. } => *elem,
+                    _ => ty,
+                };
+                let bits = module.types.get(scalar).int_bits()?;
+                let text = text.replace("range(i32 ", &format!("range(i{bits} "));
+                Some((arg_no, into_attributes(intrinsic_attributes(&text, false))))
+            })
+            .collect();
+        let function = &mut module.functions[id];
+        function.attrs = list(info.fn_attrs, true);
+        function.ret_attrs = empty_attributes();
+        function.set_attr_group(None);
+        for index in 0..function.param_count() {
+            if !function.param_attrs(index).is_empty() {
                 function.set_param_attrs(index, empty_attributes());
             }
         }
-        let group_text = module.functions[id]
-            .attr_group()
-            .and_then(|group| module.attr_group_text(group))
-            .map(str::to_owned);
-        let function = &mut module.functions[id];
-        let mut function_attrs: Vec<Attribute> = function.attrs.iter().cloned().collect();
-        if let Some(text) = group_text {
-            function_attrs.extend(split_attr_tokens(&text).into_iter().map(Attribute));
-        }
-        function.attrs = merge(function_attrs, info.fn_attrs, true);
-        function.set_attr_group(None);
-
         for (arg_no, set) in info.args {
             let text = crate::intrinsics::arg_attr_text(*set);
             if text.is_empty() {
                 continue;
             }
+            let attrs = ranges
+                .iter()
+                .find(|(slot, _)| *slot == u32::from(*arg_no))
+                .map_or_else(|| list(text, false), |(_, attrs)| Arc::clone(attrs));
             if *arg_no == 0 {
-                let attrs: Vec<Attribute> = function.ret_attrs.iter().cloned().collect();
-                function.ret_attrs = merge(attrs, text, false);
+                function.ret_attrs = attrs;
                 continue;
             }
             let index = *arg_no as usize - 1;
-            if index >= function.param_count() {
-                continue;
+            if index < function.param_count() {
+                function.set_param_attrs(index, attrs);
             }
-            let attrs = function.param_attrs(index).to_vec();
-            function.set_param_attrs(index, merge(attrs, text, false));
         }
     }
 }
@@ -7543,8 +7541,28 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_top_level_entities(&mut self) -> Result<()> {
+        // LLParser::parseTargetDefinitions: `target` and `source_filename`
+        // lines lead the module, and the data layout is parsed when they
+        // end, so only the last one counts. Neither may come later.
+        let mut leading = true;
+        let mut layout: Option<(String, Span)> = None;
         loop {
             self.skip_eol();
+            if leading
+                && !matches!(
+                    self.peek_kind(),
+                    TokenKind::Ident(text) if &**text == "target" || &**text == "source_filename"
+                )
+            {
+                leading = false;
+                if let Some((value, span)) = layout.take() {
+                    crate::module::validate_data_layout(&value)
+                        .map_err(|message| Error::parse_at(message, span))?;
+                    self.module.set_data_layout(Some(value));
+                    self.program_addrspace.set(None);
+                    self.align_cache.clear();
+                }
+            }
             if self.at_eof() {
                 // C++ walks ForwardRefVals, a std::map by name, and reports
                 // the first: the smallest name, whatever the hash order.
@@ -7589,31 +7607,37 @@ impl<'a> Parser<'a> {
             }
             match self.peek_kind().clone() {
                 TokenKind::Ident(text) => match &*text {
+                    "source_filename" | "target" if !leading => {
+                        return Err(self.error("expected top-level entity"));
+                    }
                     "source_filename" => {
                         self.advance();
-                        self.expect_punct('=')?;
+                        if !self.eat_punct('=') {
+                            return Err(self.error("expected '=' after source_filename"));
+                        }
                         self.module.source_filename = Some(self.expect_string()?);
                         self.expect_eol()?;
                     }
                     "target" => {
                         self.advance();
-                        let which = self.expect_ident()?;
-                        self.expect_punct('=')?;
+                        let which = match self.peek_kind() {
+                            TokenKind::Ident(which)
+                                if &**which == "triple" || &**which == "datalayout" =>
+                            {
+                                which.clone()
+                            }
+                            _ => return Err(self.error("unknown target property")),
+                        };
+                        self.advance();
+                        if !self.eat_punct('=') {
+                            return Err(self.error(format!("expected '=' after target {which}")));
+                        }
+                        let span = self.peek().span;
                         let value = self.expect_string()?;
-                        match which.as_str() {
-                            "datalayout" => {
-                                crate::module::validate_data_layout(&value)
-                                    .map_err(|message| self.error(message))?;
-                                self.module.set_data_layout(Some(value));
-                                self.program_addrspace.set(None);
-                                self.align_cache.clear();
-                            }
-                            "triple" => self.module.target_triple = Some(value),
-                            other => {
-                                return Err(
-                                    self.error(format!("unknown target property `{other}`"))
-                                );
-                            }
+                        if &*which == "datalayout" {
+                            layout = Some((value, span));
+                        } else {
+                            self.module.target_triple = Some(value);
                         }
                         self.expect_eol()?;
                     }
@@ -7668,9 +7692,7 @@ impl<'a> Parser<'a> {
                     "define" => self.parse_function(false)?,
                     "uselistorder" => self.parse_uselistorder(None)?,
                     "uselistorder_bb" => self.skip_line(),
-                    other => {
-                        return Err(self.error(format!("unexpected top-level keyword `{other}`")));
-                    }
+                    _ => return Err(self.error("expected top-level entity")),
                 },
                 TokenKind::Local(_) => self.parse_type_definition()?,
                 TokenKind::Global(_) => self.parse_global()?,
@@ -10673,7 +10695,19 @@ impl<'a> Parser<'a> {
         if let Some(error) = misplaced_ret_attr {
             return Err(error);
         }
+        let ret_span = self.peek().span;
         let ret_ty = self.parse_type()?;
+        let linkage_error = match linkage {
+            Linkage::External => None,
+            Linkage::ExternWeak => {
+                (!is_declaration).then_some("invalid linkage for function definition")
+            }
+            Linkage::Appending | Linkage::Common => Some("invalid function linkage type"),
+            _ => is_declaration.then_some("invalid linkage for function declaration"),
+        };
+        if let Some(message) = linkage_error {
+            return Err(Error::parse_at(message, linkage_loc));
+        }
         check_local_linkage(linkage, visibility, dll_storage, linkage_loc)?;
         let (name, span, quoted) = self.expect_global()?;
         let symbol = self.definition_symbol(&name, quoted, "function", span)?;
@@ -10775,7 +10809,14 @@ impl<'a> Parser<'a> {
         }
         function.ty = self.module.types.function(ret_ty, param_types, varargs);
         let mut function_attrs = Vec::new();
-        self.parse_trailing_attrs(&mut function, &mut function_attrs, !is_declaration)?;
+        let builtin =
+            self.parse_trailing_attrs(&mut function, &mut function_attrs, !is_declaration)?;
+        if let Some(span) = builtin {
+            return Err(Error::parse_at(
+                "'builtin' attribute not valid on function",
+                span,
+            ));
+        }
         self.record_function_header_uses(&function)?;
         if let Some(index) = function_attrs
             .iter()
@@ -10805,6 +10846,19 @@ impl<'a> Parser<'a> {
             function.set_align(Some(value));
         }
         function.attrs = into_attributes(function_attrs);
+        // LLParser::parseFunctionHeader, before it looks up the name.
+        if function.param_count() > 0
+            && function
+                .param_attrs(0)
+                .iter()
+                .any(|attr| attr.0.trim().split(['(', ' ']).next() == Some("sret"))
+            && !self.module.types.get(ret_ty).is_void()
+        {
+            return Err(Error::parse_at(
+                "functions with 'sret' argument must return void",
+                ret_span,
+            ));
+        }
         if let Some(expected) = self.forward_global_types.get(&symbol).copied() {
             let actual = self.module.types.pointer_in(function.addrspace);
             if expected != actual {
@@ -10878,15 +10932,18 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// parseFnAttributeValuePairs and the clauses after it. Returns where a
+    /// `builtin` was written (C++'s BuiltinLoc).
     fn parse_trailing_attrs(
         &mut self,
         function: &mut Function,
         attrs: &mut Vec<Attribute>,
         stop_at_brace: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<Span>> {
         // parseFnAttributeValuePairs reports a misplaced attribute when its
         // list ends, at the first token that is not an attribute.
         let mut misplaced = None;
+        let mut builtin = None;
         loop {
             let in_list = match self.peek_kind() {
                 TokenKind::AttrGroup(_) | TokenKind::Str(_) | TokenKind::Eol => true,
@@ -10897,10 +10954,10 @@ impl<'a> Parser<'a> {
                 return Err(error);
             }
             if stop_at_brace && self.at_punct('{') {
-                return Ok(());
+                return Ok(builtin);
             }
             if self.at_eof() {
-                return Ok(());
+                return Ok(builtin);
             }
             if self.at_eol() {
                 self.advance();
@@ -10923,7 +10980,7 @@ impl<'a> Parser<'a> {
                                     | "local_unnamed_addr"
                                     | "comdat"
                             ) => {}
-                        _ => return misplaced.map_or(Ok(()), Err),
+                        _ => return misplaced.map_or(Ok(builtin), Err),
                     }
                 }
                 continue;
@@ -10936,6 +10993,9 @@ impl<'a> Parser<'a> {
                 TokenKind::Str(_) => attrs.push(self.parse_attribute_token()?),
                 TokenKind::Ident(text) => {
                     if crate::attrs::is_attribute_keyword(&text) {
+                        if &*text == "builtin" {
+                            builtin = Some(self.peek().span);
+                        }
                         attrs.push(
                             self.parse_placed_attribute(AttrPlace::Function, &mut misplaced)?,
                         );
@@ -13517,6 +13577,21 @@ impl<'a> Parser<'a> {
         {
             return (self.module.const_null(ty), false);
         }
+        // ConstantStruct, ConstantArray and ConstantVector::get: all poison
+        // is poison and all undef is undef; a mix of the two stays.
+        let uniform = elems.first().is_some_and(|first| {
+            let kind = &self.module.constant(*first).kind;
+            matches!(kind, ConstKind::Undef | ConstKind::Poison)
+                && elems[1..]
+                    .iter()
+                    .all(|elem| self.module.constant(*elem).kind == *kind)
+        });
+        if uniform {
+            return match self.module.constant(elems[0]).kind {
+                ConstKind::Poison => (self.module.const_poison(ty), false),
+                _ => (self.module.const_undef(ty), false),
+            };
+        }
         if !elems.is_empty() && elems.iter().all(|elem| self.is_zero_constant(*elem)) {
             (self.module.const_zero(ty), false)
         } else {
@@ -13537,6 +13612,7 @@ impl<'a> Parser<'a> {
                 match &self.module.constant(current).kind {
                     ConstKind::Int(0)
                     | ConstKind::Float(0)
+                    | ConstKind::Float128(0)
                     | ConstKind::Null
                     | ConstKind::ZeroInitializer => Some(true),
                     ConstKind::Aggregate(elems) => {
@@ -17704,28 +17780,30 @@ mod tests {
 
     #[test]
     fn implicit_atomic_alignment_tracks_layout_directives() {
-        let source = r#"
-target datalayout = "e-p:64:64"
-define void @f(ptr %p) {
-  %a = cmpxchg ptr %p, ptr null, ptr null seq_cst seq_cst
-  ret void
-}
-target datalayout = "e-p:32:32"
-define void @g(ptr %p) {
-  %b = cmpxchg ptr %p, ptr null, ptr null seq_cst seq_cst
-  ret void
-}
-"#;
-        let module = parse_module(source).expect("parse layout directives");
-        let mut aligns = Vec::new();
-        for (_, function) in module.functions.iter() {
-            for (_, inst) in function.insts.iter() {
-                if let InstKind::CmpXchg { data } = &inst.kind {
-                    aligns.push(crate::inst::alignment_value(data.align));
+        let aligns = |layout: &str| {
+            let source = format!(
+                "target datalayout = \"{layout}\"\n\
+                 define void @f(ptr %p) {{\n  \
+                 %a = cmpxchg ptr %p, ptr null, ptr null seq_cst seq_cst\n  ret void\n}}\n"
+            );
+            let module = parse_module(&source).expect("parse layout directive");
+            let mut aligns = Vec::new();
+            for (_, function) in module.functions.iter() {
+                for (_, inst) in function.insts.iter() {
+                    if let InstKind::CmpXchg { data } = &inst.kind {
+                        aligns.push(crate::inst::alignment_value(data.align));
+                    }
                 }
             }
-        }
-        assert_eq!(aligns, vec![Some(8), Some(4)]);
+            aligns
+        };
+        assert_eq!(aligns("e-p:64:64"), vec![Some(8)]);
+        assert_eq!(aligns("e-p:32:32"), vec![Some(4)]);
+        // LLParser takes the layout only before the first other entity.
+        let error =
+            parse_module("define void @f() {\n  ret void\n}\ntarget datalayout = \"e-p:32:32\"\n")
+                .expect_err("a layout after a function");
+        assert_eq!(error.message, "expected top-level entity");
     }
 
     #[test]
@@ -19177,8 +19255,10 @@ entry:
     #[test]
     fn pointer_byte_bitcasts_parse_and_the_verifier_checks_their_size() {
         // castIsValid accepts a pointer to or from a byte of any width; only
-        // the verifier compares sizes, under the module's data layout.
-        let source = "@g = global b32 bitcast (ptr null to b32)\n\
+        // the verifier compares sizes, under the module's data layout. (A
+        // null pointer would fold to `b32 0`, as in C++, so the constant
+        // casts a global.)
+        let source = "@g = global b32 bitcast (ptr @g to b32)\n\
                       define b64 @f(ptr %p) {\n  %x = bitcast ptr %p to b64\n  ret b64 %x\n}\n\
                       define b32 @h(ptr %p) {\n  %x = bitcast ptr %p to b32\n  ret b32 %x\n}\n";
         let module = parse_module(source).expect("pointer/byte bitcasts parse");

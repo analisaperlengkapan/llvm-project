@@ -8140,7 +8140,9 @@ impl Reader {
                         let word1 = record.operands.get(1).copied().unwrap_or(0);
                         let low = (word1 & 0xffff) | (word0 << 16);
                         let high = word0 >> 48;
-                        ConstKind::Float128(u128::from(low) | (u128::from(high) << 64))
+                        ConstKind::Float128(llvm_rust_ir::canonical_x86_fp80(
+                            u128::from(low) | (u128::from(high) << 64),
+                        ))
                     }
                 }
             }

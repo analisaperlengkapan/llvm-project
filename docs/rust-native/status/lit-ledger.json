@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 518,
-   "PASS": 800,
+   "FAIL": 513,
+   "PASS": 805,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 514,
-   "PASS": 620,
+   "FAIL": 509,
+   "PASS": 625,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -263,7 +263,7 @@
    "rust": true
   },
   "Assembler/2007-08-06-AliasInvalid.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/2007-09-10-AliasFwdRef.ll": {
@@ -3603,7 +3603,7 @@
    "rust": true
   },
   "Verifier/2008-01-11-VarargAttrs.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/2008-03-01-AllocaSized.ll": {
@@ -4551,7 +4551,7 @@
    "rust": true
   },
   "Verifier/inalloca-vararg.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/inalloca1.ll": {
@@ -5223,7 +5223,7 @@
    "rust": true
   },
   "Verifier/swiftasync.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/swifterror.ll": {
@@ -5239,7 +5239,7 @@
    "rust": true
   },
   "Verifier/swiftself.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/swifttailcc-musttail-valid.ll": {

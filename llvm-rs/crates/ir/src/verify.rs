@@ -1191,6 +1191,21 @@ fn types_reaching_a_cycle(types: &TypeTable) -> Vec<bool> {
     reaches
 }
 
+/// Whether `Intrinsic::isSignatureValid` accepts a function named like an
+/// intrinsic, as far as this port checks signatures.
+pub(crate) fn intrinsic_signature_is_valid(module: &Module, function: &Function) -> bool {
+    // A placeholder has no type yet.
+    if !module.types.is_valid(function.ty) {
+        return false;
+    }
+    let Type::Function { ret, params, .. } = module.types.get(function.ty) else {
+        return false;
+    };
+    let mut errors = Vec::new();
+    verify_intrinsic_signature(module, function, *ret, params, &mut errors);
+    errors.is_empty()
+}
+
 /// `Intrinsic::isSignatureValid`'s message for llvm.ctlz and llvm.cttz,
 /// `[llvm_anyint_ty] (LLVMMatchType<0>, llvm_i1_ty)`, or `None` when the
 /// signature is valid.
@@ -1809,6 +1824,178 @@ impl AttrBoolCache {
     }
 }
 
+/// `ParamKinds` per attribute list, cached like `AttrBoolCache`.
+#[derive(Default)]
+struct AttrKindsCache {
+    entries: [(Option<AttrIdentity>, ParamKinds); ATTR_CACHE_LEN],
+}
+
+/// The parameter attributes `Verifier::verifyFunctionAttrs` limits to one
+/// parameter, to one position, or to intrinsics, as bits.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct ParamKinds(u16);
+
+impl ParamKinds {
+    const NEST: u16 = 1;
+    const RETURNED: u16 = 1 << 1;
+    const SRET: u16 = 1 << 2;
+    const SWIFTSELF: u16 = 1 << 3;
+    const SWIFTASYNC: u16 = 1 << 4;
+    const SWIFTERROR: u16 = 1 << 5;
+    const INALLOCA: u16 = 1 << 6;
+    const IMMARG: u16 = 1 << 7;
+    const ELEMENTTYPE: u16 = 1 << 8;
+
+    const fn has(self, kind: u16) -> bool {
+        self.0 & kind != 0
+    }
+}
+
+/// The `ParamKinds` bit of one attribute's text.
+fn param_kind_bit(text: &str) -> u16 {
+    match text.split(['(', ' ', '=']).next().unwrap_or("") {
+        "nest" => ParamKinds::NEST,
+        "returned" => ParamKinds::RETURNED,
+        "sret" => ParamKinds::SRET,
+        "swiftself" => ParamKinds::SWIFTSELF,
+        "swiftasync" => ParamKinds::SWIFTASYNC,
+        "swifterror" => ParamKinds::SWIFTERROR,
+        "inalloca" => ParamKinds::INALLOCA,
+        "immarg" => ParamKinds::IMMARG,
+        "elementtype" => ParamKinds::ELEMENTTYPE,
+        _ => 0,
+    }
+}
+
+/// The `ParamKinds` of one parameter's attributes, groups included. Each
+/// call site has its own list, so a miss reads the texts in place and
+/// collects group texts only when the list names a group.
+fn param_kinds(module: &Module, attrs: &[Attribute], checked: &mut AttrCheckCache) -> ParamKinds {
+    if attrs.is_empty() {
+        return ParamKinds::default();
+    }
+    let identity = attr_identity(attrs);
+    let slot = attr_cache_slot(identity);
+    let (key, kinds) = checked.param_kinds.entries[slot];
+    if key == Some(identity) {
+        return kinds;
+    }
+    let mut bits = 0;
+    let mut groups = false;
+    for attr in attrs {
+        if is_group_ref(&attr.0) {
+            groups = true;
+        } else {
+            bits |= param_kind_bit(attr.0.trim());
+        }
+    }
+    if groups {
+        let mut texts = Vec::new();
+        for attr in attrs {
+            if let Some(number) = group_ref_number(&attr.0) {
+                collect_group_texts(module, number, 1, &mut texts);
+            }
+        }
+        for text in texts {
+            bits |= param_kind_bit(text);
+        }
+    }
+    let kinds = ParamKinds(bits);
+    checked.param_kinds.entries[slot] = (Some(identity), kinds);
+    kinds
+}
+
+/// `Type::canLosslesslyBitCastTo`, for the `returned` attribute. Vectors of
+/// pointers have no primitive size in LLVM, so any two of them compare
+/// equal; llvm-rs has no `x86_amx` type.
+fn can_losslessly_bitcast(module: &Module, from: TypeId, to: TypeId) -> bool {
+    if from == to {
+        return true;
+    }
+    let size = |ty: TypeId| match module.types.get(ty) {
+        Type::Void | Type::Function { .. } => None,
+        Type::Vector {
+            elem,
+            len,
+            scalable,
+        } => Some(Some((
+            u64::from(primitive_scalar_bits(module, *elem)) * u64::from(*len),
+            *scalable,
+        ))),
+        _ => Some(None),
+    };
+    match (size(from), size(to)) {
+        (Some(Some(from)), Some(Some(to))) => from == to,
+        _ => false,
+    }
+}
+
+/// The parameter checks of `Verifier::verifyFunctionAttrs`, for a function
+/// or for the fixed arguments of a call: `immarg` only on intrinsics,
+/// `elementtype` only on intrinsics and inline asm, at most one parameter
+/// with each of nest, returned, sret, swiftself, swiftasync and swifterror,
+/// `returned` only where the value can be the return value, sret on the
+/// first or second parameter and inalloca on the last. Like C++'s `Check`,
+/// the first failure ends them. Returns the kinds of every parameter, for
+/// the variadic arguments of a call.
+#[allow(clippy::too_many_arguments)]
+fn verify_parameter_kinds<'a>(
+    module: &Module,
+    params: impl ExactSizeIterator<Item = (&'a [Attribute], TypeId)>,
+    ret: TypeId,
+    is_intrinsic: bool,
+    is_inline_asm: bool,
+    context: &str,
+    checked: &mut AttrCheckCache,
+    errors: &mut Vec<VerifyError>,
+) -> ParamKinds {
+    let count = params.len();
+    let mut seen = ParamKinds::default();
+    let mut failed = false;
+    for (index, (attrs, ty)) in params.enumerate() {
+        let kinds = param_kinds(module, attrs, checked);
+        if kinds == ParamKinds::default() {
+            continue;
+        }
+        if failed {
+            seen.0 |= kinds.0;
+            continue;
+        }
+        let twice = |kind| kinds.has(kind) && seen.has(kind);
+        let message = if !is_intrinsic && kinds.has(ParamKinds::IMMARG) {
+            Some("immarg attribute only applies to intrinsics")
+        } else if !is_intrinsic && !is_inline_asm && kinds.has(ParamKinds::ELEMENTTYPE) {
+            Some("Attribute 'elementtype' can only be applied to intrinsics and inline asm.")
+        } else if twice(ParamKinds::NEST) {
+            Some("More than one parameter has attribute nest!")
+        } else if twice(ParamKinds::RETURNED) {
+            Some("More than one parameter has attribute returned!")
+        } else if kinds.has(ParamKinds::RETURNED) && !can_losslessly_bitcast(module, ty, ret) {
+            Some("Incompatible argument and return types for 'returned' attribute")
+        } else if twice(ParamKinds::SRET) {
+            Some("Cannot have multiple 'sret' parameters!")
+        } else if kinds.has(ParamKinds::SRET) && index > 1 {
+            Some("Attribute 'sret' is not on first or second parameter!")
+        } else if twice(ParamKinds::SWIFTSELF) {
+            Some("Cannot have multiple 'swiftself' parameters!")
+        } else if twice(ParamKinds::SWIFTASYNC) {
+            Some("Cannot have multiple 'swiftasync' parameters!")
+        } else if twice(ParamKinds::SWIFTERROR) {
+            Some("Cannot have multiple 'swifterror' parameters!")
+        } else if kinds.has(ParamKinds::INALLOCA) && index + 1 != count {
+            Some("inalloca isn't on the last parameter!")
+        } else {
+            None
+        };
+        if let Some(message) = message {
+            errors.push(Error::verify(format!("{message} in {context}")));
+            failed = true;
+        }
+        seen.0 |= kinds.0;
+    }
+    seen
+}
+
 struct AttrSetCache<K: Copy + Eq> {
     entries: [Option<K>; ATTR_CACHE_LEN],
 }
@@ -1841,6 +2028,7 @@ struct AttrCheckCache {
     immarg_cache: [ImmargCacheEntry; IMMARG_CACHE_LEN],
     captures_ret_only: AttrBoolCache,
     element_type: AttrBoolCache,
+    param_kinds: AttrKindsCache,
 }
 
 fn verify_function_attributes(
@@ -1898,6 +2086,29 @@ fn verify_function_attributes(
             errors,
         );
     }
+    // Verifier::visitFunction checks `hasStructRetAttr` (sret on the first
+    // or second parameter) before the attributes themselves.
+    let sret = (0..params.len().min(2)).any(|index| {
+        param_kinds(module, function.param_attrs(index), checked).has(ParamKinds::SRET)
+    });
+    if sret && !module.types.get(ret).is_void() {
+        errors.push(Error::verify(format!(
+            "Invalid struct return type! in {context}"
+        )));
+    }
+    verify_parameter_kinds(
+        module,
+        params
+            .iter()
+            .enumerate()
+            .map(|(index, ty)| (function.param_attrs(index), *ty)),
+        ret,
+        module.name(function.name).starts_with("llvm."),
+        false,
+        &context,
+        checked,
+        errors,
+    );
 }
 
 /// Verifier::verifyFunctionAttrs: a parameter that is captured through the
@@ -2145,7 +2356,87 @@ fn verify_call_attributes(
             verify_captures_ret(module, attrs, data.ret_ty, context, checked, errors);
         }
     }
+    if data.arg_attrs.iter().any(|attrs| !attrs.is_empty()) {
+        verify_call_parameter_kinds(module, data, fixed, context, checked, errors);
+    }
     verify_immarg_operands(module, data, context, checked, errors);
+}
+
+/// `verifyFunctionAttrs` on a call's fixed arguments, then the checks
+/// `Verifier::visitCallBase` makes on its variadic ones.
+fn verify_call_parameter_kinds(
+    module: &Module,
+    data: &CallData,
+    fixed: usize,
+    context: &str,
+    checked: &mut AttrCheckCache,
+    errors: &mut Vec<VerifyError>,
+) {
+    // `getCalledFunction`: a direct callee whose type is the call's.
+    let callee_name = match data.callee.kind() {
+        OperandKind::Function(callee) => module
+            .functions
+            .try_get(callee)
+            .filter(|function| function.ty == data.fn_ty)
+            .map(|function| module.name(function.name)),
+        _ => None,
+    };
+    let is_inline_asm = matches!(
+        data.callee.kind(),
+        OperandKind::Const(callee) if matches!(
+            module.constants.try_get(callee).map(|constant| &constant.kind),
+            Some(ConstKind::InlineAsm(_))
+        )
+    );
+    let attrs_of = |index: usize| {
+        data.arg_attrs
+            .get(index)
+            .map_or(&[][..], |attrs| attrs.as_slice())
+    };
+    let fixed = fixed.min(data.args.len());
+    let mut seen = verify_parameter_kinds(
+        module,
+        data.args[..fixed]
+            .iter()
+            .enumerate()
+            .map(|(index, arg)| (attrs_of(index), arg.ty)),
+        data.ret_ty,
+        callee_name.is_some_and(|name| name.starts_with("llvm.")),
+        is_inline_asm,
+        context,
+        checked,
+        errors,
+    );
+    // A statepoint's variadic arguments carry the wrapped call's sret.
+    let statepoint = || {
+        callee_name.is_some_and(|name| {
+            name == "llvm.experimental.gc.statepoint"
+                || name.starts_with("llvm.experimental.gc.statepoint.")
+        })
+    };
+    for (index, arg) in data.args.iter().enumerate().skip(fixed) {
+        let kinds = param_kinds(module, attrs_of(index), checked);
+        let message = if kinds.has(ParamKinds::NEST) && seen.has(ParamKinds::NEST) {
+            Some("More than one parameter has attribute nest!")
+        } else if kinds.has(ParamKinds::RETURNED) && seen.has(ParamKinds::RETURNED) {
+            Some("More than one parameter has attribute returned!")
+        } else if kinds.has(ParamKinds::RETURNED)
+            && !can_losslessly_bitcast(module, arg.ty, data.ret_ty)
+        {
+            Some("Incompatible argument and return types for 'returned' attribute")
+        } else if kinds.has(ParamKinds::SRET) && !statepoint() {
+            Some("Attribute 'sret' cannot be used for vararg call arguments!")
+        } else if kinds.has(ParamKinds::INALLOCA) && index + 1 != data.args.len() {
+            Some("inalloca isn't on the last argument!")
+        } else {
+            None
+        };
+        if let Some(message) = message {
+            errors.push(Error::verify(format!("{message} in {context}")));
+            return;
+        }
+        seen.0 |= kinds.0 & (ParamKinds::NEST | ParamKinds::RETURNED);
+    }
 }
 
 fn immarg_info(
@@ -3585,18 +3876,9 @@ fn verify_instruction(
             for arg in args {
                 check_operand(module, function, *arg, errors, "callbr argument");
             }
-            verify_attribute_set(
-                module,
-                &data.attrs,
-                args.len(),
-                function,
-                Some("a callbr"),
-                checked,
-                errors,
-            );
-            if verify_call_signature(module, data, result_ty, errors) {
-                verify_call_attributes(module, data, "a callbr", checked, errors);
-            }
+            // visitCallBrInst does not call visitCallBase, so C++ checks no
+            // attribute of a callbr.
+            verify_call_signature(module, data, result_ty, errors);
             for bundle in operand_bundles {
                 for input in &bundle.inputs {
                     check_operand(

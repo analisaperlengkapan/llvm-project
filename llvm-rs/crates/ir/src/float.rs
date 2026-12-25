@@ -109,16 +109,30 @@ fn format_payload(payload: u128) -> String {
     format!("0x{payload:X}")
 }
 
+/// The bits `APFloat` gives back for an x86_fp80 value it was given
+/// (`initFromIEEEAPInt`, `convertIEEEFloatToAPInt`). A pseudo-denormal
+/// (exponent field zero, integer bit set) is the value with exponent field
+/// one, and an unnormal (another exponent, integer bit clear) is a NaN. C++
+/// has no other way to hold the value, so constants keep these bits.
+pub fn canonical_x86_fp80(bits: u128) -> u128 {
+    const INTEGER: u128 = 1 << 63;
+    const EXPONENT: u128 = 0x7fff << 64;
+    let bits = bits & ((1 << 80) - 1);
+    match (bits & EXPONENT == 0, bits & INTEGER == 0) {
+        (true, false) => bits | 1 << 64,
+        (false, true) => bits | EXPONENT,
+        _ => bits,
+    }
+}
+
 fn format_layout(bits: u128, layout: &Layout) -> Option<String> {
     if bits & layout.exp_all != layout.exp_all {
         return None;
     }
-    if layout.integer != 0 && bits & layout.integer == 0 {
-        return None;
-    }
     let sign = if bits & layout.sign != 0 { "-" } else { "+" };
     let fraction = bits & layout.frac_mask;
-    if fraction == 0 {
+    // Without its integer bit an x87 infinity is a signaling NaN.
+    if fraction == 0 && bits & layout.integer == layout.integer {
         return Some(format!("{sign}inf"));
     }
     let quiet = bits & layout.quiet != 0;
@@ -156,8 +170,9 @@ pub(crate) fn format_special(bits: u128, kind: FloatKind) -> Option<String> {
         let text = format_layout(u128::from(high), &layout(FloatKind::Double)?)?;
         return (parse_special(&text, kind) == Some(bits)).then_some(text);
     }
-    let text = format_layout(bits, &layout(kind)?)?;
-    (parse_special(&text, kind) == Some(bits)).then_some(text)
+    // Reading the text back gives the same bits, except for an x87 NaN
+    // without its integer bit: C++ prints that NaN like any other.
+    format_layout(bits, &layout(kind)?)
 }
 
 /// Converts IEEE half bits to a double.

@@ -1921,6 +1921,298 @@ define void @f(ptr %p) {\n\
     }
 }
 
+/// Verifier::verifyFunctionAttrs on parameters, and visitCallBase on the
+/// variadic arguments of a call: each source fails with C++'s message.
+#[test]
+fn parameter_attributes_are_limited_like_verify_function_attrs() {
+    let call = |declare: &str, call: &str| {
+        format!("{declare}\ndefine void @h(ptr %p, i64 %x) {{\n  {call}\n  ret void\n}}\n")
+    };
+    let cases = [
+        (
+            "declare void @f(i32 immarg)\n".to_owned(),
+            "immarg attribute only applies to intrinsics",
+        ),
+        (
+            "declare void @f(ptr elementtype(i32))\n".to_owned(),
+            "Attribute 'elementtype' can only be applied to intrinsics and inline asm.",
+        ),
+        (
+            "declare void @f(ptr nest, ptr nest)\n".to_owned(),
+            "More than one parameter has attribute nest!",
+        ),
+        (
+            "declare i32 @f(i32 returned, i32 returned)\n".to_owned(),
+            "More than one parameter has attribute returned!",
+        ),
+        (
+            "declare i32 @f(i64 returned)\n".to_owned(),
+            "Incompatible argument and return types for 'returned' attribute",
+        ),
+        (
+            "declare ptr @f(ptr addrspace(1) returned)\n".to_owned(),
+            "Incompatible argument and return types for 'returned' attribute",
+        ),
+        (
+            "declare void @f(ptr sret(i32), ptr sret(i32))\n".to_owned(),
+            "Cannot have multiple 'sret' parameters!",
+        ),
+        (
+            "declare void @f(i32, i32, ptr sret(i32))\n".to_owned(),
+            "Attribute 'sret' is not on first or second parameter!",
+        ),
+        (
+            "declare i32 @f(i32, ptr sret(i32))\n".to_owned(),
+            "Invalid struct return type!",
+        ),
+        (
+            "declare void @f(ptr swiftself, ptr swiftself)\n".to_owned(),
+            "Cannot have multiple 'swiftself' parameters!",
+        ),
+        (
+            "declare void @f(ptr swiftasync, ptr swiftasync)\n".to_owned(),
+            "Cannot have multiple 'swiftasync' parameters!",
+        ),
+        (
+            "declare void @f(ptr swifterror, ptr swifterror)\n".to_owned(),
+            "Cannot have multiple 'swifterror' parameters!",
+        ),
+        (
+            "declare void @f(ptr inalloca(i32), i32)\n".to_owned(),
+            "inalloca isn't on the last parameter!",
+        ),
+        (
+            call("declare void @g(i32)", "call void @g(i32 immarg 1)"),
+            "immarg attribute only applies to intrinsics",
+        ),
+        // An indirect callee is no intrinsic either.
+        (
+            "define void @h(ptr %g) {\n  call void %g(i32 immarg 1)\n  ret void\n}\n".to_owned(),
+            "immarg attribute only applies to intrinsics",
+        ),
+        (
+            call(
+                "declare void @g(ptr)",
+                "call void @g(ptr elementtype(i32) %p)",
+            ),
+            "Attribute 'elementtype' can only be applied to intrinsics and inline asm.",
+        ),
+        (
+            call(
+                "declare void @g(ptr, ptr)",
+                "call void @g(ptr sret(i32) %p, ptr sret(i32) %p)",
+            ),
+            "Cannot have multiple 'sret' parameters!",
+        ),
+        (
+            call(
+                "declare void @v(...)",
+                "call void (...) @v(ptr sret(i32) %p)",
+            ),
+            "Attribute 'sret' cannot be used for vararg call arguments!",
+        ),
+        (
+            call(
+                "declare void @v(...)",
+                "call void (...) @v(ptr inalloca(i32) %p, i32 1)",
+            ),
+            "inalloca isn't on the last argument!",
+        ),
+        (
+            call(
+                "declare void @v(ptr, ...)",
+                "call void (ptr, ...) @v(ptr nest %p, ptr nest %p)",
+            ),
+            "More than one parameter has attribute nest!",
+        ),
+        (
+            call(
+                "declare i32 @v(...)",
+                "%r = call i32 (...) @v(i64 returned %x)",
+            ),
+            "Incompatible argument and return types for 'returned' attribute",
+        ),
+    ];
+    for (source, message) in &cases {
+        let module = parse_module(source).expect("parse parameter attributes");
+        let errors = verify_module(&module).expect_err(message);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.to_string().contains(message)),
+            "{source}: {errors:?}"
+        );
+    }
+    for source in [
+        "declare void @llvm.foo(i32 immarg)\n".to_owned(),
+        "declare void @f(i32, ptr sret(i32))\n".to_owned(),
+        "declare <2 x i32> @f(<4 x i16> returned)\n".to_owned(),
+        "declare ptr @f(ptr returned, ptr nest)\n".to_owned(),
+        "declare void @f(i32, ptr inalloca(i32))\n".to_owned(),
+        "define void @h(ptr %p) {\n  call void asm \"\", \"=*m\"(ptr elementtype(i32) %p)\n  ret void\n}\n"
+            .to_owned(),
+        // divergence D-0020: C++ crashes on a variadic inalloca argument.
+        call("declare void @v(...)", "call void (...) @v(i32 1, ptr inalloca(i32) %p)"),
+        // visitCallBrInst never reaches the attribute checks of a call.
+        "define void @f(ptr %p) {\n  callbr void asm \"\", \"r,r,!i\"(ptr nest %p, ptr nest %p) \
+         to label %a [label %b]\na:\n  ret void\nb:\n  ret void\n}\n"
+            .to_owned(),
+        "define void @f() {\n  callbr void asm \"\", \"r,!i\"(i32 immarg 1) \
+         to label %a [label %b]\na:\n  ret void\nb:\n  ret void\n}\n"
+            .to_owned(),
+    ] {
+        roundtrip(&source);
+    }
+    // LLParser::parseFunctionHeader rejects sret on the first parameter of a
+    // function that returns a value, at the return type.
+    let error =
+        parse_module("declare i32 @f(ptr sret(i32))\n").expect_err("sret with a return value");
+    assert_eq!(
+        error.message,
+        "functions with 'sret' argument must return void"
+    );
+    assert_eq!(error.span.expect("a located error").start, 8);
+}
+
+/// UpgradeIntrinsicFunction replaces the attributes of an intrinsic's
+/// declaration before the verifier runs, so none it was written with counts.
+#[test]
+fn an_intrinsic_declaration_keeps_only_the_intrinsics_attributes() {
+    for (written, kept) in [
+        (
+            "declare i64 @llvm.objectsize.i64.p0(ptr returned, i1, i1, i1)",
+            "declare i64 @llvm.objectsize.i64.p0(ptr, i1 immarg, i1 immarg, i1 immarg) #0",
+        ),
+        (
+            "declare ptr @llvm.ptrmask.p0.i64(ptr nest, i64 sret(i32)) \"k\"=\"v\"",
+            "declare ptr @llvm.ptrmask.p0.i64(ptr, i64) #0",
+        ),
+        (
+            "declare void @llvm.memcpy.p0.p0.i64(ptr nest, ptr nest, i64, i1 immarg)",
+            "declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly captures(none), \
+             ptr noalias readonly captures(none), i64, i1 immarg) #0",
+        ),
+        (
+            "declare ptr @llvm.returnaddress.p0(i32) allocsize(4) vscale_range(0,3)",
+            "declare ptr @llvm.returnaddress.p0(i32 immarg) #0",
+        ),
+        // The range is as wide as the type it is on, written or not.
+        (
+            "declare range(i8 -1, 2) i8 @llvm.ucmp.i8.i64(i64, i64)",
+            "declare range(i8 -1, 2) i8 @llvm.ucmp.i8.i64(i64, i64) #0",
+        ),
+        (
+            "declare <2 x i16> @llvm.scmp.v2i16.v2i64(<2 x i64>, <2 x i64>)",
+            "declare range(i16 -1, 2) <2 x i16> @llvm.scmp.v2i16.v2i64(<2 x i64>, <2 x i64>) #0",
+        ),
+    ] {
+        let printed = roundtrip(&format!("{written}\n"));
+        assert!(printed.contains(kept), "{written}:\n{printed}");
+        assert!(!printed.contains("\"k\""), "{printed}");
+    }
+}
+
+/// LLParser::parseFunctionHeader checks the linkage at the header's first
+/// token before anything after the return type, and `builtin` at the
+/// attribute before `sret`.
+#[test]
+fn function_headers_fail_like_parse_function_header() {
+    for (source, message, start) in [
+        (
+            "declare private i32 @g(ptr sret(i32))\n",
+            "invalid linkage for function declaration",
+            8,
+        ),
+        (
+            "declare available_externally hidden void @g()\n",
+            "invalid linkage for function declaration",
+            8,
+        ),
+        (
+            "define extern_weak void @g() {\n  ret void\n}\n",
+            "invalid linkage for function definition",
+            7,
+        ),
+        (
+            "define common void @g() {\n  ret void\n}\n",
+            "invalid function linkage type",
+            7,
+        ),
+        (
+            "declare appending void @g()\n",
+            "invalid function linkage type",
+            8,
+        ),
+        (
+            "declare i32 @g(ptr sret(i32)) builtin\n",
+            "'builtin' attribute not valid on function",
+            30,
+        ),
+    ] {
+        let error = parse_module(source).expect_err(message);
+        assert_eq!(error.message, message, "{source}");
+        assert_eq!(
+            error.span.expect("a located error").start,
+            start,
+            "{source}"
+        );
+    }
+    roundtrip("declare extern_weak void @g()\n");
+}
+
+/// ConstantStruct, ConstantArray and ConstantVector::get turn an aggregate
+/// of only undef or only poison elements into undef or poison.
+#[test]
+fn uniform_undef_and_poison_aggregates_are_undef_and_poison() {
+    let printed = roundtrip(
+        "@a = global <2 x i32> <i32 undef, i32 undef>
+@b = global { i32, float } { i32 poison, float poison }
+@c = global [2 x [2 x i32]] [[2 x i32] [i32 undef, i32 undef], [2 x i32] undef]
+@d = global { i32, ptr } { i32 undef, ptr poison }
+@e = global i64 bitcast (<2 x i32> <i32 undef, i32 undef> to i64)
+@f = global i256 bitcast (<2 x fp128> <fp128 0.0, fp128 0.0> to i256)
+",
+    );
+    for line in [
+        "@a = global <2 x i32> undef\n",
+        "@b = global { i32, float } poison\n",
+        "@c = global [2 x [2 x i32]] undef\n",
+        "@d = global { i32, ptr } { i32 undef, ptr poison }\n",
+        "@e = global i64 undef\n",
+        "@f = global i256 0\n",
+    ] {
+        assert!(printed.contains(line), "{line}{printed}");
+    }
+}
+
+/// `APFloat` holds an x87 unnormal as a NaN and a pseudo-denormal as the
+/// value with exponent field one, so a constant's bits change when it is
+/// read. All-ones values above 128 bits stay expressions.
+#[test]
+fn bitcasts_of_x87_encodings_and_wide_all_ones_fold_like_llvm() {
+    // C++ prints the pseudo-infinity as snan(0x0) and reads that back with a
+    // payload, so `roundtrip` does not apply.
+    let module = parse_module("@c = global x86_fp80 0xK3FFF0000000000000000\n").expect("parse");
+    assert!(print_module(&module).contains("@c = global x86_fp80 +snan(0x0)\n"));
+    let printed = roundtrip(
+        "@a = global i80 bitcast (x86_fp80 0xK00010000000000000001 to i80)
+@b = global i80 bitcast (x86_fp80 0xK00008000000000000000 to i80)
+@d = global x86_fp80 bitcast (i80 18446744073709551617 to x86_fp80)
+@e = global i256 bitcast (<4 x i64> splat (i64 -1) to i256)
+@f = global i128 bitcast (<1 x ppc_fp128> <ppc_fp128 0xM3FF00000000000000000000000000000> to i128)
+",
+    );
+    for line in [
+        "@a = global i80 604444463063240877801473\n",
+        "@b = global i80 27670116110564327424\n",
+        "@d = global x86_fp80 +snan(0x1)\n",
+        "@e = global i256 bitcast (<4 x i64> splat (i64 -1) to i256)\n",
+        "@f = global i128 4607182418800017408\n",
+    ] {
+        assert!(printed.contains(line), "{line}{printed}");
+    }
+}
+
 /// LLParser checks the arguments of a call, invoke or callbr against an
 /// explicit function type, with these messages and locations.
 #[test]
@@ -5284,11 +5576,139 @@ fn validates_safestack_and_builtin_positions() {
     );
 }
 
+/// LLParser::parseTargetDefinitions: `target` and `source_filename` lead
+/// the module, the last data layout is the one parsed, and the errors are
+/// C++'s, at its locations.
+#[test]
+fn target_definitions_lead_the_module() {
+    let cases = [
+        (
+            "define void @f() {\n  ret void\n}\ntarget datalayout = \"e\"\n",
+            "expected top-level entity",
+            "target datalayout",
+        ),
+        (
+            "@g = global i32 0\nsource_filename = \"x\"\n",
+            "expected top-level entity",
+            "source_filename",
+        ),
+        ("target foo = \"x\"\n", "unknown target property", "foo"),
+        (
+            "target triple \"x\"\n",
+            "expected '=' after target triple",
+            "\"x\"",
+        ),
+        (
+            "target datalayout \"x\"\n",
+            "expected '=' after target datalayout",
+            "\"x\"",
+        ),
+        (
+            "source_filename \"x\"\n",
+            "expected '=' after source_filename",
+            "\"x\"",
+        ),
+        ("global i32 0\n", "expected top-level entity", "global"),
+    ];
+    for (source, message, at) in &cases {
+        let error = parse_module(source).expect_err(message);
+        assert_eq!(error.message, *message, "{source}");
+        let span = error.span.expect("a located error");
+        assert_eq!(
+            span.start as usize,
+            source.find(at).expect("location text"),
+            "{source}"
+        );
+    }
+    // Only the last data layout is parsed: an invalid one before it is
+    // never read, and an invalid last one fails at its string.
+    let module = parse_module(
+        "target datalayout = \"A99999999\"\ntarget datalayout = \"e\"\n@g = global i32 0\n",
+    )
+    .expect("the last layout counts");
+    assert_eq!(module.data_layout(), Some("e"));
+    let source =
+        "target datalayout = \"e\"\ntarget datalayout = \"A99999999\"\n@g = global i32 0\n";
+    let error = parse_module(source).expect_err("an invalid last layout");
+    assert_eq!(error.message, "address space must be a 24-bit integer");
+    assert_eq!(
+        error.span.expect("a located error").start as usize,
+        source.rfind('"').expect("quote") - 10
+    );
+    roundtrip(
+        "source_filename = \"a\"\ntarget triple = \"x86_64-unknown-linux-gnu\"\n\
+target datalayout = \"e-m:e-i64:64\"\nsource_filename = \"b\"\n@g = global i32 0\n",
+    );
+}
+
+/// ConstantFoldCastInstruction folds a cast of poison, undef or a null
+/// value before looking at the opcode; the outputs are C++ llvm-as and
+/// llvm-dis's.
+#[test]
+fn casts_of_null_undef_and_poison_fold_like_llvm() {
+    for (constant, folded) in [
+        ("i64 bitcast (<2 x i32> zeroinitializer to i64)", "i64 0"),
+        (
+            "<2 x i32> bitcast (i64 0 to <2 x i32>)",
+            "<2 x i32> zeroinitializer",
+        ),
+        ("i64 bitcast (<2 x float> zeroinitializer to i64)", "i64 0"),
+        (
+            "i128 bitcast (<4 x float> zeroinitializer to i128)",
+            "i128 0",
+        ),
+        (
+            "<2 x float> bitcast (i64 0 to <2 x float>)",
+            "<2 x float> zeroinitializer",
+        ),
+        ("i64 bitcast (<2 x i32> <i32 0, i32 0> to i64)", "i64 0"),
+        (
+            "<2 x ptr> inttoptr (<2 x i64> zeroinitializer to <2 x ptr>)",
+            "<2 x ptr> splat (ptr null)",
+        ),
+        (
+            "<2 x i64> ptrtoint (<2 x ptr> zeroinitializer to <2 x i64>)",
+            "<2 x i64> zeroinitializer",
+        ),
+        ("i32 ptrtoint (ptr addrspace(1) null to i32)", "i32 0"),
+        ("i8 trunc (i32 0 to i8)", "i8 0"),
+        ("i64 bitcast (<2 x i32> undef to i64)", "i64 undef"),
+        (
+            "<2 x i32> bitcast (i64 undef to <2 x i32>)",
+            "<2 x i32> undef",
+        ),
+        ("i32 ptrtoint (ptr poison to i32)", "i32 poison"),
+        ("ptr inttoptr (i64 undef to ptr)", "ptr undef"),
+        ("i8 trunc (i32 undef to i8)", "i8 undef"),
+        (
+            "ptr addrspacecast (ptr addrspace(1) undef to ptr)",
+            "ptr undef",
+        ),
+        // addrspacecast keeps a null value.
+        (
+            "ptr addrspacecast (ptr addrspace(1) null to ptr)",
+            "ptr addrspacecast (ptr addrspace(1) null to ptr)",
+        ),
+        // Not all zero: one lane is poison.
+        (
+            "i64 bitcast (<2 x i32> <i32 0, i32 poison> to i64)",
+            "i64 bitcast (<2 x i32> <i32 0, i32 poison> to i64)",
+        ),
+    ] {
+        let printed = roundtrip(&format!("@g = global {constant}\n"));
+        assert!(
+            printed.contains(&format!("@g = global {folded}\n")),
+            "{constant}:\n{printed}"
+        );
+    }
+}
+
 #[test]
 fn enforces_immarg_range_at_call_sites() {
-    let source = r#"declare void @f(i32 immarg range(i32 -3, 4))
+    // immarg is for intrinsics only (verifyFunctionAttrs).
+    let source = r#"declare void @llvm.x.f(i32 immarg range(i32 -3, 4))
 define void @g() {
-  call void @f(i32 -4)
+  call void @llvm.x.f(i32 -4)
   ret void
 }
 "#;
@@ -5297,10 +5717,10 @@ define void @g() {
         "expected out-of-range immarg rejection"
     );
     roundtrip(
-        r#"declare void @f(i32 immarg range(i32 -3, 4))
+        r#"declare void @llvm.x.f(i32 immarg range(i32 -3, 4))
 define void @g() {
-  call void @f(i32 -3)
-  call void @f(i32 3)
+  call void @llvm.x.f(i32 -3)
+  call void @llvm.x.f(i32 3)
   ret void
 }
 "#,
@@ -5311,15 +5731,15 @@ define void @g() {
 fn enforces_immarg_operands_are_immediate() {
     for (source, expected) in [
         (
-            "declare void @f(i32 immarg)\ndefine void @g(i32 %x) {\n  call void @f(i32 %x)\n  ret void\n}\n",
+            "declare void @llvm.x.f(i32 immarg)\ndefine void @g(i32 %x) {\n  call void @llvm.x.f(i32 %x)\n  ret void\n}\n",
             "immarg operand has non-immediate parameter",
         ),
         (
-            "declare void @f(i32)\ndefine void @g() {\n  call void @f(i32 immarg 0)\n  ret void\n}\n",
+            "declare void @llvm.x.f(i32)\ndefine void @g() {\n  call void @llvm.x.f(i32 immarg 0)\n  ret void\n}\n",
             "immarg may not apply only to call sites",
         ),
         (
-            "declare void @f(i32 immarg)\ndefine void @g() {\n  call void @f(i32 immarg range(i32 0, 4) 0)\n  ret void\n}\n",
+            "declare void @llvm.x.f(i32 immarg)\ndefine void @g() {\n  call void @llvm.x.f(i32 immarg range(i32 0, 4) 0)\n  ret void\n}\n",
             "range for immarg cannot be specified at call-site",
         ),
     ] {
@@ -5333,7 +5753,7 @@ fn enforces_immarg_operands_are_immediate() {
         );
     }
     roundtrip(
-        "declare void @f(i32 immarg)\ndefine void @g() {\n  call void @f(i32 0)\n  ret void\n}\n",
+        "declare void @llvm.x.f(i32 immarg)\ndefine void @g() {\n  call void @llvm.x.f(i32 0)\n  ret void\n}\n",
     );
     roundtrip(
         "declare void @f(i32 range(i32 0, 4))\ndefine void @g(i32 %x) {\n  call void @f(i32 %x)\n  call void @f(i32 %x)\n  ret void\n}\n",
@@ -8673,4 +9093,250 @@ fn uselistorder_label_counts_terminator_uses() {
         error.to_string().contains("value only has one use"),
         "{error}"
     );
+}
+
+/// FoldBitCast: integer, byte and floating-point bits, element-wise vector
+/// casts, a scalar cast to a vector as a one-element vector, and splats of
+/// floating-point values (ConstantFP vectors in LLVM, unlike integer
+/// splats). The expected text is C++ llvm-as and llvm-dis's.
+#[test]
+fn bitcasts_of_constants_fold_like_fold_bit_cast() {
+    for (constant, folded) in [
+        ("i64 bitcast (double 1.0 to i64)", "i64 4607182418800017408"),
+        (
+            "double bitcast (i64 4607182418800017408 to double)",
+            "double 1.000000e+00",
+        ),
+        ("i32 bitcast (float 1.0 to i32)", "i32 1065353216"),
+        (
+            "float bitcast (i32 1065353216 to float)",
+            "float 1.000000e+00",
+        ),
+        (
+            "<2 x i32> bitcast (i64 5 to <2 x i32>)",
+            "<2 x i32> bitcast (<1 x i64> splat (i64 5) to <2 x i32>)",
+        ),
+        (
+            "i64 bitcast (<2 x i32> <i32 1, i32 2> to i64)",
+            "i64 bitcast (<2 x i32> <i32 1, i32 2> to i64)",
+        ),
+        (
+            "<4 x i16> bitcast (<2 x i32> <i32 1, i32 2> to <4 x i16>)",
+            "<4 x i16> bitcast (<2 x i32> <i32 1, i32 2> to <4 x i16>)",
+        ),
+        ("half bitcast (bfloat 1.0 to half)", "half 1.875000e+00"),
+        ("i16 bitcast (half 1.0 to i16)", "i16 15360"),
+        ("half bitcast (i16 15360 to half)", "half 1.000000e+00"),
+        (
+            "<2 x float> bitcast (<2 x i32> <i32 1065353216, i32 0> to <2 x float>)",
+            "<2 x float> <float 1.000000e+00, float 0.000000e+00>",
+        ),
+        (
+            "i64 bitcast (double -0.0 to i64)",
+            "i64 -9223372036854775808",
+        ),
+        (
+            "i32 bitcast (<2 x i16> <i16 1, i16 2> to i32)",
+            "i32 bitcast (<2 x i16> <i16 1, i16 2> to i32)",
+        ),
+        ("fp128 bitcast (i128 1 to fp128)", "fp128 6.475180e-4966"),
+        (
+            "i128 bitcast (fp128 0xL00000000000000003FFF000000000000 to i128)",
+            "i128 85065399433376081038215121361612832768",
+        ),
+        (
+            "<1 x i64> bitcast (double 1.0 to <1 x i64>)",
+            "<1 x i64> splat (i64 4607182418800017408)",
+        ),
+        (
+            "i64 bitcast (<1 x double> <double 1.0> to i64)",
+            "i64 4607182418800017408",
+        ),
+        (
+            "<2 x i32> bitcast (<1 x i64> <i64 5> to <2 x i32>)",
+            "<2 x i32> bitcast (<1 x i64> splat (i64 5) to <2 x i32>)",
+        ),
+        (
+            "i8 bitcast (<8 x i1> <i1 1, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0> to i8)",
+            "i8 bitcast (<8 x i1> <i1 true, i1 false, i1 false, i1 false, i1 false, i1 false, i1 false, i1 false> to i8)",
+        ),
+        (
+            "<8 x i1> bitcast (i8 3 to <8 x i1>)",
+            "<8 x i1> bitcast (<1 x i8> splat (i8 3) to <8 x i1>)",
+        ),
+        ("i32 bitcast (i32 -1 to i32)", "i32 -1"),
+        (
+            "<2 x i32> bitcast (i64 -1 to <2 x i32>)",
+            "<2 x i32> splat (i32 -1)",
+        ),
+        (
+            "x86_fp80 bitcast (i80 1 to x86_fp80)",
+            "x86_fp80 3.645200e-4951",
+        ),
+        (
+            "i80 bitcast (x86_fp80 0xK3FFF8000000000000000 to i80)",
+            "i80 302222231531620438900736",
+        ),
+        (
+            "fp128 bitcast (ppc_fp128 0xM3FF00000000000000000000000000000 to fp128)",
+            "fp128 f0x00000000000000003FF0000000000000",
+        ),
+        (
+            "ppc_fp128 bitcast (i128 1 to ppc_fp128)",
+            "ppc_fp128 bitcast (i128 1 to ppc_fp128)",
+        ),
+        (
+            "i128 bitcast (ppc_fp128 0xM3FF00000000000000000000000000000 to i128)",
+            "i128 bitcast (ppc_fp128 1.000000e+00 to i128)",
+        ),
+        ("b32 bitcast (i32 7 to b32)", "b32 7"),
+        ("i32 bitcast (b32 7 to i32)", "i32 7"),
+        ("float bitcast (b32 7 to float)", "float 9.809080e-45"),
+        ("b32 bitcast (float 1.0 to b32)", "b32 1065353216"),
+        (
+            "double bitcast (<1 x i64> <i64 5> to double)",
+            "double bitcast (<1 x i64> splat (i64 5) to double)",
+        ),
+        (
+            "<2 x b8> bitcast (i16 7 to <2 x b8>)",
+            "<2 x b8> bitcast (<1 x i16> splat (i16 7) to <2 x b8>)",
+        ),
+        (
+            "ppc_fp128 bitcast (fp128 0xL00000000000000003FFF000000000000 to ppc_fp128)",
+            "ppc_fp128 f0x3FFF0000000000000000000000000000",
+        ),
+        ("float bitcast (i32 -1 to float)", "float -nan(0x3FFFFF)"),
+        (
+            "<2 x float> bitcast (<2 x i32> splat (i32 -1) to <2 x float>)",
+            "<2 x float> splat (float -nan(0x3FFFFF))",
+        ),
+        ("i32 bitcast (float 0xFFFFFFFFE0000000 to i32)", "i32 -1"),
+        (
+            "<2 x double> bitcast (<4 x i32> <i32 0, i32 1072693248, i32 0, i32 1072693248> to <2 x double>)",
+            "<2 x double> bitcast (<4 x i32> <i32 0, i32 1072693248, i32 0, i32 1072693248> to <2 x double>)",
+        ),
+        (
+            "<2 x float> bitcast (<2 x i32> <i32 1065353216, i32 1> to <2 x float>)",
+            "<2 x float> <float 1.000000e+00, float 1.401300e-45>",
+        ),
+        (
+            "<2 x i32> bitcast (<2 x float> <float 1.0, float 2.0> to <2 x i32>)",
+            "<2 x i32> <i32 1065353216, i32 1073741824>",
+        ),
+        (
+            "<2 x half> bitcast (<2 x bfloat> <bfloat 1.0, bfloat 2.0> to <2 x half>)",
+            "<2 x half> <half 1.875000e+00, half 2.000000e+00>",
+        ),
+        (
+            "<4 x i32> bitcast (<4 x float> splat (float 1.0) to <4 x i32>)",
+            "<4 x i32> splat (i32 1065353216)",
+        ),
+        (
+            "<2 x i64> bitcast (<4 x float> splat (float 1.0) to <2 x i64>)",
+            "<2 x i64> bitcast (<4 x float> splat (float 1.000000e+00) to <2 x i64>)",
+        ),
+        (
+            "i32 bitcast (<1 x float> <float 1.0> to i32)",
+            "i32 1065353216",
+        ),
+        (
+            "double bitcast (<1 x i64> <i64 5> to double)",
+            "double bitcast (<1 x i64> splat (i64 5) to double)",
+        ),
+        (
+            "<1 x double> bitcast (i64 5 to <1 x double>)",
+            "<1 x double> splat (double 2.470330e-323)",
+        ),
+        (
+            "<2 x float> bitcast (double 1.0 to <2 x float>)",
+            "<2 x float> bitcast (<1 x double> splat (double 1.000000e+00) to <2 x float>)",
+        ),
+        (
+            "i64 bitcast (<2 x float> splat (float 1.0) to i64)",
+            "i64 bitcast (<2 x float> splat (float 1.000000e+00) to i64)",
+        ),
+        (
+            "<2 x i32> bitcast (<2 x float> <float 1.0, float undef> to <2 x i32>)",
+            "<2 x i32> <i32 1065353216, i32 undef>",
+        ),
+        (
+            "<2 x i32> bitcast (<2 x float> <float 1.0, float poison> to <2 x i32>)",
+            "<2 x i32> <i32 1065353216, i32 poison>",
+        ),
+        (
+            "<2 x i32> bitcast (<2 x float> <float 1.0, float 0.0> to <2 x i32>)",
+            "<2 x i32> <i32 1065353216, i32 0>",
+        ),
+        (
+            "<2 x i32> bitcast (<2 x float> <float -0.0, float 0.0> to <2 x i32>)",
+            "<2 x i32> <i32 -2147483648, i32 0>",
+        ),
+        (
+            "<2 x i8> bitcast (<2 x b8> <b8 1, b8 2> to <2 x i8>)",
+            "<2 x i8> <i8 1, i8 2>",
+        ),
+        ("i8 bitcast (<1 x b8> <b8 3> to i8)", "i8 3"),
+        (
+            "<4 x i8> bitcast (i32 -1 to <4 x i8>)",
+            "<4 x i8> splat (i8 -1)",
+        ),
+        (
+            "float bitcast (<2 x i16> splat (i16 -1) to float)",
+            "float -nan(0x3FFFFF)",
+        ),
+        (
+            "i80 bitcast (x86_fp80 0xK3FFF8000000000000000 to i80)",
+            "i80 302222231531620438900736",
+        ),
+        (
+            "x86_fp80 bitcast (i80 302222231531620438900736 to x86_fp80)",
+            "x86_fp80 1.000000e+00",
+        ),
+        (
+            "i128 bitcast (fp128 0xL00000000000000003FFF000000000000 to i128)",
+            "i128 85065399433376081038215121361612832768",
+        ),
+        (
+            "fp128 bitcast (i128 85065399433376081038215121361612832768 to fp128)",
+            "fp128 1.000000e+00",
+        ),
+        (
+            "<2 x i64> bitcast (<2 x double> <double 1.0, double 2.0> to <2 x i64>)",
+            "<2 x i64> <i64 4607182418800017408, i64 4611686018427387904>",
+        ),
+        (
+            "<1 x i128> bitcast (fp128 0xL00000000000000003FFF000000000000 to <1 x i128>)",
+            "<1 x i128> splat (i128 85065399433376081038215121361612832768)",
+        ),
+        (
+            "<2 x i32> bitcast (<2 x i32> <i32 1, i32 2> to <2 x i32>)",
+            "<2 x i32> <i32 1, i32 2>",
+        ),
+        (
+            "fp128 bitcast (ppc_fp128 0xM3FF00000000000000000000000000000 to fp128)",
+            "fp128 f0x00000000000000003FF0000000000000",
+        ),
+        (
+            "ppc_fp128 bitcast (fp128 0xL00000000000000003FFF000000000000 to ppc_fp128)",
+            "ppc_fp128 f0x3FFF0000000000000000000000000000",
+        ),
+        (
+            "ppc_fp128 bitcast (fp128 0xL0123456789ABCDEF0FEDCBA987654321 to ppc_fp128)",
+            "ppc_fp128 f0x0FEDCBA9876543210123456789ABCDEF",
+        ),
+        (
+            "ppc_fp128 bitcast (fp128 0xL00000000000000004000000000000000 to ppc_fp128)",
+            "ppc_fp128 f0x40000000000000000000000000000000",
+        ),
+        (
+            "fp128 bitcast (ppc_fp128 0xM3FF0000000000000BC90000000000000 to fp128)",
+            "fp128 f0xBC900000000000003FF0000000000000",
+        ),
+    ] {
+        let printed = roundtrip(&format!("@g = global {constant}\n"));
+        assert!(
+            printed.contains(&format!("@g = global {folded}\n")),
+            "{constant}:\n{printed}"
+        );
+    }
 }

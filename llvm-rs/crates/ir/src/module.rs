@@ -945,6 +945,8 @@ pub struct Module {
     pub interner: Interner,
     constant_keys: FastHashMap<ConstantKey, ConstId>,
     aggregate_keys: FastHashMap<AggregateKey, ConstId>,
+    /// Folded element-wise bitcasts of vectors, by source and target type.
+    vector_bitcasts: FastHashMap<(ConstId, TypeId), ConstId>,
     last_constant: Option<(ConstantKey, ConstId)>,
     small_int32: Vec<Option<ConstId>>,
     pub named_types: Vec<TypeId>,
@@ -8568,6 +8570,37 @@ impl Module {
                 if matches!(op, CastOp::BitCast) && self.constant(value).ty == ty {
                     return Some(value);
                 }
+                // ConstantFoldCastInstruction, before any opcode: poison
+                // stays poison, undef stays undef (zero for the extensions
+                // and integer conversions), and a null value casts to the
+                // null value of the target, except through addrspacecast.
+                // The parser builds an all-zero aggregate as
+                // `zeroinitializer`, so one look at the kind is enough.
+                match self.constant(value).kind {
+                    ConstKind::Poison => return Some(self.const_poison(ty)),
+                    ConstKind::Undef => {
+                        return Some(
+                            if matches!(
+                                op,
+                                CastOp::ZExt | CastOp::SExt | CastOp::UIToFP | CastOp::SIToFP
+                            ) {
+                                self.const_null_value(ty)
+                            } else {
+                                self.const_undef(ty)
+                            },
+                        );
+                    }
+                    ConstKind::Int(0)
+                    | ConstKind::Float(0)
+                    | ConstKind::Float128(0)
+                    | ConstKind::Null
+                    | ConstKind::ZeroInitializer
+                        if *op != CastOp::AddrSpaceCast =>
+                    {
+                        return Some(self.const_null_value(ty));
+                    }
+                    _ => {}
+                }
                 let kind = self.constant(value).kind.clone();
                 match op {
                     CastOp::Trunc | CastOp::ZExt => {
@@ -8631,7 +8664,7 @@ impl Module {
                                 }),
                             )));
                         }
-                        self.fold_vector_bitcast(ty, value)
+                        self.fold_bitcast_value(ty, value)
                     }
                     _ => None,
                 }
@@ -8753,47 +8786,287 @@ impl Module {
         }
     }
 
-    fn fold_vector_bitcast(&mut self, ty: TypeId, value: ConstId) -> Option<ConstId> {
-        let Type::Vector { elem, len, .. } = self.types.get(ty) else {
-            return None;
+    /// The scalar class and vector shape a bitcast sees in `ty`.
+    fn bitcast_shape(&self, ty: TypeId) -> (BitcastScalar, Option<(u32, bool)>) {
+        let (scalar, shape) = match self.types.get(ty) {
+            Type::Vector {
+                elem,
+                len,
+                scalable,
+            } => (*elem, Some((*len, *scalable))),
+            _ => (ty, None),
         };
-        let dest_elem = *elem;
-        let dest_len = *len;
+        let class = match self.types.get(scalar) {
+            Type::Int(bits) => BitcastScalar::Int(*bits),
+            Type::Byte(bits) => BitcastScalar::Byte(*bits),
+            Type::Float(kind) => BitcastScalar::Float(*kind),
+            Type::Pointer(_) => BitcastScalar::Pointer,
+            _ => BitcastScalar::Other,
+        };
+        (class, shape)
+    }
+
+    /// The bits of an integer, byte or floating-point constant, or of the
+    /// one element of a splat of floating-point or byte values (LLVM keeps
+    /// those as ConstantFP and ConstantByte vectors, integer splats as data
+    /// vectors).
+    fn bitcast_source_bits(&self, value: ConstId, splat: bool) -> Option<u128> {
+        let element = if splat {
+            let ConstKind::Aggregate(elements) = &self.constant(value).kind else {
+                return None;
+            };
+            let first = *elements.first()?;
+            if elements.iter().any(|element| *element != first) {
+                return None;
+            }
+            first
+        } else {
+            value
+        };
+        match self.constant(element).kind {
+            ConstKind::Int(bits) | ConstKind::Float128(bits) => Some(bits),
+            ConstKind::Float(bits) => Some(u128::from(bits)),
+            _ => None,
+        }
+    }
+
+    /// A constant of scalar type `ty` (integer, byte or floating point) with
+    /// these bits.
+    fn bitcast_scalar_of_bits(&mut self, ty: TypeId, bits: u128) -> Option<ConstId> {
+        match *self.types.get(ty) {
+            Type::Int(width) | Type::Byte(width) => {
+                Some(self.const_int(ty, bits & int_mask(width)))
+            }
+            Type::Float(kind @ (FloatKind::X86Fp80 | FloatKind::Fp128 | FloatKind::PpcFp128)) => {
+                Some(self.const_float128(ty, bits & int_mask(kind.bits())))
+            }
+            Type::Float(kind) => {
+                Some(self.const_float_bits(ty, (bits & int_mask(kind.bits())) as u64))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `value` is all ones (`isAllOnesValue`): an integer, byte or
+    /// floating-point value with every bit set, or a vector of them.
+    fn bitcast_all_ones(&self, value: ConstId) -> bool {
+        let constant = self.constant(value);
+        // No value above 128 bits is all ones: it does not fit its kind.
+        let width = |ty: TypeId| match self.types.get(ty) {
+            Type::Int(bits) | Type::Byte(bits) => (*bits <= 128).then_some(*bits),
+            Type::Float(kind) => Some(kind.bits()),
+            _ => None,
+        };
+        match &constant.kind {
+            ConstKind::Int(bits) | ConstKind::Float128(bits) => {
+                width(constant.ty).is_some_and(|width| *bits & int_mask(width) == int_mask(width))
+            }
+            ConstKind::Float(bits) => width(constant.ty)
+                .is_some_and(|width| u128::from(*bits) & int_mask(width) == int_mask(width)),
+            ConstKind::Aggregate(elements) => {
+                matches!(self.types.get(constant.ty), Type::Vector { .. })
+                    && elements.first().is_some_and(|first| {
+                        elements.iter().all(|element| element == first)
+                            && self.bitcast_all_ones(*first)
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// `getAllOnesValue` for an integer, byte or floating-point type or a
+    /// fixed vector of one. None above 128 bits, the widest value a
+    /// constant holds: the expression stays, and C++ folds it.
+    fn bitcast_all_ones_value(&mut self, ty: TypeId) -> Option<ConstId> {
+        let (scalar, _) = self.bitcast_shape(ty);
+        if matches!(scalar, BitcastScalar::Int(bits) | BitcastScalar::Byte(bits) if bits > 128) {
+            return None;
+        }
+        match *self.types.get(ty) {
+            Type::Vector {
+                elem,
+                len,
+                scalable: false,
+            } => {
+                let element = self.bitcast_scalar_of_bits(elem, u128::MAX)?;
+                Some(self.const_aggregate(ty, vec![element; len as usize]))
+            }
+            _ => self.bitcast_scalar_of_bits(ty, u128::MAX),
+        }
+    }
+
+    /// One element of an element-wise vector bitcast, as
+    /// foldMaybeUndesirableCast folds it: poison, undef and null first.
+    fn fold_bitcast_element(&mut self, ty: TypeId, value: ConstId) -> Option<ConstId> {
+        match self.constant(value).kind {
+            ConstKind::Poison => Some(self.const_poison(ty)),
+            ConstKind::Undef => Some(self.const_undef(ty)),
+            ConstKind::Int(0)
+            | ConstKind::Float(0)
+            | ConstKind::Float128(0)
+            | ConstKind::Null
+            | ConstKind::ZeroInitializer => Some(self.const_null_value(ty)),
+            _ => self.fold_bitcast_value(ty, value),
+        }
+    }
+
+    /// ConstantFoldCastInstruction for a bitcast, after poison, undef, null
+    /// values and casts of casts: vectors of the same element count cast
+    /// element by element, then FoldBitCast. None keeps the expression; an
+    /// element that does not fold keeps the whole vector's expression,
+    /// where LLVM builds a vector of expressions.
+    fn fold_bitcast_value(&mut self, ty: TypeId, value: ConstId) -> Option<ConstId> {
         let source_ty = self.constant(value).ty;
-        let Type::Vector { elem, .. } = self.types.get(source_ty) else {
-            return None;
-        };
-        let source_elem = *elem;
-        let (source_value, all_same) = match &self.constant(value).kind {
-            ConstKind::ZeroInitializer => (0, true),
-            ConstKind::Aggregate(elements) if !elements.is_empty() => {
-                let first = match self.constant(elements[0]).kind {
-                    ConstKind::Int(value) => value,
-                    _ => return None,
+        if source_ty == ty {
+            return Some(value);
+        }
+        let (source, source_shape) = self.bitcast_shape(source_ty);
+        let (target, target_shape) = self.bitcast_shape(ty);
+        if let (Some(source_shape), Some(target_shape)) = (source_shape, target_shape)
+            && source_shape == target_shape
+        {
+            let (len, scalable) = target_shape;
+            let Type::Vector { elem, .. } = *self.types.get(ty) else {
+                return None;
+            };
+            if scalable {
+                return None;
+            }
+            let ConstKind::Aggregate(elements) = &self.constant(value).kind else {
+                return None;
+            };
+            if elements.len() != len as usize {
+                return None;
+            }
+            // Casts back and forth between two types meet the same two
+            // vectors again: without this, n casts of n lanes cost n * n.
+            if let Some(&folded) = self.vector_bitcasts.get(&(value, ty)) {
+                return Some(folded);
+            }
+            let elements = elements.clone();
+            let mut folded = Vec::with_capacity(elements.len());
+            let mut last: Option<(ConstId, ConstId)> = None;
+            for element in elements {
+                let result = match last {
+                    Some((from, to)) if from == element => to,
+                    _ => self.fold_bitcast_element(elem, element)?,
                 };
-                let all_same = elements.iter().all(|elem| {
-                    matches!(self.constant(*elem).kind, ConstKind::Int(value) if value == first)
-                });
-                (first, all_same)
+                last = Some((element, result));
+                folded.push(result);
             }
-            _ => return None,
+            let folded = self.const_aggregate(ty, folded);
+            self.vector_bitcasts.insert((value, ty), folded);
+            return Some(folded);
+        }
+        // FoldBitCast.
+        if target != BitcastScalar::Pointer && self.bitcast_all_ones(value) {
+            return self.bitcast_all_ones_value(ty);
+        }
+        // A scalar cast to a vector becomes a cast of a one-element vector,
+        // which folds when the target has one element too.
+        let to_vector = |module: &mut Self| -> Option<ConstId> {
+            let one = module.types.intern(Type::Vector {
+                elem: source_ty,
+                len: 1,
+                scalable: false,
+            });
+            let vector = module.const_aggregate(one, vec![value]);
+            Some(module.add_constant(Constant::new(
+                ty,
+                ConstKind::Expr(ConstExpr::Cast {
+                    op: CastOp::BitCast,
+                    value: Operand::constant(one, vector),
+                }),
+            )))
         };
-        let source_bits = self.types.get(source_elem).int_bits()?;
-        let dest_bits = self.types.get(dest_elem).int_bits()?;
-        if source_bits == 0 || dest_bits == 0 || source_bits > 128 || dest_bits > 128 {
-            return None;
-        }
-        let source_mask = int_mask(source_bits);
-        let dest_mask = int_mask(dest_bits);
-        let source_value = source_value & source_mask;
-        if all_same && (source_value == 0 || source_value == source_mask) {
-            if source_value == 0 {
-                return Some(self.const_zero(ty));
+        let same_width = |width: u32, scalar: BitcastScalar| match scalar {
+            BitcastScalar::Int(bits) | BitcastScalar::Byte(bits) => bits == width,
+            BitcastScalar::Float(kind) => kind.bits() == width,
+            _ => false,
+        };
+        let target_scalar = target_shape.is_none();
+        // FoldBitCast reads ConstantInt, ConstantByte and ConstantFP values
+        // (and splats of the last two); anything else, an expression above
+        // all, stays as it is.
+        let bits = self.bitcast_source_bits(value, source_shape.is_some())?;
+        match source {
+            // ConstantInt: integer splats are data vectors, so only a scalar.
+            BitcastScalar::Int(width) if source_shape.is_none() => {
+                if !target_scalar {
+                    return to_vector(self);
+                }
+                let fits = match target {
+                    BitcastScalar::Byte(bits) => bits == width,
+                    BitcastScalar::Float(kind) => {
+                        kind != FloatKind::PpcFp128 && kind.bits() == width
+                    }
+                    _ => false,
+                };
+                if fits {
+                    self.bitcast_scalar_of_bits(ty, bits)
+                } else {
+                    None
+                }
             }
-            let element = self.const_int(dest_elem, dest_mask);
-            return Some(self.const_aggregate(ty, vec![element; dest_len as usize]));
+            BitcastScalar::Byte(width) => {
+                if source_shape.is_none() && !target_scalar {
+                    return to_vector(self);
+                }
+                let fits = match target {
+                    BitcastScalar::Int(bits) => bits == width,
+                    BitcastScalar::Float(kind) => {
+                        kind != FloatKind::PpcFp128 && kind.bits() == width
+                    }
+                    _ => false,
+                };
+                // Only a scalar target is left: a vector of the same width
+                // has the same element count, cast above.
+                if fits && target_scalar {
+                    self.bitcast_scalar_of_bits(ty, bits)
+                } else {
+                    None
+                }
+            }
+            BitcastScalar::Float(kind) => {
+                if source_shape.is_none()
+                    && target_scalar
+                    && matches!(target, BitcastScalar::Float(_))
+                {
+                    // Half and bfloat share a width, and so do fp128 and
+                    // ppc_fp128. llvm-rs keeps a ppc_fp128's two doubles in
+                    // the other order from its APInt, so they swap halves.
+                    let BitcastScalar::Float(target_kind) = target else {
+                        return None;
+                    };
+                    let mut bits = bits;
+                    if kind == FloatKind::PpcFp128 {
+                        bits = bits.rotate_left(64);
+                    }
+                    if target_kind == FloatKind::PpcFp128 {
+                        bits = bits.rotate_left(64);
+                    }
+                    return self.bitcast_scalar_of_bits(ty, bits);
+                }
+                if source_shape.is_none() && !target_scalar {
+                    return to_vector(self);
+                }
+                // C++ keeps a scalar ppc_fp128 as it is (`isPPC_FP128Ty` is
+                // false for a vector of one).
+                let mut bits = bits;
+                if kind == FloatKind::PpcFp128 {
+                    source_shape?;
+                    bits = bits.rotate_left(64);
+                }
+                let fits = matches!(target, BitcastScalar::Int(_) | BitcastScalar::Byte(_))
+                    && same_width(kind.bits(), target);
+                if fits && target_scalar {
+                    self.bitcast_scalar_of_bits(ty, bits)
+                } else {
+                    None
+                }
+            }
+            _ => None,
         }
-        None
     }
 
     /// Reserves a constant slot without uniquing it.
@@ -8827,6 +9100,27 @@ impl Module {
         self.add_constant(Constant::new(ty, ConstKind::Null))
     }
 
+    /// `Constant::getNullValue`: 0, +0.0, `null`, or `zeroinitializer`, as
+    /// the bitcode reader's null record builds them (a vector of pointers
+    /// is `null`, printed as a splat).
+    pub fn const_null_value(&mut self, ty: TypeId) -> ConstId {
+        match self.types.get(ty) {
+            Type::Int(_) | Type::Byte(_) => self.const_int(ty, 0),
+            Type::Float(FloatKind::X86Fp80 | FloatKind::Fp128 | FloatKind::PpcFp128) => {
+                self.const_float128(ty, 0)
+            }
+            Type::Float(_) => self.const_float_bits(ty, 0),
+            Type::Vector { elem, .. } if matches!(self.types.get(*elem), Type::Pointer(_)) => {
+                self.const_null(ty)
+            }
+            Type::Array { .. }
+            | Type::Struct { .. }
+            | Type::Vector { .. }
+            | Type::Target { .. } => self.const_zero(ty),
+            _ => self.const_null(ty),
+        }
+    }
+
     /// Creates an `undef` constant.
     pub fn const_undef(&mut self, ty: TypeId) -> ConstId {
         self.add_constant(Constant::new(ty, ConstKind::Undef))
@@ -8849,6 +9143,10 @@ impl Module {
 
     /// Creates a wide floating-point constant from raw bits.
     pub fn const_float128(&mut self, ty: TypeId, bits: u128) -> ConstId {
+        let bits = match self.types.get(ty) {
+            Type::Float(FloatKind::X86Fp80) => crate::float::canonical_x86_fp80(bits),
+            _ => bits,
+        };
         self.add_constant(Constant::new(ty, ConstKind::Float128(bits)))
     }
 
@@ -11846,6 +12144,16 @@ fn operand_const_id(operand: Operand) -> Option<ConstId> {
         OperandKind::Const(id) => Some(id),
         _ => None,
     }
+}
+
+/// What a bitcast sees in a type's scalar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BitcastScalar {
+    Int(u32),
+    Byte(u32),
+    Float(FloatKind),
+    Pointer,
+    Other,
 }
 
 fn int_mask(bits: u32) -> u128 {
