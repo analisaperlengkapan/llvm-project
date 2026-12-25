@@ -950,7 +950,7 @@ pub struct Module {
     /// Filled while `expand_removed_const_exprs` runs.
     scalable_types: ScalableTypes,
     /// Sizedness by type, with the `TypeTable` generation it was built for.
-    sized_types: RwLock<(u64, FastHashMap<TypeId, bool>)>,
+    sized_types: RwLock<(u64, FastHashMap<TypeId, TypeSizing>)>,
     /// Bit widths by type, with the `TypeTable` generation and data layout
     /// they were built for.
     bit_widths: RwLock<(u64, u64, FastHashMap<TypeId, Option<u64>>)>,
@@ -9633,6 +9633,41 @@ fn half_bits(value: f64) -> u16 {
 mod tests {
     use super::*;
 
+    /// Struct elements take their allocation size, sizes wrap at 2^64, and
+    /// only a struct of one scalable vector type has a size.
+    #[test]
+    fn aggregate_sizes_match_data_layout() {
+        let mut module = Module::new();
+        let i8_ty = module.types.int(8);
+        let i64_ty = module.types.int(64);
+        let x87 = module.types.float(FloatKind::X86Fp80);
+        let structure = |module: &mut Module, fields: Vec<TypeId>, packed| {
+            module.types.intern(Type::Struct {
+                fields,
+                packed,
+                name: None,
+            })
+        };
+        let after_x87 = structure(&mut module, vec![x87, i8_ty], true);
+        assert_eq!(module.type_alloc_size(after_x87), 17);
+        let long = module.types.array(i64_ty, u64::MAX);
+        assert_eq!(module.type_alloc_size(long), u64::MAX - 7);
+        let half = module.types.array(i8_ty, 1 << 32);
+        let wrapped = module.types.array(half, 1 << 32);
+        assert_eq!(module.type_alloc_size(wrapped), 0);
+        let overflowing = structure(&mut module, vec![long, i64_ty], true);
+        assert_eq!(module.type_alloc_size(overflowing), 0);
+
+        let scalable = module.types.vector(i64_ty, 2, true);
+        let pair = structure(&mut module, vec![scalable, scalable], false);
+        assert!(module.is_sized_type(pair) && module.is_scalable_type(pair));
+        let mixed = structure(&mut module, vec![i64_ty, scalable], false);
+        assert!(!module.is_sized_type(mixed) && module.is_scalable_type(mixed));
+        let array = module.types.array(scalable, 2);
+        let nested = structure(&mut module, vec![array], false);
+        assert!(module.is_sized_type(array) && !module.is_sized_type(nested));
+    }
+
     #[test]
     fn pointer_widths_follow_data_layout_changes() {
         // The width cache must not outlive a write to the public layout:
@@ -11831,14 +11866,31 @@ impl Module {
         result
     }
 
-    /// Returns true when a type has a complete by-value layout.
+    /// Returns true when a type has a complete by-value layout:
+    /// `Type::isSized`.
     pub fn is_sized_type(&self, ty: TypeId) -> bool {
+        self.type_sizing(ty).sized
+    }
+
+    /// `Type::isScalableTy`: a scalable vector, or a type that contains one.
+    pub fn is_scalable_type(&self, ty: TypeId) -> bool {
+        self.type_sizing(ty).scalable
+    }
+
+    fn type_sizing(&self, ty: TypeId) -> TypeSizing {
+        const FIXED: TypeSizing = TypeSizing {
+            sized: true,
+            scalable: false,
+        };
+        let is_scalar = |id: TypeId| {
+            matches!(
+                self.types.get(id),
+                Type::Int(_) | Type::Byte(_) | Type::Float(_) | Type::Pointer(_) | Type::X86Mmx
+            )
+        };
         // Scalars, nearly every query, are sized without the cache's lock.
-        if matches!(
-            self.types.get(ty),
-            Type::Int(_) | Type::Byte(_) | Type::Float(_) | Type::Pointer(_) | Type::X86Mmx
-        ) {
-            return true;
+        if is_scalar(ty) {
+            return FIXED;
         }
         let generation = self.types.generation();
         {
@@ -11847,9 +11899,9 @@ impl Module {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if cache.0 == generation
-                && let Some(&sized) = cache.1.get(&ty)
+                && let Some(&sizing) = cache.1.get(&ty)
             {
-                return sized;
+                return sizing;
             }
         }
         let mut cache = self
@@ -11860,8 +11912,8 @@ impl Module {
             cache.0 = generation;
             cache.1.clear_for_reuse();
         }
-        if let Some(&sized) = cache.1.get(&ty) {
-            return sized;
+        if let Some(&sizing) = cache.1.get(&ty) {
+            return sizing;
         }
         // Post-order walk with an explicit stack: input depth must not grow
         // the Rust stack, and shared or recursive types must be visited once.
@@ -11873,7 +11925,7 @@ impl Module {
             }
             if !exit {
                 if !active.insert(id) {
-                    cache.1.insert(id, false);
+                    cache.1.insert(id, TypeSizing::default());
                     continue;
                 }
                 stack.push((id, true));
@@ -11890,30 +11942,41 @@ impl Module {
                 }
             } else {
                 active.remove(&id);
-                let sized = match self.types.get(id) {
-                    Type::Int(_)
-                    | Type::Byte(_)
-                    | Type::Float(_)
-                    | Type::Pointer(_)
-                    | Type::X86Mmx => true,
-                    Type::Array { elem, .. } | Type::Vector { elem, .. } => {
-                        cache.1.get(elem).copied().unwrap_or(false)
-                    }
-                    Type::Struct { fields, .. } => {
-                        !self.types.is_opaque(id)
-                            && fields
-                                .iter()
-                                .all(|field| cache.1.get(field).copied().unwrap_or(false))
+                let of = |id: &TypeId| cache.1.get(id).copied().unwrap_or_default();
+                let sizing = match self.types.get(id) {
+                    _ if is_scalar(id) => FIXED,
+                    Type::Array { elem, .. } => of(elem),
+                    Type::Vector { elem, scalable, .. } => TypeSizing {
+                        sized: of(elem).sized,
+                        scalable: *scalable,
+                    },
+                    Type::Struct { fields, .. } if !self.types.is_opaque(id) => {
+                        let scalable = fields.iter().any(|field| of(field).scalable);
+                        // `containsHomogeneousScalableVectorTypes`: the only
+                        // struct with a scalable element that has a size.
+                        let one_scalable_vector = fields.first().is_some_and(|first| {
+                            matches!(self.types.get(*first), Type::Vector { scalable: true, .. })
+                                && fields.iter().all(|field| field == first)
+                        });
+                        TypeSizing {
+                            sized: one_scalable_vector
+                                || !scalable && fields.iter().all(|field| of(field).sized),
+                            scalable,
+                        }
                     }
                     Type::Target { name, types, ints } => {
-                        !matches!(self.target_layout(name, types, ints), TargetLayout::Void)
+                        let layout = self.target_layout(name, types, ints);
+                        TypeSizing {
+                            sized: !matches!(layout, TargetLayout::Void),
+                            scalable: matches!(layout, TargetLayout::ScalableVector { .. }),
+                        }
                     }
-                    _ => false,
+                    _ => TypeSizing::default(),
                 };
-                cache.1.insert(id, sized);
+                cache.1.insert(id, sizing);
             }
         }
-        cache.1.get(&ty).copied().unwrap_or(false)
+        cache.1.get(&ty).copied().unwrap_or_default()
     }
 
     /// Returns the allocation size of a type in bytes.
@@ -11922,10 +11985,58 @@ impl Module {
         self.type_alloc_size_cached(ty, &mut cache)
     }
 
-    fn type_alloc_size_cached(&self, ty: TypeId, cache: &mut LayoutCache) -> u64 {
-        let store = self.type_store_size_cached(ty, cache);
-        let align = self.alignment_for_cached(ty, false, cache).max(1);
-        store.div_ceil(align) * align
+    /// The allocation size of a type. Only a type whose elements are not in
+    /// `cache` yet is measured recursively.
+    pub(crate) fn type_alloc_size_cached(&self, ty: TypeId, cache: &mut LayoutCache) -> u64 {
+        match self.types.get(ty) {
+            Type::Array { elem, len } => {
+                if let Some(size) = cache.alloc_size.get(&ty) {
+                    return *size;
+                }
+                let size = self.type_alloc_size_cached(*elem, cache).wrapping_mul(*len);
+                cache.alloc_size.insert(ty, size);
+                size
+            }
+            Type::Struct { packed, .. } => {
+                let size = self.struct_size_cached(ty, cache);
+                if *packed {
+                    size
+                } else {
+                    align_to(size, self.alignment_for_cached(ty, false, cache))
+                }
+            }
+            _ => {
+                let store = self.type_store_size_cached(ty, cache);
+                align_to(store, self.alignment_for_cached(ty, false, cache))
+            }
+        }
+    }
+
+    /// `StructLayout::getSizeInBytes`.
+    fn struct_size_cached(&self, ty: TypeId, cache: &mut LayoutCache) -> u64 {
+        if let Some(size) = cache.struct_size.get(&ty) {
+            return *size;
+        }
+        let Type::Struct { fields, packed, .. } = self.types.get(ty) else {
+            return 0;
+        };
+        // A recursive struct (invalid IR, rejected by the verifier) must not
+        // recurse without end: while its fields are measured, it measures as
+        // zero.
+        cache.struct_size.insert(ty, 0);
+        let mut offset = 0u64;
+        let mut align = 1u64;
+        for field in fields {
+            if !*packed {
+                let field_align = self.alignment_for_cached(*field, false, cache);
+                align = align.max(field_align);
+                offset = align_to(offset, field_align);
+            }
+            offset = offset.wrapping_add(self.type_alloc_size_cached(*field, cache));
+        }
+        let size = align_to(offset, align);
+        cache.struct_size.insert(ty, size);
+        size
     }
 
     /// Returns the store size of a type in bytes.
@@ -11935,16 +12046,11 @@ impl Module {
     }
 
     fn type_store_size_cached(&self, ty: TypeId, cache: &mut LayoutCache) -> u64 {
-        if let Some(size) = cache.store_size.get(&ty) {
-            return *size;
-        }
-        let size = match self.types.get(ty) {
+        match self.types.get(ty) {
             Type::Int(bits) | Type::Byte(bits) => u64::from(*bits).div_ceil(8),
             Type::Float(kind) => u64::from(kind.bits()).div_ceil(8),
             Type::Pointer(addrspace) => self.pointer_size(*addrspace),
-            Type::Array { elem, len } => self
-                .type_alloc_size_cached(*elem, cache)
-                .saturating_mul(*len),
+            Type::Array { .. } => size_through_bits(self.type_alloc_size_cached(ty, cache)),
             Type::Vector { .. } => self.type_bit_width(ty).map_or(0, |bits| bits.div_ceil(8)),
             Type::Target { name, types, ints } => match self.target_layout(name, types, ints) {
                 TargetLayout::Pointer(addrspace) => self.pointer_size(addrspace),
@@ -11955,36 +12061,10 @@ impl Module {
                 }
                 TargetLayout::Void => 0,
             },
-            Type::Struct { fields, packed, .. } => {
-                // A recursive struct (invalid IR, rejected by the verifier)
-                // must not recurse without end: while its fields are
-                // measured, it measures as zero.
-                cache.store_size.insert(ty, 0);
-                let mut offset = 0u64;
-                let mut align = 1u64;
-                for field in fields {
-                    let field_align = if *packed {
-                        1
-                    } else {
-                        self.alignment_for_cached(*field, false, cache)
-                    };
-                    align = align.max(field_align);
-                    if !*packed {
-                        offset = offset.div_ceil(field_align) * field_align;
-                    }
-                    offset = offset.saturating_add(self.type_store_size_cached(*field, cache));
-                }
-                if *packed {
-                    offset
-                } else {
-                    offset.div_ceil(align) * align
-                }
-            }
+            Type::Struct { .. } => size_through_bits(self.struct_size_cached(ty, cache)),
             Type::X86Mmx => 8,
             _ => 0,
-        };
-        cache.store_size.insert(ty, size);
-        size
+        }
     }
 
     fn integer_alignment(&self, bits: u32, preferred: bool) -> u64 {
@@ -12090,7 +12170,7 @@ impl Module {
                 if *packed && !preferred {
                     1
                 } else {
-                    // As in `type_store_size_cached`: a recursive struct
+                    // As in `struct_size_cached`: a recursive struct
                     // aligns to 1 while its fields are measured.
                     cache.set_alignment(ty, preferred, 1);
                     let layout = if *packed {
@@ -12517,11 +12597,34 @@ enum TargetLayout {
     ScalableVector { elem_bits: u32, len: u64 },
 }
 
+/// `Type::isSized` and `Type::isScalableTy`.
+#[derive(Clone, Copy, Debug, Default)]
+struct TypeSizing {
+    sized: bool,
+    scalable: bool,
+}
+
+/// `alignTo`: sizes wrap at 2^64 in C++.
+fn align_to(size: u64, align: u64) -> u64 {
+    match size % align.max(1) {
+        0 => size,
+        over => size.wrapping_add(align - over),
+    }
+}
+
+/// `DataLayout::getTypeStoreSize` measures arrays and structs in bits, so
+/// that size wraps at 2^61 bytes. `getTypeAllocSize` counts bytes.
+fn size_through_bits(bytes: u64) -> u64 {
+    bytes & (u64::MAX >> 3)
+}
+
+/// Sizes and alignments of the types measured so far.
 #[derive(Default)]
-struct LayoutCache {
+pub(crate) struct LayoutCache {
     abi_alignment: FastHashMap<TypeId, u64>,
     preferred_alignment: FastHashMap<TypeId, u64>,
-    store_size: FastHashMap<TypeId, u64>,
+    alloc_size: FastHashMap<TypeId, u64>,
+    struct_size: FastHashMap<TypeId, u64>,
 }
 
 impl LayoutCache {

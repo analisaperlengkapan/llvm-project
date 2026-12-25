@@ -8,47 +8,34 @@ pub const PARAM_ATTR: u8 = 2;
 /// Attribute::canUseAsRetAttr: the attribute's `RetAttr` property.
 pub const RET_ATTR: u8 = 4;
 
-/// The attribute keywords of `llvm/include/llvm/IR/Attributes.td` (enum, int,
-/// type and constant-range attributes): the identifiers `tokenToAttribute`
-/// in LLParser maps to an attribute, with the places each may appear
-/// ([`FN_ATTR`], [`PARAM_ATTR`], [`RET_ATTR`]). Sorted;
-/// `attribute_keywords_match_the_oracle` checks the table against the file.
-pub const ATTRIBUTE_KEYWORDS: &[(&str, u8)] = &[
-    ("align", PARAM_ATTR | RET_ATTR),
-    ("alignstack", FN_ATTR | PARAM_ATTR | RET_ATTR),
+/// The attributes of `llvm/include/llvm/IR/Attributes.td` that have a keyword
+/// (enum, type, int and constant-range attributes): the identifiers LLParser's
+/// `tokenToAttribute` knows, with the places each may appear ([`FN_ATTR`],
+/// [`PARAM_ATTR`], [`RET_ATTR`]). In the order of `Attribute::AttrKind`, which
+/// is the order C++ keeps, prints and checks the attributes of a set in: an
+/// index is an attribute's kind. `attributes_match_the_oracle` checks the
+/// table against the file.
+pub const ATTRIBUTES: &[(&str, u8)] = &[
     ("allocalign", PARAM_ATTR),
-    ("allockind", FN_ATTR),
     ("allocptr", PARAM_ATTR),
-    ("allocsize", FN_ATTR),
     ("alwaysinline", FN_ATTR),
     ("alwaysuniform", FN_ATTR),
     ("builtin", FN_ATTR),
-    ("byref", PARAM_ATTR),
-    ("byval", PARAM_ATTR),
-    ("captures", PARAM_ATTR),
     ("cold", FN_ATTR),
     ("convergent", FN_ATTR),
-    ("coro_elide_safe", FN_ATTR),
     ("coro_only_destroy_when_complete", FN_ATTR),
-    ("dead_on_return", PARAM_ATTR),
+    ("coro_elide_safe", FN_ATTR),
     ("dead_on_unwind", PARAM_ATTR),
-    ("denormal_fpenv", FN_ATTR),
-    ("dereferenceable", PARAM_ATTR | RET_ATTR),
-    ("dereferenceable_or_null", PARAM_ATTR | RET_ATTR),
     ("disable_sanitizer_instrumentation", FN_ATTR),
-    ("elementtype", PARAM_ATTR | RET_ATTR),
     ("flatten", FN_ATTR),
     ("fn_ret_thunk_extern", FN_ATTR),
     ("hot", FN_ATTR),
     ("hybrid_patchable", FN_ATTR),
     ("immarg", PARAM_ATTR),
-    ("inalloca", PARAM_ATTR),
-    ("initializes", PARAM_ATTR),
-    ("inlinehint", FN_ATTR),
     ("inreg", PARAM_ATTR | RET_ATTR),
+    ("inlinehint", FN_ATTR),
     ("jumptable", FN_ATTR),
     ("likely_module_local", FN_ATTR),
-    ("memory", FN_ATTR),
     ("minsize", FN_ATTR),
     ("mustprogress", FN_ATTR),
     ("naked", FN_ATTR),
@@ -61,15 +48,12 @@ pub const ATTRIBUTE_KEYWORDS: &[(&str, u8)] = &[
     ("nodivergencesource", FN_ATTR),
     ("noduplicate", FN_ATTR),
     ("noext", PARAM_ATTR | RET_ATTR),
-    ("nofpclass", PARAM_ATTR | RET_ATTR),
     ("nofree", FN_ATTR | PARAM_ATTR),
     ("nofreeobj", PARAM_ATTR | RET_ATTR),
+    ("noipa", FN_ATTR),
     ("noimplicitfloat", FN_ATTR),
     ("noinline", FN_ATTR),
-    ("noipa", FN_ATTR),
     ("nomerge", FN_ATTR),
-    ("nonlazybind", FN_ATTR),
-    ("nonnull", PARAM_ATTR | RET_ATTR),
     ("nooutline", FN_ATTR),
     ("noprofile", FN_ATTR),
     ("norecurse", FN_ATTR),
@@ -80,36 +64,35 @@ pub const ATTRIBUTE_KEYWORDS: &[(&str, u8)] = &[
     ("nosync", FN_ATTR),
     ("noundef", PARAM_ATTR | RET_ATTR),
     ("nounwind", FN_ATTR),
+    ("nonlazybind", FN_ATTR),
+    ("nonnull", PARAM_ATTR | RET_ATTR),
     ("null_pointer_is_valid", FN_ATTR),
-    ("optdebug", FN_ATTR),
     ("optforfuzzing", FN_ATTR),
-    ("optnone", FN_ATTR),
+    ("optdebug", FN_ATTR),
     ("optsize", FN_ATTR),
-    ("preallocated", FN_ATTR | PARAM_ATTR),
+    ("optnone", FN_ATTR),
     ("presplitcoroutine", FN_ATTR),
-    ("range", PARAM_ATTR | RET_ATTR),
     ("readnone", PARAM_ATTR),
     ("readonly", PARAM_ATTR),
     ("returned", PARAM_ATTR),
     ("returns_twice", FN_ATTR),
+    ("signext", PARAM_ATTR | RET_ATTR),
     ("safestack", FN_ATTR),
     ("sanitize_address", FN_ATTR),
     ("sanitize_alloc_token", FN_ATTR),
     ("sanitize_concurrency", FN_ATTR),
     ("sanitize_hwaddress", FN_ATTR),
-    ("sanitize_memory", FN_ATTR),
     ("sanitize_memtag", FN_ATTR),
+    ("sanitize_memory", FN_ATTR),
     ("sanitize_numerical_stability", FN_ATTR),
     ("sanitize_realtime", FN_ATTR),
     ("sanitize_realtime_blocking", FN_ATTR),
     ("sanitize_thread", FN_ATTR),
     ("sanitize_type", FN_ATTR),
     ("shadowcallstack", FN_ATTR),
-    ("signext", PARAM_ATTR | RET_ATTR),
     ("skipprofile", FN_ATTR),
     ("speculatable", FN_ATTR),
     ("speculative_load_hardening", FN_ATTR),
-    ("sret", PARAM_ATTR),
     ("ssp", FN_ATTR),
     ("sspreq", FN_ATTR),
     ("sspstrong", FN_ATTR),
@@ -117,15 +100,35 @@ pub const ATTRIBUTE_KEYWORDS: &[(&str, u8)] = &[
     ("swiftasync", PARAM_ATTR),
     ("swifterror", PARAM_ATTR),
     ("swiftself", PARAM_ATTR),
-    ("uwtable", FN_ATTR),
-    ("vscale_range", FN_ATTR),
     ("willreturn", FN_ATTR),
     ("writable", PARAM_ATTR),
     ("writeonly", PARAM_ATTR),
     ("zeroext", PARAM_ATTR | RET_ATTR),
+    ("byref", PARAM_ATTR),
+    ("byval", PARAM_ATTR),
+    ("elementtype", PARAM_ATTR | RET_ATTR),
+    ("inalloca", PARAM_ATTR),
+    ("preallocated", FN_ATTR | PARAM_ATTR),
+    ("sret", PARAM_ATTR),
+    ("align", PARAM_ATTR | RET_ATTR),
+    ("allockind", FN_ATTR),
+    ("allocsize", FN_ATTR),
+    ("captures", PARAM_ATTR),
+    ("dead_on_return", PARAM_ATTR),
+    ("denormal_fpenv", FN_ATTR),
+    ("dereferenceable", PARAM_ATTR | RET_ATTR),
+    ("dereferenceable_or_null", PARAM_ATTR | RET_ATTR),
+    ("memory", FN_ATTR),
+    ("nofpclass", PARAM_ATTR | RET_ATTR),
+    ("alignstack", FN_ATTR | PARAM_ATTR | RET_ATTR),
+    ("uwtable", FN_ATTR),
+    ("vscale_range", FN_ATTR),
+    ("range", PARAM_ATTR | RET_ATTR),
+    ("initializes", PARAM_ATTR),
 ];
 
-/// Keywords that LLParser's `upgradeMemoryAttr` turns into `memory(...)`.
+/// Keywords that LLParser's `upgradeMemoryAttr` turns into `memory(...)`:
+/// [`upgrade_memory_keywords`].
 pub const LEGACY_MEMORY_KEYWORDS: &[&str] = &[
     "argmemonly",
     "inaccessiblemem_or_argmemonly",
@@ -140,15 +143,232 @@ pub fn is_attribute_keyword(name: &str) -> bool {
     attribute_positions(name).is_some() || LEGACY_MEMORY_KEYWORDS.contains(&name)
 }
 
+/// The kind of the attribute keyword `name`: its index in [`ATTRIBUTES`], or
+/// `None` when LLParser's `tokenToAttribute` does not know it.
+pub fn attribute_kind(name: &str) -> Option<u8> {
+    // Asked once per attribute that is read, printed or checked, so a hash
+    // lookup instead of a search over 109 strings.
+    static KINDS: std::sync::LazyLock<llvm_rust_support::FastHashMap<&'static str, u8>> =
+        std::sync::LazyLock::new(|| {
+            (0u8..)
+                .zip(ATTRIBUTES)
+                .map(|(kind, (name, _))| (*name, kind))
+                .collect()
+        });
+    KINDS.get(name).copied()
+}
+
 /// The places ([`FN_ATTR`], [`PARAM_ATTR`], [`RET_ATTR`]) where the
-/// attribute keyword `name` may appear, or `None` when LLParser's
-/// `tokenToAttribute` does not know it.
+/// attribute keyword `name` may appear, or `None` for any other word.
 pub fn attribute_positions(name: &str) -> Option<u8> {
-    // The parser asks once per attribute it reads, so a hash lookup instead
-    // of a binary search over 109 strings.
-    static POSITIONS: std::sync::LazyLock<llvm_rust_support::FastHashMap<&'static str, u8>> =
-        std::sync::LazyLock::new(|| ATTRIBUTE_KEYWORDS.iter().copied().collect());
-    POSITIONS.get(name).copied()
+    attribute_kind(name).map(|kind| ATTRIBUTES[usize::from(kind)].1)
+}
+
+/// The keyword of an attribute's text: `align` of `align 8`, `sret` of
+/// `sret(i32)`.
+pub fn attribute_name(text: &str) -> &str {
+    let end = text
+        .bytes()
+        .position(|byte| matches!(byte, b'(' | b' ' | b'='))
+        .unwrap_or(text.len());
+    &text[..end]
+}
+
+/// LLParser's `upgradeMemoryAttr`, at the end of a function attribute list:
+/// the keywords of [`LEGACY_MEMORY_KEYWORDS`] become one `memory(...)`, which
+/// replaces one written out.
+pub fn upgrade_memory_keywords(attrs: &mut Vec<crate::inst::Attribute>) {
+    // The accesses that are left, and to which memory.
+    const READ: u8 = 1;
+    const WRITE: u8 = 2;
+    const ARGMEM: u8 = 1;
+    const INACCESSIBLE: u8 = 2;
+    const OTHER: u8 = 4;
+    let effects = |text: &str| {
+        Some(match text {
+            "readnone" => (0, 0),
+            "readonly" => (READ, ARGMEM | INACCESSIBLE | OTHER),
+            "writeonly" => (WRITE, ARGMEM | INACCESSIBLE | OTHER),
+            "argmemonly" => (READ | WRITE, ARGMEM),
+            "inaccessiblememonly" => (READ | WRITE, INACCESSIBLE),
+            "inaccessiblemem_or_argmemonly" => (READ | WRITE, ARGMEM | INACCESSIBLE),
+            _ => return None,
+        })
+    };
+    if attrs.iter().all(|attr| effects(&attr.0).is_none()) {
+        return;
+    }
+    let mut access = READ | WRITE;
+    let mut places = ARGMEM | INACCESSIBLE | OTHER;
+    attrs.retain(|attr| match effects(&attr.0) {
+        Some((attr_access, attr_places)) => {
+            access &= attr_access;
+            places &= attr_places;
+            false
+        }
+        None => !attr.0.starts_with("memory("),
+    });
+    let access = match access {
+        0 => "none",
+        READ => "read",
+        WRITE => "write",
+        _ => "readwrite",
+    };
+    let text = if access == "none" || places == 0 {
+        "memory(none)".to_string()
+    } else if places & OTHER != 0 {
+        format!("memory({access})")
+    } else {
+        let places: Vec<String> = [(ARGMEM, "argmem"), (INACCESSIBLE, "inaccessiblemem")]
+            .into_iter()
+            .filter(|(place, _)| places & place != 0)
+            .map(|(_, name)| format!("{name}: {access}"))
+            .collect();
+        format!("memory({})", places.join(", "))
+    };
+    attrs.push(crate::inst::Attribute(text));
+}
+
+/// Orders the attributes of a set as `AttributeSetNode` keeps them, and keeps
+/// the last one of each kind, as `AttrBuilder` does: keywords by kind, then
+/// strings by name. A group reference is no attribute; a list with one is
+/// left alone.
+pub fn sort_attributes(attrs: &mut Vec<crate::inst::Attribute>) {
+    fn key(text: &str) -> (u8, &str) {
+        if let Some(rest) = text.strip_prefix('"') {
+            (u8::MAX, rest.split('"').next().unwrap_or(rest))
+        } else {
+            let name = attribute_name(text);
+            attribute_kind(name).map_or((u8::MAX - 1, name), |kind| (kind, ""))
+        }
+    }
+    let sorted = attrs
+        .windows(2)
+        .all(|pair| key(&pair[0].0) < key(&pair[1].0));
+    if sorted || attrs.iter().any(|attr| attr.0.starts_with('#')) {
+        return;
+    }
+    // Stable, so the last of the equal ones is the one written last.
+    attrs.sort_by(|a, b| key(&a.0).cmp(&key(&b.0)));
+    attrs.reverse();
+    attrs.dedup_by(|a, b| key(&a.0) == key(&b.0));
+    attrs.reverse();
+}
+
+/// The bits of `CaptureComponents`. `address` includes `address_is_null`, and
+/// `provenance` includes `read_provenance`.
+const CAPTURE_COMPONENTS: [(u8, &str); 4] = [
+    (0b0011, "address"),
+    (0b0001, "address_is_null"),
+    (0b1100, "provenance"),
+    (0b0100, "read_provenance"),
+];
+
+/// `CaptureInfo`: what `captures(...)` captures, other than through the
+/// return value and through it. `None` for any other text.
+pub fn parse_captures(text: &str) -> Option<(u8, u8)> {
+    let inner = text.strip_prefix("captures(")?.strip_suffix(')')?;
+    let mut other = 0;
+    let mut ret = None;
+    for part in inner.split(',') {
+        let part = part.trim();
+        let (part, through_ret) = match part.strip_prefix("ret:") {
+            Some(rest) => (rest.trim(), true),
+            None => (part, false),
+        };
+        let bits = if part == "none" {
+            0
+        } else {
+            CAPTURE_COMPONENTS.iter().find(|(_, name)| *name == part)?.0
+        };
+        if through_ret && ret.is_none() {
+            // What was written before is about everything else.
+            ret = Some(0);
+        }
+        *ret.as_mut().unwrap_or(&mut other) |= bits;
+    }
+    Some((other, ret.unwrap_or(other)))
+}
+
+/// `operator<<` for a `CaptureInfo`.
+pub fn captures_text(other: u8, ret: u8) -> String {
+    fn push_components(text: &mut String, bits: u8) {
+        let mut left = bits;
+        let start = text.len();
+        for (mask, name) in CAPTURE_COMPONENTS {
+            if left & mask == mask {
+                if text.len() > start {
+                    text.push_str(", ");
+                }
+                text.push_str(name);
+                left &= !mask;
+            }
+        }
+        if text.len() == start {
+            text.push_str("none");
+        }
+    }
+    let mut text = String::from("captures(");
+    if other != 0 || other == ret {
+        push_components(&mut text, other);
+    }
+    if other != ret {
+        if other != 0 {
+            text.push_str(", ");
+        }
+        text.push_str("ret: ");
+        push_components(&mut text, ret);
+    }
+    text.push(')');
+    text
+}
+
+/// `NoFPClassName`: the classes of `nofpclass`, wider ones first.
+const FP_CLASSES: [(u64, &str); 16] = [
+    (0x3ff, "all"),
+    (0x003, "nan"),
+    (0x001, "snan"),
+    (0x002, "qnan"),
+    (0x204, "inf"),
+    (0x004, "ninf"),
+    (0x200, "pinf"),
+    (0x060, "zero"),
+    (0x020, "nzero"),
+    (0x040, "pzero"),
+    (0x090, "sub"),
+    (0x010, "nsub"),
+    (0x080, "psub"),
+    (0x108, "norm"),
+    (0x008, "nnorm"),
+    (0x100, "pnorm"),
+];
+
+/// The `FPClassTest` mask of the class `name`.
+pub fn fp_class_mask(name: &str) -> Option<u64> {
+    FP_CLASSES
+        .iter()
+        .find(|(_, class)| *class == name)
+        .map(|(mask, _)| *mask)
+}
+
+/// The classes of an `FPClassTest` mask as C++ prints them, or the number
+/// when it has a bit that is no class.
+pub fn fp_class_names(mask: u64) -> String {
+    if mask == 0 {
+        return "none".to_string();
+    }
+    let mut remaining = mask;
+    let mut names = Vec::new();
+    for (bits, name) in FP_CLASSES {
+        if remaining & bits == bits {
+            names.push(name);
+            remaining &= !bits;
+        }
+    }
+    if remaining != 0 {
+        return mask.to_string();
+    }
+    names.join(" ")
 }
 
 /// Parses `name(first)` or `name(first, second)` into its integer operands.
@@ -378,7 +598,7 @@ pub fn parse_memory_attribute_parts(text: &str) -> Option<ParsedMemory> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn attribute_keywords_match_the_oracle() {
+    fn attributes_match_the_oracle() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../llvm/include/llvm/IR/Attributes.td");
         let Ok(td) = std::fs::read_to_string(&path) else {
@@ -390,25 +610,27 @@ mod tests {
         let td = td.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut names = Vec::new();
         for definition in td.split(" def ").skip(1) {
-            let Some((_, class)) = definition.split_once(':') else {
+            let Some((record, class)) = definition.split_once(':') else {
                 continue;
             };
             let class = class.trim_start();
-            let is_keyword = [
+            // `emitTargetIndependentNames`: class by class, and by record
+            // name in each.
+            let class_rank = [
                 "EnumAttr<",
-                "IntAttr<",
                 "TypeAttr<",
+                "IntAttr<",
                 "ConstantRangeAttr<",
                 "ConstantRangeListAttr<",
             ]
             .iter()
-            .any(|prefix| class.starts_with(prefix));
+            .position(|prefix| class.starts_with(prefix));
             if let Some((name, rest)) = class
                 .split_once('<')
                 .map(|(_, rest)| rest.trim_start())
                 .and_then(|rest| rest.strip_prefix('"'))
                 .and_then(|rest| rest.split_once('"'))
-                .filter(|_| is_keyword)
+                .filter(|_| class_rank.is_some())
             {
                 // The property list: `[FnAttr, ParamAttr]`.
                 let properties = rest
@@ -424,23 +646,23 @@ mod tests {
                         _ => 0,
                     };
                 }
-                names.push((name, positions));
+                names.push(((class_rank, record.trim()), (name, positions)));
             }
         }
         names.sort_unstable();
-        names.dedup();
+        let names = names.into_iter().map(|(_, entry)| entry);
         assert_eq!(
-            names,
-            ATTRIBUTE_KEYWORDS,
-            "regenerate ATTRIBUTE_KEYWORDS from {}",
+            names.collect::<Vec<_>>(),
+            ATTRIBUTES,
+            "regenerate ATTRIBUTES from {}",
             path.display()
         );
     }
 
     use super::{
-        ALLOCKIND_FREE, ATTRIBUTE_KEYWORDS, FN_ATTR, PARAM_ATTR, ParsedMemory, RET_ATTR,
-        allockind_errors, allockind_text, is_absent_vscale_range, parse_allockind,
-        parse_memory_attribute_parts, parse_u32_pair,
+        ALLOCKIND_FREE, ATTRIBUTES, FN_ATTR, PARAM_ATTR, ParsedMemory, RET_ATTR, allockind_errors,
+        allockind_text, is_absent_vscale_range, parse_allockind, parse_memory_attribute_parts,
+        parse_u32_pair,
     };
 
     #[test]

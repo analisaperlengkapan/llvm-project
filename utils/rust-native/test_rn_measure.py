@@ -130,10 +130,10 @@ class Tmpfs(unittest.TestCase):
 
 class Manifest(unittest.TestCase):
     def test_entries_are_complete_and_unique(self):
-        entries = json.loads(m.MANIFEST.read_text())["inputs"]
-        names = [entry["name"] for entry in entries]
+        entries, training = m.load_manifest(), m.load_manifest("layout_training")
+        names = [entry["name"] for entry in entries + training]
         self.assertEqual(len(names), len(set(names)))
-        for entry in entries:
+        for entry in entries + training:
             for key in ("name", "about", "generate"):
                 self.assertIn(key, entry, entry.get("name"))
             self.assertIn("{out}", entry["generate"], entry["name"])
@@ -143,13 +143,22 @@ class Manifest(unittest.TestCase):
         self.assertEqual(marked("guard"), ["mixed-1000", "rustc-debug", "metadata-4000"])
         self.assertEqual(marked("rss_gate"), ["rustc-debug"])
 
-    def test_the_rustc_input_names_no_machine_path(self):
-        entry = next(e for e in json.loads(m.MANIFEST.read_text())["inputs"] if e.get("requires_rustc"))
-        command = " ".join(entry["generate"])
-        self.assertIn("{src}=/bench-inputs", command)
-        self.assertIn("{scratch}=/bench-scratch", command)
-        self.assertIn("{rust_src}=/rustc/{rustc_commit}", command)
-        self.assertRegex(entry["sha256"], "^[0-9a-f]{64}$")
+    def test_the_rustc_inputs_name_no_machine_path(self):
+        entries = [e for e in m.load_manifest() + m.load_manifest("layout_training") if e.get("requires_rustc")]
+        self.assertEqual(len(entries), 3)
+        for entry in entries:
+            command = " ".join(entry["generate"])
+            self.assertIn("{src}=/bench-inputs", command)
+            self.assertIn("{scratch}=/bench-scratch", command)
+            self.assertIn("{rust_src}=/rustc/{rustc_commit}", command)
+            self.assertRegex(entry["sha256"], "^[0-9a-f]{64}$")
+
+    def test_no_layout_is_trained_on_a_measured_program(self):
+        # Functions ordered by an input that is then measured would flatter
+        # the measurement (ADR-0011).
+        sources = lambda kind: {e["generate"][-1] for e in m.load_manifest(kind) if e.get("requires_rustc")}
+        self.assertTrue(sources("layout_training"))
+        self.assertFalse(sources("layout_training") & sources("inputs"))
 
     def test_another_input_than_the_manifest_records_is_an_error(self):
         entry = {"name": "x", "about": "x", "sha256": "0" * 64,
@@ -234,7 +243,7 @@ class Bench(unittest.TestCase):
         rust = {"valid": True, "speedup": {"median": 2.5, "ci95": [2.4, 2.6]}, "rss_ratio": 0.4,
                 **samples, **side}
         return {"revision": {"dirty": False}, "environment": {"foreign_load_max": 0.1},
-                "builds": {"C++": {}, "head": {}}, "inputs": {"a": {"adr_0007_gate": True}},
+                "builds": {"C++": {"laid_out": True}, "head": {"laid_out": True}}, "inputs": {"a": {"adr_0007_gate": True}},
                 "rows": [{"input": "a", "task": "assemble", "sides": {"C++": dict(samples), "head": rust}}]}
 
     def refusal(self, report: dict, **settings) -> list[str]:
@@ -259,6 +268,10 @@ class Bench(unittest.TestCase):
         loaded["environment"]["foreign_load_max"] = 0.7
         self.assertIn("NO VERDICT", " ".join(self.refusal(loaded)))
         self.assertIn("a assemble is INVALID for head", self.refusal(self.report(valid=False)))
+        for label in ("C++", "head"):
+            scattered = self.report()
+            scattered["builds"][label]["laid_out"] = False
+            self.assertIn(f"the {label} tools are not laid out", " ".join(self.refusal(scattered)))
 
     def test_a_build_that_fails_on_an_input_is_invalid_there(self):
         report = self.report()

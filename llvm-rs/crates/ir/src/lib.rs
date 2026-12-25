@@ -28,6 +28,7 @@ mod sve;
 pub mod ty;
 pub mod value;
 pub mod verify;
+mod verify_attrs;
 mod verify_debug;
 
 pub use attrs::{
@@ -74,6 +75,7 @@ pub use verify::{
     VerifyError, verify_function_errors, verify_functions_errors, verify_module,
     verify_module_globals, verify_module_tail,
 };
+pub use verify_attrs::AttributeFilter;
 
 // Parallel parsing, verification, and codegen rely on immutable module reads
 // being shareable across threads.

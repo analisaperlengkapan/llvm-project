@@ -520,7 +520,6 @@ struct Writer<'a> {
     /// group number (or list pointer) and type. A call-site `#0` is a fresh
     /// one-element list per call, so the pointer cache alone expanded,
     /// filtered and copied a wide group for every call.
-    filtered_attributes: FastHashMap<(Option<u32>, usize, TypeId), Arc<Vec<Attribute>>>,
     attr_group_expansions: Vec<Option<Arc<Vec<Attribute>>>>,
     attr_group_expansion_fallback: FastHashMap<u32, Arc<Vec<Attribute>>>,
     /// The `align` value of an expanded function attribute set, by expansion
@@ -911,7 +910,6 @@ impl<'a> Writer<'a> {
             function_attr_expansions: FastHashMap::default(),
             function_attr_expansions_arc: FastHashMap::default(),
             expanded_attributes_arc: FastHashMap::default(),
-            filtered_attributes: FastHashMap::default(),
             attr_group_expansions: vec![None; attr_group_count],
             attr_group_expansion_fallback: FastHashMap::default(),
             function_attr_aligns: FastHashMap::default(),
@@ -1566,58 +1564,6 @@ impl<'a> Writer<'a> {
         Ok(expanded)
     }
 
-    /// Expands a call or parameter attribute list and keeps only the
-    /// attributes valid for `ty`, caching the result by group number or list
-    /// pointer.
-    fn filtered_attributes_for_type(
-        &mut self,
-        attrs: &Arc<Vec<Attribute>>,
-        ty: TypeId,
-    ) -> Result<Arc<Vec<Attribute>>> {
-        if attrs.is_empty() {
-            return Ok(Arc::default());
-        }
-        let group = (attrs.len() == 1)
-            .then(|| attrs[0].0.trim().strip_prefix('#')?.parse::<u32>().ok())
-            .flatten();
-        let key = (
-            group,
-            if group.is_some() {
-                0
-            } else {
-                Arc::as_ptr(attrs) as usize
-            },
-            ty,
-        );
-        // Only group references repeat; an inline list has its own `Arc`
-        // each time, so caching it would retain one entry per call site.
-        if group.is_some()
-            && let Some(filtered) = self.filtered_attributes.get(&key)
-        {
-            return Ok(Arc::clone(filtered));
-        }
-        let ty = self.module.types.get(ty).clone();
-        let expanded = self.expand_attributes_arc(attrs)?;
-        let mut kept = Vec::with_capacity(expanded.len());
-        let mut dropped = false;
-        for attr in expanded.iter() {
-            if attribute_valid_for_type(self.module, attr, &ty) {
-                kept.push(attr.clone());
-            } else {
-                dropped = true;
-            }
-        }
-        let filtered = if dropped {
-            Arc::new(kept)
-        } else {
-            Arc::clone(&expanded)
-        };
-        if group.is_some() {
-            self.filtered_attributes.insert(key, Arc::clone(&filtered));
-        }
-        Ok(filtered)
-    }
-
     fn write_attributes_for_global(&mut self, global_id: GlobalId) -> Result<()> {
         let Some(group) = self.module.globals[global_id].attr_group else {
             return Ok(());
@@ -1670,22 +1616,13 @@ impl<'a> Writer<'a> {
             }
         } else {
             entries.reserve(6);
-            let (ret_ty, param_tys) = match self.module.types.get(function.ty) {
-                Type::Function { ret, params, .. } => (Some(*ret), params.clone()),
-                _ => (None, Vec::new()),
-            };
-            if let Some(ret_ty) = ret_ty {
-                let ret_attrs = self.filtered_attributes_for_type(&function.ret_attrs, ret_ty)?;
-                if !ret_attrs.is_empty() {
-                    entries.push((0, ret_attrs));
-                }
+            let ret_attrs = self.expand_attributes_arc(&function.ret_attrs)?;
+            if !ret_attrs.is_empty() {
+                entries.push((0, ret_attrs));
             }
             for index in 0..function.param_count() {
-                if let (Some(attrs), Some(ty)) = (
-                    function.param_attrs_arc(index),
-                    param_tys.get(index).copied(),
-                ) {
-                    let attrs = self.filtered_attributes_for_type(attrs, ty)?;
+                if let Some(attrs) = function.param_attrs_arc(index) {
+                    let attrs = self.expand_attributes_arc(attrs)?;
                     if !attrs.is_empty() {
                         entries.push((index as u32 + 1, attrs));
                     }
@@ -1738,30 +1675,12 @@ impl<'a> Writer<'a> {
                 _ => continue,
             };
             entries.clear();
-            if let Some(ret_ty) = match &inst.kind {
-                InstKind::Call { data, .. }
-                | InstKind::CallBr { data, .. }
-                | InstKind::Invoke { data, .. } => Some(data.ret_ty),
-                _ => None,
-            } {
-                let ret_attrs = self.filtered_attributes_for_type(ret_attrs, ret_ty)?;
-                if !ret_attrs.is_empty() {
-                    entries.push((0, ret_attrs));
-                }
-            } else if !ret_attrs.is_empty() {
-                entries.push((0, Arc::clone(ret_attrs)));
+            let ret_attrs = self.expand_attributes_arc(ret_attrs)?;
+            if !ret_attrs.is_empty() {
+                entries.push((0, ret_attrs));
             }
             for (index, attrs) in arg_attrs.iter().enumerate() {
-                let ty = match &inst.kind {
-                    InstKind::Call { data, .. }
-                    | InstKind::CallBr { data, .. }
-                    | InstKind::Invoke { data, .. } => data.args.get(index).map(|arg| arg.ty),
-                    _ => None,
-                };
-                let attrs = match ty {
-                    Some(ty) => self.filtered_attributes_for_type(attrs, ty)?,
-                    None => self.expand_attributes_arc(attrs)?,
-                };
+                let attrs = self.expand_attributes_arc(attrs)?;
                 if !attrs.is_empty() {
                     entries.push((index as u32 + 1, attrs));
                 }
@@ -6266,34 +6185,6 @@ fn fcmp_code(pred: FcmpPred) -> u32 {
         FcmpPred::Ule => 13,
         FcmpPred::Une => 14,
         FcmpPred::True => 15,
-    }
-}
-
-fn attribute_valid_for_type(module: &Module, attr: &Attribute, ty: &Type) -> bool {
-    fn int_like(module: &Module, ty: &Type) -> bool {
-        let mut ty = ty;
-        loop {
-            match ty {
-                Type::Int(_) | Type::Byte(_) => return true,
-                Type::Vector { elem, .. } => ty = module.types.get(*elem),
-                _ => return false,
-            }
-        }
-    }
-    let text = attr.0.trim();
-    let base = text.split([' ', '(']).next().unwrap_or(text);
-    match base {
-        "byval" | "sret" | "inalloca" | "preallocated" | "swiftasync" | "swifterror"
-        | "swiftself" | "nest" | "writable" | "byref" | "dead_on_return" | "dead_on_unwind" => {
-            matches!(ty, Type::Pointer(_))
-        }
-        "signext" | "zeroext" => int_like(module, ty),
-        _ => {
-            if let Some(align) = parse_align_attribute(text) {
-                return align.is_power_of_two() && align <= (1u64 << 32);
-            }
-            true
-        }
     }
 }
 

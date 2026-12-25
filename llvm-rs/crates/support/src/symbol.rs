@@ -175,6 +175,14 @@ impl Interner {
         symbol
     }
 
+    /// The handle of `name`, if it was interned.
+    pub fn get(&self, name: &str) -> Option<Symbol> {
+        if self.buckets.is_empty() {
+            return None;
+        }
+        self.find(name, hash_name(name))
+    }
+
     /// Ensures every slot below `count` has a symbol, in one batch.
     pub fn ensure_slots(&mut self, count: usize) {
         if count <= self.slot_symbols.len()

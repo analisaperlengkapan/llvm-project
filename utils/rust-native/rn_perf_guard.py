@@ -39,6 +39,7 @@ import statistics
 import sys
 from pathlib import Path
 
+import rn_layout
 import rn_measure as m
 
 TOOLS = ("llvm-as-rust", "llvm-dis-rust")
@@ -122,6 +123,8 @@ def guard(args, inputs: dict[str, dict]) -> dict:
                      "max_spread": args.max_spread, "pin": "taskset -c 0",
                      "aslr": " ".join(m.aslr_off_prefix())},
         "binaries": {},
+        "laid_out": {side: rn_layout.is_laid_out(bin_dir, TOOLS)
+                     for side, bin_dir in (("base", args.base_bin), ("head", args.head_bin))},
         "inputs": {name: {k: (str(v) if k == "path" else v) for k, v in info.items()}
                    for name, info in inputs.items()},
         "cases": [],
@@ -197,16 +200,24 @@ def print_table(report: dict) -> None:
     changed = [f"{o['input']}/{o['tool']}" for o in report["outputs"] if not o["same"]]
     if changed:
         print(f"output differs between base and head (reported): {', '.join(changed)}")
-    if same_binaries(report):
-        print(SAME_BINARIES)
+    for note in notes(report):
+        print(note)
 
 
 SAME_BINARIES = ("base and head are the same binaries: right for a change outside the tools' code, "
                  "and otherwise a stale build")
 
 
-def same_binaries(report: dict) -> bool:
-    return all(sides["base"]["sha256"] == sides["head"]["sha256"] for sides in report["binaries"].values())
+def notes(report: dict) -> list[str]:
+    """What a reader must know about the two builds."""
+    found = []
+    if all(sides["base"]["sha256"] == sides["head"]["sha256"] for sides in report["binaries"].values()):
+        found.append(SAME_BINARIES)
+    laid_out = report["laid_out"]
+    if laid_out["base"] != laid_out["head"]:
+        side = "base" if laid_out["base"] else "head"
+        found.append(f"only the {side} is laid out by rn_layout.py: the change includes the layout")
+    return found
 
 
 def markdown(report: dict) -> str:
@@ -241,8 +252,8 @@ def markdown(report: dict) -> str:
     lines += ["", "| input | bytes | sha256 | about |", "| --- | ---: | --- | --- |"]
     for name, info in report["inputs"].items():
         lines.append(f"| {name} | {info['bytes']:,} | `{info['sha256'][:16]}` | {info['about']} |")
-    if same_binaries(report):
-        lines += ["", f"Note: {SAME_BINARIES}."]
+    for note in notes(report):
+        lines += ["", f"Note: {note}."]
     changed = [f"{o['input']}/{o['tool']}" for o in report["outputs"] if not o["same"]]
     lines += ["", f"Output differs between base and head: {', '.join(changed) if changed else 'none'}.", ""]
     return "\n".join(lines) + "\n"

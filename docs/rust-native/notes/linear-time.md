@@ -11,7 +11,7 @@ commits named here hold the numbers.
 
 | Where | What | When |
 | --- | --- | --- |
-| `utils/rust-native/rn_scale.py`, `cargo xtask scale --check` | every tool measured at N and 8N on one shape per construct; fails over 8x (the ideal ratio) | `rn-oracle-gates` on every PR |
+| `utils/rust-native/rn_scale.py`, `cargo xtask scale --check` | every tool measured at N and 8N on one shape per construct; fails over 8x (the ideal ratio) in time; up to 1.25 times that, the instruction count decides | `rn-oracle-gates` on every PR |
 | `llvm-rs/clippy.toml` | `HashMap::clear` and `HashSet::clear` are disallowed: use `ClearForReuse` | `cargo xtask ci` (clippy `-D warnings`) |
 | `rn-port` skill | a new looped construct gets a shape | while porting |
 | `rn-parity-reviewer`, `rn-perf-analyst` | review against the list below | before a commit |

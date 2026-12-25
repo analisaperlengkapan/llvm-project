@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 369,
-   "PASS": 949,
+   "FAIL": 320,
+   "PASS": 998,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 365,
-   "PASS": 769,
+   "FAIL": 316,
+   "PASS": 818,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -223,7 +223,7 @@
    "rust": true
   },
   "Assembler/2007-01-02-Undefined-Arg-Type.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/2007-01-05-Cmp-ConstExpr.ll": {
@@ -511,7 +511,7 @@
    "rust": true
   },
   "Assembler/attribute-builtin.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/auto_upgrade_coro_end_result.ll": {
@@ -655,7 +655,7 @@
    "rust": true
   },
   "Assembler/call-invalid-1.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/call-nonzero-program-addrspace-2.ll": {
@@ -1143,7 +1143,7 @@
    "rust": true
   },
   "Assembler/initializes-attribute-invalid.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/inline-asm-constraint-error.ll": {
@@ -1223,7 +1223,7 @@
    "rust": true
   },
   "Assembler/invalid-byval-type2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-byval-type3.ll": {
@@ -1491,7 +1491,7 @@
    "rust": true
   },
   "Assembler/invalid-immarg.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-immarg2.ll": {
@@ -1503,7 +1503,7 @@
    "rust": true
   },
   "Assembler/invalid-immarg4.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-immarg5.ll": {
@@ -1523,7 +1523,7 @@
    "rust": true
   },
   "Assembler/invalid-label-call-arg.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-label.ll": {
@@ -1995,11 +1995,11 @@
    "rust": true
   },
   "Assembler/range-attribute-invalid-range.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/range-attribute-invalid-type.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/range.ll": {
@@ -2487,7 +2487,7 @@
    "rust": true
   },
   "Bitcode/attributes.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Bitcode/auto_upgrade_denormal_fp_math.ll": {
@@ -2603,7 +2603,7 @@
    "rust": true
   },
   "Bitcode/captures-ret-upgrade.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Bitcode/case-ranges-3.3.ll": {
@@ -3367,7 +3367,7 @@
    "rust": true
   },
   "Bitcode/upgrade-incompatible-call-attr-prof-23.1.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Bitcode/upgrade-incompatible-func-attr-11.0.ll": {
@@ -3599,7 +3599,7 @@
    "rust": true
   },
   "Verifier/2007-12-21-InvokeParamAttrs.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/2008-01-11-VarargAttrs.ll": {
@@ -3611,7 +3611,7 @@
    "rust": true
   },
   "Verifier/2008-09-02-FunctionNotes2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/2008-11-15-RetVoid.ll": {
@@ -3895,7 +3895,7 @@
    "rust": true
   },
   "Verifier/align.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/alloc-size-failedparse.ll": {
@@ -3903,7 +3903,7 @@
    "rust": true
   },
   "Verifier/alloc-variant-zeroed.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/allockind.ll": {
@@ -3911,7 +3911,7 @@
    "rust": true
   },
   "Verifier/allocsize.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/amdgpu-cc.ll": {
@@ -4059,7 +4059,7 @@
    "rust": true
   },
   "Verifier/branch-prot-attrs.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/branch-weight.ll": {
@@ -4075,7 +4075,7 @@
    "rust": true
   },
   "Verifier/byval-1.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/byval-4.ll": {
@@ -4083,11 +4083,11 @@
    "rust": true
   },
   "Verifier/byval-scalable.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/byval-size-limit.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/call-to-non-callable-functions.ll": {
@@ -4215,11 +4215,11 @@
    "rust": true
   },
   "Verifier/dead-on-return.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/dead-on-unwind.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/denormal_fpenv.ll": {
@@ -4519,7 +4519,7 @@
    "rust": false
   },
   "Verifier/hot-cold-incompatible.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/ident-meta1.ll": {
@@ -4555,7 +4555,7 @@
    "rust": true
   },
   "Verifier/inalloca1.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/inalloca2.ll": {
@@ -4563,11 +4563,11 @@
    "rust": true
   },
   "Verifier/inalloca3.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/initializes-attr.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/inline-asm-indirect-operand.ll": {
@@ -4627,15 +4627,15 @@
    "rust": true
   },
   "Verifier/invalid-frame-pointer-attr-empty.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/invalid-frame-pointer-attr-no-value.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/invalid-frame-pointer-attr.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/invalid-label-param.ll": {
@@ -4643,7 +4643,7 @@
    "rust": true
   },
   "Verifier/invalid-patchable-function-entry.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/invalid-statepoint.ll": {
@@ -4651,15 +4651,15 @@
    "rust": false
   },
   "Verifier/invalid-strbool-attr.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/invalid-tail-pad-attr.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/invalid-target-feature.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/invalid-unsafe-stack-size.ll": {
@@ -4703,7 +4703,7 @@
    "rust": true
   },
   "Verifier/jumptable.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/kcfi-operand-bundles.ll": {
@@ -4907,11 +4907,11 @@
    "rust": false
   },
   "Verifier/mnop-mcount.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/modular-format.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/module-flags-1.ll": {
@@ -4967,7 +4967,7 @@
    "rust": true
   },
   "Verifier/mrecord-mcount.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/musttail-invalid.ll": {
@@ -4979,7 +4979,7 @@
    "rust": true
   },
   "Verifier/naked.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/noalias-addrspace.ll": {
@@ -4995,7 +4995,7 @@
    "rust": true
   },
   "Verifier/nofpclass.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/nofree.ll": {
@@ -5027,7 +5027,7 @@
    "rust": true
   },
   "Verifier/noundef.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/nvvm-preserve-reg-abi.ll": {
@@ -5107,7 +5107,7 @@
    "rust": true
   },
   "Verifier/range-attr.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/range-metadata.ll": {
@@ -5147,11 +5147,11 @@
    "rust": true
   },
   "Verifier/rtsan-attrs.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/sanitize-concurrency-attrs.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/scalable-global-vars.ll": {
@@ -5183,11 +5183,11 @@
    "rust": false
   },
   "Verifier/sme-attributes.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/speculatable-callsite-invalid.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/speculatable-callsite.ll": {
@@ -5199,7 +5199,7 @@
    "rust": true
   },
   "Verifier/sret.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/statepoint.ll": {
@@ -5403,7 +5403,7 @@
    "rust": false
   },
   "Verifier/writable-attr.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/x86_amx1.ll": {

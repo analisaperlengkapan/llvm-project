@@ -541,6 +541,47 @@ needs no test.
 - **Upstream:** not reported yet. Found in review of the debug-info field
   parser (PR 42).
 
+## D-0022: `jumptable` on a call
+
+- **Input:** `llvm-as` on
+  ```llvm
+  declare void @g()
+  define void @f() {
+    call void @g() jumptable
+    ret void
+  }
+  ```
+- **C++** (oracle at upstream d049f49a2665): `Verifier::verifyFunctionAttrs`
+  casts the value it checks to a `GlobalValue` to ask for `unnamed_addr`.
+  The value is the call: with assertions `cast<Ty>() argument of
+  incompatible type!` fails, and without them the check reads a field the
+  call does not have.
+- **Rust:** accepts the call. There is no `unnamed_addr` to ask a call for.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found by comparing every attribute on a
+  call with C++.
+
+## D-0023: attribute numbers that only an assertion rejects
+
+- **Input:** `llvm-as` on
+  ```llvm
+  declare void @f(ptr initializes((0, 340282366920938463463374607431768211456)))
+  declare void @g() #0
+  attributes #0 = { align=3 }
+  attributes #1 = { alignstack=3 }
+  ```
+- **C++** (oracle at upstream d049f49a2665): `LLParser` extends the bounds of
+  `initializes` to 64 bits, and gives the numbers in an attribute group to
+  `Align` and `MaybeAlign`, without a check. An integer wider than 64 bits
+  fails `Invalid APInt ZeroExtend request`, and a number that is no power of
+  two fails `Alignment is not a power of 2` (`align=0`: `Value must not be
+  0`). Without assertions the bounds are cut off and the alignment is that of
+  another number.
+- **Rust:** rejects them: `attribute integer does not fit in 64 bits` and
+  `alignment is not a power of two`, at the number.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in review of the attribute checks.
+
 ## Closed
 
 None yet.

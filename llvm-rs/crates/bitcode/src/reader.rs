@@ -17,13 +17,13 @@ use llvm_rust_ir::summary::{
 };
 use llvm_rust_ir::ty::INVALID_TYPE;
 use llvm_rust_ir::{
-    AggregateIndices, AtomicOrdering, AtomicRmwOp, Attribute, BinOp, BlockId, CallData, CastOp,
-    CmpXchgData, CodeModel, ComdatSelection, ConstExpr, ConstId, ConstKind, Constant,
-    DllStorageClass, FastMath, FcmpPred, FuncId, Function, GLOBAL_SANITIZE_ALL, GepExpr, GepIndex,
-    Global, GlobalId, GlobalKind, IcmpPred, InlineAsmData, InsertValueData, InstId, InstKind,
-    IntFlags, LandingPadClause, Linkage, LocalId, Metadata, MetadataAttachment, MetadataId,
-    MetadataOperand, Module, Operand, OperandBundle, OperandKind, SyncScope, TailKind, ThreadLocal,
-    Type, TypeId, UseListOrder, UseListTarget, Visibility, append_metadata_attachment,
+    AggregateIndices, AtomicOrdering, AtomicRmwOp, Attribute, AttributeFilter, BinOp, BlockId,
+    CallData, CastOp, CmpXchgData, CodeModel, ComdatSelection, ConstExpr, ConstId, ConstKind,
+    Constant, DllStorageClass, FastMath, FcmpPred, FuncId, Function, GLOBAL_SANITIZE_ALL, GepExpr,
+    GepIndex, Global, GlobalId, GlobalKind, IcmpPred, InlineAsmData, InsertValueData, InstId,
+    InstKind, IntFlags, LandingPadClause, Linkage, LocalId, Metadata, MetadataAttachment,
+    MetadataId, MetadataOperand, Module, Operand, OperandBundle, OperandKind, SyncScope, TailKind,
+    ThreadLocal, Type, TypeId, UseListOrder, UseListTarget, Visibility, append_metadata_attachment,
     canonicalize_section_name, decode_name_bytes,
 };
 use llvm_rust_support::{ClearForReuse, Error, FastHashMap, FastHashSet, Result, Symbol};
@@ -60,32 +60,6 @@ impl OperandsExt for [u64] {
 #[cold]
 fn invalid_record() -> Error {
     Error::bitcode("Invalid record")
-}
-
-fn keeps_align(types: &llvm_rust_ir::ty::TypeTable, ty: TypeId) -> bool {
-    match types.get(ty) {
-        llvm_rust_ir::Type::Pointer(_) => true,
-        llvm_rust_ir::Type::Vector { elem, .. } => {
-            matches!(types.get(*elem), llvm_rust_ir::Type::Pointer(_))
-        }
-        _ => false,
-    }
-}
-
-/// `attrs` without `align`. Shares `attrs` when it has none, which is
-/// almost always: a copy per call and per parameter cost 176 KB on the
-/// bench corpus.
-fn without_align(attrs: &Arc<Vec<Attribute>>) -> Arc<Vec<Attribute>> {
-    if !attrs.iter().any(|attr| attr.0.starts_with("align ")) {
-        return Arc::clone(attrs);
-    }
-    Arc::new(
-        attrs
-            .iter()
-            .filter(|attr| !attr.0.starts_with("align "))
-            .cloned()
-            .collect(),
-    )
 }
 
 #[cfg(test)]
@@ -640,7 +614,6 @@ fn read_bitcode_named_impl(
         param_needs_fill: FastHashMap::default(),
         fixed_param_attrs: FastHashMap::default(),
         x86_byval_cache: FastHashMap::default(),
-        without_align_cache: std::cell::RefCell::new(FastHashMap::default()),
         attr_lists: Vec::new(),
         debug_info_version: None,
         need_upgrade_to_dgve: false,
@@ -749,26 +722,6 @@ fn read_bitcode_named_impl(
     llvm_rust_ir::upgrade_bf16_intrinsics(&mut reader.module);
     llvm_rust_ir::upgrade_intrinsic_declarations(&mut reader.module);
     let function_ids: Vec<_> = reader.module.functions.iter().map(|(id, _)| id).collect();
-    for &id in &function_ids {
-        let ty = reader.module.functions[id].ty;
-        if !reader.module.types.is_valid(ty) {
-            continue;
-        }
-        let returns_void = matches!(
-            reader.module.types.get(ty),
-            llvm_rust_ir::Type::Function { ret, .. }
-                if matches!(reader.module.types.get(*ret), llvm_rust_ir::Type::Void)
-        );
-        if returns_void {
-            let attrs: Vec<_> = reader.module.functions[id]
-                .ret_attrs
-                .iter()
-                .filter(|attr| attr.0.starts_with('"'))
-                .cloned()
-                .collect();
-            reader.module.functions[id].ret_attrs = Arc::new(attrs);
-        }
-    }
     let mut calls = Vec::new();
     for &function_id in &function_ids {
         let function = &reader.module.functions[function_id];
@@ -786,69 +739,66 @@ fn read_bitcode_named_impl(
             }
         }
     }
+    let mut filter = AttributeFilter::default();
     for (function_id, inst_id) in calls {
-        let (returns_void, ret_update, arg_updates) = {
-            let data = match &reader.module.functions[function_id].insts[inst_id].kind {
-                InstKind::Call { data, .. }
-                | InstKind::Invoke { data, .. }
-                | InstKind::CallBr { data, .. } => data,
-                _ => continue,
-            };
-            let returns_void = matches!(
-                reader.module.types.get(data.ret_ty),
-                llvm_rust_ir::Type::Void
-            );
-            let ret_update = (!returns_void && !keeps_align(&reader.module.types, data.ret_ty))
-                .then(|| reader.without_align_cached(&data.ret_attrs));
-            let mut arg_updates = Vec::new();
-            for (index, arg) in data.args.iter().enumerate() {
-                if index >= data.arg_attrs.len() {
-                    break;
-                }
-                if !keeps_align(&reader.module.types, arg.ty) {
-                    arg_updates.push((index, reader.without_align_cached(&data.arg_attrs[index])));
-                }
-            }
-            (returns_void, ret_update, arg_updates)
+        let module = &reader.module;
+        let (InstKind::Call { data, .. }
+        | InstKind::Invoke { data, .. }
+        | InstKind::CallBr { data, .. }) = &module.functions[function_id].insts[inst_id].kind
+        else {
+            continue;
         };
-        let data = match &mut reader.module.functions[function_id].insts[inst_id].kind {
-            InstKind::Call { data, .. }
-            | InstKind::Invoke { data, .. }
-            | InstKind::CallBr { data, .. } => data,
-            _ => continue,
+        let ret_attrs = filter.return_value(module, &data.ret_attrs, data.ret_ty);
+        let arg_attrs: Vec<_> = data
+            .args
+            .iter()
+            .zip(&data.arg_attrs)
+            .enumerate()
+            .filter_map(|(index, (arg, attrs))| {
+                let attrs = filter.argument(module, attrs, arg.ty, data.ret_ty)?;
+                Some((index, attrs))
+            })
+            .collect();
+        let (InstKind::Call { data, .. }
+        | InstKind::Invoke { data, .. }
+        | InstKind::CallBr { data, .. }) =
+            &mut reader.module.functions[function_id].insts[inst_id].kind
+        else {
+            continue;
         };
         data.operand_bundles
             .retain(|bundle| bundle.tag != "clang.arc.attachedcall" || !bundle.inputs.is_empty());
-        if returns_void {
-            data.ret_attrs = Arc::new(Vec::new());
-        } else if let Some(attrs) = ret_update {
+        if let Some(attrs) = ret_attrs {
             data.ret_attrs = attrs;
         }
-        for (index, attrs) in arg_updates {
+        for (index, attrs) in arg_attrs {
             data.arg_attrs[index] = attrs;
         }
     }
     for &id in &function_ids {
-        let ty = reader.module.functions[id].ty;
-        if !reader.module.types.is_valid(ty) {
+        let module = &reader.module;
+        let function = &module.functions[id];
+        if !module.types.is_valid(function.ty) {
             continue;
         }
-        let (ret, params) = match reader.module.types.get(ty) {
-            llvm_rust_ir::Type::Function { ret, params, .. } => (*ret, params.clone()),
-            _ => continue,
+        let llvm_rust_ir::Type::Function { ret, params, .. } = module.types.get(function.ty) else {
+            continue;
         };
-        if !keeps_align(&reader.module.types, ret) {
-            let attrs = reader.module.functions[id].ret_attrs.clone();
-            let attrs = reader.without_align_cached(&attrs);
-            reader.module.functions[id].ret_attrs = attrs;
+        let ret_attrs = filter.return_value(module, &function.ret_attrs, *ret);
+        let param_attrs: Vec<_> = params
+            .iter()
+            .enumerate()
+            .filter_map(|(index, ty)| {
+                let attrs = function.param_attrs_arc(index)?;
+                Some((index, filter.argument(module, attrs, *ty, *ret)?))
+            })
+            .collect();
+        let function = &mut reader.module.functions[id];
+        if let Some(attrs) = ret_attrs {
+            function.ret_attrs = attrs;
         }
-        for (index, param) in params.iter().enumerate() {
-            if !keeps_align(&reader.module.types, *param)
-                && let Some(attrs) = reader.module.functions[id].param_attrs_arc(index).cloned()
-            {
-                let attrs = reader.without_align_cached(&attrs);
-                reader.module.functions[id].set_param_attrs(index, attrs);
-            }
+        for (index, attrs) in param_attrs {
+            function.set_param_attrs(index, attrs);
         }
     }
     reader.upgrade_v1_comdats();
@@ -1096,11 +1046,6 @@ struct Reader {
     /// sharing a wide list are neither scanned nor copied once each.
     x86_byval_cache:
         FastHashMap<(usize, Option<TypeId>), (Arc<Vec<Attribute>>, Option<Arc<Vec<Attribute>>>)>,
-    /// `without_align` by attribute list, so a wide group shared by many
-    /// calls is scanned once. The key's list is retained so its address
-    /// cannot be reused while the entry lives.
-    without_align_cache:
-        std::cell::RefCell<FastHashMap<usize, (Arc<Vec<Attribute>>, Arc<Vec<Attribute>>)>>,
     attr_lists: Vec<AttributeList>,
     /// `Module::debug_info_version`, computed once: every DISubprogram asks
     /// for it, and each scan walks every module flag.
@@ -2128,6 +2073,7 @@ impl Reader {
     }
 
     fn read_attr_groups(&mut self, block: &Block) -> Result<()> {
+        let mut named_types = Vec::new();
         for record in block.records() {
             if record.code != PARAMATTR_GRP_CODE_ENTRY {
                 continue;
@@ -2137,7 +2083,11 @@ impl Reader {
                 &self.module.types,
                 &self.types,
                 self.module.target_triple.as_deref(),
+                &mut named_types,
             )?;
+            for (text, ty) in named_types.drain(..) {
+                self.module.register_attribute_type(text, ty);
+            }
             deduplicate_attributes(&mut attrs);
             self.attr_budget = self
                 .attr_budget
@@ -3027,18 +2977,6 @@ impl Reader {
         })
     }
 
-    fn without_align_cached(&self, attrs: &Arc<Vec<Attribute>>) -> Arc<Vec<Attribute>> {
-        let key = Arc::as_ptr(attrs) as usize;
-        if let Some((_, cached)) = self.without_align_cache.borrow().get(&key) {
-            return Arc::clone(cached);
-        }
-        let result = without_align(attrs);
-        self.without_align_cache
-            .borrow_mut()
-            .insert(key, (Arc::clone(attrs), Arc::clone(&result)));
-        result
-    }
-
     fn fill_pointer_type_attributes(
         &mut self,
         attrs: &Arc<Vec<Attribute>>,
@@ -3065,6 +3003,8 @@ impl Reader {
                 text.push_str(&attr.0);
                 text.push('(');
                 llvm_rust_ir::ty::write_type(&mut text, &self.module.types, ty);
+                self.module
+                    .register_attribute_type(text[attr.0.len() + 1..].to_string(), ty);
                 text.push(')');
                 filled.push(Attribute(text));
             } else if let Some(filled) = filled.as_mut() {
@@ -12675,7 +12615,6 @@ mod tests {
             param_needs_fill: FastHashMap::default(),
             fixed_param_attrs: FastHashMap::default(),
             x86_byval_cache: FastHashMap::default(),
-            without_align_cache: std::cell::RefCell::new(FastHashMap::default()),
             asm_cpu: None,
             layout: String::new(),
             layout_resolved: false,

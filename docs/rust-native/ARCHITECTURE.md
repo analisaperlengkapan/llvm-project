@@ -122,5 +122,8 @@ and `rustc_codegen_gcc` do. Until that exists (M5), rustc-produced bitcode
 | Daily performance runs | `release` | thin | 16 |
 | Release candidate, final benchmarks, bootstrap | `dist` | fat | 1 |
 
+`cargo xtask dist` builds the tools that ship: the `dist` profile, and a second
+link that places the functions a run enters next to each other (ADR-0011).
+
 PGO and BOLT are compared only against a C++ oracle built the same way
 (BENCHMARKING.md).

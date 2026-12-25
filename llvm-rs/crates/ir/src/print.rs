@@ -209,6 +209,15 @@ pub(crate) fn dump_texts(module: &Module, request: DumpRequest) -> DumpTexts {
                     write_block_label(&mut text, module, function, block, slots);
                     lines.push(text);
                 }
+                Dump::Param(func, local) => {
+                    let Some(function) = module.functions.try_get(func) else {
+                        continue;
+                    };
+                    write_type(&mut text, &module.types, function.local_type(local));
+                    text.push_str(" %");
+                    write_local_name(&mut text, module, function, local);
+                    lines.push(text);
+                }
                 Dump::Function(func) => {
                     let Some(function) = module.functions.try_get(func) else {
                         continue;
@@ -3156,7 +3165,7 @@ fn group_body_and_comment(text: &str) -> (String, Option<String>) {
             enums.push(attr);
         }
     }
-    enums.sort_by_key(|attr| attribute_rank(attr));
+    enums.sort_by_key(attribute_rank_key);
     strings.sort();
     enums.extend(strings);
     body_and_comment_from_attrs(&enums)
@@ -3198,6 +3207,17 @@ fn group_body_and_comment_cached(
     };
     if text.contains("align(") || text.contains("alignstack(") || text.contains("=\"\"") {
         return group_body_and_comment(text);
+    }
+    if text.contains("align ") && attrs.iter().any(|attr| attr.0.starts_with("align ")) {
+        // `Attribute::getAsString` with InAttrGrp.
+        let attrs: Vec<_> = attrs
+            .iter()
+            .map(|attr| match attr.0.strip_prefix("align ") {
+                Some(value) => Attribute(format!("align={value}")),
+                None => attr.clone(),
+            })
+            .collect();
+        return sorted_attribute_text_and_comment(&attrs);
     }
     if attributes_are_canonical(attrs) {
         return body_and_comment_from_attribute_slice(attrs);
@@ -3265,115 +3285,6 @@ fn body_and_comment_from_attribute_slice(attrs: &[crate::Attribute]) -> (String,
     (body, (!comment.is_empty()).then_some(comment))
 }
 
-/// Canonical non-string attribute order, from generated `Attributes.inc`.
-const ATTRIBUTE_ORDER: &[&str] = &[
-    " SECOND",
-    "allocalign",
-    "allocptr",
-    "alwaysinline",
-    "builtin",
-    "cold",
-    "convergent",
-    "coro_only_destroy_when_complete",
-    "coro_elide_safe",
-    "dead_on_unwind",
-    "disable_sanitizer_instrumentation",
-    "flatten",
-    "fn_ret_thunk_extern",
-    "hot",
-    "hybrid_patchable",
-    "immarg",
-    "inreg",
-    "inlinehint",
-    "jumptable",
-    "minsize",
-    "mustprogress",
-    "naked",
-    "nest",
-    "noalias",
-    "nobuiltin",
-    "nocallback",
-    "nocf_check",
-    "nocreateundeforpoison",
-    "nodivergencesource",
-    "noduplicate",
-    "noext",
-    "nofree",
-    "noipa",
-    "noimplicitfloat",
-    "noinline",
-    "nomerge",
-    "nooutline",
-    "noprofile",
-    "norecurse",
-    "noredzone",
-    "noreturn",
-    "nosanitize_bounds",
-    "nosanitize_coverage",
-    "nosync",
-    "noundef",
-    "nounwind",
-    "nonlazybind",
-    "nonnull",
-    "null_pointer_is_valid",
-    "optforfuzzing",
-    "optdebug",
-    "optsize",
-    "optnone",
-    "presplitcoroutine",
-    "readnone",
-    "readonly",
-    "returned",
-    "returns_twice",
-    "signext",
-    "safestack",
-    "sanitize_address",
-    "sanitize_alloc_token",
-    "sanitize_hwaddress",
-    "sanitize_memtag",
-    "sanitize_memory",
-    "sanitize_numerical_stability",
-    "sanitize_realtime",
-    "sanitize_realtime_blocking",
-    "sanitize_thread",
-    "sanitize_type",
-    "shadowcallstack",
-    "skipprofile",
-    "speculatable",
-    "speculative_load_hardening",
-    "ssp",
-    "sspreq",
-    "sspstrong",
-    "strictfp",
-    "swiftasync",
-    "swifterror",
-    "swiftself",
-    "willreturn",
-    "writable",
-    "writeonly",
-    "zeroext",
-    "byref",
-    "byval",
-    "elementtype",
-    "inalloca",
-    "preallocated",
-    "sret",
-    "align",
-    "allockind",
-    "allocsize",
-    "captures",
-    "dead_on_return",
-    "denormal_fpenv",
-    "dereferenceable",
-    "dereferenceable_or_null",
-    "memory",
-    "nofpclass",
-    "alignstack",
-    "uwtable",
-    "vscale_range",
-    "range",
-    "initializes",
-];
 fn sorted_attribute_text(attrs: &[crate::Attribute]) -> String {
     sorted_attribute_text_and_comment(attrs).0
 }
@@ -3388,18 +3299,21 @@ fn sorted_attribute_text_and_comment(attrs: &[crate::Attribute]) -> (String, Opt
             enums.push(&attr.0);
         }
     }
-    enums.sort_by_key(|attr| attribute_rank(attr));
+    enums.sort_by_key(attribute_rank_key);
     strings.sort();
     enums.extend(strings);
     body_and_comment_from_attrs(&enums)
 }
 
-fn attribute_rank(attr: &str) -> usize {
-    let name = attr.split([' ', '(']).next().unwrap_or(attr);
-    ATTRIBUTE_ORDER
-        .iter()
-        .position(|candidate| *candidate == name)
-        .unwrap_or(usize::MAX)
+/// `attribute_rank` as a sort key. Both attribute sorts pass this one
+/// function, so the stable sort is compiled once, not once per closure.
+fn attribute_rank_key(attr: &&str) -> u8 {
+    attribute_rank(attr)
+}
+
+/// An attribute's place among the non-string attributes of its set.
+fn attribute_rank(attr: &str) -> u8 {
+    crate::attrs::attribute_kind(crate::attrs::attribute_name(attr)).unwrap_or(u8::MAX)
 }
 
 fn parse_group_ref(text: &str) -> Option<u32> {
@@ -3739,6 +3653,10 @@ fn collect_attribute_types<'a>(
         let Some(name) = rest.strip_suffix(')') else {
             continue;
         };
+        if let Some(id) = module.attribute_type(name) {
+            collect_type_order(module, id, seen, ordered);
+            continue;
+        }
         let name = name.strip_prefix('%').unwrap_or(name);
         let unquoted = name
             .strip_prefix('"')

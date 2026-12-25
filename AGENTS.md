@@ -82,6 +82,7 @@ cd llvm-rs && cargo xtask ci                       # fmt, clippy, tests
 cargo xtask oracle                                 # build the C++ oracle (once)
 cargo xtask diff                                   # differential vs oracle
 cargo xtask lit --check                            # llvm/test ledger ratchet
+cargo xtask dist                                   # the tools as they ship (dist profile + layout)
 cargo xtask perf-guard <base-rev>                  # perf guard (ADR-0011): instructions, heap 1%; RSS 3%
 cargo xtask scale --check                          # every tool linear: N vs 8N per construct
 cargo xtask bench                                  # wall time + RSS vs same-revision C++

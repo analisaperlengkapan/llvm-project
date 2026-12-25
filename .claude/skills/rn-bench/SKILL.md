@@ -11,6 +11,8 @@ Read `docs/rust-native/BENCHMARKING.md` first. Rules:
   assertions, static). Never with a system or distro LLVM.
 - The machine must be quiet: no oracle build or test run in parallel.
 - Keep compiler speed and generated-code speed apart (ADR-0007).
+- A build or link option goes to both sides or to neither. Measure C++ with
+  it before proposing it: one that helps every program is not a gain of ours.
 
 ## Before/after for one change
 
@@ -21,7 +23,7 @@ cargo xtask bench --revision <before>                     # wall time, both agai
 ```
 
 Commit first: `<before>` is a revision, and both sides are built with the
-working tree's `dist` profile. Instructions, peak heap and peak RSS repeat, so
+working tree's `dist` profile and layout step. Instructions, peak heap and peak RSS repeat, so
 a difference is a difference; the guard says INVALID when they do not. For
 wall time report the 95% interval of the speedup, and the verdict as printed:
 NO VERDICT means the machine was not quiet, not that nothing changed.
