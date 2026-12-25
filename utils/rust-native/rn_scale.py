@@ -85,6 +85,14 @@ def functions(n):
 
 
 @shape(4000)
+def datalayout_address_spaces(n):
+    # Every pointer specification with a name of its own: the names are
+    # checked against each other.
+    specs = "-".join(f"p{k + 1}(a{k}):64:64" for k in range(n))
+    return f'target datalayout = "e-{specs}"\n@g = global i32 0\n'
+
+
+@shape(4000)
 def wide_datalayout_vector_casts(n):
     # Every vector width query once hashed the whole layout string to key a
     # cache: O(layout length x queries).

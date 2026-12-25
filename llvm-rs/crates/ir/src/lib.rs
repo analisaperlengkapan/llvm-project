@@ -57,7 +57,7 @@ pub use module::{
     GLOBAL_SANITIZE_NO_ADDRESS, GLOBAL_SANITIZE_NO_HWADDRESS, Global, GlobalId, GlobalKind,
     Metadata, MetadataId, MetadataOperand, Module, ModuleAsm, NamedMetadataList, ThreadLocal,
     UseListOrder, UseListTarget, canonicalize_data_layout, canonicalize_section_name,
-    upgrade_debug_intrinsics, upgrade_landingpad_personality,
+    upgrade_debug_intrinsics, upgrade_landingpad_personality, validate_data_layout,
 };
 pub use names::{decode_name_bytes, encode_name_bytes};
 pub use parser::{
