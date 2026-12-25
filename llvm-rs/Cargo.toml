@@ -38,8 +38,8 @@ llvm-rust-ir = { path = "crates/ir" }
 llvm-rust-bitcode = { path = "crates/bitcode" }
 
 # Track B daily profile: thin LTO with 16 codegen units keeps the edit/build
-# loop short. The release-candidate profile in RUST_LLVM_TRACK_B.md is
-# intentionally not the default here.
+# loop short. Shipped and gated binaries use `dist` below: the perf guard
+# builds base and head with it (BENCHMARKING.md, "Perf guard").
 [profile.release]
 opt-level = 3
 lto = "thin"

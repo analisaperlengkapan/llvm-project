@@ -17,6 +17,7 @@ decision; write a new ADR that supersedes it.
 | [0008](0008-history-import.md) | Importing Track B with history | Accepted |
 | [0009](0009-standalone-repository-contingency.md) | A standalone repository if Actions is blocked on the fork | Accepted (contingency) |
 | [0010](0010-divergence-from-cpp.md) | How far llvm-rs may diverge from C++ LLVM, and the evidence each kind of divergence needs | Accepted |
+| [0011](0011-performance-evidence.md) | Performance evidence: what is measured, how, and what a number may claim | Accepted |
 
 ## Template
 

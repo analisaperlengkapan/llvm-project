@@ -23,8 +23,8 @@ in reports.
    `libLLVM.so` adds dynamic-loading cost that inflates the speedup (Track B
    measured 3.3–3.7x against the LLVM 23 distro tools; against the same-revision
    static build it is about 2x, see `status/perf-baseline.json`).
-2. **llvm-rs**, `cargo --release` for daily runs, `--profile dist` for
-   milestone gates.
+2. **llvm-rs**, always the `dist` profile (fat LTO, one codegen unit), which
+   ships. `cargo --release` is for daily work and is never measured.
 3. **Cranelift** (`rustc_codegen_cranelift`) for O0 backend time from M4 on.
    It is the existing pure-Rust rustc backend, so it is the bar to beat or
    justify against.
@@ -34,33 +34,41 @@ If llvm-rs uses PGO in a gate, build the C++ oracle with PGO too.
 
 ## Protocol
 
-- A quiet machine: no build running. Record the load average (the tool does).
-- `taskset -c 0` (single pinned core) for tool runs; the multi-thread variant
-  pins a fixed core set and records it.
-- At least 3 warmups and 11 measured runs. Report median, min and max.
-- Peak RSS from `/usr/bin/time`, not from the Python parent. `ru_maxrss`
-  survives `exec`, so a child forked from Python never reports less than the
-  interpreter's own RSS. That floor (about 14.6 MiB) hid part of the
-  difference in Track B's numbers.
-- Sanity check: a sample whose wall time is above 1.5x its CPU time waited on
-  something (in M0, one run took 10 s of wall time for 86 ms of CPU). Such
-  runs are flagged `NOISY` and must be repeated.
-- Report process-level (CLI) and in-process (library) timings separately.
-  Startup and file I/O are reported, not hidden.
-- Same input corpus for both sides. Record its size and how it was generated.
+ADR-0011 (`adr/0011-performance-evidence.md`) defines every metric, input,
+build rule, validity check and verdict. In short:
+
+- **Deterministic metrics** decide per-PR gates: instructions (cachegrind),
+  peak heap (DHAT) and peak RSS (counted from the page tables of a fresh copy of the binary
+  on a tmpfs, `taskset -c 0`, ASLR off with `setarch -R`). `/usr/bin/time %M`
+  is not exact: the kernel rounds it to a step that grows with the CPU count.
+  Peak RSS with ASLR on is not a measurement: the tools stop with an error
+  instead.
+- **Equal work first.** A Rust number counts only when its output equals
+  C++'s on that input. A row that differs is INVALID.
+- **Wall time** is measured only by the full benchmark: seeded interleaved
+  rounds, a 95% bootstrap interval for the speedup, and a conservative
+  verdict (PASS only when the interval's lower bound reaches the gate). It
+  gives no verdict on a loaded machine.
+- **Inputs** are named in `utils/rust-native/bench-inputs/manifest.json`,
+  generated from this repository, and identified by SHA-256 in every
+  report.
+- **Builds:** every Rust side uses the `dist` profile; an older revision is
+  built with the working tree's profiles.
 
 ## Tools
 
 ```sh
 cd llvm-rs
-cargo xtask bench                 # rn_bench.py on the generated mixed corpus
-cargo xtask bench --update        # write status/perf-baseline.json
-python3 tests/bench.py --help     # Track B micro-corpora (eh, metadata, ...)
+cargo xtask bench                          # full benchmark, every input, vs build/oracle-perf
+cargo xtask bench --revision <rev> ...     # add older revisions as columns (same profile)
+cargo xtask bench --update                 # write status/perf-baseline.{json,md}
+cargo xtask perf-guard <base> --report DIR # the per-PR gate, with JSON and Markdown reports
 ```
 
-`utils/rust-native/rn_bench.py` implements the protocol above.
-`llvm-rs/tests/bench.py` still generates the Track B corpora (`--emit`). Its
-own RSS column has the Python floor described above.
+`utils/rust-native/rn_bench.py` and `rn_perf_guard.py` implement them, and
+`rn_measure.py` the shared measurements. `llvm-rs/tests/bench.py` generates
+the synthetic inputs; its own timing mode predates ADR-0011, and its numbers
+are not quoted.
 
 ## Corpora by milestone
 
@@ -79,37 +87,31 @@ next to end-to-end build time.
 
 ## Perf guard (rule R2)
 
-`cargo xtask perf-guard <base-rev>` builds the tools at `<base-rev>` in a
-scratch worktree and compares them with the working tree's tools, on the same
-machine and in the same run, by two metrics:
+`cargo xtask perf-guard <base-rev>` builds the tools at `<base-rev>` (with
+the working tree's `dist` profile) and compares them with the working
+tree's, in the same job, interleaved. It covers each `guard` input of the
+manifest (`mixed-1000`, `rustc-debug`, `metadata-4000`) and both tools.
 
-- **instructions executed**, counted by valgrind's cachegrind (median of 3);
-  rustc-perf uses the same metric for its CI;
-- **peak RSS** from `/usr/bin/time` (minimum of 11). Under ASLR the same
-  binary's peak RSS is bimodal, 3-4% apart, so a median of 3 failed the
-  guard at random. RSS noise only adds pages, and the minimum of many cheap
-  runs finds the low mode. Turning ASLR off (`setarch -R`) does not help: it
-  pins each build to one mode by its layout.
+- **Gated:** instructions (median of 3) and peak heap (DHAT `t-gmax`,
+  median of 2) fail above +1% on every guard input; peak RSS (minimum of
+  3) fails above +3% on `rustc-debug`, the input marked `rss_gate`. On the
+  small inputs a code layout change alone moves peak RSS, so there it is
+  reported only (ADR-0011). A failure exits with status 1.
+- **Invalid measurement:** a gated value whose repeats spread by more than
+  0.5% is not a measurement. The guard exits 2 rather than judge noise.
+- **Reported, not gated:** `.text` bytes, every sample, and whether base
+  and head wrote the same output.
+- **Report:** `--report DIR` writes `perf-guard.json` (every sample) and
+  `perf-guard.md`. `rn-oracle-gates` adds the Markdown to the job summary.
 
-Both run under `taskset -c 0`, so the tools use one thread and the result does
-not depend on the core count. More than 3% on either metric fails. The
-`rn-oracle-gates` workflow runs it on every push and PR against the base
-revision, on a free hosted runner. A manual or scripted dispatch takes the
-base from its `base` input. Without it, the base is the first parent on
-`rust-native` and the merge base with `rust-native` elsewhere. The guard
-never skips, because `oracle-gates` is a required check for merges into
-`rust-native`.
-
-Why not wall time: shared CI machines vary by more than 3% from run to run,
-so a wall-time gate would fail at random. Instruction counts of identical
-binaries repeat to a small fraction of a percent. They are a proxy, though:
-they miss cache and branch-prediction effects, so a change that is faster
-with more instructions can trip the guard. Say so in the PR and back it with
-wall-time numbers from `cargo xtask bench` on a quiet machine.
+Why not wall time: shared CI machines vary by more than 3% from run to run.
+Instruction counts are a proxy: they miss cache and branch-prediction
+effects. A change that is faster with more instructions says so in its PR,
+with `cargo xtask bench` numbers.
 
 ## Scaling probe (rule R2)
 
-The perf guard measures one fixed corpus, so a tool that is quadratic in
+The perf guard measures three fixed inputs, so a tool that is quadratic in
 some construct passes it as long as the corpus has few of them; a fuzzer
 then finds it as a timeout. `cargo xtask scale --check`
 (`utils/rust-native/rn_scale.py`) writes each of about 60 shapes (blocks,
@@ -132,7 +134,6 @@ C++ cannot parse (an input only the Rust parser accepts, to reach a reader
 path) is marked Rust-only.
 
 Wall time and RSS against C++ LLVM (`cargo xtask bench`, recorded in
-`status/perf-baseline.json` with `--update`) are measured on a quiet,
-dedicated machine, never on a hosted runner. `bench --check` compares with
-that recorded baseline and is only meaningful on the machine that recorded
-it.
+`status/perf-baseline.{json,md}` with `--update`) are measured on a quiet,
+dedicated machine, never on a hosted runner. `--update` refuses a run that
+ADR-0011 does not allow to be quoted.

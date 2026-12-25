@@ -8,8 +8,9 @@
 # cache on every other run (.github/actions/rn-oracle).
 #
 # The perf guard compares the base and head revisions in this job by
-# instructions executed (cachegrind) and peak RSS, not wall time: wall time on
-# a shared VM varies by more than the 3% threshold. It never skips, because
+# instructions executed (cachegrind), peak heap (DHAT) and peak RSS
+# (ADR-0011), not wall time: wall time on a shared VM varies by more than the
+# thresholds. It never skips, because
 # the rust-native ruleset requires this job before a merge: a dispatch without
 # the `base` input compares with the first parent on rust-native, and with the
 # merge base with rust-native on any other branch. Wall-time comparisons with
@@ -77,7 +78,7 @@ jobs:
       - name: lit ledger ratchet
         working-directory: llvm-rs
         run: cargo xtask lit --check
-      - name: Perf guard (3%, instructions and peak RSS vs the base revision)
+      - name: Perf guard (ADR-0011, instructions and heap 1%, peak RSS 3%, vs the base revision)
         working-directory: llvm-rs
         env:
           # pull_request: the base branch tip (the head is the merge commit);
@@ -104,7 +105,13 @@ jobs:
             echo "The head is the base revision: no change to measure."
             exit 0
           fi
-          cargo xtask perf-guard "$BASE"
+          cargo xtask perf-guard "$BASE" --report ../build/perf-guard-report
+      - name: Perf guard report (ADR-0011)
+        if: always()
+        run: |
+          if [ -f build/perf-guard-report/perf-guard.md ]; then
+            cat build/perf-guard-report/perf-guard.md >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Scaling probe (every tool linear in its input, N vs 8N)
         working-directory: llvm-rs
         run: cargo xtask scale --check
