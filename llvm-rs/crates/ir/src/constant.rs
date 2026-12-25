@@ -50,7 +50,7 @@ pub enum ConstKind {
 }
 
 /// Boxed payload for a constant `getelementptr` expression.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct GepExpr {
     pub flags: u32,
     pub inrange: Option<(i128, i128)>,
@@ -72,7 +72,7 @@ pub struct InlineAsmData {
 }
 
 /// A constant expression.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ConstExpr {
     /// `getelementptr` over constant operands.
     Gep(Box<GepExpr>),

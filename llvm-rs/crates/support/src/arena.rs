@@ -127,6 +127,11 @@ impl<T> Arena<T> {
         Idx::from_raw(raw)
     }
 
+    /// Removes the most recently allocated value.
+    pub fn pop(&mut self) -> Option<T> {
+        self.items.pop()
+    }
+
     /// Returns a reference to the value at `idx`.
     pub fn get(&self, idx: Idx<T>) -> &T {
         &self.items[idx.index()]

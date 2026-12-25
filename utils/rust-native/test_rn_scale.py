@@ -48,6 +48,14 @@ class ScalingProbe(unittest.TestCase):
                 self.assertTrue(small.endswith("\n"), name)
             self.assertGreater(len(large), len(small), name)
 
+    def test_bit_count_shapes_grow_exactly_eight_times(self):
+        # Fixed-width names keep these at the gate's ideal ratio; growing names
+        # made the 8N input 8.15x and failed the shape on a noisy machine.
+        for name in ("bit_count_spellings", "bit_count_spellings_with_orders"):
+            generate = rn_scale.SHAPES[name][1]
+            small, large = generate(2000), generate(16000)
+            self.assertEqual(len(large), 8 * len(small), name)
+
     def test_linear_tools_pass_without_a_second_measurement(self):
         runs = []
 

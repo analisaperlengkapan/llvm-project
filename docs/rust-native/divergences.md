@@ -449,8 +449,10 @@ needs no test.
   erases it while the global still refers to it. That fails `Uses remain
   when a value is destroyed!` (`UNREACHABLE` in `Value::~Value`); without
   assertions the global keeps a dangling reference.
-- **Rust:** points every reference at the replacement declaration and prints
-  `@p = global ptr @llvm.ctlz.i32`.
+- **Rust:** points every reference at the replacement declaration
+  (`@p = global ptr @llvm.ctlz.i32`). The verifier then rejects the module
+  with `Invalid user of intrinsic instruction!`, the message C++ gives for
+  that global when no upgrade is involved.
 - **Reason:** ADR-0010 exception 1.
 - **Upstream:** not reported yet. Found in review of the type-derived
   ctlz/cttz remangling (PR 26).

@@ -291,6 +291,11 @@ fn run(argv0: &str) -> std::result::Result<(), String> {
     }
     if args.flag("d") {
         let mut text = String::from("Here's the assembly:\n");
+        // AssemblyWriter::printModule: the module identifier, which llvm-as
+        // sets to the buffer name, unless empty or spanning lines.
+        if !buffer.is_empty() && !buffer.contains('\n') {
+            text.push_str(&format!("; ModuleID = '{buffer}'\n"));
+        }
         print_module_chunks(&module, &mut |chunk| {
             text.push_str(chunk);
             Ok(())

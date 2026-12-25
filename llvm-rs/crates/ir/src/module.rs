@@ -914,7 +914,11 @@ pub struct Module {
     pub source_filename: Option<String>,
     pub summary: Option<ModuleSummary>,
     pub target_triple: Option<String>,
-    pub data_layout: Option<String>,
+    /// Read with [`Module::data_layout`], write with
+    /// [`Module::set_data_layout`]: the setter bumps `layout_generation`, which
+    /// keys every cache that depends on the layout.
+    data_layout: Option<String>,
+    layout_generation: u64,
     pub module_asm: Vec<ModuleAsm>,
     pub metadata: Arena<Metadata>,
     pub metadata_nodes: Vec<MetadataId>,
@@ -6950,6 +6954,7 @@ impl Module {
             .map(|(from, _)| target[from.index()].unwrap_or(*from))
             .collect();
         let mut first_orders: FastHashMap<FuncId, Vec<u32>> = FastHashMap::default();
+        first_orders.reserve(self.use_list_orders.len());
         for order in &self.use_list_orders {
             if let UseListTarget::Function(id) = order.target {
                 first_orders
@@ -6960,8 +6965,8 @@ impl Module {
         let needs_orders = first_orders.keys().any(|id| {
             affected_final.contains(id) || target.get(id.index()).copied().flatten().is_some()
         });
-        let mut desired: Option<FastHashMap<FuncId, Vec<UseEdge>>> = None;
-        let mut contributors: Option<FastHashMap<FuncId, Vec<FuncId>>> = None;
+        let mut desired: Option<Vec<Vec<UseEdge>>> = None;
+        let mut contributors: Option<Vec<Vec<FuncId>>> = None;
         if needs_orders {
             let mut original: FastHashSet<FuncId> = affected_final.clone();
             for (from, to) in pairs {
@@ -6969,10 +6974,10 @@ impl Module {
                 original.insert(*to);
             }
             let before = collect_function_uses(self, &original);
-            let mut ordered: FastHashMap<FuncId, Vec<UseEdge>> = FastHashMap::default();
-            for (id, edges) in before {
+            let mut ordered: Vec<Vec<UseEdge>> = vec![Vec::new(); before.len()];
+            for (id, edges) in before.into_iter().enumerate() {
                 let mut edges = edges;
-                if let Some(order_indices) = first_orders.get(&id)
+                if let Some(order_indices) = first_orders.get(&FuncId::from_raw(id as u32))
                     && order_indices.len() == edges.len()
                 {
                     let mut ranked: Vec<(u32, UseEdge)> = edges
@@ -6987,19 +6992,20 @@ impl Module {
                     // of creation order, as `Value::addUse` prepends.
                     edges.reverse();
                 }
-                ordered.insert(id, edges);
+                ordered[id] = edges;
             }
-            let mut moved: FastHashMap<FuncId, Vec<FuncId>> = FastHashMap::default();
+            let mut moved: Vec<Vec<FuncId>> = vec![Vec::new(); self.functions.len()];
             let mut moved_seen: FastHashSet<(FuncId, FuncId)> = FastHashSet::default();
+            moved_seen.reserve(pairs.len());
             for (from, _) in pairs {
                 let final_id = target[from.index()].unwrap_or(*from);
                 if final_id != *from && moved_seen.insert((final_id, *from)) {
-                    moved.entry(final_id).or_default().push(*from);
+                    moved[final_id.index()].push(*from);
                 }
             }
             for final_id in &affected_final {
                 if moved_seen.insert((*final_id, *final_id)) {
-                    moved.entry(*final_id).or_default().push(*final_id);
+                    moved[final_id.index()].push(*final_id);
                 }
             }
             desired = Some(ordered);
@@ -7042,26 +7048,30 @@ impl Module {
         let edges_after = collect_function_uses(self, &affected_final);
         let mut rebuilt = Vec::new();
         for final_id in &affected_final {
-            let Some(after) = edges_after.get(final_id) else {
+            let Some(after) = edges_after.get(final_id.index()) else {
                 continue;
             };
+            if after.is_empty() {
+                continue;
+            }
             let mut combined = Vec::new();
-            if let Some(list) = contributors.get(final_id) {
+            if let Some(list) = contributors.get(final_id.index()) {
                 // Each merge prepends its victim's uses, so later merges end
                 // up ahead of earlier ones; the survivor's own uses stay last.
                 for contributor in list.iter().filter(|id| **id != *final_id).rev() {
-                    let Some(edges) = desired.get(contributor) else {
+                    let Some(edges) = desired.get(contributor.index()) else {
                         continue;
                     };
                     // Moving a victim's uses reverses them, as
                     // `replaceAllUsesWith` walks the list.
                     combined.extend(edges.iter().rev().copied());
                 }
-                if let Some(edges) = desired.get(final_id) {
+                if let Some(edges) = desired.get(final_id.index()) {
                     combined.extend(edges.iter().copied());
                 }
             }
             let mut position: FastHashMap<UseEdge, u32> = FastHashMap::default();
+            position.reserve(combined.len());
             for (index, edge) in combined.iter().enumerate() {
                 position.insert(*edge, index as u32);
             }
@@ -7881,11 +7891,11 @@ impl Module {
             | ConstKind::Null
             | ConstKind::Undef
             | ConstKind::Poison
-            | ConstKind::ZeroInitializer => Some((UseListTarget::Const(constant), None)),
-            ConstKind::Aggregate(_)
-            | ConstKind::String(_)
+            | ConstKind::ZeroInitializer
+            | ConstKind::Aggregate(_)
+            | ConstKind::Expr(_) => Some((UseListTarget::Const(constant), None)),
+            ConstKind::String(_)
             | ConstKind::MetadataString(_)
-            | ConstKind::Expr(_)
             | ConstKind::BlockAddress { .. }
             | ConstKind::InlineAsm(_) => None,
         }
@@ -8039,25 +8049,10 @@ impl Module {
                 UseListTarget::Function(_) | UseListTarget::Global(_) | UseListTarget::Const(_)
             )
         });
-        let mut global_units: Vec<(u32, Vec<((UseListTarget, Option<FuncId>), UseEdge)>)> =
-            Vec::new();
+        // Constants reachable from global initializers; the reader builds
+        // them before any function body.
+        let mut visited_reverse: FastHashSet<ConstId> = FastHashSet::default();
         if global_targets {
-            // Text creates global initializer uses in source order. Nested
-            // constants are constructed before their parents, so the
-            // traversal emits dependencies before direct operands.
-            let mut visited_forward: FastHashSet<ConstId> = FastHashSet::default();
-            for (order, global, init) in &global_defs {
-                let mut unit = Vec::new();
-                let key = constant_key(*init);
-                if requested.contains(&key) {
-                    unit.push((key, UseEdge::Global(*global)));
-                }
-                self.collect_constant_use_edges(*init, &requested, &mut visited_forward, &mut unit);
-                if !unit.is_empty() {
-                    global_units.push((*order, unit));
-                }
-            }
-
             // The reader resolves variable initializers first, then aliases
             // and ifuncs; each phase runs last-to-first and prepends every
             // use. Keep the phases separate so aliases land ahead of
@@ -8077,7 +8072,6 @@ impl Module {
                     }
                     units
                 };
-            let mut visited_reverse: FastHashSet<ConstId> = FastHashSet::default();
             let defs_of = |kind: GlobalKind| -> Vec<(u32, GlobalId, ConstId)> {
                 global_defs
                     .iter()
@@ -8106,8 +8100,21 @@ impl Module {
             }
         }
 
-        let mut function_units: Vec<(u32, Vec<((UseListTarget, Option<FuncId>), UseEdge)>)> =
-            Vec::new();
+        enum UnitItem {
+            Edge((UseListTarget, Option<FuncId>), UseEdge),
+            /// The uses made by a constant expression or aggregate when it
+            /// is first built.
+            Constant(ConstId),
+        }
+        let is_user = |id: ConstId| {
+            matches!(
+                self.constant(id).kind,
+                ConstKind::Expr(_) | ConstKind::Aggregate(_)
+            )
+        };
+        let mut visited_body = visited_reverse;
+        let mut nested = Vec::new();
+        let mut function_units: Vec<(u32, Vec<UnitItem>)> = Vec::new();
         for function_id in self.ordered_functions() {
             let function = &self.functions[function_id];
             let order = self.function_order_of(function_id);
@@ -8131,7 +8138,7 @@ impl Module {
                     && let Some(key) = key_for(&operand)
                     && requested.contains(&key)
                 {
-                    unit_edges.push((
+                    unit_edges.push(UnitItem::Edge(
                         key,
                         UseEdge::FunctionPart {
                             function: function_id,
@@ -8161,6 +8168,26 @@ impl Module {
             }
             for (_, block) in function.blocks_in_order() {
                 for inst in &block.insts {
+                    // Both LLParser and the reader build an instruction's new
+                    // constants, and their uses, before the instruction.
+                    if global_targets {
+                        for_each_operand(&function.insts[*inst].kind, |operand| {
+                            if let OperandKind::Const(id) = operand.kind()
+                                && is_user(id)
+                            {
+                                unit_edges.push(UnitItem::Constant(id));
+                                self.collect_constant_use_edges(
+                                    id,
+                                    &requested,
+                                    &mut visited_body,
+                                    &mut nested,
+                                );
+                            }
+                        });
+                        for (key, edge) in nested.drain(..) {
+                            groups.entry(key).or_default().body.push(edge);
+                        }
+                    }
                     let mut operand_index = 0;
                     for_each_operand(&function.insts[*inst].kind, |operand| {
                         let Some(key) = key_for(operand) else {
@@ -8174,7 +8201,7 @@ impl Module {
                                 operand: operand_index,
                             };
                             groups.entry(key).or_default().body.push(edge);
-                            unit_edges.push((key, edge));
+                            unit_edges.push(UnitItem::Edge(key, edge));
                         }
                         operand_index += 1;
                     });
@@ -8185,7 +8212,17 @@ impl Module {
             }
         }
 
+        // Text creates uses in source order. Nested constants are built
+        // before their parents, and a constant built earlier makes no new
+        // uses, so the traversal shares one visited set across the module.
         // Merge the two order-sorted unit lists without sorting every edge.
+        if !function_units.windows(2).all(|pair| pair[0].0 <= pair[1].0) {
+            function_units.sort_by_key(|(order, _)| *order);
+        }
+        let global_units: &[(u32, GlobalId, ConstId)] =
+            if global_targets { &global_defs } else { &[] };
+        let mut visited_forward: FastHashSet<ConstId> = FastHashSet::default();
+        let mut unit = Vec::new();
         let mut global_index = 0;
         let mut function_index = 0;
         while global_index < global_units.len() || function_index < function_units.len() {
@@ -8193,16 +8230,29 @@ impl Module {
                 || (global_index < global_units.len()
                     && global_units[global_index].0 <= function_units[function_index].0);
             if take_global {
-                let (_, edges) = &global_units[global_index];
-                for (key, edge) in edges {
-                    groups.entry(*key).or_default().creation.push(*edge);
+                let (_, global, init) = global_units[global_index];
+                let key = constant_key(init);
+                if requested.contains(&key) {
+                    unit.push((key, UseEdge::Global(global)));
                 }
+                self.collect_constant_use_edges(init, &requested, &mut visited_forward, &mut unit);
                 global_index += 1;
             } else {
-                for (key, edge) in &function_units[function_index].1 {
-                    groups.entry(*key).or_default().creation.push(*edge);
+                for item in &function_units[function_index].1 {
+                    match item {
+                        UnitItem::Edge(key, edge) => unit.push((*key, *edge)),
+                        UnitItem::Constant(id) => self.collect_constant_use_edges(
+                            *id,
+                            &requested,
+                            &mut visited_forward,
+                            &mut unit,
+                        ),
+                    }
                 }
                 function_index += 1;
+            }
+            for (key, edge) in unit.drain(..) {
+                groups.entry(key).or_default().creation.push(edge);
             }
         }
 
@@ -8311,25 +8361,68 @@ impl Module {
     /// the module-level block that precedes them.
     pub fn use_list_scopes(&self) -> FastHashMap<UseListTarget, FuncId> {
         let mut scopes = FastHashMap::default();
-        for function_id in self.ordered_functions() {
+        if self.use_list_orders.is_empty() {
+            return scopes;
+        }
+        // Walk functions backwards so the first function that reaches a
+        // value is the last one using it. A constant expression or aggregate
+        // makes its uses when the reader first builds it inside a body, so
+        // the values it reaches take the same scope; one visited set keeps
+        // the walk linear.
+        let mut visited: FastHashSet<ConstId> = FastHashSet::default();
+        let mut stack = Vec::new();
+        for function_id in self.ordered_functions().into_iter().rev() {
             let function = &self.functions[function_id];
-            let mut record = |operand: &Operand| match operand.kind() {
-                OperandKind::Function(id) => {
-                    scopes.insert(UseListTarget::Function(id), function_id);
-                }
-                OperandKind::Global(id) => {
-                    scopes.insert(UseListTarget::Global(id), function_id);
-                }
-                OperandKind::Const(id) => {
-                    scopes.insert(UseListTarget::Const(id), function_id);
-                }
-                OperandKind::Local(_) | OperandKind::Metadata(_) => {}
+            let mut record = |operand: &Operand| {
+                let target = match operand.kind() {
+                    OperandKind::Function(id) => UseListTarget::Function(id),
+                    OperandKind::Global(id) => UseListTarget::Global(id),
+                    OperandKind::Const(id) => {
+                        stack.push(id);
+                        UseListTarget::Const(id)
+                    }
+                    OperandKind::Local(_) | OperandKind::Metadata(_) => return,
+                };
+                scopes.entry(target).or_insert(function_id);
             };
             // Header operands are module-level users in LLVM's writer, so
             // they do not choose a function scope on their own.
             for (_, block) in function.blocks_in_order() {
                 for inst in &block.insts {
                     for_each_operand(&function.insts[*inst].kind, &mut record);
+                }
+            }
+            while let Some(id) = stack.pop() {
+                if !visited.insert(id) {
+                    continue;
+                }
+                let mut reach = |target: UseListTarget, child: Option<ConstId>| {
+                    scopes.entry(target).or_insert(function_id);
+                    if let Some(child) = child {
+                        stack.push(child);
+                    }
+                };
+                match &self.constant(id).kind {
+                    ConstKind::Aggregate(elements) => {
+                        for element in elements {
+                            if let Some((target, _)) = self.constant_use_key(*element) {
+                                reach(target, Some(*element));
+                            }
+                        }
+                    }
+                    ConstKind::Expr(expr) => {
+                        for_each_const_expr_operand(expr, |value| match value.kind() {
+                            OperandKind::Function(id) => reach(UseListTarget::Function(id), None),
+                            OperandKind::Global(id) => reach(UseListTarget::Global(id), None),
+                            OperandKind::Const(child) => {
+                                if let Some((target, _)) = self.constant_use_key(child) {
+                                    reach(target, Some(child));
+                                }
+                            }
+                            OperandKind::Local(_) | OperandKind::Metadata(_) => {}
+                        })
+                    }
+                    _ => {}
                 }
             }
         }
@@ -9008,7 +9101,7 @@ mod tests {
         let pair = module.types.vector(ptr, 2, false);
         assert_eq!(module.type_bit_width(ptr), Some(64));
         assert_eq!(module.type_store_size(pair), 16);
-        module.data_layout = Some("e-p:32:32".into());
+        module.set_data_layout(Some("e-p:32:32".into()));
         assert_eq!(module.type_bit_width(ptr), Some(32));
         assert_eq!(module.type_bit_width(pair), Some(64));
         assert_eq!(module.type_store_size(pair), 8);
@@ -9379,7 +9472,7 @@ mod tests {
         let i64_ty = module.types.int(64);
         assert_eq!(module.abi_alignment(i64_ty), 4);
         assert_eq!(module.preferred_alignment(i64_ty), 8);
-        module.data_layout = Some("e-i128:128:128".to_string());
+        module.set_data_layout(Some("e-i128:128:128".to_string()));
         assert_eq!(module.abi_alignment(i128_ty), 16);
         assert_eq!(module.preferred_alignment(i128_ty), 16);
     }
@@ -9387,7 +9480,7 @@ mod tests {
     #[test]
     fn packed_struct_abi_alignment_is_one() {
         let mut module = Module::new();
-        module.data_layout = Some("e-a:64:64".to_string());
+        module.set_data_layout(Some("e-a:64:64".to_string()));
         let i32_ty = module.types.int(32);
         let packed = module.types.intern(Type::Struct {
             fields: vec![i32_ty],
@@ -9402,7 +9495,7 @@ mod tests {
         assert_eq!(module.abi_alignment(packed), 1);
         assert_eq!(module.preferred_alignment(packed), 8);
         assert_eq!(module.abi_alignment(unpacked), 8);
-        module.data_layout = Some("e-a:64:64-p1:128:128".to_string());
+        module.set_data_layout(Some("e-a:64:64-p1:128:128".to_string()));
         let pointer = module.types.pointer_in(1);
         let packed_pointer = module.types.intern(Type::Struct {
             fields: vec![pointer],
@@ -9416,7 +9509,7 @@ mod tests {
     #[test]
     fn array_gep_stride_uses_element_allocation_size() {
         let mut module = Module::new();
-        module.data_layout = Some("e-i32:64".to_string());
+        module.set_data_layout(Some("e-i32:64".to_string()));
         let i32_ty = module.types.int(32);
         let array = module.types.array(i32_ty, 2);
         assert_eq!(module.type_alloc_size(i32_ty), 8);
@@ -9658,11 +9751,11 @@ mod tests {
         let mut module = Module::new();
         let ptr = module.types.pointer();
         assert_eq!(module.type_bit_width(ptr), Some(64));
-        module.data_layout = Some("e-p:32:32".to_string());
+        module.set_data_layout(Some("e-p:32:32".to_string()));
         assert_eq!(module.type_bit_width(ptr), Some(32));
         let vector = module.types.vector(ptr, 2, false);
         assert_eq!(module.type_store_size(vector), 8);
-        module.data_layout = Some("e-p:64:64".to_string());
+        module.set_data_layout(Some("e-p:64:64".to_string()));
         assert_eq!(module.type_bit_width(ptr), Some(64));
         assert_eq!(module.type_store_size(vector), 16);
     }
@@ -9697,7 +9790,7 @@ mod tests {
         assert_eq!(module.type_store_size(image), 8);
         assert_eq!(module.abi_alignment(image), 8);
 
-        module.data_layout = Some("e-p:32:32".to_string());
+        module.set_data_layout(Some("e-p:32:32".to_string()));
         assert_eq!(module.type_store_size(image), 4);
         assert_eq!(module.abi_alignment(image), 4);
         assert_eq!(module.preferred_alignment(image), 4);
@@ -9746,7 +9839,7 @@ mod tests {
     #[test]
     fn vector_alignment_respects_element_alignment_flag() {
         let mut module = Module::new();
-        module.data_layout = Some("e-i32:64-ve".to_string());
+        module.set_data_layout(Some("e-i32:64-ve".to_string()));
         let i32_ty = module.types.int(32);
         let vector = module.types.intern(Type::Vector {
             elem: i32_ty,
@@ -9756,15 +9849,15 @@ mod tests {
         assert_eq!(module.abi_alignment(vector), 8);
         assert_eq!(module.preferred_alignment(vector), 8);
 
-        module.data_layout = Some("e-i32:64".to_string());
+        module.set_data_layout(Some("e-i32:64".to_string()));
         assert_eq!(module.abi_alignment(vector), 16);
         assert_eq!(module.preferred_alignment(vector), 16);
 
-        module.data_layout = Some("e-i32:64-v128:32".to_string());
+        module.set_data_layout(Some("e-i32:64-v128:32".to_string()));
         assert_eq!(module.abi_alignment(vector), 4);
         assert_eq!(module.preferred_alignment(vector), 4);
 
-        module.data_layout = Some("e-i32:64-v128:32-ve".to_string());
+        module.set_data_layout(Some("e-i32:64-v128:32-ve".to_string()));
         assert_eq!(module.abi_alignment(vector), 4);
         assert_eq!(module.preferred_alignment(vector), 4);
 
@@ -9774,9 +9867,9 @@ mod tests {
             len: 4,
             scalable: false,
         });
-        module.data_layout = Some("e-i32:64-ve".to_string());
+        module.set_data_layout(Some("e-i32:64-ve".to_string()));
         assert_eq!(module.abi_alignment(vector), 8);
-        module.data_layout = Some("e-i32:64".to_string());
+        module.set_data_layout(Some("e-i32:64".to_string()));
         assert_eq!(module.abi_alignment(vector), 16);
 
         let float_ty = module.types.float(FloatKind::Float);
@@ -9785,7 +9878,7 @@ mod tests {
             len: 1,
             scalable: false,
         });
-        module.data_layout = Some("e-i32:64-ve".to_string());
+        module.set_data_layout(Some("e-i32:64-ve".to_string()));
         assert_eq!(module.abi_alignment(float_vector), 4);
         assert_eq!(module.preferred_alignment(float_vector), 4);
 
@@ -9795,11 +9888,11 @@ mod tests {
             len: 1,
             scalable: false,
         });
-        module.data_layout = Some("e-p:64:64-p1:32:32-ve".to_string());
+        module.set_data_layout(Some("e-p:64:64-p1:32:32-ve".to_string()));
         assert_eq!(module.abi_alignment(ptr_vector), 4);
         assert_eq!(module.preferred_alignment(ptr_vector), 4);
 
-        module.data_layout = Some("e-f32:64-f32:32-ve".to_string());
+        module.set_data_layout(Some("e-f32:64-f32:32-ve".to_string()));
         assert_eq!(module.abi_alignment(float_vector), 4);
         assert_eq!(module.preferred_alignment(float_vector), 4);
     }
@@ -9807,8 +9900,9 @@ mod tests {
     #[test]
     fn layout_spellings_normalize_and_keep_last_entry() {
         let mut module = Module::new();
-        module.data_layout =
-            Some("e-p0:32:32-p0:32:64-p:32:32-f32:32-f32:64-f032:32-a:64:64-a0:32:32".to_string());
+        module.set_data_layout(Some(
+            "e-p0:32:32-p0:32:64-p:32:32-f32:32-f32:64-f032:32-a:64:64-a0:32:32".to_string(),
+        ));
         let ptr = module.types.pointer_in(0);
         assert_eq!(module.pointer_size(0), 4);
         assert_eq!(module.abi_alignment(ptr), 4);
@@ -9843,7 +9937,7 @@ mod tests {
     #[test]
     fn pointer_width_and_flags_are_preserved() {
         let mut module = Module::new();
-        module.data_layout = Some("e-p0:36:32-v64:256".to_string());
+        module.set_data_layout(Some("e-p0:36:32-v64:256".to_string()));
         let ptr2 = module.types.pointer_in(2);
         assert_eq!(module.pointer_size(2), 5);
         assert_eq!(module.pointer_bits(2), 36);
@@ -9856,11 +9950,11 @@ mod tests {
         assert_eq!(module.type_bit_width(vector), Some(72));
         assert_eq!(module.abi_alignment(vector), 16);
 
-        module.data_layout = Some("e-p0:32:32".to_string());
+        module.set_data_layout(Some("e-p0:32:32".to_string()));
         let ptr1 = module.types.pointer_in(1);
         assert_eq!(module.abi_alignment(ptr1), 4);
 
-        module.data_layout = Some("e-p0:32:32-pe200:64:64:64:32".to_string());
+        module.set_data_layout(Some("e-p0:32:32-pe200:64:64:64:32".to_string()));
         let ptr200 = module.types.pointer_in(200);
         assert_eq!(module.pointer_size(200), 8);
         assert_eq!(module.abi_alignment(ptr200), 8);
@@ -9870,7 +9964,7 @@ mod tests {
     #[test]
     fn vector_override_precedes_element_alignment() {
         let mut module = Module::new();
-        module.data_layout = Some("e-i32:64-v128:32-ve".to_string());
+        module.set_data_layout(Some("e-i32:64-v128:32-ve".to_string()));
         let i32_ty = module.types.int(32);
         let vector = module.types.intern(Type::Vector {
             elem: i32_ty,
@@ -9884,7 +9978,7 @@ mod tests {
     #[test]
     fn spirv_type_array_uses_padded_element_stride() {
         let mut module = Module::new();
-        module.data_layout = Some("e-i64:128".to_string());
+        module.set_data_layout(Some("e-i64:128".to_string()));
         let ty = module.types.intern(Type::Target {
             name: "spirv.Type".into(),
             types: Vec::new(),
@@ -10498,7 +10592,7 @@ fn is_supported_cast_op(op: CastOp) -> bool {
     )
 }
 
-fn for_each_const_expr_operand(expr: &ConstExpr, mut visit: impl FnMut(&Operand)) {
+pub(crate) fn for_each_const_expr_operand(expr: &ConstExpr, mut visit: impl FnMut(&Operand)) {
     match expr {
         ConstExpr::Gep(gep) => {
             visit(&gep.ptr);
@@ -10879,15 +10973,15 @@ pub(crate) fn for_each_operand(kind: &InstKind, mut visit: impl FnMut(&Operand))
     }
 }
 
-fn collect_function_uses(
-    module: &Module,
-    targets: &FastHashSet<FuncId>,
-) -> FastHashMap<FuncId, Vec<UseEdge>> {
-    let mut uses: FastHashMap<FuncId, Vec<UseEdge>> = FastHashMap::default();
-    let requested: FastHashSet<(UseListTarget, Option<FuncId>)> = targets
-        .iter()
-        .map(|id| (UseListTarget::Function(*id), None))
-        .collect();
+fn collect_function_uses(module: &Module, targets: &FastHashSet<FuncId>) -> Vec<Vec<UseEdge>> {
+    let mut uses: Vec<Vec<UseEdge>> = vec![Vec::new(); module.functions.len()];
+    let mut requested: FastHashSet<(UseListTarget, Option<FuncId>)> = FastHashSet::default();
+    requested.reserve(targets.len());
+    requested.extend(
+        targets
+            .iter()
+            .map(|id| (UseListTarget::Function(*id), None)),
+    );
     let mut globals: Vec<GlobalId> = module
         .globals
         .iter()
@@ -10907,13 +11001,13 @@ fn collect_function_uses(
         if let ConstKind::Function(id) = module.constant(init).kind
             && targets.contains(&id)
         {
-            uses.entry(id).or_default().push(UseEdge::Global(global));
+            uses[id.index()].push(UseEdge::Global(global));
         }
         let mut nested = Vec::new();
         module.collect_constant_use_edges(init, &requested, &mut visited_constants, &mut nested);
         for (key, edge) in nested {
             if let (UseListTarget::Function(id), None) = key {
-                uses.entry(id).or_default().push(edge);
+                uses[id.index()].push(edge);
             }
         }
     }
@@ -10928,9 +11022,7 @@ fn collect_function_uses(
                 && let OperandKind::Function(id) = operand.kind()
                 && targets.contains(&id)
             {
-                uses.entry(id)
-                    .or_default()
-                    .push(UseEdge::FunctionPart { function, part });
+                uses[id.index()].push(UseEdge::FunctionPart { function, part });
             }
         }
         for (_, block) in value.blocks_in_order() {
@@ -10940,7 +11032,7 @@ fn collect_function_uses(
                     if let OperandKind::Function(id) = operand.kind()
                         && targets.contains(&id)
                     {
-                        uses.entry(id).or_default().push(UseEdge::Operand {
+                        uses[id.index()].push(UseEdge::Operand {
                             function,
                             inst: *inst,
                             operand: operand_index,
@@ -10957,6 +11049,17 @@ fn collect_function_uses(
 /// Adds the default layout entries that the assembly writer always
 /// prints, so textual and bitcode round trips agree with `llvm-dis`.
 impl Module {
+    /// The module's data layout string, if it has one.
+    pub fn data_layout(&self) -> Option<&str> {
+        self.data_layout.as_deref()
+    }
+
+    /// Replaces the data layout and invalidates every layout-keyed cache.
+    pub fn set_data_layout(&mut self, layout: Option<String>) {
+        self.data_layout = layout;
+        self.layout_generation = self.layout_generation.wrapping_add(1);
+    }
+
     /// Returns the data layout's default program address space.
     pub fn program_address_space(&self) -> u32 {
         self.data_layout
@@ -11080,12 +11183,11 @@ impl Module {
             .unwrap_or((1, 8))
     }
 
-    /// A cheap fingerprint of the public `data_layout` field. The cache cannot
-    /// observe direct writes to it, so every lookup checks this.
+    /// Identifies the current data layout for the caches. It changes on every
+    /// [`Module::set_data_layout`], so a lookup costs O(1) however long the
+    /// layout string is.
     fn layout_fingerprint(&self) -> u64 {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.data_layout.hash(&mut hasher);
-        hasher.finish()
+        self.layout_generation
     }
 
     pub(crate) fn type_bit_width(&self, ty: TypeId) -> Option<u64> {
