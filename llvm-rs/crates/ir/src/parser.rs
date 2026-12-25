@@ -58,6 +58,17 @@ pub fn parse_module(source: &str) -> core::result::Result<Module, ParseError> {
     parse_module_with_release(source, |_| {})
 }
 
+/// Parses a module and keeps its debug info as written, as C++'s
+/// `parseAssemblyFileWithIndexNoUpgradeDebugInfo` does: the caller runs
+/// [`Module::upgrade_debug_info`] when it wants C++'s `UpgradeDebugInfo`
+/// (llvm-as does unless given `-disable-verify`). [`parse_module`] instead
+/// drops debug info that the C++ reader would reject.
+pub fn parse_module_without_debug_info_upgrade(
+    source: &str,
+) -> core::result::Result<Module, ParseError> {
+    parse_module_with_options(source, |_| {}, false)
+}
+
 /// Finds a trailing top-level block that contains only metadata definitions.
 pub fn metadata_suffix_start(source: &str) -> Option<usize> {
     let mut offset = 0;
@@ -110,6 +121,12 @@ pub fn parse_prefix(source: &str) -> core::result::Result<PrefixParse<'_>, Parse
 }
 
 impl PrefixParse<'_> {
+    /// Keeps the module's debug info as written: see
+    /// [`parse_module_without_debug_info_upgrade`].
+    pub fn keep_debug_info(&mut self) {
+        self.parser.drop_invalid_debug_info = false;
+    }
+
     /// Merges raw metadata chunks and finishes the module pipeline.
     pub fn merge_chunks_and_finish(
         mut self,
@@ -168,7 +185,16 @@ pub fn parse_module_with_release<'a>(
     source: &'a str,
     release: impl FnMut(usize) + 'a,
 ) -> core::result::Result<Module, ParseError> {
+    parse_module_with_options(source, release, true)
+}
+
+fn parse_module_with_options<'a>(
+    source: &'a str,
+    release: impl FnMut(usize) + 'a,
+    drop_invalid_debug_info: bool,
+) -> core::result::Result<Module, ParseError> {
     let mut parser = Parser::new(Lexer::new(source));
+    parser.drop_invalid_debug_info = drop_invalid_debug_info;
     parser.record_uses = source.contains("uselistorder");
     parser.intern_exprs = parser.record_uses;
     parser.release = Some(Box::new(release));
@@ -205,6 +231,8 @@ fn finish_parsed_module(
     }
     parser.module.resolve_forward_references();
     parser.module.resolve_forward_operands()?;
+    parser.check_debug_locations()?;
+    parser.module.cleanup_retained_nodes();
     let program_addrspace = parser.module.program_address_space();
     let explicit_addrspaces = std::mem::take(&mut parser.explicit_function_addrspaces);
     for function in parser.module.functions.values_mut() {
@@ -225,8 +253,10 @@ fn finish_parsed_module(
     if has_intrinsics {
         upgrade_convert_fp16_intrinsics(&mut parser.module)?;
     }
-    parser.module.drop_invalid_debug_info(false);
-    parser.module.drop_invalid_debug_records();
+    if parser.drop_invalid_debug_info {
+        parser.module.drop_invalid_debug_info(false);
+        parser.module.drop_invalid_debug_records();
+    }
     parser.module.renumber_unnamed_locals();
     parser.module.assign_unnamed_slots();
     parser.module.use_list_orders = parser.finalize_uselistorder();
@@ -430,7 +460,9 @@ fn finish_parsed_module(
             parser.module.move_function_to_end(id);
         }
     }
-    parser.module.drop_invalid_debug_records();
+    if parser.drop_invalid_debug_info {
+        parser.module.drop_invalid_debug_records();
+    }
     parser.module.renumber_unnamed_locals();
     parser.module.assign_unnamed_slots();
     Ok(parser.module)
@@ -7341,6 +7373,21 @@ struct Parser<'a> {
     lex_error: Option<Error>,
     finished: bool,
     module: Module,
+    /// Whether to drop debug info the C++ reader would reject once the
+    /// module is parsed: off when the caller runs `UpgradeDebugInfo`.
+    drop_invalid_debug_info: bool,
+    /// LLParser's `PendingDbgRecords` and `PendingDbgInsts`: each debug
+    /// record's location and each `!dbg` attachment must be a DILocation
+    /// once the module is parsed. Only where each was written is kept, 4
+    /// bytes each, in parse order: the check walks the parsed functions
+    /// in the same order to find what each one names. Per record, the
+    /// offset of its type plus 1, or 0 for no check; the ordinals of the
+    /// records that legacy calls became, whose `!dbg` counts as an
+    /// attachment; per `!dbg` attachment of an instruction, its offset.
+    body_functions: Vec<FuncId>,
+    record_location_spans: Vec<u32>,
+    legacy_record_ordinals: Vec<u32>,
+    attachment_location_spans: Vec<u32>,
     local_names: FastHashMap<Cow<'a, str>, LocalId>,
     /// The blocks of the function being parsed, by name. Looking each label
     /// up in the function was quadratic in its number of blocks.
@@ -7441,6 +7488,11 @@ impl<'a> Parser<'a> {
             tokens: TokenWindow::new(),
             lex_error: None,
             finished: false,
+            drop_invalid_debug_info: true,
+            body_functions: Vec::new(),
+            record_location_spans: Vec::new(),
+            legacy_record_ordinals: Vec::new(),
+            attachment_location_spans: Vec::new(),
             module: Module::new(),
             local_names: FastHashMap::with_capacity_and_hasher(64, Default::default()),
             block_ids: FastHashMap::default(),
@@ -9511,6 +9563,10 @@ impl<'a> Parser<'a> {
                     && let crate::constant::ConstKind::Int(value) =
                         self.module.constant(*value).kind
                 {
+                    // C++ reads the bound with `getSExtValue`: widen with
+                    // the sign, so `i32 -5` stays -5.
+                    let shift = 128 - (*width).max(1);
+                    let value = ((((value << shift) as i128) >> shift) as u64) as u128;
                     let ty = self.module.types.int(64);
                     let constant = self.module.const_int(ty, value);
                     return Some(self.module.add_metadata_value(ty, constant));
@@ -9812,20 +9868,18 @@ impl<'a> Parser<'a> {
             };
             suffix.to_owned()
         };
-        // LLVM ignores legacy debug intrinsics without a location.
-        let Some(debug_loc) = attachments
+        // A call without a location becomes a record without one, which the
+        // verifier rejects and `UpgradeDebugInfo` strips.
+        let debug_loc = attachments
             .iter()
             .find(|attachment| attachment.kind == "dbg")
-            .map(|attachment| attachment.node)
-        else {
-            return Ok(None);
-        };
+            .map(|attachment| attachment.node);
         let arg = |index: usize| match data.args.get(index).map(|operand| operand.kind()) {
             Some(OperandKind::Metadata(id)) => Some(id),
             _ => None,
         };
         let mut record = DebugRecord::new(DebugRecordKind::Value);
-        record.debug_loc = Some(debug_loc);
+        record.debug_loc = debug_loc;
         match suffix.as_str() {
             "declare" | "value" => {
                 record.kind = if suffix == "declare" {
@@ -9953,6 +10007,80 @@ impl<'a> Parser<'a> {
             self.mark_metadata_resolved(target);
         }
         Ok(())
+    }
+
+    /// The end of LLParser::validateEndOfModule's debug checks: every
+    /// record's location, then every `!dbg` attachment, must resolve to a
+    /// DILocation. A legacy call's attachment counts as an attachment.
+    fn check_debug_locations(&mut self) -> Result<()> {
+        let records = std::mem::take(&mut self.record_location_spans);
+        let legacy = std::mem::take(&mut self.legacy_record_ordinals);
+        let attachments = std::mem::take(&mut self.attachment_location_spans);
+        let order = std::mem::take(&mut self.body_functions);
+        if attachments.is_empty() && records.iter().all(|&span| span == 0) {
+            return Ok(());
+        }
+        let module = &self.module;
+        let is_location = |id: Option<MetadataId>| {
+            id.is_some_and(|id| matches!(module.metadata(id), Metadata::Location { .. }))
+        };
+        let at = |message: &str, start: u32| {
+            Error::parse_at(
+                message,
+                Span {
+                    start,
+                    end: start + 1,
+                },
+            )
+        };
+        let mut first_legacy: Option<u32> = None;
+        let mut ordinal = 0u32;
+        let mut legacy = legacy.iter().copied().peekable();
+        'records: for &func in &order {
+            let Some(function) = module.functions.try_get(func) else {
+                continue;
+            };
+            for (inst, _) in function.insts.iter() {
+                for record in function.inst_metadata.debug_records(inst) {
+                    let Some(&entry) = records.get(ordinal as usize) else {
+                        break 'records;
+                    };
+                    let is_legacy = legacy.next_if_eq(&ordinal).is_some();
+                    ordinal += 1;
+                    if entry == 0 || is_location(record.debug_loc) {
+                        continue;
+                    }
+                    if is_legacy {
+                        first_legacy.get_or_insert(entry - 1);
+                    } else {
+                        return Err(at("invalid debug location", entry - 1));
+                    }
+                }
+            }
+        }
+        let mut first_attachment: Option<u32> = None;
+        let mut next = attachments.iter().copied();
+        'attachments: for &func in &order {
+            let Some(function) = module.functions.try_get(func) else {
+                continue;
+            };
+            for (inst, _) in function.insts.iter() {
+                let Some(location) = function.inst_metadata.debug_loc(inst) else {
+                    continue;
+                };
+                let Some(start) = next.next() else {
+                    break 'attachments;
+                };
+                if !is_location(Some(location)) {
+                    first_attachment = Some(start);
+                    break 'attachments;
+                }
+            }
+        }
+        match [first_legacy, first_attachment].into_iter().flatten().min() {
+            Some(start) => Err(at("invalid !dbg metadata", start)),
+            None => Ok(()),
+        }
     }
 
     fn parse_debug_record(
@@ -10935,6 +11063,7 @@ impl<'a> Parser<'a> {
         } else {
             self.expect_punct('{')?;
             self.current_function = Some(function_id);
+            self.body_functions.push(function_id);
             let result = self.parse_body(&mut function);
             self.current_function = None;
             result?;
@@ -11951,6 +12080,10 @@ impl<'a> Parser<'a> {
         let mut current: Option<BlockId> = None;
         let mut current_terminated = false;
         let mut pending_debug_records = Vec::new();
+        // For each pending record: where LLParser reports a location that
+        // is not a DILocation, and whether a `!dbg` attachment (of a legacy
+        // call) gave it.
+        let mut pending_record_spans: Vec<Option<(u32, bool)>> = Vec::new();
         let mut seen_uselistorder = false;
         loop {
             self.skip_eol();
@@ -11993,6 +12126,8 @@ impl<'a> Parser<'a> {
                     &name,
                     record_span,
                 )?);
+                // LLParser's location is the record type, after the `#`.
+                pending_record_spans.push(Some((record_span.start + 1, false)));
                 continue;
             }
             if self.is_label_start() {
@@ -12045,6 +12180,7 @@ impl<'a> Parser<'a> {
             let call_loc = self.tokens.get(1).span;
             let (kind, result_ty) = self.parse_instruction(function)?;
             let mut parsed = Vec::new();
+            let mut debug_span = None;
             loop {
                 if self.at_punct(',') {
                     self.advance();
@@ -12053,7 +12189,12 @@ impl<'a> Parser<'a> {
                 if !matches!(self.peek_kind(), TokenKind::Meta(_)) {
                     break;
                 }
-                parsed.push(self.parse_metadata_attachment()?);
+                let span = self.peek().span;
+                let attachment = self.parse_metadata_attachment()?;
+                if attachment.kind == "dbg" {
+                    debug_span = Some(span);
+                }
+                parsed.push(attachment);
             }
             let mut attachments = Vec::new();
             merge_metadata_attachments(&mut attachments, parsed);
@@ -12076,6 +12217,7 @@ impl<'a> Parser<'a> {
                 }
                 if let Some(record) = self.upgrade_debug_intrinsic(&kind, &attachments)? {
                     pending_debug_records.push(record);
+                    pending_record_spans.push(debug_span.map(|span: Span| (span.start, true)));
                 }
                 continue;
             }
@@ -12085,6 +12227,24 @@ impl<'a> Parser<'a> {
             if !attachments.is_empty() {
                 function.inst_metadata.set_metadata(inst_id, attachments);
             }
+            if self.current_function.is_some() {
+                for span in pending_record_spans.drain(..) {
+                    let ordinal = self.record_location_spans.len() as u32;
+                    match span {
+                        Some((start, legacy)) => {
+                            self.record_location_spans.push(start + 1);
+                            if legacy {
+                                self.legacy_record_ordinals.push(ordinal);
+                            }
+                        }
+                        None => self.record_location_spans.push(0),
+                    }
+                }
+                if let Some(span) = debug_span {
+                    self.attachment_location_spans.push(span.start);
+                }
+            }
+            pending_record_spans.clear();
             if !pending_debug_records.is_empty() {
                 function
                     .inst_metadata

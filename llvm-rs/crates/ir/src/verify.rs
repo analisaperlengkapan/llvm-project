@@ -7,23 +7,19 @@ use llvm_rust_support::{Error, FastHashMap, FastHashSet, Symbol};
 use crate::attrs::{is_absent_vscale_range, parse_u32_pair};
 use crate::constant::{ConstExpr, ConstKind};
 use crate::debug::{DebugKind, DebugNode};
-use crate::function::{FuncId, Function, LocalId};
+use crate::function::{BlockId, FuncId, Function, LocalId};
 use crate::inline_asm::{ConstraintKind, parse_constraints};
 use crate::inst::{
     AtomicOrdering, AtomicRmwOp, Attribute, CallData, CastOp, CmpXchgData, GepIndex,
     InsertValueData, InstId, InstKind, Instruction, LandingPadClause,
 };
 use crate::linkage::{Linkage, Visibility};
-use crate::module::{Global, GlobalKind, Metadata, MetadataId, MetadataOperand, Module};
+use crate::module::{Global, GlobalId, GlobalKind, Metadata, MetadataId, MetadataOperand, Module};
 use crate::ty::{Type, TypeId, TypeTable};
 use crate::value::{Operand, OperandKind};
 
 /// Verification error type.
 pub type VerifyError = Error;
-
-fn is_debug_type(module: &Module, id: MetadataId) -> bool {
-    matches!(module.metadata(id), Metadata::Debug(node) if node.kind.is_type())
-}
 
 /// Verifies module structure. Returns every error found.
 pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
@@ -331,7 +327,8 @@ pub fn verify_module_tail(
 ) -> Result<(), Vec<VerifyError>> {
     verify_intrinsic_users(module, &mut errors);
     verify_metadata(module, &mut errors);
-    render_instruction_dumps(module, &mut errors);
+    crate::verify_debug::verify_debug_info(module, &mut errors);
+    render_dumps(module, &mut errors);
 
     if errors.is_empty() {
         Ok(())
@@ -340,10 +337,31 @@ pub fn verify_module_tail(
     }
 }
 
-/// A note on an error raised while verifying an instruction: the mark, then
-/// the function and instruction ids, and a call argument's index if C++
-/// prints that argument too. `render_instruction_dumps` replaces it with
-/// the text C++'s `CheckFailed` prints after the message.
+/// A value C++'s Verifier prints after a message (`VerifierSupport::Write`).
+/// An error carries it as a note until `render_dumps` replaces the note with
+/// the value's text: printing needs the whole module's slot numbering, so
+/// every value of every error is printed in one pass at the end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Dump {
+    /// An instruction, and a call argument printed before it (an index).
+    Inst(FuncId, InstId, Option<u32>),
+    /// A metadata node, string or value: `!N = ...`, `!"..."`, `i32 0`.
+    Metadata(MetadataId),
+    /// One of an instruction's debug records: `#dbg_value(...)`.
+    Record(FuncId, InstId, u32),
+    /// A basic block as an operand: `label %entry`.
+    Block(FuncId, BlockId),
+    /// A function as an operand: `ptr @f`.
+    Function(FuncId),
+    /// A global as an operand: `ptr @g`.
+    Global(GlobalId),
+    /// A named metadata node: `!name = !{...}` and an empty line.
+    NamedMetadata(u32),
+    /// An unsigned number, such as a line.
+    Number(u64),
+}
+
+/// The first character of a note that `render_dumps` replaces.
 const DUMP_MARK: char = '\u{1}';
 
 /// A note on an error that C++ reports with no value after it
@@ -353,6 +371,57 @@ const NO_DUMP: &str = "\u{2}";
 /// A note on an error that C++ reports with a call argument and then the
 /// call (`Check(..., ArgVal, &Call)`): the mark, then the argument's index.
 const ARG_MARK: char = '\u{3}';
+
+impl Dump {
+    fn note(self) -> String {
+        match self {
+            Dump::Inst(func, inst, Some(arg)) => {
+                format!("{DUMP_MARK}I {} {} {arg}", func.raw(), inst.raw())
+            }
+            Dump::Inst(func, inst, None) => format!("{DUMP_MARK}I {} {}", func.raw(), inst.raw()),
+            Dump::Metadata(id) => format!("{DUMP_MARK}M {}", id.raw()),
+            Dump::Record(func, inst, index) => {
+                format!("{DUMP_MARK}R {} {} {index}", func.raw(), inst.raw())
+            }
+            Dump::Block(func, block) => format!("{DUMP_MARK}B {} {}", func.raw(), block.raw()),
+            Dump::Function(func) => format!("{DUMP_MARK}F {}", func.raw()),
+            Dump::Global(global) => format!("{DUMP_MARK}G {}", global.raw()),
+            Dump::NamedMetadata(index) => format!("{DUMP_MARK}N {index}"),
+            Dump::Number(value) => format!("{DUMP_MARK}U {value}"),
+        }
+    }
+
+    fn parse(note: &str) -> Option<Self> {
+        let rest = note.strip_prefix(DUMP_MARK)?;
+        let mut fields = rest.split(' ');
+        let tag = fields.next()?;
+        let mut number = || -> Option<u32> { fields.next()?.parse().ok() };
+        Some(match tag {
+            "I" => {
+                let func = FuncId::from_raw(number()?);
+                let inst = InstId::from_raw(number()?);
+                Dump::Inst(func, inst, number())
+            }
+            "M" => Dump::Metadata(MetadataId::from_raw(number()?)),
+            "R" => Dump::Record(
+                FuncId::from_raw(number()?),
+                InstId::from_raw(number()?),
+                number()?,
+            ),
+            "B" => Dump::Block(FuncId::from_raw(number()?), BlockId::from_raw(number()?)),
+            "F" => Dump::Function(FuncId::from_raw(number()?)),
+            "G" => Dump::Global(GlobalId::from_raw(number()?)),
+            "N" => Dump::NamedMetadata(number()?),
+            "U" => Dump::Number(fields.next()?.parse().ok()?),
+            _ => return None,
+        })
+    }
+}
+
+/// Appends values to print after an error's message, in order.
+pub(crate) fn push_dumps(error: &mut VerifyError, dumps: &[Dump]) {
+    error.notes.extend(dumps.iter().map(|dump| dump.note()));
+}
 
 /// A note on an error about the module's own structure, such as an index out
 /// of range: printing the module is not safe.
@@ -443,59 +512,40 @@ fn mark_instruction_dump(
         .notes
         .iter()
         .position(|note| note.starts_with(ARG_MARK))
-        .and_then(|at| {
-            error.notes.remove(at)[ARG_MARK.len_utf8()..]
-                .parse::<u32>()
-                .ok()
-        });
+        .and_then(|at| error.notes.remove(at)[ARG_MARK.len_utf8()..].parse().ok());
     // VerifierSupport::Write prints an instruction in full, and any other
     // value as an operand.
-    let definition = arg.and_then(|index| argument_definition(function, inst_id, index as usize));
+    let definition =
+        arg.and_then(|index: u32| argument_definition(function, inst_id, index as usize));
     if let Some(definition) = definition {
-        let note = format!("{DUMP_MARK}{} {}", func_id.raw(), definition.raw());
-        error.notes.push(note);
+        push_dumps(error, &[Dump::Inst(func_id, definition, None)]);
     }
-    error
-        .notes
-        .push(match arg.filter(|_| definition.is_none()) {
-            Some(index) => format!("{DUMP_MARK}{} {} {index}", func_id.raw(), inst_id.raw()),
-            None => format!("{DUMP_MARK}{} {}", func_id.raw(), inst_id.raw()),
-        });
+    let arg = arg.filter(|_| definition.is_none());
+    push_dumps(error, &[Dump::Inst(func_id, inst_id, arg)]);
 }
 
-/// Replaces every dump note with the marked instruction's text (and its
-/// argument's, if asked), printed once for all of them, and drops the other
-/// marks. A `malformed` module is not safe to print, and gets no dump.
-fn render_instruction_dumps(module: &Module, errors: &mut [VerifyError]) {
-    let parse = |note: &str| -> Option<(FuncId, InstId, Option<u32>)> {
-        let mut fields = note.strip_prefix(DUMP_MARK)?.split(' ');
-        let func = FuncId::from_raw(fields.next()?.parse().ok()?);
-        let inst = InstId::from_raw(fields.next()?.parse().ok()?);
-        let arg = match fields.next() {
-            Some(index) => Some(index.parse().ok()?),
-            None => None,
-        };
-        Some((func, inst, arg))
-    };
+/// Replaces every dump note with the value's text, printed once for all of
+/// them, and drops the other marks. A `malformed` module is not safe to
+/// print, and gets no dump.
+fn render_dumps(module: &Module, errors: &mut [VerifyError]) {
+    if errors.iter().all(|error| error.notes.is_empty()) {
+        return;
+    }
     let malformed = errors
         .iter()
         .any(|error| error.notes.iter().any(|note| note == MALFORMED));
-    let mut wanted = FastHashSet::default();
-    let mut wanted_args = FastHashSet::default();
+    let mut wanted = crate::print::DumpRequest::default();
     for error in errors.iter() {
         for note in &error.notes {
-            if let Some((func, inst, arg)) = parse(note) {
-                wanted.insert((func, inst));
-                if let Some(index) = arg {
-                    wanted_args.insert((func, inst, index));
-                }
+            if let Some(dump) = Dump::parse(note) {
+                wanted.add(dump);
             }
         }
     }
-    let (texts, arg_texts) = if wanted.is_empty() || malformed {
-        Default::default()
+    let texts = if malformed || wanted.is_empty() {
+        crate::print::DumpTexts::default()
     } else {
-        crate::print::instruction_texts(module, wanted, wanted_args)
+        crate::print::dump_texts(module, wanted)
     };
     for error in errors {
         if error.notes.is_empty() {
@@ -503,18 +553,13 @@ fn render_instruction_dumps(module: &Module, errors: &mut [VerifyError]) {
         }
         let notes = std::mem::take(&mut error.notes);
         for note in notes {
-            let Some((func, inst, arg)) = parse(&note) else {
+            let Some(dump) = Dump::parse(&note) else {
                 if note != NO_DUMP && note != MALFORMED && !note.starts_with(ARG_MARK) {
                     error.notes.push(note);
                 }
                 continue;
             };
-            if let Some(text) = arg.and_then(|index| arg_texts.get(&(func, inst, index))) {
-                error.notes.push(text.clone());
-            }
-            if let Some(text) = texts.get(&(func, inst)) {
-                error.notes.push(text.clone());
-            }
+            texts.push_text(dump, &mut error.notes);
         }
     }
 }
@@ -642,11 +687,10 @@ fn verify_intrinsic_users(module: &Module, errors: &mut Vec<VerifyError>) {
 }
 
 fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
-    let live = module.live_metadata_ref();
     for (id, metadata) in module.metadata.iter() {
         match metadata {
             Metadata::Placeholder => {
-                errors.push(Error::verify(format!(
+                errors.push(malformed(format!(
                     "metadata !{id:?} has an unresolved definition"
                 )));
             }
@@ -668,7 +712,7 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                     errors.push(Error::verify("metadata local value type is invalid"));
                 } else if let Some(function) = module.functions.try_get(*function) {
                     if (*local as usize) >= function.locals.len() {
-                        errors.push(Error::verify(
+                        errors.push(malformed(
                             "metadata local value references an unknown local",
                         ));
                     } else if function.local_type(*local) != *ty {
@@ -677,7 +721,7 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                         ));
                     }
                 } else {
-                    errors.push(Error::verify(
+                    errors.push(malformed(
                         "metadata local value references an unknown function",
                     ));
                 }
@@ -689,13 +733,11 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                         MetadataOperand::Inline(id) | MetadataOperand::Node(id) => *id,
                     };
                     match module.metadata.try_get(referenced) {
-                        Some(Metadata::Placeholder) => errors.push(Error::verify(
+                        Some(Metadata::Placeholder) => errors.push(malformed(
                             "metadata node references an unresolved definition",
                         )),
                         Some(_) => {}
-                        None => {
-                            errors.push(Error::verify("metadata node references an unknown entry"))
-                        }
+                        None => errors.push(malformed("metadata node references an unknown entry")),
                     }
                 }
             }
@@ -703,7 +745,7 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                 let mut refs = Vec::new();
                 match metadata {
                     Metadata::Debug(node) => {
-                        verify_debug_node(module, node, live.contains(&id), errors);
+                        verify_debug_node(module, node, errors);
                         node.push_metadata_refs(&mut refs);
                     }
                     Metadata::Location { location, .. } => {
@@ -718,12 +760,12 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                 }
                 for referenced in refs {
                     match module.metadata.try_get(referenced) {
-                        Some(Metadata::Placeholder) => errors.push(Error::verify(
+                        Some(Metadata::Placeholder) => errors.push(malformed(
                             "debug metadata references an unresolved definition",
                         )),
                         Some(_) => {}
                         None => {
-                            errors.push(Error::verify("debug metadata references an unknown entry"))
+                            errors.push(malformed("debug metadata references an unknown entry"))
                         }
                     }
                 }
@@ -792,13 +834,6 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                         scope_lists.verify(module, attachment.node, false, errors);
                     }
                 }
-                if let Some(node) = inst_metadata.debug_loc
-                    && !matches!(module.metadata(node), Metadata::Location { .. })
-                {
-                    errors.push(Error::verify(
-                        "invalid !dbg attachment: expected DILocation",
-                    ));
-                }
                 if let InstKind::Call { data, .. } = &instruction.kind
                     && let OperandKind::Function(callee) = data.callee.kind()
                     && module.name(module.functions[callee].name)
@@ -808,22 +843,15 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                 }
             }
             for record in inst_metadata.debug_records {
-                if let Some(id) = record.debug_loc
-                    && !matches!(module.metadata(id), Metadata::Location { .. })
-                {
-                    errors.push(Error::verify(
-                        "invalid !dbg metadata for debug record: expected DILocation",
-                    ));
-                }
                 let mut refs = Vec::new();
                 record.push_metadata_refs(&mut refs);
                 for id in refs {
                     match module.metadata.try_get(id) {
-                        Some(Metadata::Placeholder) => errors.push(Error::verify(
+                        Some(Metadata::Placeholder) => errors.push(malformed(
                             "debug record references an unresolved definition",
                         )),
                         Some(_) => {}
-                        None => errors.push(Error::verify(
+                        None => errors.push(malformed(
                             "debug record references an unknown metadata entry",
                         )),
                     }
@@ -1090,12 +1118,7 @@ fn verify_symbol_visibility(
     }
 }
 
-fn verify_debug_node(
-    module: &Module,
-    node: &DebugNode,
-    reachable: bool,
-    errors: &mut Vec<VerifyError>,
-) {
+fn verify_debug_node(module: &Module, node: &DebugNode, errors: &mut Vec<VerifyError>) {
     match &node.kind {
         DebugKind::CompileUnit {
             language,
@@ -1120,21 +1143,9 @@ fn verify_debug_node(
                 errors.push(Error::verify("value for 'emissionKind' too large"));
             }
         }
-        DebugKind::Subprogram {
-            ty,
-            sp_flags,
-            containing_type,
-            ..
-        } => {
+        DebugKind::Subprogram { ty, sp_flags, .. } => {
             if ty.is_none() {
                 errors.push(Error::verify("'type' cannot be null on !DISubprogram"));
-            }
-            // LLVM only checks containing types on metadata the module uses.
-            if reachable
-                && let Some(containing_type) = *containing_type
-                && !is_debug_type(module, containing_type)
-            {
-                errors.push(Error::verify("invalid containing type on !DISubprogram"));
             }
             if *sp_flags & (1 << 3) != 0 && !node.distinct {
                 errors.push(Error::verify(
@@ -1197,11 +1208,6 @@ fn verify_debug_node(
                 errors.push(Error::verify("'name' cannot be empty on !DIGlobalVariable"));
             }
         }
-        DebugKind::Expression { elements } => {
-            if reachable && !valid_di_expression(elements) {
-                errors.push(Error::verify("invalid expression"));
-            }
-        }
         DebugKind::Generic { tag, .. } if *tag == 0 || *tag > 0xffff => {
             errors.push(Error::verify("invalid or missing 'tag' on !GenericDINode"));
         }
@@ -1209,11 +1215,11 @@ fn verify_debug_node(
     }
 }
 
-fn di_expression_op_size(op: u64) -> usize {
+pub(crate) fn di_expression_op_size(op: u64) -> usize {
     match op {
         0x70..=0x8f => 2,
         0x1001 | 0x1000 | 0x1006 | 0x1007 | 0x92 => 3,
-        0x10 | 0x11 | 0x23 | 0x94 | 0x1002 | 0x1003 | 0x1005 | 0x90 => 2,
+        0x10 | 0x11 | 0x23 | 0x94 | 0x95 | 0x1002 | 0x1003 | 0x1005 | 0x90 => 2,
         _ => 1,
     }
 }
@@ -1227,8 +1233,15 @@ pub(crate) fn valid_di_expression(elements: &[u64]) -> bool {
             return false;
         }
         match op {
-            0x50..=0x8f => return true,
+            // DW_OP_lit*, DW_OP_reg* and DW_OP_breg*.
+            0x30..=0x8f => {}
             0x1000 => return index + size == elements.len(),
+            // DW_OP_deref_size and DW_OP_xderef_size: the size is one byte.
+            0x94 | 0x95 => {
+                if elements[index + 1] > u64::from(u8::MAX) {
+                    return false;
+                }
+            }
             0x9f => {
                 if index + size != elements.len() && elements[index + size] != 0x1000 {
                     return false;
@@ -1249,45 +1262,10 @@ pub(crate) fn valid_di_expression(elements: &[u64]) -> bool {
                     return false;
                 }
             }
-            0x06
-            | 0x10
-            | 0x11
-            | 0x12
-            | 0x14
-            | 0x17
-            | 0x18
-            | 0x19
-            | 0x1a
-            | 0x1b
-            | 0x1c
-            | 0x1d
-            | 0x1e
-            | 0x1f
-            | 0x20
-            | 0x21
-            | 0x22
-            | 0x23
-            | 0x24
-            | 0x25
-            | 0x26
-            | 0x27
-            | 0x29
-            | 0x2a
-            | 0x2b
-            | 0x2c
-            | 0x2d
-            | 0x2e
-            | 0x30..=0x4f
-            | 0x90
-            | 0x92
-            | 0x94
-            | 0x97
-            | 0x1001
-            | 0x1002
-            | 0x1004
-            | 0x1005
-            | 0x1006
-            | 0x1007 => {}
+            0x06 | 0x10 | 0x11 | 0x12 | 0x14 | 0x17 | 0x18 | 0x19 | 0x1a | 0x1b | 0x1c | 0x1d
+            | 0x1e | 0x1f | 0x20 | 0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x26 | 0x27 | 0x29 | 0x2a
+            | 0x2b | 0x2c | 0x2d | 0x2e | 0x90 | 0x92 | 0x97 | 0x1001 | 0x1002 | 0x1004
+            | 0x1005 | 0x1006 | 0x1007 => {}
             _ => return false,
         }
         index += size;

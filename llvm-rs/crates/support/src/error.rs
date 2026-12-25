@@ -10,6 +10,9 @@ pub enum ErrorKind {
     Parse,
     Bitcode,
     Verify,
+    /// A failed debug-info check: C++'s `CheckDI`. `UpgradeDebugInfo`
+    /// strips the module's debug info instead of rejecting the module.
+    VerifyDebugInfo,
     Io,
     Internal,
 }
@@ -21,6 +24,7 @@ impl ErrorKind {
             Self::Parse => "parse error",
             Self::Bitcode => "bitcode error",
             Self::Verify => "verification error",
+            Self::VerifyDebugInfo => "debug info verification error",
             Self::Io => "I/O error",
             Self::Internal => "internal error",
         }
@@ -77,6 +81,16 @@ impl Error {
     /// Creates a verification error.
     pub fn verify(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Verify, message)
+    }
+
+    /// Creates a debug-info verification error.
+    pub fn verify_debug_info(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::VerifyDebugInfo, message)
+    }
+
+    /// Whether this is a failed debug-info check.
+    pub fn is_debug_info(&self) -> bool {
+        self.kind == ErrorKind::VerifyDebugInfo
     }
 
     /// Creates an I/O error.

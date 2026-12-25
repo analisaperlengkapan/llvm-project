@@ -1,6 +1,7 @@
 use llvm_rust_ir::{
-    InstKind, Metadata, Module, Operand, Type, TypeId, UseListTarget, canonicalize_data_layout,
-    parse_module, print_module, upgrade_bf16_intrinsics, verify_module,
+    DebugInfoUpgrade, InstKind, Metadata, Module, Operand, Type, TypeId, UseListTarget,
+    canonicalize_data_layout, parse_module, parse_module_without_debug_info_upgrade, print_module,
+    upgrade_bf16_intrinsics, verify_module,
 };
 
 fn roundtrip(source: &str) -> String {
@@ -5854,9 +5855,18 @@ fn rejects_trailing_commas_and_reordered_alloca_options() {
         );
     }
     roundtrip("define void @f() {\n  %p = alloca i32, align 4, addrspace(1)\n  ret void\n}\n");
-    roundtrip(
-        "define void @f() {\n  %p = alloca i32, i32 4, align 4, addrspace(1), !dbg !0\n  ret void\n}\n!0 = !DILocation(line: 1, scope: !1)\n!1 = !{}\n",
+    // The location's scope is no scope: the Verifier's CheckDI rejects it,
+    // so llvm-as would strip the debug info, but the attachment parses.
+    let source = "define void @f() {\n  %p = alloca i32, i32 4, align 4, addrspace(1), !dbg !0\n  ret void\n}\n!0 = !DILocation(line: 1, scope: !1)\n!1 = !{}\n";
+    let module = parse_module(source).expect("parse");
+    assert!(
+        print_module(&module).contains("%p = alloca i32, i32 4, align 4, addrspace(1), !dbg !0"),
+        "{}",
+        print_module(&module)
     );
+    let errors = verify_module(&module).expect_err("no scope");
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].message, "location requires a valid scope");
 }
 
 #[test]
@@ -6216,9 +6226,10 @@ fn validates_debug_attachment_locations() {
         rejects_or_fails_verification(source),
         "expected rejection for:\n{source}"
     );
-    let dropped = "define void @f() {\n  #dbg_value(i32 0, !0, !DIExpression(), !1)\n  ret void\n}\n!0 = !{}\n!1 = !{}\n";
-    let module = parse_module(dropped).expect("invalid debug record is dropped");
-    assert!(!print_module(&module).contains("#dbg_value"));
+    // LLParser rejects a record whose location is not a DILocation.
+    let source = "define void @f() {\n  #dbg_value(i32 0, !0, !DIExpression(), !1)\n  ret void\n}\n!0 = !{}\n!1 = !{}\n";
+    let error = parse_module(source).expect_err("invalid debug location");
+    assert_eq!(error.message, "invalid debug location");
 }
 
 #[test]
@@ -7272,9 +7283,9 @@ declare void @llvm.dbg.value(metadata, i64, metadata, metadata)
 !0 = !{}
 !1 = !{}
 "#;
-    let module = parse_module(legacy).expect("invalid legacy debug variable");
-    let printed = print_module(&module);
-    assert!(!printed.contains("#dbg_value"), "{printed}");
+    // The call's `!dbg` is no location: LLParser rejects it.
+    let error = parse_module(legacy).expect_err("invalid !dbg");
+    assert_eq!(error.message, "invalid !dbg metadata");
 }
 
 #[test]
@@ -9569,4 +9580,182 @@ fn verifier_errors_carry_the_values_cpp_prints() {
         errors.iter().all(|error| error.notes.is_empty()),
         "{errors:?}"
     );
+}
+
+/// A module whose function has a subprogram; `records` and `metadata` add
+/// to its body and its metadata. The messages and the values after them are
+/// C++ llvm-as's, but for the node numbers: these follow the printed
+/// module, while C++ numbers nodes in the order LLParser created them.
+fn debug_module(records: &str, metadata: &str) -> String {
+    format!(
+        "define void @f(i32 %x) !dbg !4 {{\nentry:\n{records}  ret void, !dbg !6\n}}\n\n\
+         !llvm.dbg.cu = !{{!0}}\n!llvm.module.flags = !{{!3}}\n\n\
+         !0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, emissionKind: FullDebug)\n\
+         !1 = !DIFile(filename: \"a.c\", directory: \"/\")\n\
+         !3 = !{{i32 2, !\"Debug Info Version\", i32 3}}\n\
+         !4 = distinct !DISubprogram(name: \"f\", scope: !1, file: !1, line: 1, type: !7, \
+         spFlags: DISPFlagDefinition, unit: !0)\n\
+         !6 = !DILocation(line: 2, scope: !4)\n\
+         !7 = !DISubroutineType(types: !{{null}})\n{metadata}"
+    )
+}
+
+#[test]
+fn debug_info_checks_print_what_check_di_prints() {
+    let source = debug_module(
+        "    #dbg_value(i32 %x, !5, !DIExpression(), !6)\n",
+        "!5 = !{}\n",
+    );
+    let module = parse_module_without_debug_info_upgrade(&source).expect("parse");
+    let errors = verify_module(&module).expect_err("invalid record variable");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].is_debug_info());
+    assert_eq!(errors[0].message, "invalid #dbg record variable");
+    assert_eq!(
+        errors[0].notes,
+        [
+            "#dbg_value(i32 %x, !6, !DIExpression(), !7)",
+            "!6 = !{}",
+            "label %entry",
+            "ptr @f",
+        ]
+    );
+
+    let source = debug_module(
+        "",
+        "!8 = !DIBasicType(name: \"int\", line: 3)\n!named = !{!8}\n",
+    );
+    let module = parse_module_without_debug_info_upgrade(&source).expect("parse");
+    let errors = verify_module(&module).expect_err("line without file");
+    let messages: Vec<(&str, &[String])> = errors
+        .iter()
+        .map(|error| (error.message.as_str(), error.notes.as_slice()))
+        .collect();
+    assert_eq!(
+        messages,
+        [(
+            "line specified with no file",
+            &[
+                "!3 = !DIBasicType(name: \"int\", line: 3)".to_string(),
+                "3".to_string()
+            ][..]
+        )]
+    );
+}
+
+#[test]
+fn debug_locations_must_be_locations_like_llparser() {
+    // LLParser checks every record's location, then every `!dbg`
+    // attachment, once the module is parsed.
+    let source = debug_module(
+        "    #dbg_value(i32 %x, !8, !DIExpression(), !9)\n",
+        "!8 = !DILocalVariable(name: \"x\", scope: !4, type: !10)\n!9 = !{}\n!10 = !DIBasicType(name: \"int\")\n",
+    );
+    let error = parse_module_without_debug_info_upgrade(&source).expect_err("record");
+    assert_eq!(error.message, "invalid debug location");
+    assert_eq!(
+        &source[error.span.unwrap().start as usize..][..9],
+        "dbg_value"
+    );
+    let source =
+        debug_module("", "").replace("ret void, !dbg !6", "ret void, !dbg !8") + "!8 = !{}\n";
+    let error = parse_module(&source).expect_err("attachment");
+    assert_eq!(error.message, "invalid !dbg metadata");
+    assert_eq!(&source[error.span.unwrap().start as usize..][..4], "!dbg");
+}
+
+#[test]
+fn retained_nodes_keep_only_local_types_like_cleanup_retained_nodes() {
+    // A type whose scope is not local to the subprogram leaves its
+    // retained nodes before the module is verified.
+    let source = debug_module("", "").replace(
+        "spFlags: DISPFlagDefinition, unit: !0)",
+        "spFlags: DISPFlagDefinition, unit: !0, retainedNodes: !{!8})",
+    ) + "!8 = !DIBasicType(name: \"int\", size: 32, encoding: DW_ATE_signed)\n";
+    let module = parse_module_without_debug_info_upgrade(&source).expect("parse");
+    verify_module(&module).expect("a global type is no longer retained");
+    assert!(
+        print_module(&module).contains("retainedNodes: !"),
+        "{}",
+        print_module(&module)
+    );
+    assert!(!print_module(&module).contains("!DIBasicType"));
+}
+
+#[test]
+fn subrange_bounds_keep_their_sign() {
+    let source = debug_module("", "!8 = !DISubrange(count: i32 -5)\n!named = !{!8}\n");
+    let module = parse_module_without_debug_info_upgrade(&source).expect("parse");
+    assert!(print_module(&module).contains("!DISubrange(count: -5)"));
+    let errors = verify_module(&module).expect_err("count below -1");
+    assert_eq!(errors[0].message, "invalid subrange count");
+}
+
+#[test]
+fn inlined_at_cycles_end_the_location_walk() {
+    // divergence D-0019: C++'s getInlinedAtScope follows this chain without
+    // end. The walk treats it as broken, and verification finishes.
+    let source = debug_module("", "").replace("ret void, !dbg !6", "ret void, !dbg !8")
+        + "!8 = distinct !DILocation(line: 2, scope: !4, inlinedAt: !9)\n\
+           !9 = distinct !DILocation(line: 3, scope: !4, inlinedAt: !8)\n";
+    let module = parse_module_without_debug_info_upgrade(&source).expect("parse");
+    verify_module(&module).expect("the walk ends");
+}
+
+#[test]
+fn debug_info_is_upgraded_like_upgrade_debug_info() {
+    // Version 3 and valid: verified once, kept.
+    let mut module = parse_module_without_debug_info_upgrade(&debug_module("", "")).expect("parse");
+    assert!(matches!(
+        module.upgrade_debug_info(verify_module),
+        DebugInfoUpgrade::Verified
+    ));
+    assert!(print_module(&module).contains("!DICompileUnit"));
+
+    // Version 3 with a failed debug-info check: stripped.
+    let source = debug_module(
+        "    #dbg_value(i32 %x, !5, !DIExpression(), !6)\n",
+        "!5 = !{}\n",
+    );
+    let mut module = parse_module_without_debug_info_upgrade(&source).expect("parse");
+    let DebugInfoUpgrade::InvalidDebugInfo(errors) = module.upgrade_debug_info(verify_module)
+    else {
+        panic!("invalid debug info");
+    };
+    assert_eq!(errors[0].message, "invalid #dbg record variable");
+    let printed = print_module(&module);
+    assert!(
+        !printed.contains("!dbg") && !printed.contains("#dbg_") && !printed.contains("llvm.dbg.cu"),
+        "{printed}"
+    );
+    verify_module(&module).expect("stripped module verifies");
+
+    // Any other check: fatal, nothing stripped.
+    let source = debug_module("", "").replace(
+        "  ret void, !dbg !6",
+        "  call void @g(i32 immarg %x)\n  ret void, !dbg !6",
+    ) + "declare void @g(i32)\n";
+    let mut module = parse_module_without_debug_info_upgrade(&source).expect("parse");
+    assert!(matches!(
+        module.upgrade_debug_info(verify_module),
+        DebugInfoUpgrade::Broken(_)
+    ));
+    assert!(print_module(&module).contains("!DICompileUnit"));
+
+    // No version: stripped, and C++ warns that the version (0) is invalid.
+    let source = debug_module("", "").replace("!llvm.module.flags = !{!3}\n", "");
+    let mut module = parse_module_without_debug_info_upgrade(&source).expect("parse");
+    assert!(matches!(
+        module.upgrade_debug_info(verify_module),
+        DebugInfoUpgrade::InvalidVersion(0)
+    ));
+    assert!(!print_module(&module).contains("!DICompileUnit"));
+
+    // No debug info at all: nothing to report.
+    let mut module = parse_module_without_debug_info_upgrade("define void @g() {\n  ret void\n}\n")
+        .expect("parse");
+    assert!(matches!(
+        module.upgrade_debug_info(verify_module),
+        DebugInfoUpgrade::Unchanged
+    ));
 }

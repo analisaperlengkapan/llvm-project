@@ -46,6 +46,7 @@ fn write_optional_calling_conv(out: &mut String, calling_conv: u32) {
     }
 }
 use crate::value::{Operand, OperandKind};
+use crate::verify::Dump;
 
 /// Prints a module in canonical textual form.
 pub fn print_module(module: &Module) -> String {
@@ -99,6 +100,188 @@ struct InstructionCapture {
     wanted_args: FastHashSet<(FuncId, InstId, u32)>,
     texts: FastHashMap<(FuncId, InstId), String>,
     arg_texts: FastHashMap<(FuncId, InstId, u32), String>,
+}
+
+/// The values the verifier prints after its messages: instructions (and
+/// call arguments), which need a print of the functions, and the rest,
+/// which need only the module's metadata numbering.
+#[derive(Default)]
+pub(crate) struct DumpRequest {
+    insts: FastHashSet<(FuncId, InstId)>,
+    args: FastHashSet<(FuncId, InstId, u32)>,
+    others: FastHashSet<Dump>,
+}
+
+impl DumpRequest {
+    pub(crate) fn add(&mut self, dump: Dump) {
+        match dump {
+            Dump::Inst(func, inst, arg) => {
+                self.insts.insert((func, inst));
+                if let Some(index) = arg {
+                    self.args.insert((func, inst, index));
+                }
+            }
+            Dump::Number(_) => {}
+            other => {
+                self.others.insert(other);
+            }
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.insts.is_empty() && self.others.is_empty()
+    }
+}
+
+/// The lines printed for each requested value.
+#[derive(Default)]
+pub(crate) struct DumpTexts {
+    insts: FastHashMap<(FuncId, InstId), String>,
+    args: FastHashMap<(FuncId, InstId, u32), String>,
+    others: FastHashMap<Dump, Vec<String>>,
+}
+
+impl DumpTexts {
+    /// Appends the lines C++ prints for `dump`: for an instruction with an
+    /// argument, the argument and then the instruction.
+    pub(crate) fn push_text(&self, dump: Dump, notes: &mut Vec<String>) {
+        match dump {
+            Dump::Number(value) => notes.push(value.to_string()),
+            Dump::Inst(func, inst, arg) => {
+                if let Some(text) = arg.and_then(|index| self.args.get(&(func, inst, index))) {
+                    notes.push(text.clone());
+                }
+                if let Some(text) = self.insts.get(&(func, inst)) {
+                    notes.push(text.clone());
+                }
+            }
+            other => {
+                if let Some(lines) = self.others.get(&other) {
+                    notes.extend(lines.iter().cloned());
+                }
+            }
+        }
+    }
+}
+
+/// Prints every requested value as C++'s `VerifierSupport::Write` does,
+/// numbered as in the whole module.
+pub(crate) fn dump_texts(module: &Module, request: DumpRequest) -> DumpTexts {
+    let (insts, args) = if request.insts.is_empty() {
+        Default::default()
+    } else {
+        instruction_texts(module, request.insts, request.args)
+    };
+    let mut others = FastHashMap::default();
+    if !request.others.is_empty() {
+        let (_, ids) = metadata_numbering(module);
+        let mut block_slots: FastHashMap<FuncId, Vec<Option<usize>>> = FastHashMap::default();
+        for dump in request.others {
+            let mut text = String::new();
+            let mut lines = Vec::with_capacity(1);
+            match dump {
+                Dump::Inst(..) | Dump::Number(_) => continue,
+                Dump::Metadata(id) => {
+                    write_metadata_dump(module, id, &ids, &mut text);
+                    lines.push(text);
+                }
+                Dump::Record(func, inst, index) => {
+                    let Some(record) = module.functions.try_get(func).and_then(|function| {
+                        function
+                            .inst_metadata
+                            .debug_records(inst)
+                            .get(index as usize)
+                    }) else {
+                        continue;
+                    };
+                    write_debug_record(module, record, &ids, &mut text);
+                    lines.push(text);
+                }
+                Dump::Block(func, block) => {
+                    let Some(function) = module.functions.try_get(func) else {
+                        continue;
+                    };
+                    // One numbering per function, not per block printed.
+                    let slots = block_slots
+                        .entry(func)
+                        .or_insert_with(|| block_slot_numbers(function));
+                    text.push_str("label %");
+                    write_block_label(&mut text, module, function, block, slots);
+                    lines.push(text);
+                }
+                Dump::Function(func) => {
+                    let Some(function) = module.functions.try_get(func) else {
+                        continue;
+                    };
+                    write_pointer_operand_type(&mut text, function.addrspace);
+                    text.push('@');
+                    write_function_name(&mut text, module, func);
+                    lines.push(text);
+                }
+                Dump::Global(global) => {
+                    let Some(data) = module.globals.try_get(global) else {
+                        continue;
+                    };
+                    write_pointer_operand_type(&mut text, data.addrspace);
+                    text.push('@');
+                    write_global_name(&mut text, module, global);
+                    lines.push(text);
+                }
+                Dump::NamedMetadata(index) => {
+                    let Some((name, nodes)) = module.named_metadata.get(index as usize) else {
+                        continue;
+                    };
+                    // `NamedMDNode::print` ends its line, and `Write` ends
+                    // another.
+                    write_named_metadata(module, *name, nodes, &ids, &mut text);
+                    lines.push(text);
+                    lines.push(String::new());
+                }
+            }
+            others.insert(dump, lines);
+        }
+    }
+    DumpTexts {
+        insts,
+        args,
+        others,
+    }
+}
+
+/// `ptr ` or `ptr addrspace(N) `: the type `printAsOperand` puts before a
+/// global value.
+fn write_pointer_operand_type(out: &mut String, addrspace: u32) {
+    out.push_str("ptr ");
+    if addrspace != 0 {
+        out.truncate(out.len() - 1);
+        out.push_str(" addrspace(");
+        write_u64(out, u64::from(addrspace));
+        out.push_str(") ");
+    }
+}
+
+/// `Metadata::print`: a numbered node as `!N = <node>`, anything else
+/// (a string, a value, an expression) as it is written as an operand.
+fn write_metadata_dump(
+    module: &Module,
+    id: MetadataId,
+    ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    let numbered = match module.metadata(id) {
+        Metadata::Debug(node) => !matches!(
+            node.kind,
+            crate::debug::DebugKind::Expression { .. } | crate::debug::DebugKind::ArgList { .. }
+        ),
+        Metadata::Node { .. } | Metadata::Location { .. } => true,
+        _ => false,
+    };
+    if numbered && let Some(number) = ids.get(&id) {
+        out.push('!');
+        write_u64(out, u64::from(*number));
+        out.push_str(" = ");
+    }
+    write_metadata_inline(module, id, ids, out);
 }
 
 /// Prints a module in chunks, flushing after each function.
@@ -1167,22 +1350,8 @@ fn print_metadata(
         if index != 0 {
             flush_full(out, emit, chunked)?;
         }
-        out.push('!');
-        write_metadata_identifier(out, module.name(*name));
-        out.push_str(" = !{");
-        for (index, id) in nodes.iter().enumerate() {
-            if index != 0 {
-                out.push_str(", ");
-            }
-            match ids.get(id) {
-                Some(number) => {
-                    out.push('!');
-                    write_u64(out, u64::from(*number));
-                }
-                None => write_metadata_inline(module, *id, ids, out),
-            }
-        }
-        out.push_str("}\n");
+        write_named_metadata(module, *name, nodes, ids, out);
+        out.push('\n');
     }
     if !module.named_metadata.is_empty() && !ordered.is_empty() {
         out.push('\n');
@@ -1195,46 +1364,36 @@ fn print_metadata(
         out.push('!');
         write_u64(out, u64::from(number));
         out.push_str(" = ");
-        match module.metadata(*id) {
-            Metadata::Node { distinct, .. } => {
-                if *distinct {
-                    out.push_str("distinct ");
-                }
-                write_metadata_node(module, *id, ids, out);
-            }
-            Metadata::Debug(node) => {
-                if node.distinct {
-                    out.push_str("distinct ");
-                }
-                write_debug_node(module, node, ids, out);
-            }
-            Metadata::Location { distinct, location } => {
-                if *distinct {
-                    out.push_str("distinct ");
-                }
-                write_debug_location(module, location, ids, out);
-            }
-            Metadata::String(text) => {
-                out.push('!');
-                write_quoted_bytes(out, text);
-            }
-            Metadata::Value { ty, value } => {
-                write_type(out, &module.types, *ty);
-                out.push(' ');
-                write_constant(module, *value, out);
-            }
-            Metadata::LocalValue {
-                function,
-                ty,
-                local,
-            } => {
-                write_metadata_local_value(module, *function, *ty, *local, out);
-            }
-            Metadata::Placeholder => out.push_str("null"),
-        }
+        write_metadata_inline(module, *id, ids, out);
         out.push('\n');
     }
     Ok(())
+}
+
+/// `!name = !{!0, !1}`, without the line's end.
+fn write_named_metadata(
+    module: &Module,
+    name: Symbol,
+    nodes: &[MetadataId],
+    ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    out.push('!');
+    write_metadata_identifier(out, module.name(name));
+    out.push_str(" = !{");
+    for (index, id) in nodes.iter().enumerate() {
+        if index != 0 {
+            out.push_str(", ");
+        }
+        match ids.get(id) {
+            Some(number) => {
+                out.push('!');
+                write_u64(out, u64::from(*number));
+            }
+            None => write_metadata_inline(module, *id, ids, out),
+        }
+    }
+    out.push('}');
 }
 
 fn write_metadata_node(
@@ -1491,21 +1650,26 @@ fn write_debug_record(
         out.push_str(", ");
         write_debug_ref(module, record.debug_loc, ids, out);
     } else {
-        write_debug_ref(module, record.location, ids, out);
+        // `printDbgVariableRecord` prints a missing operand as `(null)`.
+        let write = |value: Option<MetadataId>, out: &mut String| match value {
+            None => out.push_str("(null)"),
+            Some(_) => write_debug_ref(module, value, ids, out),
+        };
+        write(record.location, out);
         out.push_str(", ");
-        write_debug_ref(module, record.variable, ids, out);
+        write(record.variable, out);
         out.push_str(", ");
-        write_debug_ref(module, record.expression, ids, out);
+        write(record.expression, out);
         out.push_str(", ");
         if record.kind == DebugRecordKind::Assign {
-            write_debug_ref(module, record.assign_id, ids, out);
+            write(record.assign_id, out);
             out.push_str(", ");
-            write_debug_ref(module, record.address, ids, out);
+            write(record.address, out);
             out.push_str(", ");
-            write_debug_ref(module, record.address_expression, ids, out);
+            write(record.address_expression, out);
             out.push_str(", ");
         }
-        write_debug_ref(module, record.debug_loc, ids, out);
+        write(record.debug_loc, out);
     }
     out.push(')');
 }
@@ -2494,7 +2658,16 @@ fn write_debug_node(
             write_u64(out, u64::from(*discriminator));
         }
         DebugKind::Expression { elements } => {
-            let mut index = 0;
+            // `writeDIExpression` names the operations of a valid
+            // expression only; an invalid one prints as plain numbers.
+            let valid = crate::verify::valid_di_expression(elements);
+            if !valid {
+                for element in elements {
+                    debug_value_sep(out, &mut first);
+                    write_u64(out, *element);
+                }
+            }
+            let mut index = if valid { 0 } else { elements.len() };
             while index < elements.len() {
                 let op = elements[index];
                 debug_value_sep(out, &mut first);
