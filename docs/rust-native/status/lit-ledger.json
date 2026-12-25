@@ -1,7 +1,7 @@
 {
  "schema": 1,
  "generated_by": "utils/rust-native/rn_lit.py",
- "upstream_base": "0bff4544448614be0a7165112d600827e284a0b0",
+ "upstream_base": "c9f6051f08bfbfa013ff021146701dab7551eae4",
  "substitutions": {
   "llvm-as": "llvm-as-rust",
   "llvm-dis": "llvm-dis-rust"
@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 531,
-   "PASS": 787,
+   "FAIL": 535,
+   "PASS": 789,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 527,
-   "PASS": 607,
+   "FAIL": 531,
+   "PASS": 609,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -411,6 +411,10 @@
    "rust": true
   },
   "Assembler/align-inst.ll": {
+   "code": "PASS",
+   "rust": true
+  },
+  "Assembler/align-loops-attr.ll": {
    "code": "PASS",
    "rust": true
   },
@@ -2930,6 +2934,10 @@
    "code": "FAIL",
    "rust": true
   },
+  "Bitcode/kcfi-type-attachment.ll": {
+   "code": "FAIL",
+   "rust": true
+  },
   "Bitcode/legacy-guid-upgrade.ll": {
    "code": "PASS",
    "rust": true
@@ -3478,6 +3486,10 @@
    "code": "PASS",
    "rust": true
   },
+  "Bitcode/upgrade-tbaa-struct-non-monotonic.ll": {
+   "code": "FAIL",
+   "rust": true
+  },
   "Bitcode/upgrade-tbaa-struct.ll": {
    "code": "FAIL",
    "rust": true
@@ -3887,6 +3899,10 @@
    "rust": true
   },
   "Verifier/alias.ll": {
+   "code": "FAIL",
+   "rust": true
+  },
+  "Verifier/align-loops-attr.ll": {
    "code": "FAIL",
    "rust": true
   },
@@ -4710,6 +4726,10 @@
    "code": "PASS",
    "rust": false
   },
+  "Verifier/kcfi-type-lazy.ll": {
+   "code": "PASS",
+   "rust": true
+  },
   "Verifier/llvm.compiler_used-invalid-type.ll": {
    "code": "FAIL",
    "rust": true
@@ -4832,6 +4852,10 @@
   },
   "Verifier/logical-pointer-required.ll": {
    "code": "PASS",
+   "rust": true
+  },
+  "Verifier/loop-dependence-mask.ll": {
+   "code": "FAIL",
    "rust": true
   },
   "Verifier/mask-beforefirst.ll": {
