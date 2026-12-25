@@ -13,6 +13,7 @@ cd llvm-rs
 cargo xtask ci                              # fmt, clippy -D warnings, tests, determinism, audit
 cargo xtask diff                            # differential corpus vs build/oracle-assert
 cargo xtask lit --check                     # no regression in status/lit-ledger.json
+cargo xtask sweep --check                   # no IR file in llvm/test got worse (status/ir-sweep.txt)
 cargo xtask perf-guard rust-native         # ADR-0011: instructions, heap (>1%) and rustc-input peak RSS (>3%) vs the base branch
 cargo xtask scale --check                   # every tool linear in its input (N vs 8N per construct)
 ```
@@ -24,7 +25,7 @@ LLVM, use the `rn-bench` skill on a quiet machine.
 
 Interpretation:
 - `lit --check` reporting newly passing tests is good: run `cargo xtask lit --update`
-  and commit the ledger with the change.
+  and commit the ledger with the change. The same goes for `sweep`.
 - A `perf-guard` REGRESSION in instructions on a change meant to be faster
   can be a proxy artefact (cache or branch effects): confirm with
   `cargo xtask bench` wall-time numbers before arguing it in the PR.

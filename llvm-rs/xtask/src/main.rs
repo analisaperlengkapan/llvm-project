@@ -23,6 +23,8 @@ usage: cargo xtask <command> [args]
                   sets parallel links (default 12; use 2 on a 16 GB machine)
   diff            differential corpus against build/oracle-assert
   lit [args]      unmodified llvm/test with Rust tools swapped in (rn_lit.py; --check/--update)
+  sweep [args]    every IR file in llvm/test through llvm-as | llvm-dis, against
+                  build/oracle-assert (rn_sweep.py; --check/--update, --show STATE)
   dist            the tools as they ship, in <target>/dist: the `dist` profile,
                   linked again with the functions a run enters next to each
                   other (rn_layout.py, ADR-0011)
@@ -73,6 +75,7 @@ fn main() -> ExitCode {
         "oracle" => oracle(&rest),
         "diff" => diff(),
         "lit" => lit(&rest),
+        "sweep" => sweep(&rest),
         "dist" => dist(),
         "bench" => bench(&rest),
         "perf-guard" => perf_guard(&rest),
@@ -318,6 +321,18 @@ fn lit(args: &[OsString]) -> Result {
     ];
     all.extend_from_slice(args);
     python("rn_lit.py", &all)
+}
+
+fn sweep(args: &[OsString]) -> Result {
+    build_release_tools()?;
+    let mut all: Vec<OsString> = vec![
+        "--oracle-bin".into(),
+        oracle_bin("assert")?.into_os_string(),
+        "--rust-bin".into(),
+        target_dir().join("release").into_os_string(),
+    ];
+    all.extend(args.iter().cloned());
+    python("rn_sweep.py", &all)
 }
 
 /// Where rn_measure.py writes the benchmark inputs (bench-inputs/manifest.json).

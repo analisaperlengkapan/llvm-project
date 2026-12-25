@@ -264,7 +264,7 @@ fn finish_parsed_module(
     if has_intrinsics {
         // LLParser's validateEndOfModule declares an intrinsic called before
         // any declaration once per call, from that call's own type.
-        resolve_implicit_bit_counts(
+        resolve_implicit_intrinsics(
             &mut parser.module,
             &mut parser.implicit_functions,
             &parser.implicit_spans,
@@ -3060,6 +3060,46 @@ fn bit_count_canonical_name(module: &Module, base: &str, ty: TypeId) -> Option<S
         .then(|| format!("{base}.{}", mangle_type(&module.types, *value)))
 }
 
+/// The intrinsic that LLParser declares once per call type when a call names
+/// it, with or without a type suffix, before any declaration.
+fn split_intrinsic_base(name: &str) -> Option<&'static str> {
+    bit_count_base(name).or_else(|| {
+        ["llvm.stepvector", "llvm.vscale"].into_iter().find(|base| {
+            name.strip_prefix(base)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        })
+    })
+}
+
+/// The name of the declaration LLParser makes for a call of `base` with
+/// function type `ty`, or `None` when the signature is not valid.
+/// `llvm.vscale` is `T ()` with T an integer, and `llvm.stepvector` is
+/// `T ()` with T a vector of integers.
+fn split_intrinsic_name(module: &Module, base: &str, ty: TypeId) -> Option<String> {
+    if bit_count_base(base).is_some() {
+        return bit_count_canonical_name(module, base, ty);
+    }
+    if !module.types.is_valid(ty) {
+        return None;
+    }
+    let Type::Function {
+        ret,
+        params,
+        varargs: false,
+    } = module.types.get(ty)
+    else {
+        return None;
+    };
+    let valid = match module.types.get(*ret) {
+        Type::Int(_) => base == "llvm.vscale",
+        Type::Vector { elem, .. } => {
+            base == "llvm.stepvector" && matches!(module.types.get(*elem), Type::Int(_))
+        }
+        _ => false,
+    };
+    (valid && params.is_empty()).then(|| format!("{base}.{}", mangle_type(&module.types, *ret)))
+}
+
 /// Whether a declaration of llvm.ctlz or llvm.cttz with `function`'s
 /// type is one C++ upgrades: `UpgradeIntrinsicFunction` replaces a
 /// one-argument declaration, and `remangleIntrinsicFunction` a valid
@@ -3090,15 +3130,21 @@ fn bit_count_needs_upgrade(module: &Module, function: &Function, implicit: bool)
     }
 }
 
-/// LLParser's validateEndOfModule for llvm.ctlz and llvm.cttz called before
-/// any declaration: each call is resolved on its own, from its own function
-/// type. A valid `T (T, i1)` call gets the declaration named for T; a
-/// one-argument call is upgraded to that declaration with `i1 false`
-/// (UpgradeIntrinsicFunction and UpgradeIntrinsicCall); any other call is an
-/// error, with `Intrinsic::isSignatureValid`'s message, at the first
-/// reference to the name. The uses are walked as C++ walks the use list,
-/// newest first, and the first invalid one is the one reported.
-fn resolve_implicit_bit_counts(
+/// LLParser's validateEndOfModule for the intrinsics of
+/// [`split_intrinsic_base`] called before any declaration: each call is
+/// resolved on its own, from its own function type, and gets the declaration
+/// named for its overload type T.
+///
+/// A one-argument llvm.ctlz or llvm.cttz call is upgraded to that declaration
+/// with `i1 false` (UpgradeIntrinsicFunction and UpgradeIntrinsicCall). Any
+/// other call of these two is an error, with `Intrinsic::isSignatureValid`'s
+/// message, at the first reference to the name. The uses are walked newest
+/// first, and the first invalid one is the one reported.
+///
+/// The other intrinsics are resolved here only when their calls have more
+/// than one type. With one type the forward reference is a declaration of
+/// that type already, and keeping it keeps its place and its use-list orders.
+fn resolve_implicit_intrinsics(
     module: &mut Module,
     implicit: &mut FastHashMap<FuncId, Symbol>,
     spans: &FastHashMap<FuncId, Span>,
@@ -3109,7 +3155,7 @@ fn resolve_implicit_bit_counts(
             let function = &module.functions[**id];
             function.is_declaration
                 && module.types.is_valid(function.ty)
-                && bit_count_base(module.name(function.name)).is_some()
+                && split_intrinsic_base(module.name(function.name)).is_some()
         })
         .map(|(id, symbol)| (*id, *symbol))
         .collect();
@@ -3138,21 +3184,39 @@ fn resolve_implicit_bit_counts(
         }
     }
     let i1 = module.types.int(1);
-    for (id, requested) in candidates {
-        let base = bit_count_base(module.name(module.functions[id].name)).expect("bit count");
+    let mut plans = Vec::with_capacity(candidates.len());
+    'candidates: for (id, requested) in candidates {
+        let base = split_intrinsic_base(module.name(module.functions[id].name)).expect("filtered");
         let uses = calls.remove(&id).unwrap_or_default();
+        let call_type = |&(owner, inst): &(FuncId, crate::inst::InstId)| match &module.functions
+            [owner]
+            .insts[inst]
+            .kind
+        {
+            InstKind::Call { data, .. }
+            | InstKind::Invoke { data, .. }
+            | InstKind::CallBr { data, .. } => Some(data.fn_ty),
+            _ => None,
+        };
+        if bit_count_base(base).is_none()
+            && uses
+                .windows(2)
+                .all(|pair| call_type(&pair[0]) == call_type(&pair[1]))
+        {
+            continue;
+        }
         // (call, declaration name, declaration type, adds the flag)
         let mut plan: Vec<((FuncId, crate::inst::InstId), String, TypeId, bool)> = Vec::new();
         for &(owner, inst) in uses.iter().rev() {
-            let fn_ty = match &module.functions[owner].insts[inst].kind {
-                InstKind::Call { data, .. }
-                | InstKind::Invoke { data, .. }
-                | InstKind::CallBr { data, .. } => data.fn_ty,
-                _ => continue,
+            let Some(fn_ty) = call_type(&(owner, inst)) else {
+                continue;
             };
-            if let Some(name) = bit_count_canonical_name(module, base, fn_ty) {
+            if let Some(name) = split_intrinsic_name(module, base, fn_ty) {
                 plan.push(((owner, inst), name, fn_ty, false));
                 continue;
+            }
+            if bit_count_base(base).is_none() {
+                continue 'candidates;
             }
             let Type::Function {
                 ret,
@@ -3188,12 +3252,20 @@ fn resolve_implicit_bit_counts(
             let span = spans.get(&id).copied().unwrap_or_default();
             return Err(Error::parse_at(message, span));
         }
+        plans.push((id, requested, plan));
+    }
+    // A forward reference has no name in C++, so all of them go before the
+    // first declaration is made: one spelling's declaration can have the name
+    // of another spelling.
+    for (id, _, _) in &plans {
+        implicit.remove(id);
+        module.retire_function(*id);
+    }
+    for (_, requested, plan) in plans {
         // LLParser replaces the forward reference with the declarations it
         // creates, in the order it first needs each one: newest call first.
         // The implicit declarations are moved below in reverse order of
         // creation, so create them in reverse of that order.
-        implicit.remove(&id);
-        module.retire_function(id);
         let mut order: Vec<(String, TypeId)> = Vec::new();
         let mut seen: FastHashSet<&str> = FastHashSet::default();
         for (_, name, ty, _) in &plan {

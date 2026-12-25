@@ -3189,6 +3189,20 @@ first:
 }
 
 #[test]
+fn a_use_list_order_of_an_undeclared_intrinsic_is_written() {
+    // The order names the function the calls refer to, so a name called with
+    // one type keeps its forward reference as the declaration.
+    let source = "define i64 @f() {\n  %a = call i64 @llvm.vscale.i64()\n  \
+                  %b = call i64 @llvm.vscale.i64()\n  %s = sub i64 %a, %b\n  ret i64 %s\n}\n\
+                  uselistorder ptr @llvm.vscale.i64, { 1, 0 }\n";
+    let mut module = parse_module(source).expect("parse");
+    let before = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
 fn a_later_call_keeps_the_final_uselistorder_in_bitcode() {
     // The directive covers the two initializers, then the call below it adds
     // a third use at the front of the list. The bitcode carries the final

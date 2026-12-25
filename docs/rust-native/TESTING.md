@@ -78,6 +78,33 @@ original input is then recorded in `divergences.md` and kept by a Rust test.
 Later milestones compare objects with `llvm-readobj --all` and
 `llvm-objdump -d`, and assembly with `llvm-mc`.
 
+### Every IR file in `llvm/test` (the sweep)
+
+```sh
+cargo xtask sweep                        # counts, compared with C++
+cargo xtask sweep --check                # fail when a file got worse
+cargo xtask sweep --update               # after an improvement: record it
+cargo xtask sweep --show rejects         # group the files of a state by cause
+cargo xtask sweep Transforms/InstCombine # part of the tree
+```
+
+lit covers the suites whose tools exist in Rust. The other suites test
+passes and code generators, but their inputs are IR of every front end and
+target: about 49,000 files. `utils/rust-native/rn_sweep.py` gives each one to
+C++ `llvm-as | llvm-dis` and to the same steps in llvm-rs, and compares
+whether it is accepted, the messages, and the printed module. The file states
+are explained at the top of the script.
+
+- llvm-rs takes all files in a few processes (`llvm-rust-sweep`), so the Rust
+  side takes about half a minute on 48 cores. The C++ results depend only on
+  the oracle and the file, and are kept in `build/sweep`.
+- The ledger `status/ir-sweep.txt` lists every file that is not the same, one
+  per line. It is a ratchet: a file whose state gets worse fails the check.
+  A file that is not in the ledger was the same, or is new after an upstream
+  sync; only the first fails.
+- Work down the ledger with `--show`: one cause often covers hundreds of
+  files.
+
 ## 4. Fuzzing (from M1)
 
 ```sh

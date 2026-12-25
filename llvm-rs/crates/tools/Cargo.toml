@@ -24,5 +24,9 @@ path = "src/bin/llvm-dis.rs"
 name = "llvm-rust-bench"
 path = "src/bin/bench.rs"
 
+[[bin]]
+name = "llvm-rust-sweep"
+path = "src/bin/sweep.rs"
+
 [lints]
 workspace = true

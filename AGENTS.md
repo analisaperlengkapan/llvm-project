@@ -24,8 +24,9 @@ Keep it short: details live in `docs/rust-native/`.
   `utils/rust-native/sync-upstream.sh` changes them. Never edit C++ LLVM here.
 - **R2: Every change passes the gate**: `cargo xtask ci` (fmt, clippy
   `-D warnings`, tests), the differential check, the lit ledger ratchet (no test
-  that passed may fail), determinism (same output twice, 1 vs N threads),
-  the perf guard (ADR-0011: no regression over 1% in instructions or
+  that passed may fail), the IR sweep (no IR file in `llvm/test` may get
+  worse), determinism (same output twice, 1 vs N threads), the perf guard
+  (ADR-0011: no regression over 1% in instructions or
   heap, 3% in peak RSS on the rustc input), the scaling probe (no tool grows
   faster than its input), and the unsafe ratchet (`unsafe_code`
   is forbidden; exceptions need an ADR). Changes reach `rust-native` only
@@ -82,6 +83,7 @@ cd llvm-rs && cargo xtask ci                       # fmt, clippy, tests
 cargo xtask oracle                                 # build the C++ oracle (once)
 cargo xtask diff                                   # differential vs oracle
 cargo xtask lit --check                            # llvm/test ledger ratchet
+cargo xtask sweep --check                          # every IR file in llvm/test vs C++, ratchet
 cargo xtask dist                                   # the tools as they ship (dist profile + layout)
 cargo xtask perf-guard <base-rev>                  # perf guard (ADR-0011): instructions, heap 1%; RSS 3%
 cargo xtask scale --check                          # every tool linear: N vs 8N per construct

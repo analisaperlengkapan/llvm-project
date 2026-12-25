@@ -78,6 +78,14 @@ jobs:
       - name: lit ledger ratchet
         working-directory: llvm-rs
         run: cargo xtask lit --check
+      # The C++ side of the sweep depends only on the oracle and the tests.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/sweep
+          key: rn-sweep-${{ steps.base.outputs.sha }}
+      - name: IR sweep ratchet (every IR file in llvm/test)
+        working-directory: llvm-rs
+        run: cargo xtask sweep --check
       - name: Perf guard (ADR-0011, instructions and heap 1%, peak RSS 3%, vs the base revision)
         working-directory: llvm-rs
         env:

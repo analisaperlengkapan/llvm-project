@@ -1082,6 +1082,15 @@ def upgraded_intrinsics_distinct(n):
     return s
 
 
+@shape(1000)
+def implicit_intrinsic_types(n):
+    # One undeclared intrinsic called with N types: each gets a declaration.
+    s = "define void @f() {\n"
+    for k in range(n):
+        s += f"  %v{k} = call i{8 * (k + 1)} @llvm.vscale()\n"
+    return s + "  ret void\n}\n"
+
+
 @shape(2000)
 def bit_count_spellings(n):
     # Many differently spelled declarations of one ctlz overload, each with
