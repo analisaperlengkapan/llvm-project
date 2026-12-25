@@ -3977,6 +3977,36 @@ fn inline_metadata_tuples_follow_depth_first_order() {
 }
 
 #[test]
+fn deeply_nested_types_parse_without_recursion() {
+    // C++ reads 20,000 nested arrays on its 8 MiB main stack; a test thread
+    // has 2 MiB, so a parser that recurses per level cannot pass this.
+    const DEPTH: usize = 20_000;
+    for (open, close) in [
+        ("[1 x ", "]"),
+        ("{ ", " }"),
+        ("<{ ", " }>"),
+        ("{ i8, [2 x ", "], i8 }"),
+        ("target(\"x\", ", ", 1)"),
+        ("void (", ")*"),
+    ] {
+        let ty = format!("{}i32{}", open.repeat(DEPTH), close.repeat(DEPTH));
+        let source = format!("declare void @f({ty})\n");
+        let module = parse_module(&source).unwrap_or_else(|error| panic!("{open}: {error}"));
+        // A typed pointer is an opaque one, so only its last level is kept.
+        let expected = if open == "void (" { "ptr" } else { &ty };
+        let printed = print_module(&module);
+        assert!(
+            printed.contains(&format!("declare void @f({expected})")),
+            "{open}"
+        );
+        // The error is found at the innermost level and returned through none.
+        let source = format!("declare void @f({}foo", open.repeat(DEPTH));
+        let error = parse_module(&source).expect_err(open);
+        assert!(error.to_string().contains("expected type"), "{open}");
+    }
+}
+
+#[test]
 fn nested_inline_metadata_tuples_are_numbered() {
     let source = r#"
 !root = !{!0}
@@ -9539,6 +9569,12 @@ fn uselistorder_label_counts_terminator_uses() {
             "error: parse error: wrong number of indexes, expected 2",
         ),
         (
+            // The second directive creates its block after the uses of the
+            // first one's block were counted.
+            "a:\n  br i1 %c, label %b, label %b\nb:\n  ret ptr null\n  uselistorder label %b, { 1, 0 }\n  uselistorder label %z, { 1, 0 }",
+            "error: parse error: value has no uses",
+        ),
+        (
             "a:\n  br label %b\nb:\n  ret ptr null\n  uselistorder label %b, { 1, 0 }",
             "error: parse error: value only has one use",
         ),
@@ -9565,6 +9601,15 @@ fn uselistorder_label_counts_terminator_uses() {
     )
     .expect("three uses of %b");
     assert_eq!(module.use_list_orders.len(), 1);
+    // Block numbers restart in each function, and so do the counts.
+    let error = parse_module(
+        "define void @f(i1 %c) {\na:\n  br i1 %c, label %b, label %b\nb:\n  ret void\n  uselistorder label %b, { 1, 0 }\n}\ndefine void @g() {\na:\n  br label %b\nb:\n  ret void\n  uselistorder label %b, { 1, 0 }\n}\n",
+    )
+    .expect_err("one use of %b in @g");
+    assert!(
+        error.to_string().contains("value only has one use"),
+        "{error}"
+    );
 }
 
 /// FoldBitCast: integer, byte and floating-point bits, element-wise vector
