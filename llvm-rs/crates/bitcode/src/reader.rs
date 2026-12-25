@@ -6487,9 +6487,7 @@ impl Reader {
         };
         let mut operands = Vec::with_capacity(record.operands.len().saturating_sub(4));
         for value in record.operands.iter().skip(4) {
-            if let Some(id) = self.debug_metadata_opt(*value)? {
-                operands.push(id);
-            }
+            operands.push(self.debug_metadata_opt(*value)?);
         }
         self.push_debug(
             distinct,

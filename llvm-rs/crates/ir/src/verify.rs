@@ -6,7 +6,6 @@ use llvm_rust_support::{Error, FastHashMap, FastHashSet, Symbol};
 
 use crate::attrs::{is_absent_vscale_range, parse_u32_pair};
 use crate::constant::{ConstExpr, ConstKind};
-use crate::debug::{DebugKind, DebugNode};
 use crate::function::{BlockId, FuncId, Function, LocalId};
 use crate::inline_asm::{ConstraintKind, parse_constraints};
 use crate::inst::{
@@ -742,20 +741,12 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                 }
             }
             Metadata::Debug(_) | Metadata::Location { .. } => {
+                // The parser checks what LLParser does, and verify_debug.rs
+                // what the Verifier does; here only that every node exists.
                 let mut refs = Vec::new();
                 match metadata {
-                    Metadata::Debug(node) => {
-                        verify_debug_node(module, node, errors);
-                        node.push_metadata_refs(&mut refs);
-                    }
-                    Metadata::Location { location, .. } => {
-                        if location.scope.is_none() {
-                            errors.push(Error::verify(
-                                "missing required field 'scope' on !DILocation",
-                            ));
-                        }
-                        location.push_metadata_refs(&mut refs);
-                    }
+                    Metadata::Debug(node) => node.push_metadata_refs(&mut refs),
+                    Metadata::Location { location, .. } => location.push_metadata_refs(&mut refs),
                     _ => unreachable!("matched a debug entry"),
                 }
                 for referenced in refs {
@@ -955,7 +946,10 @@ fn metadata_operands(module: &Module, id: MetadataId) -> Option<Vec<MetadataOper
 }
 
 /// A `GenericDINode` operand as `metadata_operands` lists it.
-fn generic_node_operand(module: &Module, id: MetadataId) -> MetadataOperand {
+fn generic_node_operand(module: &Module, operand: Option<MetadataId>) -> MetadataOperand {
+    let Some(id) = operand else {
+        return MetadataOperand::Null;
+    };
     if matches!(
         module.metadata(id),
         Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. }
@@ -1115,103 +1109,6 @@ fn verify_symbol_visibility(
             "{kind} @{} with local linkage must have default visibility",
             module.name(name)
         )));
-    }
-}
-
-fn verify_debug_node(module: &Module, node: &DebugNode, errors: &mut Vec<VerifyError>) {
-    match &node.kind {
-        DebugKind::CompileUnit {
-            language,
-            file,
-            emission_kind,
-            ..
-        } => {
-            if !node.distinct {
-                errors.push(Error::verify(
-                    "missing 'distinct', required for !DICompileUnit",
-                ));
-            }
-            if file.is_none() {
-                errors.push(Error::verify("'file' cannot be null on !DICompileUnit"));
-            }
-            if language & (1u64 << 63) == 0 && *language > 0xffff {
-                errors.push(Error::verify(
-                    "value for 'language' too large, limit is 65535",
-                ));
-            }
-            if *emission_kind > 3 {
-                errors.push(Error::verify("value for 'emissionKind' too large"));
-            }
-        }
-        DebugKind::Subprogram { ty, sp_flags, .. } => {
-            if ty.is_none() {
-                errors.push(Error::verify("'type' cannot be null on !DISubprogram"));
-            }
-            if *sp_flags & (1 << 3) != 0 && !node.distinct {
-                errors.push(Error::verify(
-                    "missing 'distinct', required for !DISubprogram that is a Definition",
-                ));
-            }
-        }
-        DebugKind::DerivedType { tag, .. } => {
-            if *tag == 0 || *tag > 0xffff {
-                errors.push(Error::verify("invalid or missing 'tag' on !DIDerivedType"));
-            }
-        }
-        DebugKind::CompositeType { tag, .. } => {
-            if *tag == 0 || *tag > 0xffff {
-                errors.push(Error::verify(
-                    "invalid or missing 'tag' on !DICompositeType",
-                ));
-            }
-        }
-        DebugKind::ImportedEntity { tag, scope, .. } => {
-            if *tag == 0 || *tag > 0xffff {
-                errors.push(Error::verify(
-                    "invalid or missing 'tag' on !DIImportedEntity",
-                ));
-            }
-            if scope.is_none() {
-                errors.push(Error::verify(
-                    "missing required field 'scope' on !DIImportedEntity",
-                ));
-            }
-        }
-        DebugKind::LexicalBlock { scope, .. } => {
-            if scope.is_none() {
-                errors.push(Error::verify(
-                    "missing required field 'scope' on !DILexicalBlock",
-                ));
-            }
-        }
-        DebugKind::LexicalBlockFile { scope, .. } => {
-            if scope.is_none() {
-                errors.push(Error::verify(
-                    "missing required field 'scope' on !DILexicalBlockFile",
-                ));
-            }
-        }
-        DebugKind::LocalVariable { scope, arg, .. } => {
-            if scope.is_none() {
-                errors.push(Error::verify(
-                    "missing required field 'scope' on !DILocalVariable",
-                ));
-            }
-            if *arg > 0xffff {
-                errors.push(Error::verify("value for 'arg' too large, limit is 65535"));
-            }
-        }
-        DebugKind::GlobalVariable { name, .. } => {
-            if let Some(name) = name
-                && matches!(module.metadata(*name), Metadata::String(bytes) if bytes.is_empty())
-            {
-                errors.push(Error::verify("'name' cannot be empty on !DIGlobalVariable"));
-            }
-        }
-        DebugKind::Generic { tag, .. } if *tag == 0 || *tag > 0xffff => {
-            errors.push(Error::verify("invalid or missing 'tag' on !GenericDINode"));
-        }
-        _ => {}
     }
 }
 

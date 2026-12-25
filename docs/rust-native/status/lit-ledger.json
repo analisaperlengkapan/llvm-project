@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 383,
-   "PASS": 935,
+   "FAIL": 370,
+   "PASS": 948,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 379,
-   "PASS": 755,
+   "FAIL": 366,
+   "PASS": 768,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -759,7 +759,7 @@
    "rust": true
   },
   "Assembler/dbg-record-invalid-4.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/dbg-record-invalid-5.ll": {
@@ -807,11 +807,11 @@
    "rust": true
   },
   "Assembler/dicompileunit-invalid-language-version.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/dicompileunit-invalid-language.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/dicompileunit.ll": {
@@ -943,7 +943,7 @@
    "rust": true
   },
   "Assembler/extractvalue-no-idx.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/fast-math-flags.ll": {
@@ -1267,7 +1267,7 @@
    "rust": false
   },
   "Assembler/invalid-dicompileunit-dialect.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dicompileunit-emissionkind-bad.ll": {
@@ -1275,7 +1275,7 @@
    "rust": true
   },
   "Assembler/invalid-dicompileunit-language-bad.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dicompileunit-language-overflow.ll": {
@@ -1291,7 +1291,7 @@
    "rust": true
   },
   "Assembler/invalid-dicompileunit-uniqued.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dicompositetype-missing-tag.ll": {
@@ -1315,7 +1315,7 @@
    "rust": true
   },
   "Assembler/invalid-diexpression-arg-negative.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-diexpression-deref-size-operand.ll": {
@@ -1395,7 +1395,7 @@
    "rust": true
   },
   "Assembler/invalid-dilocation-field-bad.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dilocation-field-twice.ll": {
@@ -1427,7 +1427,7 @@
    "rust": true
   },
   "Assembler/invalid-disubprogram-uniqued-definition.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-disubrange-count-large.ll": {
@@ -1435,7 +1435,7 @@
    "rust": true
   },
   "Assembler/invalid-disubrange-count-negative.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-disubrange-count-node.ll": {
@@ -1575,7 +1575,7 @@
    "rust": true
   },
   "Assembler/invalid-metadata-has-type.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-name.ll": {
@@ -1639,7 +1639,7 @@
    "rust": true
   },
   "Assembler/invalid-specialized-mdnode.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-target-type-mixed.ll": {

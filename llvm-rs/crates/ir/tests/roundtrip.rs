@@ -4710,14 +4710,12 @@ attributes #0 = { "custom"="keep align 16 here" align=16 }
 }
 
 #[test]
-fn numbered_metadata_strings_are_uniqued() {
+fn equal_metadata_strings_are_uniqued() {
     let source = r#"
 !named = !{!0}
-!0 = !{!1, !2}
-!1 = !"same"
-!2 = !"same"
+!0 = !{!"same", !"same"}
 "#;
-    let module = parse_module(source).expect("parse numbered metadata strings");
+    let module = parse_module(source).expect("parse metadata strings");
     let strings = module
         .metadata
         .iter()
@@ -4923,15 +4921,240 @@ entry:
 }
 
 #[test]
-fn numbered_metadata_strings_roundtrip() {
-    let source = r#"
-!named = !{!0}
-!0 = !{!1, !2}
-!1 = !"same"
-!2 = !"same"
-"#;
-    let printed = roundtrip(source);
-    assert_eq!(printed.matches(r#"!"same""#).count(), 1, "{printed}");
+fn metadata_definitions_are_nodes_like_llparser() {
+    // `parseStandaloneMetadata`: a number names a tuple or a specialized
+    // node, never a string or a value.
+    for (definition, message, at) in [
+        ("!\"text\"", "expected '{' here", "\"text\""),
+        ("!5", "expected '{' here", "5"),
+        ("i32 5", "unexpected type in metadata definition", "i32"),
+        (
+            "metadata !{}",
+            "unexpected type in metadata definition",
+            "metadata",
+        ),
+        ("5", "Expected '!' here", "5"),
+        ("distinct i32 5", "Expected '!' here", "i32"),
+        ("!DIFoo(x: 1)", "expected metadata type", "!DIFoo"),
+        ("!{!DIFoo()}", "expected metadata type", "!DIFoo"),
+        (
+            "!{}\n!0 = !{i32 1}\n!1 = !{}",
+            "Metadata id is already used",
+            "!1",
+        ),
+        (
+            "!{}\n!0 = !{}\n!1 = !{}",
+            "Metadata id is already used",
+            "!1",
+        ),
+    ] {
+        assert_debug_error(definition, message, at);
+    }
+}
+
+/// `!0 = <definition>` fails with `message` where `at` was last written.
+fn assert_debug_error(definition: &str, message: &str, at: &str) {
+    let source = format!("!0 = {definition}\n");
+    let error = parse_module(&source).expect_err(definition);
+    assert_eq!(error.message, message, "{definition}");
+    let start = error.span.expect("span").start as usize;
+    assert!(
+        source[start..].starts_with(at),
+        "{definition}: at {:?}",
+        &source[start..]
+    );
+}
+
+#[test]
+fn index_lists_and_record_types_fail_like_llparser() {
+    for (line, message, at) in [
+        (
+            "extractvalue { i32 } undef",
+            "expected ',' as start of index list",
+            "ret void",
+        ),
+        (
+            "extractvalue { i32 } undef, !dbg !0",
+            "expected index",
+            "!dbg",
+        ),
+        ("extractvalue { i32 } undef, -1", "expected integer", "-1"),
+        (
+            "extractvalue { i32 } undef, 4294967296",
+            "expected 32-bit integer (too large)",
+            "4294967296",
+        ),
+        (
+            "#dbg_other(!0)",
+            "expected debug record type here",
+            "dbg_other",
+        ),
+    ] {
+        let source = format!("define void @f() {{\n  {line}\n  ret void\n}}\n!0 = !{{}}\n");
+        let error = parse_module(&source).expect_err(line);
+        assert_eq!(error.message, message, "{line}");
+        let start = error.span.expect("span").start as usize;
+        assert!(
+            source[start..].starts_with(at),
+            "{line}: {:?}",
+            &source[start..]
+        );
+    }
+}
+
+#[test]
+fn debug_node_fields_are_checked_like_parse_md_field() {
+    // LLParser checks each field's name and value as it reads them, and
+    // the required fields at the closing parenthesis.
+    for (definition, message, at) in [
+        ("!DILocation(bad: 0)", "invalid field 'bad'", "bad"),
+        ("!DILocation(line 1)", "expected field label here", "line"),
+        (
+            "!DILocation(line: 1, line: 2)",
+            "field 'line' cannot be specified more than once",
+            "line: 2",
+        ),
+        (
+            "!DILocation(line: 1)",
+            "missing required field 'scope'",
+            ")",
+        ),
+        ("!DILocation(line: 1,)", "expected field label here", ")"),
+        (
+            "!DILocation(line: 1, !9)",
+            "expected field label here",
+            "!9",
+        ),
+        (
+            "!DIExpression(DW_OP_constu, !2)",
+            "expected unsigned integer",
+            "!2",
+        ),
+        (
+            "!GenericDINode(tag: 5, operands: {null,})",
+            "expected metadata operand",
+            "}",
+        ),
+        (
+            "!GenericDINode(tag: 5, operands: {null !1})",
+            "expected end of metadata node",
+            "!1",
+        ),
+        (
+            "!DIFile(filename: \"a\", directory: \"b\", checksumkind: null)",
+            "invalid checksum kind 'checksumkind'",
+            "null",
+        ),
+        ("!DIArgList()", "expected metadata type", "!DIArgList"),
+        (
+            "!DILocation(line: 1 scope: !1)",
+            "expected ')' here",
+            "scope",
+        ),
+        ("!DILocation(line: -1)", "expected unsigned integer", "-1"),
+        (
+            "!DILocation(column: 65536)",
+            "value for 'column' too large, limit is 65535",
+            "65536",
+        ),
+        ("!DILocation(scope: null)", "'scope' cannot be null", "null"),
+        ("!DILocation(scope: 5)", "expected metadata operand", "5"),
+        (
+            "!DILocation(isImplicitCode: 1)",
+            "expected 'true' or 'false'",
+            "1",
+        ),
+        (
+            "!DIFile(filename: null)",
+            "expected string constant",
+            "null",
+        ),
+        (
+            "!DIFile(filename: \"a\", directory: \"b\", checksumkind: CSK_X)",
+            "invalid checksum kind 'CSK_X'",
+            "CSK_X",
+        ),
+        (
+            "!DIGlobalVariable(name: \"\")",
+            "'name' cannot be empty",
+            "\"\"",
+        ),
+        (
+            "!DISubrange(count: -2)",
+            "value for 'count' too small, limit is -1",
+            "-2",
+        ),
+        ("!DISubrange(count: null)", "'count' cannot be null", "null"),
+        (
+            "!DIBasicType(tag: DW_TAG_x)",
+            "invalid DWARF tag 'DW_TAG_x'",
+            "DW_TAG_x",
+        ),
+        (
+            "!DIBasicType(tag: DW_ATE_signed)",
+            "expected DWARF tag",
+            "DW_ATE",
+        ),
+        (
+            "!DIBasicType(flags: DIFlagPublic | DIFlagX)",
+            "invalid debug info flag 'DIFlagX'",
+            "DIFlagX",
+        ),
+        (
+            "!DIBasicType(flags: DIFlagZero)",
+            "invalid debug info flag 'DIFlagZero'",
+            "DIFlagZero",
+        ),
+        (
+            "!DISubprogram(spFlags: DISPFlagX)",
+            "invalid subprogram debug info flag 'DISPFlagX'",
+            "DISPFlagX",
+        ),
+        (
+            "!DISubprogram(type: !{})",
+            "missing 'distinct', required for !DISubprogram that is a Definition",
+            "!DISubprogram",
+        ),
+        (
+            "!DICompileUnit(bad: 1)",
+            "missing 'distinct', required for !DICompileUnit",
+            "!DICompileUnit",
+        ),
+        (
+            "distinct !DICompileUnit(language: DW_LANG_x)",
+            "invalid DWARF language 'DW_LANG_x'",
+            "DW_LANG_x",
+        ),
+        (
+            "distinct !DICompileUnit(dialect: \"simt\")",
+            "expected DWARF language dialect",
+            "\"simt\"",
+        ),
+        (
+            "distinct !DICompileUnit(emissionKind: GNU)",
+            "expected emission kind",
+            "GNU",
+        ),
+        (
+            "!DIAssignID()",
+            "missing 'distinct', required for !DIAssignID()",
+            "!DIAssignID",
+        ),
+        (
+            "!DIExpression(DW_OP_x)",
+            "invalid DWARF op 'DW_OP_x'",
+            "DW_OP_x",
+        ),
+        ("!DIExpression(1, -1)", "expected unsigned integer", "-1"),
+        ("!DIExpression(1,,2)", "expected unsigned integer", ",2"),
+        (
+            "!DIExpression(18446744073709551616)",
+            "element too large, limit is 18446744073709551615",
+            "18446744073709551616",
+        ),
+    ] {
+        assert_debug_error(definition, message, at);
+    }
 }
 
 #[test]
@@ -4951,6 +5174,101 @@ fn small_function_does_not_keep_a_large_body_arena() {
         small.insts.capacity() < 64,
         "small function retained {} instruction slots",
         small.insts.capacity()
+    );
+}
+
+/// The values LLParser stores for debug-info fields, and how AsmWriter
+/// prints them.
+#[test]
+fn debug_node_fields_keep_their_values_like_llvm() {
+    for (node, printed_as) in [
+        // An integer bound is an i64 constant; a written type stays.
+        (
+            r#"!DISubrangeType(name: "r", lowerBound: 1, upperBound: i32 10, stride: -2)"#,
+            r#"!DISubrangeType(name: "r", baseType: null, lowerBound: i64 1, upperBound: i32 10, stride: i64 -2)"#,
+        ),
+        (
+            "!DISubrange(count: i32 7, lowerBound: i8 -3)",
+            "!DISubrange(count: 7, lowerBound: -3)",
+        ),
+        (
+            "!DIBasicType(name: \"a\", size: 18446744073709551615)",
+            "!DIBasicType(name: \"a\", size: 18446744073709551615)",
+        ),
+        // Without a key there is no PtrAuthData, and UINT32_MAX is no
+        // address space.
+        (
+            "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: null, align: 32, ptrAuthIsAddressDiscriminated: true)",
+            "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: null, align: 32)",
+        ),
+        (
+            "!DIDerivedType(tag: DW_TAG_LLVM_ptrauth_type, baseType: null, ptrAuthKey: 2)",
+            "!DIDerivedType(tag: DW_TAG_LLVM_ptrauth_type, baseType: null, ptrAuthKey: 2, ptrAuthIsAddressDiscriminated: false, ptrAuthIsaPointer: false, ptrAuthAuthenticatesNullValues: false)",
+        ),
+        (
+            "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: null, dwarfAddressSpace: 4294967295)",
+            "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: null)",
+        ),
+        // The packed flags print as one name each.
+        (
+            "!DIDerivedType(tag: DW_TAG_inheritance, baseType: null, flags: DIFlagIndirectVirtualBase |\nDIFlagVirtualInheritance\n| DIFlagPublic)",
+            "!DIDerivedType(tag: DW_TAG_inheritance, baseType: null, flags: DIFlagPublic | DIFlagVirtualInheritance | DIFlagIndirectVirtualBase)",
+        ),
+        (
+            "!GenericDINode(tag: DW_TAG_label, operands: {null, !DIExpression()})",
+            "!GenericDINode(tag: DW_TAG_label, operands: {null, !DIExpression()})",
+        ),
+    ] {
+        let printed = roundtrip(&format!("!n = !{{!0}}\n!0 = {node}\n"));
+        assert!(
+            printed.contains(&format!("!0 = {printed_as}\n")),
+            "{node}:\n{printed}"
+        );
+    }
+    let printed = roundtrip(
+        r#"!n = !{!0}
+!0 = distinct !DISubprogram(name: "f", type: !1, thisAdjustment: -4, spFlags: 0, unit: null)
+!1 = !DISubroutineType(types: null)
+"#,
+    );
+    assert!(printed.contains("thisAdjustment: -4,"), "{printed}");
+    // A subrange's bounds compare by value.
+    let printed = roundtrip(
+        "!n = !{!0, !1, !2}\n!0 = !DISubrange(count: 16, stride: -2)\n\
+         !1 = !DISubrange(count: i16 16, stride: i64 -2)\n!2 = !DISubrange(count: i64 16, stride: i8 -2)\n",
+    );
+    assert!(printed.contains("!n = !{!0, !0, !0}\n"), "{printed}");
+    // `size: 0` is a constant and no size is null: two nodes, printed
+    // alike, so the text does not read back as two.
+    let module = parse_module(
+        "!n = !{!0, !1}\n!0 = !DIBasicType(name: \"a\", size: 0)\n!1 = !DIBasicType(name: \"a\")\n",
+    )
+    .expect("parse sizes");
+    let printed = print_module(&module);
+    assert!(printed.contains("!n = !{!0, !1}\n"), "{printed}");
+    assert!(
+        printed.contains("!1 = !DIBasicType(name: \"a\")\n"),
+        "{printed}"
+    );
+}
+
+/// divergence D-0021: C++ fails an assertion on these field values, or
+/// crashes on the last. Rust reads them as C++ without assertions does.
+#[test]
+fn debug_field_values_that_only_an_assertion_rejects_are_accepted() {
+    for node in [
+        "!DIBasicType(name: \"a\", flags: 2147483648)",
+        "!DIStringType(name: \"a\", stringLength: !{})",
+    ] {
+        let printed = roundtrip(&format!("!n = !{{!0}}\n!0 = {node}\n"));
+        assert!(printed.contains("!0 = !DI"), "{printed}");
+    }
+    let printed = roundtrip(
+        "!n = !{!0}\n!0 = !DIFile(filename: \"a\", directory: \"b\", checksumkind: CSK_MD5, checksum: \"\")\n",
+    );
+    assert!(
+        printed.contains("!0 = !DIFile(filename: \"a\", directory: \"b\")\n"),
+        "{printed}"
     );
 }
 

@@ -519,6 +519,28 @@ needs no test.
 - **Upstream:** not reported yet. Found in review of the parameter attribute
   checks (PR 37).
 
+## D-0021: debug-info field values that only an assertion rejects
+
+- **Input:** `llvm-as` on a specialized node with a value that LLParser
+  accepts and the node's class does not:
+  ```llvm
+  !0 = !DIBasicType(name: "a", flags: 2147483648)
+  !1 = !DIStringType(name: "a", stringLength: !{})
+  !2 = !DIFile(filename: "a", directory: "b", checksumkind: CSK_MD5, checksum: "")
+  ```
+- **C++** (oracle at upstream d049f49a2665):
+  - With assertions, `!0` fails `Enum value too large (or largest val too
+    small?)` in `BitmaskEnumDetail::Underlying`, and `!1` fails
+    `cast_if_present<Ty>() argument of incompatible type!` in the verifier.
+    Without assertions both are accepted and written back as they are.
+  - `!2` crashes with and without assertions: the empty checksum is a null
+    string, which `DIFile`'s checksum may not be.
+- **Rust:** accepts all three. The first two are kept as C++ without
+  assertions keeps them. The file of the last has no checksum.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in review of the debug-info field
+  parser (PR 42).
+
 ## Closed
 
 None yet.

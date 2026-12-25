@@ -172,7 +172,7 @@ entry:
 !named = !{!0}
 "#;
         let error = parse_module_parallel(source).expect_err("duplicate metadata must fail");
-        assert!(error.message.contains("redefinition"), "{error:?}");
+        assert_eq!(error.message, "Metadata id is already used");
 
         let strings = r#"!0 = !"first"
 
@@ -184,7 +184,7 @@ entry:
 !0 = !"second"
 !named = !{!0}
 "#;
-        let error = parse_module_parallel(strings).expect_err("duplicate string must fail");
-        assert!(error.message.contains("redefinition"), "{error:?}");
+        let error = parse_module_parallel(strings).expect_err("a string is no definition");
+        assert_eq!(error.message, "expected '{' here");
     }
 }

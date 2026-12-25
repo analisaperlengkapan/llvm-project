@@ -1734,16 +1734,6 @@ impl Module {
         self.add_metadata_string_rc(Arc::from(bytes))
     }
 
-    /// Fills `id` with a metadata string, reusing an existing identical string.
-    pub fn define_metadata_string(&mut self, id: MetadataId, text: Arc<[u8]>) -> MetadataId {
-        if let Some(&existing) = self.metadata_strings.get(text.as_ref()) {
-            return existing;
-        }
-        self.metadata_strings.insert(Arc::clone(&text), id);
-        *self.metadata.get_mut(id) = Metadata::String(text);
-        id
-    }
-
     fn metadata_value_key(
         &self,
         root: ConstId,
@@ -2087,16 +2077,16 @@ impl Module {
             else {
                 continue;
             };
-            for child in header.iter().chain(operands.iter()) {
+            for child in header.iter().chain(operands.iter().flatten()) {
                 let child = normalize_child(self, *child, canonical, empty);
                 parents.entry(child).or_default().push(id);
             }
         }
         let mut candidates: Vec<MetadataId> = ids.to_vec();
         let mut next_candidates = Vec::new();
-        let mut keys: FastHashMap<MetadataId, (u32, Option<MetadataId>, Vec<MetadataId>)> =
+        let mut keys: FastHashMap<MetadataId, (u32, Option<MetadataId>, Vec<Option<MetadataId>>)> =
             FastHashMap::default();
-        let mut seen: FastHashMap<(u32, Option<MetadataId>, Vec<MetadataId>), MetadataId> =
+        let mut seen: FastHashMap<(u32, Option<MetadataId>, Vec<Option<MetadataId>>), MetadataId> =
             FastHashMap::default();
         loop {
             let mut changed = false;
@@ -2120,11 +2110,11 @@ impl Module {
                     continue;
                 };
                 let header = header.map(|child| normalize_child(self, child, canonical, empty));
-                let operands: Vec<MetadataId> = operands
+                let operands: Vec<Option<MetadataId>> = operands
                     .iter()
-                    .map(|child| normalize_child(self, *child, canonical, empty))
+                    .map(|child| child.map(|child| normalize_child(self, child, canonical, empty)))
                     .collect();
-                if header == Some(id) || operands.contains(&id) {
+                if header == Some(id) || operands.contains(&Some(id)) {
                     continue;
                 }
                 let key = (*tag, header, operands);
@@ -10658,7 +10648,7 @@ mod tests {
                 kind: crate::debug::DebugKind::Generic {
                     tag: 1,
                     header: None,
-                    operands,
+                    operands: operands.into_iter().map(Some).collect(),
                 },
             })))
         };

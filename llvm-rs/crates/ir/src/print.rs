@@ -1490,37 +1490,48 @@ fn write_debug_required_string(module: &Module, value: Option<MetadataId>, out: 
     out.push_str("\"\"");
 }
 
+/// The integer of a `ConstantAsMetadata`, sign-extended from its type.
+fn debug_constant_int(module: &Module, id: MetadataId) -> Option<i128> {
+    let Metadata::Value { ty, value } = module.metadata(id) else {
+        return None;
+    };
+    let Type::Int(width @ 1..=128) = *module.types.get(*ty) else {
+        return None;
+    };
+    let ConstKind::Int(number) = module.constant(*value).kind else {
+        return None;
+    };
+    let shift = 128 - width;
+    Some((number << shift) as i128 >> shift)
+}
+
+/// `printMetadataOrInt` of an unsigned field: `getZExtValue`.
 fn write_debug_int_or_meta(
     module: &Module,
     value: Option<MetadataId>,
     ids: &FastHashMap<MetadataId, u32>,
     out: &mut String,
 ) {
-    let Some(id) = value else {
-        out.push_str("null");
-        return;
-    };
-    if let Metadata::Value { ty, value } = module.metadata(id)
-        && matches!(module.types.get(*ty), Type::Int(64))
-        && let ConstKind::Int(number) = module.constant(*value).kind
-    {
-        write_u64(out, number as u64);
-        return;
+    // The reader keeps a negative constant sign-extended past its width.
+    let constant = value.and_then(|id| match *module.metadata(id) {
+        Metadata::Value { ty, value } => match (module.types.get(ty), &module.constant(value).kind)
+        {
+            (Type::Int(width), ConstKind::Int(number)) => {
+                let shift = 128u32.checked_sub(*width).filter(|shift| *shift < 128)?;
+                u64::try_from((number << shift) >> shift).ok()
+            }
+            _ => None,
+        },
+        _ => None,
+    });
+    match constant {
+        Some(number) => write_u64(out, number),
+        None => write_debug_ref(module, value, ids, out),
     }
-    write_debug_ref(module, Some(id), ids, out);
 }
 
 fn debug_int_or_meta_is_zero(module: &Module, value: Option<MetadataId>) -> bool {
-    let Some(id) = value else {
-        return true;
-    };
-    if let Metadata::Value { ty, value } = module.metadata(id)
-        && matches!(module.types.get(*ty), Type::Int(64))
-        && let ConstKind::Int(number) = module.constant(*value).kind
-    {
-        return number == 0;
-    }
-    false
+    value.is_none_or(|id| debug_constant_int(module, id) == Some(0))
 }
 
 fn debug_generic_bound_constant(module: &Module, id: MetadataId) -> Option<i64> {
@@ -1536,24 +1547,17 @@ fn debug_generic_bound_constant(module: &Module, id: MetadataId) -> Option<i64> 
     }
 }
 
+/// `printMetadataOrInt` of a signed field: `getSExtValue`.
 fn write_debug_signed_or_meta(
     module: &Module,
     value: Option<MetadataId>,
     ids: &FastHashMap<MetadataId, u32>,
     out: &mut String,
 ) {
-    let Some(id) = value else {
-        out.push_str("null");
-        return;
-    };
-    if let Metadata::Value { ty, value } = module.metadata(id)
-        && matches!(module.types.get(*ty), Type::Int(64))
-        && let ConstKind::Int(number) = module.constant(*value).kind
-    {
-        let _ = write!(out, "{}", number as i64);
-        return;
+    match value.and_then(|id| i64::try_from(debug_constant_int(module, id)?).ok()) {
+        Some(number) => write_i128(out, i128::from(number)),
+        None => write_debug_ref(module, value, ids, out),
     }
-    write_debug_ref(module, Some(id), ids, out);
 }
 
 fn write_debug_enum(out: &mut String, value: u64, name: Option<&'static str>) {
@@ -1596,42 +1600,40 @@ fn write_di_flags(out: &mut String, value: u64) {
         out.push('0');
         return;
     }
-    let mut remaining = value;
-    let mut first = true;
-    if remaining & 3 == 3 {
-        out.push_str("DIFlagPublic");
-        first = false;
-        remaining &= !3;
-    } else if remaining & 1 != 0 {
-        out.push_str("DIFlagPrivate");
-        first = false;
-        remaining &= !1;
-    } else if remaining & 2 != 0 {
-        out.push_str("DIFlagProtected");
-        first = false;
-        remaining &= !2;
+    // DINode::splitFlags: the packed fields and the two-bit flag first.
+    const REPRESENTATION: u64 = 3 << 16;
+    const INDIRECT_VIRTUAL_BASE: u64 = 1 << 2 | 1 << 5;
+    let accessibility = value & 3;
+    let representation = value & REPRESENTATION;
+    let indirect = value & INDIRECT_VIRTUAL_BASE == INDIRECT_VIRTUAL_BASE;
+    let mut remaining = value & !(accessibility | representation);
+    if indirect {
+        remaining &= !INDIRECT_VIRTUAL_BASE;
     }
-    for bit in [
-        4u64, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072,
-        262144, 524288, 1048576, 4194304, 8388608, 16777216, 33554432, 67108864, 134217728,
-        268435456, 536870912, 1073741824,
-    ] {
-        if remaining & bit == 0 {
-            continue;
+    let mut first = true;
+    let mut separate = |out: &mut String| {
+        if !std::mem::take(&mut first) {
+            out.push_str(" | ");
         }
+    };
+    let packed = [accessibility, representation].map(debug::di_flag_name);
+    let indirect = indirect.then_some("DIFlagIndirectVirtualBase");
+    for name in packed.into_iter().chain([indirect]).flatten() {
+        separate(out);
+        out.push_str(name);
+    }
+    let mut bits = remaining;
+    while bits != 0 {
+        let bit = bits.isolate_lowest_one();
+        bits &= !bit;
         if let Some(name) = debug::di_flag_name(bit) {
-            if !first {
-                out.push_str(" | ");
-            }
-            first = false;
+            separate(out);
             out.push_str(name);
             remaining &= !bit;
         }
     }
     if remaining != 0 {
-        if !first {
-            out.push_str(" | ");
-        }
+        separate(out);
         write_u64(out, remaining);
     }
 }
@@ -2134,8 +2136,11 @@ fn write_debug_node(
                 } else {
                     "false"
                 });
-                debug_field(out, &mut first, "ptrAuthExtraDiscriminator");
-                write_u64(out, (*ptr_auth >> 5) & 0xffff);
+                let discriminator = (*ptr_auth >> 5) & 0xffff;
+                if discriminator != 0 {
+                    debug_field(out, &mut first, "ptrAuthExtraDiscriminator");
+                    write_u64(out, discriminator);
+                }
                 debug_field(out, &mut first, "ptrAuthIsaPointer");
                 out.push_str(if *ptr_auth & (1 << 21) != 0 {
                     "true"
@@ -2543,7 +2548,7 @@ fn write_debug_node(
             }
             if *this_adjustment != 0 {
                 debug_field(out, &mut first, "thisAdjustment");
-                write_u64(out, *this_adjustment as u64);
+                write_i128(out, i128::from(*this_adjustment));
             }
             if *flags != 0 {
                 debug_field(out, &mut first, "flags");
@@ -2855,7 +2860,7 @@ fn write_debug_node(
                     if index != 0 {
                         out.push_str(", ");
                     }
-                    write_debug_ref(module, Some(*operand), ids, out);
+                    write_debug_ref(module, *operand, ids, out);
                 }
                 out.push('}');
             }
@@ -2895,9 +2900,9 @@ fn write_debug_node(
                 debug_field(out, &mut first, "line");
                 let _ = write!(out, "{line}");
             }
-            if size.is_some() {
+            if !debug_int_or_meta_is_zero(module, *size) {
                 debug_field(out, &mut first, "size");
-                write_debug_signed_or_meta(module, *size, ids, out);
+                write_debug_int_or_meta(module, *size, ids, out);
             }
             if *align != 0 {
                 debug_field(out, &mut first, "align");
@@ -2957,9 +2962,9 @@ fn write_debug_node(
                 debug_field(out, &mut first, "line");
                 let _ = write!(out, "{line}");
             }
-            if size.is_some() {
+            if !debug_int_or_meta_is_zero(module, *size) {
                 debug_field(out, &mut first, "size");
-                write_debug_signed_or_meta(module, *size, ids, out);
+                write_debug_int_or_meta(module, *size, ids, out);
             }
             if *align != 0 {
                 debug_field(out, &mut first, "align");
@@ -2969,10 +2974,8 @@ fn write_debug_node(
                 debug_field(out, &mut first, "flags");
                 write_di_flags(out, u64::from(*flags));
             }
-            if base_type.is_some() {
-                debug_field(out, &mut first, "baseType");
-                write_debug_ref(module, *base_type, ids, out);
-            }
+            debug_field(out, &mut first, "baseType");
+            write_debug_ref(module, *base_type, ids, out);
             for (name, value) in [
                 ("lowerBound", lower_bound),
                 ("upperBound", upper_bound),

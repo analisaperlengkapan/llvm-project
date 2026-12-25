@@ -151,6 +151,10 @@ const TYPE_HALF: u32 = 10;
 const TYPE_ARRAY: u32 = 11;
 const TYPE_VECTOR: u32 = 12;
 const TYPE_X86_FP80: u32 = 13;
+/// The flag of a debug-info type record whose size and offset are metadata
+/// ids: C++ always writes them so, and only then differs a size of 0 from
+/// none. (A composite type's record has the flag at 4.)
+const SIZE_IS_METADATA: u64 = 2;
 const TYPE_FP128: u32 = 14;
 const TYPE_PPC_FP128: u32 = 15;
 const TYPE_METADATA: u32 = 16;
@@ -2265,17 +2269,6 @@ impl<'a> Writer<'a> {
         }
     }
 
-    fn debug_plain_int(&self, id: Option<MetadataId>) -> Option<u64> {
-        let id = id?;
-        let Metadata::Value { value, .. } = self.module.metadata(id) else {
-            return None;
-        };
-        match &self.module.constant(*value).kind {
-            ConstKind::Int(value) if *value <= u128::from(u64::MAX) => Some(*value as u64),
-            _ => None,
-        }
-    }
-
     fn write_location_record(&mut self, distinct: bool, location: &DebugLocation) -> Result<()> {
         let mut record = std::mem::take(&mut self.record_scratch);
         record.clear();
@@ -2331,20 +2324,10 @@ impl<'a> Writer<'a> {
                 extra_inhabitants,
                 flags,
             } => {
-                let plain_size = self.debug_plain_int(*size).filter(|value| *value != 0);
-                let size_is_metadata = if size.is_some() && plain_size.is_none() {
-                    2
-                } else {
-                    0
-                };
-                record.push(size_is_metadata | u64::from(node.distinct));
+                record.push(SIZE_IS_METADATA | u64::from(node.distinct));
                 record.push(u64::from(*tag));
                 record.push(self.debug_opt_id(*name)?);
-                record.push(match plain_size {
-                    Some(value) => value,
-                    None if size_is_metadata != 0 => self.debug_opt_id(*size)?,
-                    None => 0,
-                });
+                record.push(self.debug_opt_id(*size)?);
                 record.push(u64::from(*align));
                 record.push(u64::from(*encoding));
                 record.push(u64::from(*flags));
@@ -2373,27 +2356,16 @@ impl<'a> Writer<'a> {
                 encoding,
                 char_type,
             } => {
-                let plain_size = self.debug_plain_int(*size).filter(|value| *value != 0);
-                let size_is_metadata = if size.is_some() && plain_size.is_none() {
-                    2
-                } else {
-                    0
-                };
-                let size_field = match plain_size {
-                    Some(value) => value,
-                    None if size_is_metadata != 0 => self.debug_opt_id(*size)?,
-                    None => 0,
-                };
-                record.push(size_is_metadata | u64::from(node.distinct));
+                record.push(SIZE_IS_METADATA | u64::from(node.distinct));
                 record.push(u64::from(*tag));
                 record.push(self.debug_opt_id(*name)?);
                 record.push(self.debug_opt_id(*string_length)?);
                 record.push(self.debug_opt_id(*string_length_exp)?);
                 record.push(self.debug_opt_id(*string_location_exp)?);
-                record.push(size_field);
+                record.push(self.debug_opt_id(*size)?);
                 record.push(u64::from(*align));
                 record.push(u64::from(*encoding));
-                let _ = char_type;
+                record.push(self.debug_opt_id(*char_type)?);
                 self.stream.emit_record(METADATA_STRING_TYPE, &record);
             }
             DebugKind::Macro {
@@ -2531,17 +2503,8 @@ impl<'a> Writer<'a> {
                 annotations,
                 ptr_auth,
             } => {
-                let plain_size = self.debug_plain_int(*size);
-                let plain_offset = self.debug_plain_int(*offset);
-                let size_is_metadata = (size.is_some() && plain_size.is_none())
-                    || (offset.is_some() && plain_offset.is_none());
-                let (size, offset) = if size_is_metadata {
-                    (self.debug_opt_id(*size)?, self.debug_opt_id(*offset)?)
-                } else {
-                    (plain_size.unwrap_or(0), plain_offset.unwrap_or(0))
-                };
-                let flags_word = u64::from(node.distinct) | if size_is_metadata { 2 } else { 0 };
-                record.push(flags_word);
+                let (size, offset) = (self.debug_opt_id(*size)?, self.debug_opt_id(*offset)?);
+                record.push(SIZE_IS_METADATA | u64::from(node.distinct));
                 record.push(u64::from(*tag));
                 record.push(self.debug_opt_id(*name)?);
                 record.push(self.debug_opt_id(*file)?);
@@ -2713,18 +2676,9 @@ impl<'a> Writer<'a> {
                 enum_kind,
                 bit_stride,
             } => {
-                let plain_size = self.debug_plain_int(*size).filter(|value| *value != 0);
-                let plain_offset = self.debug_plain_int(*offset).filter(|value| *value != 0);
-                let size_is_metadata = (size.is_some() && plain_size.is_none())
-                    || (offset.is_some() && plain_offset.is_none());
-                let (size, offset) = if size_is_metadata {
-                    (self.debug_opt_id(*size)?, self.debug_opt_id(*offset)?)
-                } else {
-                    (plain_size.unwrap_or(0), plain_offset.unwrap_or(0))
-                };
-                let flags_word =
-                    u64::from(node.distinct) | 2 | if size_is_metadata { 4 } else { 0 };
-                record.push(flags_word);
+                let (size, offset) = (self.debug_opt_id(*size)?, self.debug_opt_id(*offset)?);
+                // 2: not used in an old type reference; 4: SizeIsMetadata.
+                record.push(4 | 2 | u64::from(node.distinct));
                 record.push(u64::from(*tag));
                 record.push(self.debug_opt_id(*name)?);
                 record.push(self.debug_opt_id(*file)?);
@@ -3014,7 +2968,7 @@ impl<'a> Writer<'a> {
                 record.push(0);
                 record.push(self.debug_opt_id(*header)?);
                 for operand in operands {
-                    record.push(self.debug_opt_id(Some(*operand))?);
+                    record.push(self.debug_opt_id(*operand)?);
                 }
                 self.stream.emit_record(METADATA_GENERIC_DEBUG, &record);
             }

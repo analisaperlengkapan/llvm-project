@@ -8,6 +8,8 @@
 
 use crate::module::MetadataId;
 
+pub use crate::dwarf_names::*;
+
 /// A specialized debug metadata node.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DebugNode {
@@ -346,7 +348,7 @@ pub enum DebugKind {
     Generic {
         tag: u32,
         header: Option<MetadataId>,
-        operands: Vec<MetadataId>,
+        operands: Vec<Option<MetadataId>>,
     },
     AssignId,
 }
@@ -811,7 +813,7 @@ impl DebugKind {
                 header, operands, ..
             } => {
                 remap!(header);
-                for id in operands {
+                for id in operands.iter_mut().flatten() {
                     *id = f(*id);
                 }
             }
@@ -1231,83 +1233,10 @@ impl DebugNode {
                 header, operands, ..
             } => {
                 push(*header);
-                out.extend(operands.iter().copied());
+                out.extend(operands.iter().copied().flatten());
             }
         }
     }
-}
-
-/// Parses a `DW_TAG_*` name.
-pub fn parse_tag(name: &str) -> Option<u64> {
-    Some(match name {
-        "DW_TAG_entry_point" => 0x03,
-        "DW_TAG_base_type" => 0x24,
-        "DW_TAG_pointer_type" => 0x0f,
-        "DW_TAG_reference_type" => 0x10,
-        "DW_TAG_string_type" => 0x12,
-        "DW_TAG_const_type" => 0x26,
-        "DW_TAG_variant_part" => 0x33,
-        "DW_TAG_volatile_type" => 0x35,
-        "DW_TAG_restrict_type" => 0x37,
-        "DW_TAG_atomic_type" => 0x47,
-        "DW_TAG_immutable_type" => 0x4b,
-        "DW_TAG_rvalue_reference_type" => 0x42,
-        "DW_TAG_typedef" => 0x16,
-        "DW_TAG_structure_type" => 0x13,
-        "DW_TAG_class_type" => 0x02,
-        "DW_TAG_union_type" => 0x17,
-        "DW_TAG_enumeration_type" => 0x04,
-        "DW_TAG_subroutine_type" => 0x15,
-        "DW_TAG_array_type" => 0x01,
-        "DW_TAG_member" => 0x0d,
-        "DW_TAG_inheritance" => 0x1c,
-        "DW_TAG_ptr_to_member_type" => 0x1f,
-        "DW_TAG_set_type" => 0x20,
-        "DW_TAG_friend" => 0x2a,
-        "DW_TAG_template_alias" => 0x43,
-        "DW_TAG_variable" => 0x34,
-        "DW_TAG_formal_parameter" => 0x05,
-        "DW_TAG_unspecified_parameters" => 0x18,
-        "DW_TAG_unspecified_type" => 0x3b,
-        "DW_TAG_namespace" => 0x39,
-        "DW_TAG_module" => 0x1e,
-        "DW_TAG_imported_module" => 0x3a,
-        "DW_TAG_imported_declaration" => 0x08,
-        "DW_TAG_imported_unit" => 0x3d,
-        "DW_TAG_template_type_parameter" => 0x2f,
-        "DW_TAG_template_value_parameter" => 0x30,
-        "DW_TAG_GNU_template_template_param" => 0x4106,
-        "DW_TAG_GNU_template_parameter_pack" => 0x4107,
-        "DW_TAG_GNU_formal_parameter_pack" => 0x4108,
-        "DW_TAG_GNU_call_site" => 0x4109,
-        "DW_TAG_GNU_call_site_parameter" => 0x410a,
-        "DW_TAG_LLVM_ptrauth_type" => 0x4300,
-        _ => return None,
-    })
-}
-
-/// Parses a `DW_MACINFO_*` spelling into its record type.
-pub fn parse_macinfo(name: &str) -> Option<u64> {
-    Some(match name {
-        "DW_MACINFO_define" => 1,
-        "DW_MACINFO_undef" => 2,
-        "DW_MACINFO_start_file" => 3,
-        "DW_MACINFO_end_file" => 4,
-        "DW_MACINFO_vendor_ext" => 5,
-        _ => return None,
-    })
-}
-
-/// Formats a `DW_MACINFO_*` record type.
-pub fn macinfo_name(value: u64) -> Option<&'static str> {
-    Some(match value {
-        1 => "DW_MACINFO_define",
-        2 => "DW_MACINFO_undef",
-        3 => "DW_MACINFO_start_file",
-        4 => "DW_MACINFO_end_file",
-        5 => "DW_MACINFO_vendor_ext",
-        _ => return None,
-    })
 }
 
 /// Returns the APInt bit width LLVM assigns to a `DIEnumerator` value.
@@ -1442,287 +1371,6 @@ pub fn mask_wide(value: u128, value_high: u64, bits: u32, signed: bool) -> (u128
     )
 }
 
-/// Formats a `DW_TAG_*` value.
-pub fn tag_name(value: u64) -> Option<&'static str> {
-    Some(match value {
-        0x03 => "DW_TAG_entry_point",
-        0x24 => "DW_TAG_base_type",
-        0x0f => "DW_TAG_pointer_type",
-        0x10 => "DW_TAG_reference_type",
-        0x12 => "DW_TAG_string_type",
-        0x26 => "DW_TAG_const_type",
-        0x35 => "DW_TAG_volatile_type",
-        0x37 => "DW_TAG_restrict_type",
-        0x47 => "DW_TAG_atomic_type",
-        0x4b => "DW_TAG_immutable_type",
-        0x42 => "DW_TAG_rvalue_reference_type",
-        0x16 => "DW_TAG_typedef",
-        0x13 => "DW_TAG_structure_type",
-        0x02 => "DW_TAG_class_type",
-        0x17 => "DW_TAG_union_type",
-        0x04 => "DW_TAG_enumeration_type",
-        0x15 => "DW_TAG_subroutine_type",
-        0x01 => "DW_TAG_array_type",
-        0x0d => "DW_TAG_member",
-        0x1c => "DW_TAG_inheritance",
-        0x1f => "DW_TAG_ptr_to_member_type",
-        0x20 => "DW_TAG_set_type",
-        0x2a => "DW_TAG_friend",
-        0x43 => "DW_TAG_template_alias",
-        0x33 => "DW_TAG_variant_part",
-        0x34 => "DW_TAG_variable",
-        0x05 => "DW_TAG_formal_parameter",
-        0x18 => "DW_TAG_unspecified_parameters",
-        0x3b => "DW_TAG_unspecified_type",
-        0x39 => "DW_TAG_namespace",
-        0x1e => "DW_TAG_module",
-        0x3a => "DW_TAG_imported_module",
-        0x08 => "DW_TAG_imported_declaration",
-        0x3d => "DW_TAG_imported_unit",
-        0x2f => "DW_TAG_template_type_parameter",
-        0x30 => "DW_TAG_template_value_parameter",
-        0x4106 => "DW_TAG_GNU_template_template_param",
-        0x4107 => "DW_TAG_GNU_template_parameter_pack",
-        0x4108 => "DW_TAG_GNU_formal_parameter_pack",
-        0x4109 => "DW_TAG_GNU_call_site",
-        0x410a => "DW_TAG_GNU_call_site_parameter",
-        0x4300 => "DW_TAG_LLVM_ptrauth_type",
-        _ => return None,
-    })
-}
-
-/// Parses a `DW_LANG_*` name.
-pub fn parse_language(name: &str) -> Option<u64> {
-    Some(match name {
-        "DW_LANG_C89" => 0x0001,
-        "DW_LANG_C" => 0x0002,
-        "DW_LANG_Ada83" => 0x0003,
-        "DW_LANG_Cobol74" => 0x0005,
-        "DW_LANG_Cobol85" => 0x0006,
-        "DW_LANG_Pascal83" => 0x0009,
-        "DW_LANG_Modula2" => 0x000a,
-        "DW_LANG_Java" => 0x000b,
-        "DW_LANG_Ada95" => 0x000d,
-        "DW_LANG_UPC" => 0x0012,
-        "DW_LANG_D" => 0x0013,
-        "DW_LANG_Modula3" => 0x0017,
-        "DW_LANG_Dylan" => 0x0020,
-        "DW_LANG_RenderScript" => 0x0024,
-        "DW_LANG_BLISS" => 0x0025,
-        "DW_LANG_Kotlin" => 0x0026,
-        "DW_LANG_C99" => 0x000c,
-        "DW_LANG_C11" => 0x001d,
-        "DW_LANG_C17" => 0x002c,
-        "DW_LANG_C_plus_plus" => 0x0004,
-        "DW_LANG_C_plus_plus_03" => 0x0019,
-        "DW_LANG_C_plus_plus_11" => 0x001a,
-        "DW_LANG_C_plus_plus_14" => 0x0021,
-        "DW_LANG_C_plus_plus_17" => 0x002a,
-        "DW_LANG_C_plus_plus_20" => 0x002b,
-        "DW_LANG_ObjC" => 0x0010,
-        "DW_LANG_ObjC_plus_plus" => 0x0011,
-        "DW_LANG_Fortran77" => 0x0007,
-        "DW_LANG_Fortran90" => 0x0008,
-        "DW_LANG_Fortran95" => 0x000e,
-        "DW_LANG_Fortran03" => 0x0022,
-        "DW_LANG_Fortran08" => 0x0023,
-        "DW_LANG_PLI" => 0x000f,
-        "DW_LANG_Python" => 0x0014,
-        "DW_LANG_OpenCL" => 0x0015,
-        "DW_LANG_Go" => 0x0016,
-        "DW_LANG_Haskell" => 0x0018,
-        "DW_LANG_OCaml" => 0x001b,
-        "DW_LANG_Rust" => 0x001c,
-        "DW_LANG_Swift" => 0x001e,
-        "DW_LANG_Julia" => 0x001f,
-        "DW_LANG_Zig" => 0x0027,
-        "DW_LANG_Crystal" => 0x0028,
-        "DW_LANG_Fortran18" => 0x002d,
-        "DW_LANG_Ada2005" => 0x002e,
-        "DW_LANG_Ada2012" => 0x002f,
-        "DW_LANG_HIP" => 0x0030,
-        "DW_LANG_Assembly" => 0x0031,
-        "DW_LANG_C_sharp" => 0x0032,
-        "DW_LANG_Mojo" => 0x0033,
-        "DW_LANG_GLSL" => 0x0034,
-        "DW_LANG_GLSL_ES" => 0x0035,
-        "DW_LANG_HLSL" => 0x0036,
-        "DW_LANG_OpenCL_CPP" => 0x0037,
-        "DW_LANG_CPP_for_OpenCL" => 0x0038,
-        "DW_LANG_SYCL" => 0x0039,
-        "DW_LANG_Metal" => 0x003d,
-        "DW_LANG_Ruby" => 0x0040,
-        "DW_LANG_Move" => 0x0041,
-        "DW_LANG_Hylo" => 0x0042,
-        _ => return None,
-    })
-}
-
-/// Formats a `DW_LANG_*` value.
-pub fn language_name(value: u64) -> Option<&'static str> {
-    Some(match value {
-        0x0001 => "DW_LANG_C89",
-        0x0002 => "DW_LANG_C",
-        0x0003 => "DW_LANG_Ada83",
-        0x0005 => "DW_LANG_Cobol74",
-        0x0006 => "DW_LANG_Cobol85",
-        0x0009 => "DW_LANG_Pascal83",
-        0x000a => "DW_LANG_Modula2",
-        0x000b => "DW_LANG_Java",
-        0x000d => "DW_LANG_Ada95",
-        0x0012 => "DW_LANG_UPC",
-        0x0013 => "DW_LANG_D",
-        0x0017 => "DW_LANG_Modula3",
-        0x0020 => "DW_LANG_Dylan",
-        0x0024 => "DW_LANG_RenderScript",
-        0x0025 => "DW_LANG_BLISS",
-        0x0026 => "DW_LANG_Kotlin",
-        0x000c => "DW_LANG_C99",
-        0x001d => "DW_LANG_C11",
-        0x002c => "DW_LANG_C17",
-        0x0004 => "DW_LANG_C_plus_plus",
-        0x0019 => "DW_LANG_C_plus_plus_03",
-        0x001a => "DW_LANG_C_plus_plus_11",
-        0x0021 => "DW_LANG_C_plus_plus_14",
-        0x002a => "DW_LANG_C_plus_plus_17",
-        0x002b => "DW_LANG_C_plus_plus_20",
-        0x0010 => "DW_LANG_ObjC",
-        0x0011 => "DW_LANG_ObjC_plus_plus",
-        0x0007 => "DW_LANG_Fortran77",
-        0x0008 => "DW_LANG_Fortran90",
-        0x000e => "DW_LANG_Fortran95",
-        0x0022 => "DW_LANG_Fortran03",
-        0x0023 => "DW_LANG_Fortran08",
-        0x000f => "DW_LANG_PLI",
-        0x0014 => "DW_LANG_Python",
-        0x0015 => "DW_LANG_OpenCL",
-        0x0016 => "DW_LANG_Go",
-        0x0018 => "DW_LANG_Haskell",
-        0x001b => "DW_LANG_OCaml",
-        0x001c => "DW_LANG_Rust",
-        0x001e => "DW_LANG_Swift",
-        0x001f => "DW_LANG_Julia",
-        0x0027 => "DW_LANG_Zig",
-        0x0028 => "DW_LANG_Crystal",
-        0x002d => "DW_LANG_Fortran18",
-        0x002e => "DW_LANG_Ada2005",
-        0x002f => "DW_LANG_Ada2012",
-        0x0030 => "DW_LANG_HIP",
-        0x0031 => "DW_LANG_Assembly",
-        0x0032 => "DW_LANG_C_sharp",
-        0x0033 => "DW_LANG_Mojo",
-        0x0034 => "DW_LANG_GLSL",
-        0x0035 => "DW_LANG_GLSL_ES",
-        0x0036 => "DW_LANG_HLSL",
-        0x0037 => "DW_LANG_OpenCL_CPP",
-        0x0038 => "DW_LANG_CPP_for_OpenCL",
-        0x0039 => "DW_LANG_SYCL",
-        0x003d => "DW_LANG_Metal",
-        0x0040 => "DW_LANG_Ruby",
-        0x0041 => "DW_LANG_Move",
-        0x0042 => "DW_LANG_Hylo",
-        _ => return None,
-    })
-}
-
-/// Parses a `DW_LNAME_*` source language name.
-pub fn parse_language_name(name: &str) -> Option<u64> {
-    Some(match name {
-        "DW_LNAME_Ada" => 0x0001,
-        "DW_LNAME_BLISS" => 0x0002,
-        "DW_LNAME_C" => 0x0003,
-        "DW_LNAME_C_plus_plus" => 0x0004,
-        "DW_LNAME_Cobol" => 0x0005,
-        "DW_LNAME_Crystal" => 0x0006,
-        "DW_LNAME_D" => 0x0007,
-        "DW_LNAME_Dylan" => 0x0008,
-        "DW_LNAME_Fortran" => 0x0009,
-        "DW_LNAME_Go" => 0x000a,
-        "DW_LNAME_Haskell" => 0x000b,
-        "DW_LNAME_Java" => 0x000c,
-        "DW_LNAME_Julia" => 0x000d,
-        "DW_LNAME_Kotlin" => 0x000e,
-        "DW_LNAME_Modula2" => 0x000f,
-        "DW_LNAME_Modula3" => 0x0010,
-        "DW_LNAME_ObjC" => 0x0011,
-        "DW_LNAME_ObjC_plus_plus" => 0x0012,
-        "DW_LNAME_OCaml" => 0x0013,
-        "DW_LNAME_OpenCL_C" => 0x0014,
-        "DW_LNAME_Pascal" => 0x0015,
-        "DW_LNAME_PLI" => 0x0016,
-        "DW_LNAME_Python" => 0x0017,
-        "DW_LNAME_RenderScript" => 0x0018,
-        "DW_LNAME_Rust" => 0x0019,
-        "DW_LNAME_Swift" => 0x001a,
-        "DW_LNAME_UPC" => 0x001b,
-        "DW_LNAME_Zig" => 0x001c,
-        "DW_LNAME_Assembly" => 0x001d,
-        "DW_LNAME_C_sharp" => 0x001e,
-        "DW_LNAME_Mojo" => 0x001f,
-        "DW_LNAME_GLSL" => 0x0020,
-        "DW_LNAME_GLSL_ES" => 0x0021,
-        "DW_LNAME_HLSL" => 0x0022,
-        "DW_LNAME_OpenCL_CPP" => 0x0023,
-        "DW_LNAME_CPP_for_OpenCL" => 0x0024,
-        "DW_LNAME_SYCL" => 0x0025,
-        "DW_LNAME_Ruby" => 0x0026,
-        "DW_LNAME_Move" => 0x0027,
-        "DW_LNAME_Hylo" => 0x0028,
-        "DW_LNAME_HIP" => 0x0029,
-        "DW_LNAME_Metal" => 0x002c,
-        _ => return None,
-    })
-}
-
-/// Formats a `DW_LNAME_*` source language name.
-pub fn language_name_name(value: u64) -> Option<&'static str> {
-    Some(match value {
-        0x0001 => "DW_LNAME_Ada",
-        0x0002 => "DW_LNAME_BLISS",
-        0x0003 => "DW_LNAME_C",
-        0x0004 => "DW_LNAME_C_plus_plus",
-        0x0005 => "DW_LNAME_Cobol",
-        0x0006 => "DW_LNAME_Crystal",
-        0x0007 => "DW_LNAME_D",
-        0x0008 => "DW_LNAME_Dylan",
-        0x0009 => "DW_LNAME_Fortran",
-        0x000a => "DW_LNAME_Go",
-        0x000b => "DW_LNAME_Haskell",
-        0x000c => "DW_LNAME_Java",
-        0x000d => "DW_LNAME_Julia",
-        0x000e => "DW_LNAME_Kotlin",
-        0x000f => "DW_LNAME_Modula2",
-        0x0010 => "DW_LNAME_Modula3",
-        0x0011 => "DW_LNAME_ObjC",
-        0x0012 => "DW_LNAME_ObjC_plus_plus",
-        0x0013 => "DW_LNAME_OCaml",
-        0x0014 => "DW_LNAME_OpenCL_C",
-        0x0015 => "DW_LNAME_Pascal",
-        0x0016 => "DW_LNAME_PLI",
-        0x0017 => "DW_LNAME_Python",
-        0x0018 => "DW_LNAME_RenderScript",
-        0x0019 => "DW_LNAME_Rust",
-        0x001a => "DW_LNAME_Swift",
-        0x001b => "DW_LNAME_UPC",
-        0x001c => "DW_LNAME_Zig",
-        0x001d => "DW_LNAME_Assembly",
-        0x001e => "DW_LNAME_C_sharp",
-        0x001f => "DW_LNAME_Mojo",
-        0x0020 => "DW_LNAME_GLSL",
-        0x0021 => "DW_LNAME_GLSL_ES",
-        0x0022 => "DW_LNAME_HLSL",
-        0x0023 => "DW_LNAME_OpenCL_CPP",
-        0x0024 => "DW_LNAME_CPP_for_OpenCL",
-        0x0025 => "DW_LNAME_SYCL",
-        0x0026 => "DW_LNAME_Ruby",
-        0x0027 => "DW_LNAME_Move",
-        0x0028 => "DW_LNAME_Hylo",
-        0x0029 => "DW_LNAME_HIP",
-        0x002c => "DW_LNAME_Metal",
-        _ => return None,
-    })
-}
-
 /// Parses a `DW_LLVM_LANG_DIALECT_*` name.
 pub fn parse_language_dialect(name: &str) -> Option<u64> {
     Some(match name {
@@ -1760,129 +1408,12 @@ pub fn fixed_point_kind_name(kind: u32) -> Option<&'static str> {
     })
 }
 
-pub fn parse_attribute_encoding(name: &str) -> Option<u64> {
-    Some(match name {
-        "DW_ATE_address" => 0x01,
-        "DW_ATE_boolean" => 0x02,
-        "DW_ATE_complex_float" => 0x03,
-        "DW_ATE_float" => 0x04,
-        "DW_ATE_signed" => 0x05,
-        "DW_ATE_signed_char" => 0x06,
-        "DW_ATE_unsigned" => 0x07,
-        "DW_ATE_unsigned_char" => 0x08,
-        "DW_ATE_imaginary_float" => 0x09,
-        "DW_ATE_packed_decimal" => 0x0a,
-        "DW_ATE_numeric_string" => 0x0b,
-        "DW_ATE_edited" => 0x0c,
-        "DW_ATE_signed_fixed" => 0x0d,
-        "DW_ATE_unsigned_fixed" => 0x0e,
-        "DW_ATE_decimal_float" => 0x0f,
-        "DW_ATE_UTF" => 0x10,
-        "DW_ATE_UCS" => 0x11,
-        "DW_ATE_ASCII" => 0x12,
-        _ => return None,
-    })
-}
-
-/// Formats a `DW_ATE_*` value.
-pub fn attribute_encoding_name(value: u64) -> Option<&'static str> {
-    Some(match value {
-        0x01 => "DW_ATE_address",
-        0x02 => "DW_ATE_boolean",
-        0x03 => "DW_ATE_complex_float",
-        0x04 => "DW_ATE_float",
-        0x05 => "DW_ATE_signed",
-        0x06 => "DW_ATE_signed_char",
-        0x07 => "DW_ATE_unsigned",
-        0x08 => "DW_ATE_unsigned_char",
-        0x09 => "DW_ATE_imaginary_float",
-        0x0a => "DW_ATE_packed_decimal",
-        0x0b => "DW_ATE_numeric_string",
-        0x0c => "DW_ATE_edited",
-        0x0d => "DW_ATE_signed_fixed",
-        0x0e => "DW_ATE_unsigned_fixed",
-        0x0f => "DW_ATE_decimal_float",
-        0x10 => "DW_ATE_UTF",
-        0x11 => "DW_ATE_UCS",
-        0x12 => "DW_ATE_ASCII",
-        _ => return None,
-    })
-}
-
 /// Parses a `DW_VIRTUALITY_*` name.
 pub fn parse_virtuality(name: &str) -> Option<u64> {
     Some(match name {
         "DW_VIRTUALITY_none" => 0,
         "DW_VIRTUALITY_virtual" => 1,
         "DW_VIRTUALITY_pure_virtual" => 2,
-        _ => return None,
-    })
-}
-
-/// Parses a `DW_CC_*` name.
-pub fn parse_calling_convention(name: &str) -> Option<u64> {
-    Some(match name {
-        "DW_CC_normal" => 0x01,
-        "DW_CC_program" => 0x02,
-        "DW_CC_nocall" => 0x03,
-        "DW_CC_pass_by_reference" => 0x04,
-        "DW_CC_pass_by_value" => 0x05,
-        "DW_CC_GNU_renesas_sh" => 0x40,
-        "DW_CC_GNU_borland_fastcall_i386" => 0x41,
-        "DW_CC_BORLAND_safecall" => 0xb0,
-        "DW_CC_BORLAND_stdcall" => 0xb1,
-        "DW_CC_BORLAND_pascal" => 0xb2,
-        "DW_CC_BORLAND_msfastcall" => 0xb3,
-        "DW_CC_BORLAND_msreturn" => 0xb4,
-        "DW_CC_BORLAND_thiscall" => 0xb5,
-        "DW_CC_BORLAND_fastcall" => 0xb6,
-        "DW_CC_LLVM_vectorcall" => 0xc0,
-        "DW_CC_LLVM_Win64" => 0xc1,
-        "DW_CC_LLVM_X86_64SysV" => 0xc2,
-        "DW_CC_LLVM_AAPCS" => 0xc3,
-        "DW_CC_LLVM_AAPCS_VFP" => 0xc4,
-        "DW_CC_LLVM_IntelOclBicc" => 0xc5,
-        "DW_CC_LLVM_SpirFunction" => 0xc6,
-        "DW_CC_LLVM_DeviceKernel" => 0xc7,
-        "DW_CC_LLVM_Swift" => 0xc8,
-        "DW_CC_LLVM_PreserveMost" => 0xc9,
-        "DW_CC_LLVM_PreserveAll" => 0xca,
-        "DW_CC_LLVM_X86RegCall" => 0xcb,
-        "DW_CC_LLVM_M68kRTD" => 0xcc,
-        _ => return None,
-    })
-}
-
-/// Formats a `DW_CC_*` value.
-pub fn calling_convention_name(value: u64) -> Option<&'static str> {
-    Some(match value {
-        0x01 => "DW_CC_normal",
-        0x02 => "DW_CC_program",
-        0x03 => "DW_CC_nocall",
-        0x04 => "DW_CC_pass_by_reference",
-        0x05 => "DW_CC_pass_by_value",
-        0x40 => "DW_CC_GNU_renesas_sh",
-        0x41 => "DW_CC_GNU_borland_fastcall_i386",
-        0xb0 => "DW_CC_BORLAND_safecall",
-        0xb1 => "DW_CC_BORLAND_stdcall",
-        0xb2 => "DW_CC_BORLAND_pascal",
-        0xb3 => "DW_CC_BORLAND_msfastcall",
-        0xb4 => "DW_CC_BORLAND_msreturn",
-        0xb5 => "DW_CC_BORLAND_thiscall",
-        0xb6 => "DW_CC_BORLAND_fastcall",
-        0xc0 => "DW_CC_LLVM_vectorcall",
-        0xc1 => "DW_CC_LLVM_Win64",
-        0xc2 => "DW_CC_LLVM_X86_64SysV",
-        0xc3 => "DW_CC_LLVM_AAPCS",
-        0xc4 => "DW_CC_LLVM_AAPCS_VFP",
-        0xc5 => "DW_CC_LLVM_IntelOclBicc",
-        0xc6 => "DW_CC_LLVM_SpirFunction",
-        0xc7 => "DW_CC_LLVM_DeviceKernel",
-        0xc8 => "DW_CC_LLVM_Swift",
-        0xc9 => "DW_CC_LLVM_PreserveMost",
-        0xca => "DW_CC_LLVM_PreserveAll",
-        0xcb => "DW_CC_LLVM_X86RegCall",
-        0xcc => "DW_CC_LLVM_M68kRTD",
         _ => return None,
     })
 }
@@ -1993,7 +1524,7 @@ pub fn parse_di_flag(name: &str) -> Option<u64> {
         "DIFlagPublic" => 3,
         "DIFlagFwdDecl" => 1 << 2,
         "DIFlagAppleBlock" => 1 << 3,
-        "DIFlagBlockByrefStruct" | "DIFlagReservedBit4" => 1 << 4,
+        "DIFlagReservedBit4" => 1 << 4,
         "DIFlagVirtual" => 1 << 5,
         "DIFlagArtificial" => 1 << 6,
         "DIFlagExplicit" => 1 << 7,
@@ -2033,7 +1564,7 @@ pub fn di_flag_name(bit: u64) -> Option<&'static str> {
         3 => "DIFlagPublic",
         4 => "DIFlagFwdDecl",
         8 => "DIFlagAppleBlock",
-        16 => "DIFlagBlockByrefStruct",
+        16 => "DIFlagReservedBit4",
         32 => "DIFlagVirtual",
         64 => "DIFlagArtificial",
         128 => "DIFlagExplicit",
