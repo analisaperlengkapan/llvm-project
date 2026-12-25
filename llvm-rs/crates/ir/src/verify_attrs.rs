@@ -866,12 +866,17 @@ struct TypeMeasure {
 /// The sized types measured so far. Many arguments share a few types, and
 /// types share their elements, so each type is measured once, after them.
 #[derive(Default)]
-struct TypeMeasures {
+pub(crate) struct TypeMeasures {
     done: FastHashMap<TypeId, TypeMeasure>,
     layout: LayoutCache,
 }
 
 impl TypeMeasures {
+    /// `DataLayout::getTypeAllocSize` of a sized type.
+    pub(crate) fn alloc_size(&mut self, module: &Module, ty: TypeId) -> u64 {
+        self.measure(module, ty).size
+    }
+
     /// Measures a sized type, which cannot contain itself.
     fn measure(&mut self, module: &Module, ty: TypeId) -> TypeMeasure {
         if let Some(measure) = self.done.get(&ty) {

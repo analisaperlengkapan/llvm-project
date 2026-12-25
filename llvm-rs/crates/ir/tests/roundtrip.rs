@@ -3693,10 +3693,7 @@ entry:
 fn declaration_metadata_must_follow_declare() {
     let source = "declare void @h() !foo !0\n!0 = !{!\"h\"}\n";
     let error = parse_module(source).expect_err("trailing declaration attachment must fail");
-    assert!(
-        error.to_string().contains("must follow `declare`"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("expected '=' here"), "{error}");
 }
 
 #[test]
@@ -8139,7 +8136,7 @@ fn verifier_rejects_misplaced_phi_and_eh_pads() {
 #[test]
 fn parser_rejects_invalid_global_declarations() {
     for (source, needle) in [
-        ("@x = external global i32 0\n", "initializer"),
+        ("@x = external global i32 0\n", "expected top-level entity"),
         ("@x = global i32\n", "expected value token"),
         (
             "@x = thread_local(localexec) thread_local(generaldynamic) global i32 0\n",

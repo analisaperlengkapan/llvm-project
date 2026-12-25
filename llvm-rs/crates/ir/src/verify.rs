@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use llvm_rust_support::{Error, FastHashMap, FastHashSet, Symbol};
 
-use crate::constant::{ConstExpr, ConstKind};
+use crate::constant::{ConstExpr, ConstId, ConstKind};
 use crate::function::{BlockId, FuncId, Function, LocalId};
 use crate::inline_asm::{ConstraintKind, parse_constraints};
 use crate::inst::{
@@ -334,6 +334,7 @@ pub fn verify_module_tail(
     mut errors: Vec<VerifyError>,
 ) -> Result<(), Vec<VerifyError>> {
     verify_intrinsic_users(module, &mut errors);
+    crate::verify_globals::verify_global_variables(module, &mut errors);
     verify_metadata(module, &mut errors);
     crate::verify_debug::verify_debug_info(module, &mut errors);
     render_dumps(module, &mut errors);
@@ -365,6 +366,8 @@ pub(crate) enum Dump {
     Function(FuncId),
     /// A global as an operand: `ptr @g`.
     Global(GlobalId),
+    /// A constant as an operand: `ptr null`.
+    Constant(ConstId),
     /// A named metadata node: `!name = !{...}` and an empty line.
     NamedMetadata(u32),
     /// An unsigned number, such as a line.
@@ -401,6 +404,7 @@ impl Dump {
             Dump::Param(func, local) => format!("{DUMP_MARK}P {} {local}", func.raw()),
             Dump::Function(func) => format!("{DUMP_MARK}F {}", func.raw()),
             Dump::Global(global) => format!("{DUMP_MARK}G {}", global.raw()),
+            Dump::Constant(id) => format!("{DUMP_MARK}C {}", id.raw()),
             Dump::NamedMetadata(index) => format!("{DUMP_MARK}N {index}"),
             Dump::Number(value) => format!("{DUMP_MARK}U {value}"),
         }
@@ -427,6 +431,7 @@ impl Dump {
             "P" => Dump::Param(FuncId::from_raw(number()?), number()?),
             "F" => Dump::Function(FuncId::from_raw(number()?)),
             "G" => Dump::Global(GlobalId::from_raw(number()?)),
+            "C" => Dump::Constant(ConstId::from_raw(number()?)),
             "N" => Dump::NamedMetadata(number()?),
             "U" => Dump::Number(fields.next()?.parse().ok()?),
             _ => return None,
