@@ -963,6 +963,20 @@ def uselistorder_per_function(n):
     return s
 
 
+@shape(2000)
+def uselistorder_labels(n):
+    # One function, one directive per block. Checking a directive needs the
+    # number of uses of its block; walking the function's terminators for each
+    # one costs n^2.
+    s = "define void @f(i1 %c) {\nentry:\n  br i1 %c, label %b0, label %b0\n"
+    for k in range(n):
+        s += f"b{k}:\n  br i1 %c, label %b{k + 1}, label %b{k + 1}\n"
+    s += f"b{n}:\n  ret void\n"
+    for k in range(n + 1):
+        s += f"  uselistorder label %b{k}, {{ 1, 0 }}\n"
+    return s + "}\n"
+
+
 @shape(1000)
 def uselistorder_constant_expressions(n):
     # Every function uses a shared constant expression over @g and one of its
