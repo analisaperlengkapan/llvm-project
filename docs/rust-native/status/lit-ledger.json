@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 513,
-   "PASS": 805,
+   "FAIL": 462,
+   "PASS": 856,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 509,
-   "PASS": 625,
+   "FAIL": 458,
+   "PASS": 676,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -159,7 +159,7 @@
    "rust": true
   },
   "Assembler/2003-11-24-SymbolTableCrash.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/2004-01-11-getelementptrfolding.ll": {
@@ -239,7 +239,7 @@
    "rust": true
   },
   "Assembler/2007-03-18-InvalidNumberedVar.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/2007-03-19-NegValue.ll": {
@@ -391,7 +391,7 @@
    "rust": true
   },
   "Assembler/alias-redefinition.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/alias-use-list-order.ll": {
@@ -451,11 +451,11 @@
    "rust": true
   },
   "Assembler/alloca-invalid-type-2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/alloca-invalid-type.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/alloca-size-one.ll": {
@@ -463,11 +463,11 @@
    "rust": true
   },
   "Assembler/allockind-missing.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/allockind.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/amdgcn-intrinsic-attributes.ll": {
@@ -587,47 +587,47 @@
    "rust": true
   },
   "Assembler/byref-parse-error-0.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/byref-parse-error-1.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/byref-parse-error-10.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/byref-parse-error-2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/byref-parse-error-3.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/byref-parse-error-4.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/byref-parse-error-5.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/byref-parse-error-6.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/byref-parse-error-7.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/byref-parse-error-8.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/byref-parse-error-9.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/byte-invalid.ll": {
@@ -639,7 +639,7 @@
    "rust": true
   },
   "Assembler/byval-parse-error0.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/byval-type-attr.ll": {
@@ -743,7 +743,7 @@
    "rust": false
   },
   "Assembler/dbg-record-invalid-0.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/dbg-record-invalid-1.ll": {
@@ -763,7 +763,7 @@
    "rust": true
   },
   "Assembler/dbg-record-invalid-5.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/dbg-record-invalid-6.ll": {
@@ -771,11 +771,11 @@
    "rust": true
   },
   "Assembler/dbg-record-invalid-7.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/dbg-record-invalid-8.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/dbg.ll": {
@@ -939,7 +939,7 @@
    "rust": true
   },
   "Assembler/extractvalue-invalid-idx.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/extractvalue-no-idx.ll": {
@@ -1015,7 +1015,7 @@
    "rust": true
   },
   "Assembler/getelementptr_vec_idx1.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/getelementptr_vec_idx2.ll": {
@@ -1023,7 +1023,7 @@
    "rust": true
   },
   "Assembler/getelementptr_vec_idx3.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/getelementptr_vec_idx4.ll": {
@@ -1115,7 +1115,7 @@
    "rust": false
   },
   "Assembler/inalloca-parse-error0.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/inalloca.ll": {
@@ -1159,11 +1159,11 @@
    "rust": true
   },
   "Assembler/insertvalue-invalid-idx.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/insertvalue-invalid-type.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/internal-hidden-alias.ll": {
@@ -1231,11 +1231,11 @@
    "rust": true
   },
   "Assembler/invalid-c-style-comment0.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-c-style-comment1.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-c-style-comment2.ll": {
@@ -1243,7 +1243,7 @@
    "rust": true
   },
   "Assembler/invalid-c-style-comment3.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-call-float-literal.ll": {
@@ -1483,7 +1483,7 @@
    "rust": true
   },
   "Assembler/invalid-gep-missing-explicit-type.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-hexint.ll": {
@@ -1535,7 +1535,7 @@
    "rust": true
   },
   "Assembler/invalid-load-missing-explicit-type.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-load-store-atomic-elementwise.ll": {
@@ -1559,19 +1559,19 @@
    "rust": true
   },
   "Assembler/invalid-metadata-function-local-attachments.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-metadata-function-local-complex-1.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-metadata-function-local-complex-2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-metadata-function-local-complex-3.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-metadata-has-type.ll": {
@@ -1695,7 +1695,7 @@
    "rust": true
   },
   "Assembler/invalid-uselistorder-type.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid_cast.ll": {
@@ -2051,7 +2051,7 @@
    "rust": true
   },
   "Assembler/sret-parse-error0.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/sret-type-attr.ll": {
@@ -2203,7 +2203,7 @@
    "rust": true
   },
   "Assembler/unsupported-constexprs.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/uselistorder.ll": {
@@ -3607,7 +3607,7 @@
    "rust": true
   },
   "Verifier/2008-03-01-AllocaSized.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/2008-09-02-FunctionNotes2.ll": {
@@ -3907,7 +3907,7 @@
    "rust": true
   },
   "Verifier/allockind.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/allocsize.ll": {
@@ -4015,11 +4015,11 @@
    "rust": true
   },
   "Verifier/bitcast-byte-scalable-neg.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/bitcast-byte-width-neg.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/bitcast-byte-width-pos.ll": {
@@ -4159,7 +4159,7 @@
    "rust": true
   },
   "Verifier/cttz-undef-arg.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/dbg-difile-crash.ll": {
@@ -4571,7 +4571,7 @@
    "rust": true
   },
   "Verifier/inline-asm-indirect-operand.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/inline-history-metadata.ll": {
@@ -4747,7 +4747,7 @@
    "rust": false
   },
   "Verifier/llvm.is.fpclass.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/llvm.loop-cu-strip-followup.ll": {
@@ -5235,7 +5235,7 @@
    "rust": true
   },
   "Verifier/swifterror3.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/swiftself.ll": {
@@ -5299,7 +5299,7 @@
    "rust": true
   },
   "Verifier/token3.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/token4.ll": {
@@ -5355,7 +5355,7 @@
    "rust": true
   },
   "Verifier/va_arg-aggregate.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/value-profile.ll": {

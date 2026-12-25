@@ -1389,14 +1389,41 @@ entry:
 
 #[test]
 fn invalid_allockind_is_rejected() {
+    // LLParser rejects unknown or missing names; the Verifier rejects the
+    // combinations, with C++'s messages.
     for source in [
-        "declare ptr @a(i64) allockind(\"alloc,free\")",
-        "declare ptr @a(i64) allockind(\"free,zeroed\")",
-        "declare ptr @a(i64) allockind(\"alloc,zeroed,uninitialized\")",
         "declare ptr @a(i64) allockind(\"bogus\")",
         "declare ptr @a(i64) allockind",
+        "declare ptr @a(i64) allockind(\"\")",
     ] {
         assert!(parse_module(source).is_err(), "{source}");
+    }
+    for (source, message) in [
+        (
+            "declare ptr @a(i64) allockind(\"alloc,free\")",
+            "'allockind()' requires exactly one of alloc, realloc, and free",
+        ),
+        (
+            "declare void @a(i64) allockind(\"free,zeroed\")",
+            "'allockind(\"free\")' doesn't allow uninitialized, zeroed, or aligned modifiers.",
+        ),
+        (
+            "declare ptr @a(i64) allockind(\"alloc,zeroed,uninitialized\")",
+            "'allockind()' can't be both zeroed and uninitialized",
+        ),
+        (
+            "declare ptr @a(ptr) allockind(\"free\")",
+            "'allockind(\"free\")' requires a void or integer return type",
+        ),
+    ] {
+        let module = parse_module(source).expect(source);
+        let errors = verify_module(&module).expect_err(source);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message.starts_with(message)),
+            "{source}: {errors:?}"
+        );
     }
 }
 
@@ -1783,7 +1810,8 @@ entry:
         let error = parse_module(source).expect_err("mistyped operand must fail");
         assert!(
             error.message.contains("defined with type")
-                || error.message.contains("type does not match"),
+                || error.message.contains("type does not match")
+                || error.message.contains("disagree in type"),
             "unexpected error: {error}"
         );
     }
@@ -3320,7 +3348,15 @@ entry:
   ret void
 }
 "#;
-    assert!(parse_module(source).is_err());
+    // With an alignment, LLParser leaves the size to the Verifier.
+    let module = parse_module(source).expect("an aligned alloca parses");
+    let errors = verify_module(&module).expect_err("an unsized alloca");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message == "Cannot allocate unsized type"),
+        "{errors:?}"
+    );
 }
 
 #[test]
@@ -3937,6 +3973,36 @@ fn inline_metadata_tuples_follow_depth_first_order() {
         .find("!2 = distinct !{i32 2}")
         .expect("!2 definition");
     assert!(first < second && second < third, "{printed}");
+}
+
+#[test]
+fn deeply_nested_types_parse_without_recursion() {
+    // C++ reads 20,000 nested arrays on its 8 MiB main stack; a test thread
+    // has 2 MiB, so a parser that recurses per level cannot pass this.
+    const DEPTH: usize = 20_000;
+    for (open, close) in [
+        ("[1 x ", "]"),
+        ("{ ", " }"),
+        ("<{ ", " }>"),
+        ("{ i8, [2 x ", "], i8 }"),
+        ("target(\"x\", ", ", 1)"),
+        ("void (", ")*"),
+    ] {
+        let ty = format!("{}i32{}", open.repeat(DEPTH), close.repeat(DEPTH));
+        let source = format!("declare void @f({ty})\n");
+        let module = parse_module(&source).unwrap_or_else(|error| panic!("{open}: {error}"));
+        // A typed pointer is an opaque one, so only its last level is kept.
+        let expected = if open == "void (" { "ptr" } else { &ty };
+        let printed = print_module(&module);
+        assert!(
+            printed.contains(&format!("declare void @f({expected})")),
+            "{open}"
+        );
+        // The error is found at the innermost level and returned through none.
+        let source = format!("declare void @f({}foo", open.repeat(DEPTH));
+        let error = parse_module(&source).expect_err(open);
+        assert!(error.to_string().contains("expected type"), "{open}");
+    }
 }
 
 #[test]
@@ -7286,21 +7352,143 @@ b:
     assert!(printed.contains("!\"expected\""), "{printed}");
 }
 
+/// parseAlloc starts from address space 0, whatever the data layout says,
+/// and the printer names any other one.
 #[test]
-fn prints_alloca_address_space_from_data_layout() {
-    let source = r#"
-target datalayout = "A5"
-define void @f() {
-  %p = alloca i32
-  ret void
-}
-"#;
-    let module = parse_module(source).expect("alloca address space layout");
-    let printed = print_module(&module);
+fn an_alloca_without_an_address_space_is_in_address_space_zero() {
+    let printed = roundtrip(
+        "target datalayout = \"A5\"\ndefine void @f() {\n  %p = alloca i32\n  \
+         %q = alloca i32, addrspace(5)\n  ret void\n}\n",
+    );
+    assert!(printed.contains("%p = alloca i32, align 4\n"), "{printed}");
     assert!(
-        printed.contains("alloca i32, align 4, addrspace(5)"),
+        printed.contains("%q = alloca i32, align 4, addrspace(5)\n"),
         "{printed}"
     );
+}
+
+/// LLParser merges attribute groups over the attributes written directly,
+/// before or after them.
+#[test]
+fn an_attribute_groups_allockind_overrides_a_direct_one() {
+    let source = |attrs: &str, group: &str| {
+        format!("declare ptr @a(i64) {attrs}\nattributes #0 = {{ allockind(\"{group}\") }}\n")
+    };
+    for attrs in ["#0 allockind(\"free\")", "allockind(\"free\") #0"] {
+        let module = parse_module(&source(attrs, "alloc")).expect("parse");
+        verify_module(&module).expect("the group's alloc counts");
+    }
+    let module = parse_module(&source("allockind(\"alloc\") #0", "free")).expect("parse");
+    let errors = verify_module(&module).expect_err("the group's free counts");
+    assert!(
+        errors[0]
+            .message
+            .starts_with("'allockind(\"free\")' requires a void or integer return type"),
+        "{errors:?}"
+    );
+}
+
+/// The errors and positions of LLParser's switch, extractvalue, insertvalue,
+/// alloca and redefinition checks.
+#[test]
+fn parse_errors_point_where_llparser_points() {
+    let body = |text: &str| {
+        format!("define void @f(i32 %x, ptr %p, {{ i32, i32 }} %a) {{\n  {text}\n  ret void\n}}\n")
+    };
+    for (text, message, at) in [
+        (
+            "switch i32 %x, label %b [ i32 1, label %b i32 1, label %b ]",
+            "duplicate case value in switch",
+            "i32 1, label %b ]",
+        ),
+        (
+            "switch i32 %x, label %b [ i32 undef, label %b ]",
+            "case value is not a constant integer",
+            "i32 undef",
+        ),
+        (
+            "switch ptr %p, label %b [ ptr null, label %b ]",
+            "switch condition must have integer type",
+            "ptr %p, label",
+        ),
+        (
+            "%r = extractvalue i32 %x, 0",
+            "extractvalue operand must be aggregate type",
+            "i32 %x, 0",
+        ),
+        (
+            "%r = extractvalue { i32, i32 } %a, 5",
+            "invalid indices for extractvalue",
+            "{ i32, i32 } %a, 5",
+        ),
+        (
+            "%r = insertvalue { i32, i32 } %a, i64 0, 1",
+            "insertvalue operand and field disagree in type: 'i64' instead of 'i32'",
+            "i64 0, 1",
+        ),
+        ("%r = alloca foo", "expected type", "foo"),
+        (
+            "%r = alloca void",
+            "void type only allowed for function results",
+            "void\n  ret",
+        ),
+        (
+            "%r = alloca i32, float 4.0",
+            "element count must have integer type",
+            "float 4.0",
+        ),
+        (
+            "%r = add i32 1, 2\n  %r = add i32 3, 4",
+            "multiple definition of local value named 'r'",
+            "%r = add i32 3",
+        ),
+    ] {
+        let source = body(text);
+        let error = parse_module(&source).expect_err(message);
+        assert_eq!(error.message, message, "{source}");
+        let start = error.span.expect("a located error").start as usize;
+        assert!(
+            source[start..].starts_with(at),
+            "{message}: {}",
+            &source[start..]
+        );
+    }
+    let source = "@a = global i32 0\n@a = global i32 0\n@b = global i32 0\n";
+    let error = parse_module(source).expect_err("redefinition");
+    assert_eq!(error.message, "redefinition of global '@a'");
+    assert_eq!(error.span.expect("a located error").start, 18);
+}
+
+/// A value of an instruction is printed after a message as the whole
+/// instruction, and one instruction's failures do not each print it.
+#[test]
+fn verifier_dumps_print_an_instruction_argument_in_full_and_are_bounded() {
+    let module = parse_module(
+        "declare ptr @llvm.returnaddress.p0(i32)\ndefine ptr @f(i32 %x) {\n  \
+         %n = add i32 %x, 1\n  %y = call ptr @llvm.returnaddress.p0(i32 %n)\n  ret ptr %y\n}\n",
+    )
+    .expect("parse");
+    let errors = verify_module(&module).expect_err("an immarg that is no immediate");
+    assert_eq!(
+        errors[0].notes,
+        [
+            "  %n = add i32 %x, 1",
+            "  %y = call ptr @llvm.returnaddress.p0(i32 %n)"
+        ]
+    );
+    let count = 200;
+    let source = format!(
+        "define void @f() {{\n  call void (...) @g({})\n  ret void\n}}\ndeclare void @g(...)\n",
+        vec!["i32 immarg 1"; count].join(", ")
+    );
+    let module = parse_module(&source).expect("parse");
+    let errors = verify_module(&module).expect_err("immarg on a call to a function");
+    let dumped: usize = errors
+        .iter()
+        .flat_map(|error| &error.notes)
+        .map(String::len)
+        .sum();
+    assert!(dumped < 9 * source.len(), "{dumped} bytes of notes");
 }
 
 #[test]
@@ -9339,4 +9527,46 @@ fn bitcasts_of_constants_fold_like_fold_bit_cast() {
             "{constant}:\n{printed}"
         );
     }
+}
+
+/// C++'s Verifier prints the failing instruction after the message, and
+/// the argument first when the check names one; `notes` carries those
+/// lines, numbered as the whole module prints. A check C++ reports with
+/// no value gets no note.
+#[test]
+fn verifier_errors_carry_the_values_cpp_prints() {
+    let module = parse_module(
+        "define void @f(ptr %p, i32 %x, i1 %flag) {\n  %1 = add i32 %x, 1\n  %b = bitcast ptr %p to b1\n  %c = call i32 @llvm.ctlz.i32(i32 %1, i1 %flag)\n  ret void\n}\ndeclare i32 @llvm.ctlz.i32(i32, i1 immarg)\n",
+    )
+    .expect("parse");
+    let errors = verify_module(&module).expect_err("invalid module");
+    let bitcast = errors
+        .iter()
+        .find(|error| error.message == "Invalid bitcast")
+        .expect("Invalid bitcast");
+    assert_eq!(bitcast.notes, ["  %b = bitcast ptr %p to b1"]);
+    let immarg = errors
+        .iter()
+        .find(|error| {
+            error
+                .message
+                .starts_with("immarg operand has non-immediate parameter")
+        })
+        .expect("immarg");
+    assert_eq!(
+        immarg.notes,
+        [
+            "i1 %flag",
+            "  %c = call i32 @llvm.ctlz.i32(i32 %1, i1 %flag)"
+        ]
+    );
+    let module = parse_module(
+        "declare ptr @h(ptr)\ndefine void @g(ptr %p) {\n  %r = call ptr @h(ptr %p) allockind(\"free\")\n  ret void\n}\n",
+    )
+    .expect("parse");
+    let errors = verify_module(&module).expect_err("allockind");
+    assert!(
+        errors.iter().all(|error| error.notes.is_empty()),
+        "{errors:?}"
+    );
 }

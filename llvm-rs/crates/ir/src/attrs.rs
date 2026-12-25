@@ -184,11 +184,10 @@ pub const ALLOCKIND_ZEROED: u64 = 16;
 /// Bit for `allockind("aligned")`.
 pub const ALLOCKIND_ALIGNED: u64 = 32;
 
-/// Parses an `allockind("...")` spelling into LLVM's allocation-kind mask.
-///
-/// Returns `None` for unknown names or for invalid combinations:
-/// exactly one of alloc, realloc, and free is required; free cannot carry a
-/// modifier; and zeroed and uninitialized are mutually exclusive.
+/// Parses an `allockind("...")` spelling into LLVM's allocation-kind mask,
+/// as LLParser::parseAllocKind does: every name must be known and at least
+/// one given. Which combinations are valid is the verifier's question
+/// (`allockind_errors`), as in C++.
 pub fn parse_allockind(text: &str) -> Option<u64> {
     let inner = text
         .trim()
@@ -198,33 +197,52 @@ pub fn parse_allockind(text: &str) -> Option<u64> {
     let inner = inner.strip_prefix('"')?.strip_suffix('"')?;
     let mut mask = 0u64;
     for name in inner.split(',') {
-        let bit = match name.trim() {
-            "alloc" => ALLOCKIND_ALLOC,
-            "realloc" => ALLOCKIND_REALLOC,
-            "free" => ALLOCKIND_FREE,
-            "uninitialized" => ALLOCKIND_UNINITIALIZED,
-            "zeroed" => ALLOCKIND_ZEROED,
-            "aligned" => ALLOCKIND_ALIGNED,
-            _ => return None,
-        };
-        mask |= bit;
+        mask |= allockind_bit(name)?;
     }
+    (mask != 0).then_some(mask)
+}
+
+/// The mask bit of one allockind name.
+pub fn allockind_bit(name: &str) -> Option<u64> {
+    Some(match name {
+        "alloc" => ALLOCKIND_ALLOC,
+        "realloc" => ALLOCKIND_REALLOC,
+        "free" => ALLOCKIND_FREE,
+        "uninitialized" => ALLOCKIND_UNINITIALIZED,
+        "zeroed" => ALLOCKIND_ZEROED,
+        "aligned" => ALLOCKIND_ALIGNED,
+        _ => return None,
+    })
+}
+
+/// The Verifier's allockind checks on a mask, in its order: exactly one of
+/// alloc, realloc and free; no modifier on free; free returns void or an
+/// integer (`returns_void_or_int`); not both zeroed and uninitialized.
+pub fn allockind_errors(mask: u64, returns_void_or_int: bool) -> Vec<&'static str> {
+    let mut errors = Vec::new();
     let primary = mask & (ALLOCKIND_ALLOC | ALLOCKIND_REALLOC | ALLOCKIND_FREE);
     if !matches!(
         primary,
         ALLOCKIND_ALLOC | ALLOCKIND_REALLOC | ALLOCKIND_FREE
     ) {
-        return None;
+        errors.push("'allockind()' requires exactly one of alloc, realloc, and free");
     }
-    if mask & ALLOCKIND_FREE != 0
-        && mask & (ALLOCKIND_UNINITIALIZED | ALLOCKIND_ZEROED | ALLOCKIND_ALIGNED) != 0
+    if primary == ALLOCKIND_FREE {
+        if mask & (ALLOCKIND_UNINITIALIZED | ALLOCKIND_ZEROED | ALLOCKIND_ALIGNED) != 0 {
+            errors.push(
+                "'allockind(\"free\")' doesn't allow uninitialized, zeroed, or aligned modifiers.",
+            );
+        }
+        if !returns_void_or_int {
+            errors.push("'allockind(\"free\")' requires a void or integer return type");
+        }
+    }
+    if mask & (ALLOCKIND_UNINITIALIZED | ALLOCKIND_ZEROED)
+        == ALLOCKIND_UNINITIALIZED | ALLOCKIND_ZEROED
     {
-        return None;
+        errors.push("'allockind()' can't be both zeroed and uninitialized");
     }
-    if mask & ALLOCKIND_UNINITIALIZED != 0 && mask & ALLOCKIND_ZEROED != 0 {
-        return None;
-    }
-    Some(mask)
+    errors
 }
 
 /// Formats an allocation-kind mask as LLVM's canonical `allockind("...")`.
@@ -420,8 +438,9 @@ mod tests {
     }
 
     use super::{
-        ATTRIBUTE_KEYWORDS, FN_ATTR, PARAM_ATTR, ParsedMemory, RET_ATTR, allockind_text,
-        is_absent_vscale_range, parse_allockind, parse_memory_attribute_parts, parse_u32_pair,
+        ALLOCKIND_FREE, ATTRIBUTE_KEYWORDS, FN_ATTR, PARAM_ATTR, ParsedMemory, RET_ATTR,
+        allockind_errors, allockind_text, is_absent_vscale_range, parse_allockind,
+        parse_memory_attribute_parts, parse_u32_pair,
     };
 
     #[test]
@@ -432,12 +451,20 @@ mod tests {
             Some(49)
         );
         assert_eq!(allockind_text(49), "allockind(\"alloc,zeroed,aligned\")");
-        assert_eq!(parse_allockind("allockind(\"alloc,free\")"), None);
-        assert_eq!(parse_allockind("allockind(\"free,zeroed\")"), None);
-        assert_eq!(
-            parse_allockind("allockind(\"alloc,zeroed,uninitialized\")"),
-            None
-        );
+        // Unknown and missing names do not parse; invalid combinations do,
+        // and the verifier rejects them.
+        assert_eq!(parse_allockind("allockind(\"fjord\")"), None);
+        assert_eq!(parse_allockind("allockind(\"\")"), None);
+        for (text, errors) in [
+            ("allockind(\"alloc,free\")", 1),
+            ("allockind(\"free,zeroed\")", 1),
+            ("allockind(\"alloc,zeroed,uninitialized\")", 1),
+            ("allockind(\"aligned\")", 1),
+        ] {
+            let mask = parse_allockind(text).expect(text);
+            assert_eq!(allockind_errors(mask, true).len(), errors, "{text}");
+        }
+        assert_eq!(allockind_errors(ALLOCKIND_FREE, false).len(), 1);
         assert_eq!(parse_allockind("allockind(\"bogus\")"), None);
     }
 
