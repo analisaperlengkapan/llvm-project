@@ -8401,7 +8401,9 @@ impl Module {
             let key_for = |operand: &Operand| match operand.kind() {
                 OperandKind::Function(id) => Some((UseListTarget::Function(id), None)),
                 OperandKind::Global(id) => Some((UseListTarget::Global(id), None)),
-                OperandKind::Const(id) => Some((UseListTarget::Const(id), None)),
+                // A name used before its definition is a constant that
+                // stands for the function or global.
+                OperandKind::Const(id) => Some(constant_key(id)),
                 OperandKind::Local(id) => Some((UseListTarget::Local(id), Some(function_id))),
                 OperandKind::Metadata(_) => None,
             };
@@ -8656,10 +8658,14 @@ impl Module {
                 let target = match operand.kind() {
                     OperandKind::Function(id) => UseListTarget::Function(id),
                     OperandKind::Global(id) => UseListTarget::Global(id),
-                    OperandKind::Const(id) => {
-                        stack.push(id);
-                        UseListTarget::Const(id)
-                    }
+                    OperandKind::Const(id) => match self.constant(id).kind {
+                        ConstKind::Function(id) => UseListTarget::Function(id),
+                        ConstKind::Global(id) => UseListTarget::Global(id),
+                        _ => {
+                            stack.push(id);
+                            UseListTarget::Const(id)
+                        }
+                    },
                     OperandKind::Local(_) | OperandKind::Metadata(_) => return,
                 };
                 scopes.entry(target).or_insert(function_id);

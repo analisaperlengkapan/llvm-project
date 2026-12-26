@@ -3415,6 +3415,89 @@ fn a_use_list_order_of_an_undeclared_intrinsic_is_written() {
 }
 
 #[test]
+fn uselistorder_follows_a_forward_reference_to_its_definition() {
+    // LLParser moves the uses made before a definition to the new value,
+    // which reverses them, except for two uses in one constant. The records
+    // are checked against the use lists C++ builds for the same text.
+    let source = |definition: &str| {
+        format!(
+            "define void @f() {{\n  store ptr @b, ptr @b\n  ret void\n}}\n\
+             @s = global {{ ptr, i32, ptr }} {{ ptr @b, i32 1, ptr @b }}\n\
+             uselistorder ptr @b, {{ 3, 0, 2, 1 }}\n{definition}\n\
+             define ptr @r() {{\n  ret ptr @b\n}}\n\
+             uselistorder ptr @b, {{ 1, 0, 2, 4, 3 }}\n"
+        )
+    };
+    for definition in [
+        "@b = global i32 0",
+        "@z = global i32 0\n@b = alias i32, ptr @z",
+        "@b = ifunc void (), ptr @z\ndefine ptr @z() {\n  ret ptr null\n}",
+        "declare void @b()",
+        "define void @b() {\n  ret void\n}",
+    ] {
+        let module = parse_module(&source(definition)).expect(definition);
+        let records: Vec<_> = module
+            .use_list_orders
+            .iter()
+            .map(|order| module.bitcode_use_list_record(order))
+            .collect();
+        assert_eq!(records, [Some(vec![1, 0, 2, 4, 3])], "{definition}");
+    }
+}
+
+#[test]
+fn uselistorder_of_an_intrinsic_without_a_declaration() {
+    // The declaration is made at the end of the module, as a definition
+    // that replaces the forward reference.
+    let source = |declaration: &str| {
+        format!(
+            "{declaration}define i32 @f(i32 %a) {{\n  \
+             %x = call i32 @llvm.umax.i32(i32 %a, i32 1)\n  \
+             %y = call i32 @llvm.umax.i32(i32 %x, i32 2)\n  \
+             %z = call i32 @llvm.umax.i32(i32 %y, i32 3)\n  ret i32 %z\n}}\n\
+             uselistorder ptr @llvm.umax.i32, {{ 1, 2, 0 }}\n"
+        )
+    };
+    let record = |source: &str| {
+        let module = parse_module(source).expect(source);
+        module.bitcode_use_list_record(&module.use_list_orders[0])
+    };
+    let declared = record(&source("declare i32 @llvm.umax.i32(i32, i32)\n"));
+    assert_eq!(declared, Some(vec![1, 2, 0]));
+    assert_eq!(record(&source("")), Some(vec![1, 0, 2]));
+}
+
+#[test]
+fn uselistorder_of_a_function_an_upgrade_removes_is_dropped() {
+    // The calls become debug records, so the declaration has no uses left
+    // and is not written.
+    let source = r#"define void @f() !dbg !3 {
+  %a = alloca i32
+  %b = alloca i32
+  call void @llvm.dbg.declare(metadata ptr %a, metadata !5, metadata !DIExpression()), !dbg !7
+  call void @llvm.dbg.declare(metadata ptr %b, metadata !6, metadata !DIExpression()), !dbg !7
+  ret void
+}
+declare void @llvm.dbg.declare(metadata, metadata, metadata)
+uselistorder ptr @llvm.dbg.declare, { 1, 0 }
+!llvm.dbg.cu = !{!0}
+!llvm.module.flags = !{!2}
+!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, emissionKind: FullDebug)
+!1 = !DIFile(filename: "a.c", directory: "/")
+!2 = !{i32 2, !"Debug Info Version", i32 3}
+!3 = distinct !DISubprogram(name: "f", file: !1, unit: !0, type: !4, spFlags: DISPFlagDefinition)
+!4 = !DISubroutineType(types: !{})
+!5 = !DILocalVariable(name: "a", scope: !3, file: !1)
+!6 = !DILocalVariable(name: "b", scope: !3, file: !1)
+!7 = !DILocation(line: 1, scope: !3)
+"#;
+    let mut module = parse_module(source).expect("parse");
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert!(read.use_list_orders.is_empty());
+}
+
+#[test]
 fn a_later_call_keeps_the_final_uselistorder_in_bitcode() {
     // The directive covers the two initializers, then the call below it adds
     // a third use at the front of the list. The bitcode carries the final

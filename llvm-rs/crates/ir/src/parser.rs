@@ -7285,10 +7285,15 @@ pub(crate) fn append_deref_expression(elements: &mut Vec<u64>) {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum UseKey {
-    Local { function: FuncId, local: LocalId },
+    Local {
+        function: FuncId,
+        local: LocalId,
+    },
     Const(ConstId),
     Global(GlobalId),
     Function(FuncId),
+    /// A global or function used before its definition.
+    Forward(Symbol),
 }
 
 #[derive(Clone, Debug)]
@@ -7486,11 +7491,54 @@ struct UseScope {
 struct UseOrder {
     total: u32,
     ranks: Vec<u32>,
+    /// The constant that makes the last use, if one does.
+    last_user: Option<ConstId>,
+    /// The uses made by the same constant as the use before them.
+    joined: Vec<u32>,
 }
 
 impl UseOrder {
-    fn record(&mut self) {
+    fn record(&mut self, user: Option<ConstId>) {
+        if user.is_some() && user == self.last_user {
+            self.joined.push(self.total);
+        }
+        self.last_user = user;
         self.total += 1;
+    }
+
+    /// `Value::replaceAllUsesWith` a new value: it moves the first use of the
+    /// list to the front of the new one until none is left, so the order is
+    /// reversed. A constant with several uses moves all of them at once, in
+    /// operand order (`replaceOperandsInPlace`).
+    fn replace_value(&mut self) {
+        self.materialize();
+        let total = self.total as usize;
+        let mut by_rank = vec![0u32; total];
+        for (id, &rank) in self.ranks.iter().enumerate() {
+            by_rank[rank as usize] = id as u32;
+        }
+        let joined = |id: u32| self.joined.binary_search(&id).is_ok();
+        let mut moved = vec![false; total];
+        let mut next = total as u32;
+        for id in by_rank {
+            if moved[id as usize] {
+                continue;
+            }
+            let mut first = id;
+            while joined(first) {
+                first -= 1;
+            }
+            let mut current = first;
+            loop {
+                next -= 1;
+                self.ranks[current as usize] = next;
+                moved[current as usize] = true;
+                current += 1;
+                if !joined(current) {
+                    break;
+                }
+            }
+        }
     }
 
     fn materialize(&mut self) {
@@ -7647,6 +7695,8 @@ struct Parser<'a> {
     /// aggregates otherwise made each enclosing aggregate rescan its subtree.
     zero_constants: FastHashMap<ConstId, bool>,
     use_orders: FastHashMap<UseKey, UseOrder>,
+    /// The globals and functions defined so far, if uses are recorded.
+    defined_uses: FastHashMap<Symbol, UseKey>,
     uselistorder: Vec<UseListOrder>,
     /// Uses of each block of the current function, by block index, counted at
     /// its first `uselistorder label`. Only directives can follow that one,
@@ -7671,7 +7721,7 @@ struct Parser<'a> {
     open_operands: Vec<Operand>,
     /// Uses of the constants built so far, in the order LLVM creates them:
     /// a constant's operand uses follow those of the constants inside it.
-    pending_uses: Vec<UseKey>,
+    pending_uses: Vec<(UseKey, ConstId)>,
     saw_debug_record: bool,
     saw_debug_intrinsic: bool,
     forward_global_types: FastHashMap<Symbol, TypeId>,
@@ -7739,6 +7789,7 @@ impl<'a> Parser<'a> {
             align_cache: Vec::new(),
             zero_constants: FastHashMap::default(),
             use_orders: FastHashMap::default(),
+            defined_uses: FastHashMap::default(),
             uselistorder: Vec::new(),
             block_uses: None,
             record_uses: true,
@@ -8054,8 +8105,11 @@ impl<'a> Parser<'a> {
             };
             self.record_uses = previous;
             let (key, actual_ty) = result?;
-            if matches!(key, Some(UseKey::Global(_) | UseKey::Function(_)))
-                && !matches!(self.module.types.get(ty), Type::Pointer(_))
+            let key = key.map(|key| self.defined_use_key(key));
+            if matches!(
+                key,
+                Some(UseKey::Global(_) | UseKey::Function(_) | UseKey::Forward(_))
+            ) && !matches!(self.module.types.get(ty), Type::Pointer(_))
             {
                 return Err(Error::parse_at(
                     "global variable reference must have pointer type",
@@ -8243,6 +8297,15 @@ impl<'a> Parser<'a> {
     /// predecessor lists are not tracked here.
     fn finalize_uselistorder(&mut self) -> Vec<ModuleUseListOrder> {
         let directives = std::mem::take(&mut self.uselistorder);
+        // validateEndOfModule declares the intrinsics that are still missing.
+        for order in &directives {
+            if let Some(UseKey::Forward(name)) = order.key
+                && !self.defined_uses.contains_key(&name)
+                && let Some(id) = self.module.function_named(name)
+            {
+                self.define_uses(name, UseKey::Function(id));
+            }
+        }
         let mut emitted = FastHashSet::default();
         let mut result = Vec::with_capacity(directives.len());
         for order in directives {
@@ -8256,7 +8319,7 @@ impl<'a> Parser<'a> {
                 }
                 continue;
             }
-            let Some(key) = order.key else {
+            let Some(key) = order.key.map(|key| self.defined_use_key(key)) else {
                 continue;
             };
             if !emitted.insert(key) {
@@ -8275,6 +8338,7 @@ impl<'a> Parser<'a> {
                 UseKey::Const(id) => UseListTarget::Const(id),
                 UseKey::Global(id) => UseListTarget::Global(id),
                 UseKey::Function(id) => UseListTarget::Function(id),
+                UseKey::Forward(_) => continue,
             };
             result.push(ModuleUseListOrder {
                 function: order.function,
@@ -11063,6 +11127,9 @@ impl<'a> Parser<'a> {
             ));
         }
         let id = self.module.define_global_or_insert(global);
+        if self.record_uses {
+            self.define_uses(symbol, UseKey::Global(id));
+        }
         if unnamed {
             self.module.mark_unnamed_global(id);
         }
@@ -11317,6 +11384,10 @@ impl<'a> Parser<'a> {
             ));
         }
         self.record_function_header_uses(&function)?;
+        if self.record_uses {
+            let id = self.module.reserve_function(symbol);
+            self.define_uses(symbol, UseKey::Function(id));
+        }
         crate::attrs::upgrade_memory_keywords(&mut function_attrs);
         if let Some(index) = function_attrs
             .iter()
@@ -12355,12 +12426,18 @@ impl<'a> Parser<'a> {
         let mut pending_record_spans: Vec<Option<(u32, bool)>> = Vec::new();
         let mut seen_uselistorder = false;
         loop {
-            if self.at_punct('}') {
-                if !pending_debug_records.is_empty() {
-                    // LLParser reads the `}` as the instruction the record
-                    // belongs to.
+            let body_ends = self.at_punct('}');
+            if body_ends || self.at_ident("uselistorder") {
+                // Until its terminator, LLParser reads the next token as an
+                // instruction of the block, which a debug record starts too.
+                if current.is_some() && !current_terminated || !pending_debug_records.is_empty() {
                     return Err(self.error("expected instruction opcode"));
                 }
+                if current.is_none() {
+                    return Err(self.error("function body requires at least one basic block"));
+                }
+            }
+            if body_ends {
                 self.advance();
                 return Ok(());
             }
@@ -13062,11 +13139,37 @@ impl<'a> Parser<'a> {
         if !self.record_uses {
             return;
         }
+        let key = self.defined_use_key(key);
         if let Some(frame) = self.use_frames.last_mut() {
             frame.push(key);
             return;
         }
-        self.use_orders.entry(key).or_default().record();
+        self.use_orders.entry(key).or_default().record(None);
+    }
+
+    /// The key of a global or function by its name: before the definition, a
+    /// placeholder of either kind can stand for it.
+    fn defined_use_key(&self, key: UseKey) -> UseKey {
+        let name = match key {
+            UseKey::Function(id) => self.module.functions[id].name,
+            UseKey::Global(id) => self.module.globals[id].name,
+            UseKey::Forward(name) => name,
+            UseKey::Local { .. } | UseKey::Const(_) => return key,
+        };
+        self.defined_uses
+            .get(&name)
+            .copied()
+            .unwrap_or(UseKey::Forward(name))
+    }
+
+    /// LLParser gives the uses of a forward reference to the global or
+    /// function that is defined with the name.
+    fn define_uses(&mut self, name: Symbol, key: UseKey) {
+        self.defined_uses.insert(name, key);
+        if let Some(mut order) = self.use_orders.remove(&UseKey::Forward(name)) {
+            order.replace_value();
+            self.use_orders.insert(key, order);
+        }
     }
 
     /// Parses a constant, reusing an identical constant expression.
@@ -13324,12 +13427,13 @@ impl<'a> Parser<'a> {
             }
         }
         if built {
-            self.pending_uses.extend(frame);
+            self.pending_uses
+                .extend(frame.into_iter().map(|key| (key, id)));
         }
         if self.use_frames.is_empty() {
             self.frame_results.clear();
-            for key in std::mem::take(&mut self.pending_uses) {
-                self.use_orders.entry(key).or_default().record();
+            for (key, user) in std::mem::take(&mut self.pending_uses) {
+                self.use_orders.entry(key).or_default().record(Some(user));
             }
         } else {
             self.frame_results.push(id);

@@ -3066,6 +3066,16 @@ impl<'a> Writer<'a> {
         if let Some(indices) = self.use_list_orders_by_scope.get(&function) {
             for &index in indices {
                 let order = &self.module.use_list_orders[index];
+                // An upgrade removed the function (llvm.dbg.declare becomes a
+                // debug record), and its use list with it.
+                if let UseListTarget::Function(id) = order.target
+                    && self
+                        .functions
+                        .get(id.index())
+                        .is_none_or(|&value| value == u32::MAX)
+                {
+                    continue;
+                }
                 if matches!(order.target, UseListTarget::Block(_)) && body.is_none() {
                     return Err(Error::bitcode("use-list block has no function"));
                 }
