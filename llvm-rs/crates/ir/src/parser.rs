@@ -11118,9 +11118,14 @@ impl<'a> Parser<'a> {
             attr_group,
             metadata: (!metadata.is_empty()).then(|| Box::new(metadata)),
         };
-        if let Some(id) = self.module.global_named(symbol)
-            && self.module.globals[id].ty != INVALID_TYPE
-        {
+        let is_variable = self
+            .module
+            .global_named(symbol)
+            .is_some_and(|id| self.module.globals[id].ty != INVALID_TYPE);
+        let is_function = self.module.function_named(symbol).is_some_and(|id| {
+            !self.module.functions[id].is_placeholder && !self.implicit_functions.contains_key(&id)
+        });
+        if is_variable || is_function {
             return Err(Error::parse_at(
                 format!("redefinition of global '@{name}'"),
                 span,
@@ -11440,7 +11445,18 @@ impl<'a> Parser<'a> {
         let function_id = self.module.reserve_function(symbol);
         self.implicit_functions.remove(&function_id);
         if !self.module.functions[function_id].is_placeholder {
-            return Err(self.error(format!("invalid redefinition of function '{name}'")));
+            return Err(Error::parse_at(
+                format!("invalid redefinition of function '{name}'"),
+                span,
+            ));
+        }
+        if let Some(global) = self.module.global_named(symbol)
+            && self.module.types.is_valid(self.module.globals[global].ty)
+        {
+            return Err(Error::parse_at(
+                format!("redefinition of function '@{name}'"),
+                span,
+            ));
         }
         if !is_declaration {
             self.expect_punct('{')?;

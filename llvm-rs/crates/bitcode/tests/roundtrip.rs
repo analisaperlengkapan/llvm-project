@@ -962,7 +962,7 @@ $"quoted name" = comdat any
 @samesize = global i32 4, comdat($samesize)
 @"quoted global" = global i32 5, comdat($"quoted name")
 
-define void @any() comdat {
+define void @f() comdat($any) {
   ret void
 }
 "#;
@@ -991,7 +991,7 @@ define void @any() comdat {
     let printed = print_module(&read);
     assert!(printed.contains("$largest = comdat largest"));
     assert!(printed.contains("@\"quoted global\" = global i32 5, comdat($\"quoted name\")"));
-    assert!(printed.contains("define void @any() comdat {"));
+    assert!(printed.contains("define void @f() comdat($any) {"));
 }
 
 #[test]
