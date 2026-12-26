@@ -3214,7 +3214,11 @@ impl<'a> Writer<'a> {
         self.stream.begin_deferred_records(DEFERRED_CONSTANTS);
         let mut current_type = None;
         let constants = self.constants.clone();
+        // One buffer for the records of the expressions. The lists that can be
+        // long have their own, which is freed before the next constant.
+        let mut operands = Vec::new();
         for id in constants {
+            operands.clear();
             let constant = self.module.constant(id).clone();
             let type_id = self.type_index(constant.ty)?;
             if current_type != Some(type_id) {
@@ -3242,7 +3246,7 @@ impl<'a> Writer<'a> {
                     if bits > 64 {
                         let low = value as u64;
                         let high = (value >> 64) as u64;
-                        let mut operands = vec![encode_signed(low as i64)];
+                        operands.push(encode_signed(low as i64));
                         if high != 0 {
                             operands.push(encode_signed(high as i64));
                         }
@@ -3280,7 +3284,7 @@ impl<'a> Writer<'a> {
                             ptr,
                             indices,
                         } = *gep;
-                        let mut operands = vec![self.type_index(source_ty)? as u64];
+                        operands.push(self.type_index(source_ty)? as u64);
                         if let Some((lower, upper)) = inrange {
                             operands.push(u64::from(flags));
                             operands.push(64);
@@ -3365,11 +3369,9 @@ impl<'a> Writer<'a> {
                         rhs,
                         flags,
                     } => {
-                        let mut operands = vec![
-                            binop_code(op) as u64,
-                            self.operand_value_id(&lhs)? as u64,
-                            self.operand_value_id(&rhs)? as u64,
-                        ];
+                        operands.push(binop_code(op) as u64);
+                        operands.push(self.operand_value_id(&lhs)? as u64);
+                        operands.push(self.operand_value_id(&rhs)? as u64);
                         if flags != 0 {
                             operands.push(u64::from(flags));
                         }
@@ -3397,7 +3399,6 @@ impl<'a> Writer<'a> {
                         self.stream.emit_record(CST_CE_EXTRACTELT, &operands);
                     }
                     ConstExpr::ShuffleVector { lhs, rhs, mask } => {
-                        let mut operands = Vec::with_capacity(4);
                         let code = if lhs.ty == constant.ty {
                             CST_CE_SHUFFLEVEC
                         } else {
@@ -3409,17 +3410,16 @@ impl<'a> Writer<'a> {
                         operands.push(self.operand_value_id(&mask)? as u64);
                         self.stream.emit_record(code, &operands);
                     }
-                    ConstExpr::Ptrauth { operands } => {
-                        let mut values = Vec::with_capacity(operands.len());
-                        for operand in operands {
-                            values.push(self.operand_value_id(&operand)? as u64);
+                    ConstExpr::Ptrauth { operands: values } => {
+                        for value in values {
+                            operands.push(self.operand_value_id(&value)? as u64);
                         }
-                        let code = if values.len() == 5 {
+                        let code = if operands.len() == 5 {
                             CST_PTRAUTH2
                         } else {
                             CST_PTRAUTH
                         };
-                        self.stream.emit_record(code, &values);
+                        self.stream.emit_record(code, &operands);
                     }
                 },
                 ConstKind::BlockAddress { function, block } => {

@@ -8878,16 +8878,19 @@ impl Module {
                     }
                     _ => {}
                 }
-                let kind = self.constant(value).kind.clone();
+                // Look at the kind, do not copy it: a vector has many elements,
+                // and a chain of casts meets it at every level.
+                let int = match self.constant(value).kind {
+                    ConstKind::Int(value) => Some(value),
+                    _ => None,
+                };
                 match op {
                     CastOp::Trunc | CastOp::ZExt => {
                         let bits = self.types.get(ty).int_bits()?;
                         if bits == 0 || bits > 128 {
                             return None;
                         }
-                        let ConstKind::Int(value) = kind else {
-                            return None;
-                        };
+                        let value = int?;
                         Some(self.const_int(ty, value & int_mask(bits)))
                     }
                     CastOp::SExt => {
@@ -8896,26 +8899,22 @@ impl Module {
                         if bits == 0 || bits > 128 || source_bits == 0 || source_bits > 128 {
                             return None;
                         }
-                        let ConstKind::Int(value) = kind else {
-                            return None;
-                        };
+                        let value = int?;
                         Some(self.const_int(
                             ty,
                             (sign_extend(value & int_mask(source_bits), source_bits) as u128)
                                 & int_mask(bits),
                         ))
                     }
-                    CastOp::IntToPtr if matches!(kind, ConstKind::Int(0)) => {
-                        Some(self.const_null(ty))
-                    }
-                    CastOp::PtrToInt if matches!(kind, ConstKind::Null) => {
+                    CastOp::IntToPtr if int == Some(0) => Some(self.const_null(ty)),
+                    CastOp::PtrToInt if matches!(self.constant(value).kind, ConstKind::Null) => {
                         Some(self.const_int(ty, 0))
                     }
                     CastOp::BitCast => {
                         if let ConstKind::Expr(ConstExpr::Cast {
                             op: CastOp::BitCast,
                             value: inner,
-                        }) = self.constant(value).kind.clone()
+                        }) = self.constant(value).kind
                             && let Some(inner_id) = operand_const_id(inner)
                             && self.bitcast_pair_folds(self.constant(inner_id).ty, ty)
                             // Case 18 also allows a pointer to a pointer

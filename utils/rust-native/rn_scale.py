@@ -1384,6 +1384,13 @@ def nested_vector_bitcasts(n):
     return f"@g = global <{n} x {ty}> {value}\n"
 
 
+@shape(2000, rust_only=True)
+def deeply_nested_vector_bitcasts(n):
+    # At 8 * 500 a copy of the vector per level still takes less time than
+    # the probe looks at. C++ overflows its stack on this many levels.
+    return nested_vector_bitcasts(n)
+
+
 @shape(1000, rust_only=True)
 def phi_removed_constexprs(n):
     # `or` is no longer a constant expression: C++ rejects the text, while
@@ -1637,8 +1644,8 @@ def nested_constants(n):
     return s
 
 
-for generator, base in rn_bitcode_shapes.SHAPES:
-    shape(base)(generator)
+for generator, base, *reader_only in rn_bitcode_shapes.SHAPES:
+    shape(base, reader_only=any(reader_only))(generator)
 
 
 def pin_to_one_cpu() -> None:
@@ -1757,9 +1764,10 @@ def measure(
     if isinstance(generated, bytes):
         bitcode = args.out / f"{name}-{size}.bc"
         bitcode.write_bytes(generated)
-        record("rust dis", [str(rust / "llvm-dis-rust"), "-o", os.devnull, str(bitcode)])
+        if not reader_only:
+            record("rust dis", [str(rust / "llvm-dis-rust"), "-o", os.devnull, str(bitcode)])
         record("rust dis -d", [str(rust / "llvm-dis-rust"), "-disable-output", str(bitcode)])
-        if args.cxx_bin and not rust_only:
+        if args.cxx_bin and not rust_only and not reader_only:
             record("C++ dis", [str(args.cxx_bin / "llvm-dis"), "-o", os.devnull, str(bitcode)])
         return times, errors, input_bytes, commands
     source = args.out / f"{name}-{size}.ll"
