@@ -1011,12 +1011,27 @@ pub struct Module {
     /// derived from. One upgrade pass can add many locals to one function;
     /// scanning every local for each would be quadratic.
     fresh_local_slots: FastHashMap<FuncId, (usize, u32)>,
+    /// Declarations that an upgrade replaced and what took their calls, in
+    /// the order of the calls. The parser reads it to order the module.
+    replaced_functions: Vec<Replacement>,
     /// Decimal text for printer-only local slots, indexed by slot.
     slot_text: String,
     slot_text_starts: Vec<u32>,
     sync_scopes: Vec<Symbol>,
     sync_scope_ids: FastHashMap<Symbol, u8>,
     pub use_list_orders: Vec<UseListOrder>,
+}
+
+/// A function that takes a call of a declaration that an upgrade replaced.
+#[derive(Clone, Debug)]
+pub(crate) struct Replacement {
+    pub(crate) old: FuncId,
+    pub(crate) new: FuncId,
+    /// Where the call is; `None` when `new` takes all calls.
+    pub(crate) caller: Option<FuncId>,
+    /// Grows with the place of the call in the caller. All that one call
+    /// becomes has the same number.
+    pub(crate) call: u32,
 }
 
 fn ids_in_order<K: Copy>(ids: &[K], order: &[u32], index: impl Fn(K) -> usize) -> bool {
@@ -6937,9 +6952,58 @@ impl Module {
             );
             function.set_inst_result(item.inst, None);
         }
-        for function in self.functions.values_mut() {
+        self.flush_inst_replacements();
+    }
+
+    /// Rebuilds every block with deferred replacements, once per block, and
+    /// records which function each new call calls instead of the old one.
+    pub(crate) fn flush_inst_replacements(&mut self) {
+        for (index, function) in self.functions.values_mut().enumerate() {
+            let id = FuncId::from_raw(index as u32);
+            function.record_callee_replacements(id, &mut self.replaced_functions);
             function.flush_inst_replacements();
         }
+    }
+
+    /// Records that `new` takes a call of `old` in `caller`, or all of them.
+    pub(crate) fn record_replacement(&mut self, old: FuncId, new: FuncId, caller: Option<FuncId>) {
+        if old != new {
+            let call = self.replaced_functions.len() as u32;
+            self.replaced_functions.push(Replacement {
+                old,
+                new,
+                caller,
+                call,
+            });
+        }
+    }
+
+    /// Makes `id` a new declaration of type `ty`: it keeps the name and
+    /// nothing else.
+    pub(crate) fn redeclare_function(&mut self, id: FuncId, ty: TypeId) -> &mut Function {
+        let signature: Vec<(Option<Symbol>, TypeId)> = match self.types.get(ty) {
+            Type::Function { params, .. } => params.iter().map(|&ty| (None, ty)).collect(),
+            _ => Vec::new(),
+        };
+        let mut function = Function::new(self.functions[id].name, ty);
+        function.replace_signature(ty, &signature);
+        function.addrspace = self.program_address_space();
+        self.functions[id] = function;
+        &mut self.functions[id]
+    }
+
+    /// The declarations that upgrades replaced as a whole, with what has their
+    /// place.
+    pub(crate) fn replaced_declarations(&self) -> FastHashMap<FuncId, FuncId> {
+        self.replaced_functions
+            .iter()
+            .filter(|replacement| replacement.caller.is_none())
+            .map(|replacement| (replacement.old, replacement.new))
+            .collect()
+    }
+
+    pub(crate) fn take_replaced_functions(&mut self) -> Vec<Replacement> {
+        std::mem::take(&mut self.replaced_functions)
     }
 
     pub fn upgrade_clang_arc_use(&mut self) {
@@ -7173,10 +7237,8 @@ impl Module {
             if from == to {
                 continue;
             }
-            let old_name = self.functions[from].name;
-            self.remove_function_name_if_matches(old_name, from);
-            self.functions[from].ty = INVALID_TYPE;
-            self.functions[from].is_placeholder = true;
+            self.record_replacement(from, to, None);
+            self.retire_function(from);
         }
     }
 
@@ -7398,6 +7460,9 @@ impl Module {
     pub fn retire_function(&mut self, id: FuncId) {
         let name = self.functions[id].name;
         self.remove_function_name_if_matches(name, id);
+        // No upgrade that looks for a name must find it again. The verifier
+        // ignores this name.
+        self.functions[id].name = self.intern(".remangle.retired");
         self.functions[id].ty = INVALID_TYPE;
         self.functions[id].is_placeholder = true;
     }
@@ -8150,7 +8215,9 @@ impl Module {
                 .map(|(id, _)| id),
         );
         if !ids_in_order(&ids, &self.function_order, |id| id.index()) {
-            ids.sort_unstable_by_key(|id| {
+            // The stable sort merges runs: a few functions that moved to the
+            // end cost no more than a walk.
+            ids.sort_by_key(|id| {
                 self.function_order
                     .get(id.index())
                     .copied()

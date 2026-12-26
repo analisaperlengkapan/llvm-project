@@ -17,14 +17,14 @@ use llvm_rust_ir::summary::{
 };
 use llvm_rust_ir::ty::INVALID_TYPE;
 use llvm_rust_ir::{
-    AggregateIndices, AtomicOrdering, AtomicRmwOp, Attribute, AttributeFilter, BinOp, BlockId,
-    CallData, CastOp, CmpXchgData, CodeModel, ComdatSelection, ConstExpr, ConstId, ConstKind,
-    Constant, DllStorageClass, FastMath, FcmpPred, FuncId, Function, GLOBAL_SANITIZE_ALL, GepExpr,
-    GepIndex, Global, GlobalId, GlobalKind, IcmpPred, InlineAsmData, InsertValueData, InstId,
-    InstKind, IntFlags, LandingPadClause, Linkage, LocalId, Metadata, MetadataAttachment,
-    MetadataId, MetadataOperand, Module, Operand, OperandBundle, OperandKind, SyncScope, TailKind,
-    ThreadLocal, Type, TypeId, UseListOrder, UseListTarget, Visibility, append_metadata_attachment,
-    canonicalize_section_name, decode_name_bytes,
+    AtomicOrdering, AtomicRmwOp, Attribute, AttributeFilter, BinOp, BlockId, CallData, CastOp,
+    CmpXchgData, CodeModel, ComdatSelection, ConstExpr, ConstId, ConstKind, Constant,
+    DllStorageClass, FastMath, FcmpPred, FuncId, Function, GLOBAL_SANITIZE_ALL, GepExpr, GepIndex,
+    Global, GlobalId, GlobalKind, IcmpPred, InlineAsmData, InsertValueData, InstId, InstKind,
+    IntFlags, LandingPadClause, Linkage, Metadata, MetadataAttachment, MetadataId, MetadataOperand,
+    Module, Operand, OperandBundle, OperandKind, SyncScope, TailKind, ThreadLocal, Type, TypeId,
+    UseListOrder, UseListTarget, Visibility, append_metadata_attachment, canonicalize_section_name,
+    decode_name_bytes,
 };
 use llvm_rust_support::{ClearForReuse, Error, FastHashMap, FastHashSet, Result, Symbol};
 
@@ -704,7 +704,7 @@ fn read_bitcode_named_impl(
     reader.upgrade_legacy_mem_intrinsics();
     reader.upgrade_strictfp_calls()?;
     reader.remangle_legacy_pointer_intrinsics();
-    reader.upgrade_struct_return_intrinsics()?;
+    llvm_rust_ir::upgrade_struct_returns(&mut reader.module);
     reader.module.fold_trivial_constants();
     reader.module.expand_removed_const_exprs();
     reader.upgrade_global_ctors_dtors();
@@ -3276,229 +3276,6 @@ impl Reader {
             }
         }
         Ok(())
-    }
-
-    fn upgrade_struct_return_intrinsics(&mut self) -> Result<()> {
-        let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
-        let mut targets = Vec::new();
-        for fid in functions {
-            let function = &self.module.functions[fid];
-            if !function.is_declaration {
-                continue;
-            }
-            let name = self.module.name(function.name);
-            if !is_struct_return_intrinsic(name) {
-                continue;
-            }
-            if !self.module.types.is_valid(function.ty) {
-                continue;
-            }
-            let (ret, varargs) = match self.module.types.get(function.ty) {
-                Type::Function { ret, varargs, .. } => (*ret, *varargs),
-                _ => continue,
-            };
-            if !self.module.types.is_valid(ret) {
-                continue;
-            }
-            let fields = match self.module.types.get(ret) {
-                Type::Struct {
-                    fields,
-                    packed: false,
-                    name: Some(_),
-                } => fields,
-                _ => continue,
-            };
-            if fields.is_empty() {
-                continue;
-            }
-            targets.push((fid, ret, function.ty, varargs));
-        }
-        if targets.is_empty() {
-            return Ok(());
-        }
-        let call_sites = self.call_sites_by_callee();
-        type Expansion = (TypeId, TypeId, ConstId, Vec<TypeId>, Vec<AggregateIndices>);
-        let mut expansions: FastHashMap<(TypeId, TypeId), Expansion> = FastHashMap::default();
-        // One block rewrite and one caller rewrite after every target: doing
-        // either per target made a caller with many struct-return calls
-        // quadratic.
-        let mut pending_replacements: FastHashMap<FuncId, FastHashMap<LocalId, LocalId>> =
-            FastHashMap::default();
-        // Per block: the flat list of inserted instructions and the
-        // (old instruction, start, length) ranges that replace calls in it.
-        // One Vec per block instead of one per call keeps a caller with many
-        // struct-return calls from allocating a small Vec for every call.
-        let mut expansions_by_block: FastHashMap<
-            (FuncId, BlockId),
-            (Vec<InstId>, Vec<(InstId, u32, u32)>),
-        > = FastHashMap::default();
-        let mut original_blocks: FastHashMap<(FuncId, BlockId), Vec<InstId>> =
-            FastHashMap::default();
-        for (fid, old_ret, old_fn_ty, varargs) in targets {
-            let (literal, new_fn_ty, poison, fields, field_indices) =
-                expansions.entry((old_ret, old_fn_ty)).or_insert_with(|| {
-                    let fields = match self.module.types.get(old_ret) {
-                        Type::Struct { fields, .. } => fields.clone(),
-                        _ => unreachable!("target return type is a struct"),
-                    };
-                    let literal = self.module.types.intern(Type::Struct {
-                        fields: fields.clone(),
-                        packed: false,
-                        name: None,
-                    });
-                    let params = match self.module.types.get(old_fn_ty) {
-                        Type::Function { params, .. } => params.clone(),
-                        _ => unreachable!("target function type is a function"),
-                    };
-                    let new_fn_ty = self.module.types.function(literal, params, varargs);
-                    let poison = self.module.const_poison(old_ret);
-                    let field_indices = (0..fields.len())
-                        .map(|index| Arc::from([index as u32]))
-                        .collect();
-                    (literal, new_fn_ty, poison, fields, field_indices)
-                });
-            let (literal, new_fn_ty, poison) = (*literal, *new_fn_ty, *poison);
-            self.module.functions[fid].ty = new_fn_ty;
-
-            let sites = call_sites.get(fid);
-            for &(caller, block, inst) in sites {
-                if !matches!(
-                    &self.module.functions[caller].insts[inst].kind,
-                    InstKind::Call { data, .. }
-                        if matches!(
-                            data.callee.kind(),
-                            OperandKind::Function(callee) if callee == fid
-                        )
-                ) {
-                    continue;
-                }
-                original_blocks
-                    .entry((caller, block))
-                    .or_insert_with(|| self.module.functions[caller].blocks[block].insts.clone());
-                let (added, ranges) = expansions_by_block.entry((caller, block)).or_default();
-                let start = added.len() as u32;
-                let (old_local, result) = self.expand_struct_return_call(
-                    caller,
-                    block,
-                    inst,
-                    old_ret,
-                    poison,
-                    literal,
-                    fields,
-                    field_indices,
-                    new_fn_ty,
-                    added,
-                )?;
-                ranges.push((inst, start, added.len() as u32 - start));
-                pending_replacements
-                    .entry(caller)
-                    .or_default()
-                    .insert(old_local, result);
-            }
-        }
-        for ((caller, block), (added, ranges)) in expansions_by_block {
-            let base = original_blocks
-                .remove(&(caller, block))
-                .expect("every expanded block was captured");
-            let expansion_at: FastHashMap<InstId, (u32, u32)> = ranges
-                .into_iter()
-                .map(|(inst, start, length)| (inst, (start, length)))
-                .collect();
-            let mut order = Vec::with_capacity(base.len() + added.len());
-            for inst in base {
-                if let Some(&(start, length)) = expansion_at.get(&inst) {
-                    order.extend_from_slice(&added[start as usize..(start + length) as usize]);
-                } else {
-                    order.push(inst);
-                }
-            }
-            self.module.functions[caller].blocks[block].insts = order;
-        }
-        for (caller, replacements) in pending_replacements {
-            self.module.replace_local_uses_many(caller, &replacements);
-        }
-        Ok(())
-    }
-
-    fn expand_struct_return_call(
-        &mut self,
-        caller: FuncId,
-        block: BlockId,
-        inst: InstId,
-        old_ret: TypeId,
-        poison: ConstId,
-        literal: TypeId,
-        fields: &[TypeId],
-        field_indices: &[AggregateIndices],
-        new_fn_ty: TypeId,
-        added: &mut Vec<InstId>,
-    ) -> Result<(LocalId, LocalId)> {
-        let (old_local, mut call_inst) = {
-            let function = &mut self.module.functions[caller];
-            let old_local = function
-                .inst_result(inst)
-                .ok_or_else(|| Error::bitcode("struct-return call has no result"))?;
-            // The old call leaves the block and its result slot; the arena
-            // slot stays but nothing reads it again.
-            let call_inst = std::mem::replace(
-                &mut function.insts[inst],
-                llvm_rust_ir::Instruction::new(InstKind::Unreachable),
-            );
-            (old_local, call_inst)
-        };
-        let InstKind::Call { data, .. } = &mut call_inst.kind else {
-            return Err(Error::bitcode("struct-return site is not a call"));
-        };
-        data.ret_ty = literal;
-        data.fn_ty = new_fn_ty;
-        let mut aggregate = Operand::constant(old_ret, poison);
-        let function = &mut self.module.functions[caller];
-        let new_call = function.add_inst(block, call_inst);
-        // The new call keeps the old one's attachments and debug records, as
-        // a copy: the old call leaves the block but keeps its slot.
-        if function.inst_metadata.has_metadata(inst) {
-            let attachments = function.inst_metadata.all_metadata(inst);
-            function.inst_metadata.set_metadata(new_call, attachments);
-        }
-        if !function.inst_metadata.debug_records(inst).is_empty() {
-            let records = function.inst_metadata.debug_records(inst).to_vec();
-            function.inst_metadata.set_debug_records(new_call, records);
-        }
-        let call_local = function.add_local(None, literal, new_call);
-        function.set_inst_result(new_call, Some(call_local));
-        added.push(new_call);
-        for (index, &field_ty) in fields.iter().enumerate() {
-            let extract = function.add_inst(
-                block,
-                llvm_rust_ir::Instruction::new(InstKind::ExtractValue {
-                    aggregate: Operand::local(literal, call_local),
-                    indices: Arc::clone(&field_indices[index]),
-                }),
-            );
-            let extracted = function.add_local(None, field_ty, extract);
-            function.set_inst_result(extract, Some(extracted));
-            let insert = function.add_inst(
-                block,
-                llvm_rust_ir::Instruction::new(InstKind::InsertValue {
-                    data: Box::new(InsertValueData {
-                        aggregate,
-                        value: Operand::local(field_ty, extracted),
-                        indices: Arc::clone(&field_indices[index]),
-                    }),
-                }),
-            );
-            let inserted = function.add_local(None, old_ret, insert);
-            function.set_inst_result(insert, Some(inserted));
-            aggregate = Operand::local(old_ret, inserted);
-            added.push(extract);
-            added.push(insert);
-        }
-        let result = match aggregate.kind() {
-            OperandKind::Local(local) => local,
-            _ => return Err(Error::bitcode("struct-return expansion produced no value")),
-        };
-        self.module.functions[caller].set_inst_result(inst, None);
-        Ok((old_local, result))
     }
 
     /// Collects every call, invoke and callbr by the function it calls, so a
@@ -12167,13 +11944,6 @@ fn fcmp_from_code(code: u32) -> Result<FcmpPred> {
         15 => FcmpPred::True,
         _ => return Err(Error::bitcode(format!("unknown fcmp predicate {code}"))),
     })
-}
-
-/// Intrinsics whose signature returns a struct made of several values. LLVM
-/// upgrades only these when old bitcode spells the return type as a named
-/// struct; overloaded struct returns such as `llvm.ssa.copy` stay untouched.
-fn is_struct_return_intrinsic(name: &str) -> bool {
-    name.starts_with("llvm.aarch64.neon.ld") || name.starts_with("llvm.arm.neon.vld")
 }
 
 fn decode_summary_flags(raw: u64, version: u64) -> SummaryFlags {

@@ -19,6 +19,7 @@ cd llvm-rs && cargo xtask oracle              # rebuild both oracle builds
 cargo xtask lit --check                       # classify new failures
 cargo xtask diff
 cargo xtask upstream-delta --write            # status/upstream-backlog.md
+python3 ../utils/rust-native/gen_intrinsics.py  # intrinsic names, types, attributes
 ```
 
 `sync-upstream.sh`:
@@ -61,6 +62,12 @@ Rust writer did not write the record, so the C++ `llvm-dis` printed `!guid`
 on everything it read. The differential harness showed it at once (109
 failures with a `!guid`-only diff), and it became the first backlog item of
 M1.
+
+`gen_intrinsics.py` writes `crates/ir/src/intrinsic_attrs.rs` with the new
+oracle's `llvm-min-tblgen`. Until it runs, an intrinsic that upstream added is
+unknown to the port, and one whose types changed is checked against the old
+types; `--check` tells whether the table is current. The daily job does not
+run it.
 
 ## Shallow clones
 

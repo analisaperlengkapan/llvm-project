@@ -1,0 +1,282 @@
+//! What the verifier checks about a call of one particular intrinsic:
+//! the ported cases of `Verifier::visitIntrinsicCall` and
+//! `AMDGPUVerifier::visitIntrinsicCall`.
+
+use llvm_rust_support::Error;
+
+use crate::constant::ConstKind;
+use crate::inst::CallData;
+use crate::intrinsic_types::Intrinsic;
+use crate::module::Module;
+use crate::ty::{Type, TypeId};
+use crate::value::{Operand, OperandKind};
+use crate::verify::{VerifyError, with_arg_dump, without_dump};
+
+/// How the names of the intrinsics below start.
+const CHECKED: &[&str] = &[
+    "llvm.is.fpclass",
+    "llvm.vp.is.fpclass",
+    "llvm.stepvector",
+    "llvm.sponentry",
+    "llvm.mask.beforefirst",
+    "llvm.vector.shuffle",
+    "llvm.vector.repeat",
+    "llvm.experimental.memset.pattern",
+    "llvm.amdgcn.mfma.scale.",
+    "llvm.amdgcn.wmma.",
+];
+
+/// Checks a call whose arguments already match its function type.
+pub(crate) fn verify_intrinsic_call(
+    module: &Module,
+    data: &CallData,
+    errors: &mut Vec<VerifyError>,
+) {
+    let OperandKind::Function(id) = data.callee.kind() else {
+        return;
+    };
+    let Some(function) = module.functions.try_get(id) else {
+        return;
+    };
+    let name = module.name(function.name);
+    // Most calls are of none of these: look the others up only.
+    if !CHECKED.iter().any(|prefix| name.starts_with(prefix)) {
+        return;
+    }
+    // C++ replaces this one by llvm.is.fpclass, which has an immediate mask.
+    if name.starts_with("llvm.vp.is.fpclass.") {
+        if let Some(mask) = data.args.get(1) {
+            match integer(module, *mask) {
+                Some(mask) => errors.extend(fpclass_mask_error(mask)),
+                None => errors.push(with_arg_dump(
+                    Error::verify("immarg operand has non-immediate parameter"),
+                    1,
+                )),
+            }
+        }
+        return;
+    }
+    let Some(intrinsic) = Intrinsic::lookup(name) else {
+        return;
+    };
+    // The declaration has the error if this is no signature.
+    if intrinsic
+        .match_signature(&module.types, data.fn_ty)
+        .is_err()
+    {
+        return;
+    }
+    let call = Call { module, data };
+    let error = match intrinsic.base_name() {
+        "llvm.is.fpclass" => call.fpclass(),
+        "llvm.stepvector" => call.stepvector(),
+        "llvm.sponentry" => call.sponentry(),
+        "llvm.mask.beforefirst" => call.mask_beforefirst(),
+        "llvm.vector.shuffle" => call.vector_shuffle(),
+        "llvm.vector.repeat" => call.vector_repeat(),
+        "llvm.experimental.memset.pattern" => call.memset_pattern(),
+        "llvm.amdgcn.mfma.scale.f32.16x16x128.f8f6f4"
+        | "llvm.amdgcn.mfma.scale.f32.32x32x64.f8f6f4" => call.scaled_matrices(&MFMA_SCALE),
+        "llvm.amdgcn.wmma.f32.16x16x128.f8f6f4"
+        | "llvm.amdgcn.wmma.scale.f32.16x16x128.f8f6f4"
+        | "llvm.amdgcn.wmma.scale16.f32.16x16x128.f8f6f4" => call.scaled_matrices(&WMMA_SCALE),
+        _ => None,
+    };
+    errors.extend(error);
+}
+
+/// The integer that an operand is, if it is a constant one.
+fn integer(module: &Module, operand: Operand) -> Option<u128> {
+    let OperandKind::Const(id) = operand.kind() else {
+        return None;
+    };
+    match module.constant(id).kind {
+        ConstKind::Int(value) => Some(value),
+        _ => None,
+    }
+}
+
+/// The test mask has only the ten FPClassTest bits. C++ reports it with no
+/// value after it.
+fn fpclass_mask_error(mask: u128) -> Option<VerifyError> {
+    (mask & !0x3ff != 0).then(|| {
+        without_dump(Error::verify(
+            "unsupported bits for llvm.is.fpclass test mask",
+        ))
+    })
+}
+
+/// The operands of an AMDGPU matrix instruction whose elements are small
+/// floating-point numbers packed in i32 vectors.
+struct PackedMatrices {
+    /// The two matrices, by argument number.
+    sources: [usize; 2],
+    /// The number of each one's element format.
+    formats: [usize; 2],
+    format_errors: [&'static str; 2],
+    /// The sizes a matrix may have, and the size that the 8-bit, the 6-bit and
+    /// the 4-bit formats need.
+    sizes: [u32; 3],
+}
+
+const MFMA_SCALE: PackedMatrices = PackedMatrices {
+    sources: [0, 1],
+    formats: [3, 4],
+    format_errors: [
+        "invalid value for cbsz format",
+        "invalid value for blgp format",
+    ],
+    sizes: [8, 6, 4],
+};
+
+const WMMA_SCALE: PackedMatrices = PackedMatrices {
+    sources: [1, 3],
+    formats: [0, 2],
+    format_errors: ["invalid value for matrix format"; 2],
+    sizes: [16, 12, 8],
+};
+
+struct Call<'a> {
+    module: &'a Module,
+    data: &'a CallData,
+}
+
+impl Call<'_> {
+    fn arg_type(&self, index: usize) -> Option<&Type> {
+        Some(self.module.types.get(self.data.args.get(index)?.ty))
+    }
+
+    fn result(&self) -> &Type {
+        self.module.types.get(self.data.ret_ty)
+    }
+
+    fn scalar_bits(&self, ty: &Type) -> Option<u32> {
+        match ty {
+            Type::Vector { elem, .. } => self.module.types.get(*elem).int_bits(),
+            other => other.int_bits(),
+        }
+    }
+
+    fn fpclass(&self) -> Option<VerifyError> {
+        fpclass_mask_error(integer(self.module, *self.data.args.get(1)?)?)
+    }
+
+    fn stepvector(&self) -> Option<VerifyError> {
+        (self.scalar_bits(self.result())? < 8).then(|| {
+            Error::verify(
+                "stepvector only supported for vectors of integers with a bitwidth of at least 8.",
+            )
+        })
+    }
+
+    fn sponentry(&self) -> Option<VerifyError> {
+        let stack = self.module.alloca_address_space();
+        (!matches!(self.result(), Type::Pointer(addrspace) if *addrspace == stack))
+            .then(|| Error::verify("llvm.sponentry must return a pointer to the stack"))
+    }
+
+    fn mask_beforefirst(&self) -> Option<VerifyError> {
+        (self.scalar_bits(self.result()) != Some(1))
+            .then(|| Error::verify("mask.beforefirst element type must be i1"))
+    }
+
+    fn vector_shuffle(&self) -> Option<VerifyError> {
+        let count = |ty: &Type| match ty {
+            Type::Vector { len, scalable, .. } => Some((*len, *scalable)),
+            _ => None,
+        };
+        (count(self.arg_type(1)?) != count(self.result())).then(|| {
+            Error::verify(
+                "vector_shuffle mask must have the same number of elements as the result.",
+            )
+        })
+    }
+
+    fn vector_repeat(&self) -> Option<VerifyError> {
+        let Type::Vector {
+            elem,
+            len,
+            scalable: false,
+        } = self.arg_type(0)?
+        else {
+            return Some(Error::verify(
+                "vector_repeat argument must be a fixed-length vector.",
+            ));
+        };
+        let Type::Vector {
+            elem: result_elem,
+            len: result_len,
+            scalable: true,
+        } = self.result()
+        else {
+            return Some(Error::verify(
+                "vector_repeat result must be a scalable vector.",
+            ));
+        };
+        if elem != result_elem {
+            return Some(Error::verify(
+                "vector_repeat argument and result must have the same element type.",
+            ));
+        }
+        (len != result_len).then(|| {
+            Error::verify(
+                "vector_repeat argument and result must have the same minimum element count.",
+            )
+        })
+    }
+
+    fn memset_pattern(&self) -> Option<VerifyError> {
+        let pattern: TypeId = self.data.args.get(1)?.ty;
+        if !self.module.is_sized_type(pattern) {
+            return Some(Error::verify(
+                "unsized types cannot be used as memset patterns",
+            ));
+        }
+        let size = self.module.type_store_size(pattern);
+        if size == 0 {
+            return Some(Error::verify(
+                "zero-sized types cannot be used as memset patterns",
+            ));
+        }
+        (size != self.module.type_alloc_size(pattern)).then(|| {
+            Error::verify("memset pattern type must have equal store and allocation sizes")
+        })
+    }
+
+    fn scaled_matrices(&self, matrices: &PackedMatrices) -> Option<VerifyError> {
+        let mut needed = [0; 2];
+        for (at, &index) in matrices.formats.iter().enumerate() {
+            needed[at] = match integer(self.module, *self.data.args.get(index)?)? {
+                0 | 1 => matrices.sizes[0],
+                2 | 3 => matrices.sizes[1],
+                4 => matrices.sizes[2],
+                _ => return Some(Error::verify(matrices.format_errors[at])),
+            };
+        }
+        let mut lengths = [0; 2];
+        for (at, &index) in matrices.sources.iter().enumerate() {
+            lengths[at] = match self.arg_type(index)? {
+                Type::Vector {
+                    elem,
+                    len,
+                    scalable: false,
+                } if matches!(self.module.types.get(*elem), Type::Int(32))
+                    && matrices.sizes.contains(len) =>
+                {
+                    *len
+                }
+                _ => {
+                    let [large, middle, small] = matrices.sizes;
+                    return Some(Error::verify(format!(
+                        "operand {index} must be {small}, {middle} or {large} element i32 vector"
+                    )));
+                }
+            };
+        }
+        lengths
+            .iter()
+            .zip(needed)
+            .any(|(&length, needed)| length < needed)
+            .then(|| Error::verify("invalid vector type for format"))
+    }
+}

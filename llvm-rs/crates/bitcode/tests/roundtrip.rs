@@ -3799,7 +3799,7 @@ next:
 #[test]
 fn named_struct_return_intrinsic_upgrades_to_literal_struct() {
     let source = r#"
-%struct.S = type { i32, i32 }
+%struct.S = type { <8 x i8>, <8 x i8> }
 
 declare %struct.S @llvm.aarch64.neon.ld2.v8i8.p0(ptr)
 
@@ -3814,11 +3814,11 @@ define %struct.S @f(ptr %A) {
     verify_module(&read).expect("verify upgraded named struct return");
     let text = print_module(&read);
     assert!(
-        text.contains("call { i32, i32 } @llvm.aarch64.neon.ld2.v8i8.p0(ptr %A)"),
+        text.contains("call { <8 x i8>, <8 x i8> } @llvm.aarch64.neon.ld2.v8i8.p0(ptr %A)"),
         "call return type was not upgraded:\n{text}"
     );
     assert!(
-        text.contains("extractvalue { i32, i32 }"),
+        text.contains("extractvalue { <8 x i8>, <8 x i8> }"),
         "struct field extraction missing:\n{text}"
     );
     assert!(

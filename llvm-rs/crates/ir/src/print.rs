@@ -68,46 +68,30 @@ pub fn print_module(module: &Module) -> String {
     result
 }
 
-/// The text of each wanted instruction as [`print_module`] prints it: two
-/// leading spaces, its result, its operands and its attachments, numbered
-/// as in the whole module. The verifier prints it after a message, as
-/// C++'s `CheckFailed` does. One print of the module serves every
-/// instruction.
-pub(crate) fn instruction_texts(
-    module: &Module,
+/// The parts of the module's text that the verifier prints after a message,
+/// as C++'s `CheckFailed` does. One print of the module serves all of them.
+#[derive(Default)]
+struct Capture {
+    /// The instructions wanted, and the text of each as [`print_module`]
+    /// prints it: two leading spaces, its result, its operands and its
+    /// attachments, numbered as in the whole module.
     wanted: FastHashSet<(FuncId, InstId)>,
-    wanted_args: FastHashSet<(FuncId, InstId, u32)>,
-) -> (
-    FastHashMap<(FuncId, InstId), String>,
-    FastHashMap<(FuncId, InstId, u32), String>,
-) {
-    let mut capture = InstructionCapture {
-        wanted,
-        wanted_args,
-        texts: FastHashMap::default(),
-        arg_texts: FastHashMap::default(),
-    };
-    let mut out = String::new();
-    // Each function's text is dropped once printed; only the captures stay.
-    let _ = print_module_into(module, &mut out, &mut |_| Ok(()), true, Some(&mut capture));
-    (capture.texts, capture.arg_texts)
-}
-
-/// The instructions `instruction_texts` wants, and their text once printed;
-/// and the call arguments it wants, each as `<type> <value>` (C++'s
-/// `printAsOperand` with its type).
-struct InstructionCapture {
-    wanted: FastHashSet<(FuncId, InstId)>,
-    wanted_args: FastHashSet<(FuncId, InstId, u32)>,
     texts: FastHashMap<(FuncId, InstId), String>,
+    /// The call arguments wanted, and each as `<type> <value>` (C++'s
+    /// `printAsOperand` with its type).
+    wanted_args: FastHashSet<(FuncId, InstId, u32)>,
     arg_texts: FastHashMap<(FuncId, InstId, u32), String>,
+    /// The declarations wanted, and each with the comment above it.
+    wanted_declarations: FastHashSet<FuncId>,
+    declaration_texts: FastHashMap<FuncId, String>,
 }
 
 /// The values the verifier prints after its messages: instructions (and
-/// call arguments), which need a print of the functions, and the rest,
-/// which need only the module's metadata numbering.
+/// call arguments) and declarations, which need a print of the functions,
+/// and the rest, which need only the module's metadata numbering.
 #[derive(Default)]
 pub(crate) struct DumpRequest {
+    declarations: FastHashSet<FuncId>,
     insts: FastHashSet<(FuncId, InstId)>,
     args: FastHashSet<(FuncId, InstId, u32)>,
     others: FastHashSet<Dump>,
@@ -122,6 +106,9 @@ impl DumpRequest {
                     self.args.insert((func, inst, index));
                 }
             }
+            Dump::Declaration(func) => {
+                self.declarations.insert(func);
+            }
             Dump::Number(_) => {}
             other => {
                 self.others.insert(other);
@@ -130,13 +117,14 @@ impl DumpRequest {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.insts.is_empty() && self.others.is_empty()
+        self.insts.is_empty() && self.declarations.is_empty() && self.others.is_empty()
     }
 }
 
 /// The lines printed for each requested value.
 #[derive(Default)]
 pub(crate) struct DumpTexts {
+    declarations: FastHashMap<FuncId, String>,
     insts: FastHashMap<(FuncId, InstId), String>,
     args: FastHashMap<(FuncId, InstId, u32), String>,
     others: FastHashMap<Dump, Vec<String>>,
@@ -148,6 +136,7 @@ impl DumpTexts {
     pub(crate) fn push_text(&self, dump: Dump, notes: &mut Vec<String>) {
         match dump {
             Dump::Number(value) => notes.push(value.to_string()),
+            Dump::Declaration(func) => notes.extend(self.declarations.get(&func).cloned()),
             Dump::Inst(func, inst, arg) => {
                 if let Some(text) = arg.and_then(|index| self.args.get(&(func, inst, index))) {
                     notes.push(text.clone());
@@ -168,11 +157,17 @@ impl DumpTexts {
 /// Prints every requested value as C++'s `VerifierSupport::Write` does,
 /// numbered as in the whole module.
 pub(crate) fn dump_texts(module: &Module, request: DumpRequest) -> DumpTexts {
-    let (insts, args) = if request.insts.is_empty() {
-        Default::default()
-    } else {
-        instruction_texts(module, request.insts, request.args)
+    let mut capture = Capture {
+        wanted: request.insts,
+        wanted_args: request.args,
+        wanted_declarations: request.declarations,
+        ..Capture::default()
     };
+    if !capture.wanted.is_empty() || !capture.wanted_declarations.is_empty() {
+        let mut out = String::new();
+        // Each function's text is dropped once printed; only the captures stay.
+        let _ = print_module_into(module, &mut out, &mut |_| Ok(()), true, Some(&mut capture));
+    }
     let mut others = FastHashMap::default();
     if !request.others.is_empty() {
         let (_, ids) = metadata_numbering(module);
@@ -181,7 +176,7 @@ pub(crate) fn dump_texts(module: &Module, request: DumpRequest) -> DumpTexts {
             let mut text = String::new();
             let mut lines = Vec::with_capacity(1);
             match dump {
-                Dump::Inst(..) | Dump::Number(_) => continue,
+                Dump::Inst(..) | Dump::Declaration(_) | Dump::Number(_) => continue,
                 Dump::Metadata(id) => {
                     write_metadata_dump(module, id, &ids, &mut text);
                     lines.push(text);
@@ -258,8 +253,9 @@ pub(crate) fn dump_texts(module: &Module, request: DumpRequest) -> DumpTexts {
         }
     }
     DumpTexts {
-        insts,
-        args,
+        declarations: capture.declaration_texts,
+        insts: capture.texts,
+        args: capture.arg_texts,
         others,
     }
 }
@@ -335,7 +331,7 @@ fn print_module_into(
     out: &mut String,
     emit: &mut dyn FnMut(&str) -> std::io::Result<()>,
     chunked: bool,
-    capture: Option<&mut InstructionCapture>,
+    capture: Option<&mut Capture>,
 ) -> std::io::Result<()> {
     let program_addrspace = module.program_address_space();
     let mut emitted_blank = false;
@@ -684,6 +680,7 @@ fn print_module_into(
             out.push('\n');
         }
         first_function = false;
+        let start = out.len();
         let printed = function
             .attr_group()
             .and_then(|raw| group_map.get(&raw).copied())
@@ -723,6 +720,12 @@ fn print_module_into(
             chunked,
             out,
         )?;
+        if let Some(capture) = cache.capture.as_deref_mut()
+            && capture.wanted_declarations.contains(&id)
+        {
+            let text = out[start..].trim_end().to_string();
+            capture.declaration_texts.insert(id, text);
+        }
         if chunked && !out.is_empty() {
             emitted_blank = out.ends_with("\n\n");
             emit(out)?;
@@ -4235,7 +4238,8 @@ fn print_function(
             out.push(' ');
             write_attributes(out, module, &attrs);
         }
-        if function.local_name(index as u32).is_some() {
+        // A declaration shows the types only.
+        if !function.is_declaration && function.local_name(index as u32).is_some() {
             out.push_str(" %");
             write_local_name(out, module, function, index as u32);
         }
@@ -5847,8 +5851,8 @@ struct PrintCache<'a> {
     /// Block use-list orders grouped by function, so printing a function does
     /// not scan every order in the module.
     use_list_orders: FastHashMap<FuncId, Vec<UseListOrder>>,
-    /// Instructions whose text `instruction_texts` collects.
-    capture: Option<&'a mut InstructionCapture>,
+    /// The parts whose text `dump_texts` collects.
+    capture: Option<&'a mut Capture>,
 }
 
 /// The number of each metadata node that has one, and what printing the

@@ -10,6 +10,8 @@ use crate::inst::{
     AtomicOrdering, AtomicRmwOp, CallData, CastOp, CmpXchgData, FastMath, IcmpPred, InstKind,
     Instruction, MetadataAttachment, SyncScope, TailKind, alignment,
 };
+use crate::intrinsic_legacy::is_upgraded_signature;
+use crate::intrinsic_types::Intrinsic;
 use crate::module::{Metadata, Module};
 use crate::ty::{FloatKind, Type, TypeId};
 use crate::value::{Operand, OperandKind};
@@ -170,12 +172,21 @@ fn called_functions(module: &Module) -> FastHashSet<FuncId> {
     called
 }
 
-/// Whether `name`, declared with `param_count` parameters, is an NVVM
-/// intrinsic that AutoUpgrade.cpp replaces (upgradeIntrinsicFunction1).
-fn is_old(name: &str, param_count: usize) -> bool {
+/// Whether `function` is an NVVM intrinsic that AutoUpgrade.cpp replaces
+/// (upgradeIntrinsicFunction1).
+fn is_old(module: &Module, function: &Function) -> bool {
+    let name = module.name(function.name);
+    let param_count = function.param_count();
     let Some(rest) = name.strip_prefix("llvm.nvvm.") else {
         return false;
     };
+    // These kept their names when their types changed.
+    if rest.starts_with("cp.async.bulk.") || rest == "mapa.shared.cluster" {
+        return module.types.is_valid(function.ty)
+            && Intrinsic::lookup(name).is_some_and(|intrinsic| {
+                is_upgraded_signature(&module.types, intrinsic, name, function.ty)
+            });
+    }
     // The intrinsics that match an LLVM intrinsic exactly are upgraded only
     // when the declaration has that intrinsic's arity; otherwise they are
     // left alone.
@@ -217,15 +228,11 @@ fn is_old(name: &str, param_count: usize) -> bool {
             | "ex2.approx.d"
             | "ex2.approx.f16x2"
             | "ex2.approx.ftz.f"
-            | "mapa.shared.cluster"
-            | "cp.async.bulk.global.to.shared.cluster"
-            | "cp.async.bulk.shared.cta.to.cluster"
     ) || rest.starts_with("ptr.gen.to.")
         || (rest.starts_with("ptr.") && rest.contains(".to.gen"))
         || rest.starts_with("ldg.global.")
         || rest.starts_with("atomic.load.")
         || (rest.starts_with("atomic.") && rest.contains(".gen."))
-        || rest.starts_with("cp.async.bulk.tensor.g2s.")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -278,10 +285,10 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) -> Result<()> {
                 let OperandKind::Function(callee) = data.callee.kind() else {
                     continue;
                 };
-                let name = module.name(module.functions[callee].name).to_string();
-                if !is_old(&name, module.functions[callee].param_count()) {
+                if !is_old(module, &module.functions[callee]) {
                     continue;
                 }
+                let name = module.name(module.functions[callee].name).to_string();
                 work.push(Work {
                     function: function_id,
                     block: block_id,
@@ -1192,6 +1199,14 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) -> Result<()> {
             let call_local = module.functions[item.function]
                 .inst_result(call)
                 .expect("mapa result");
+            // C++ gives the call's name to the new call, not to the cast.
+            let function = &mut module.functions[item.function];
+            let name = function.local_name(old_result);
+            let is_slot = function.local_name_is_slot(old_result);
+            function.set_local_name(old_result, None);
+            function.set_local_name_is_slot(old_result, true);
+            function.set_local_name(call_local, name);
+            function.set_local_name_is_slot(call_local, is_slot);
             let cast = add_cast(
                 module,
                 item.function,
@@ -1210,30 +1225,48 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) -> Result<()> {
             continue;
         }
 
-        if rest == "cp.async.bulk.global.to.shared.cluster"
-            || rest == "cp.async.bulk.shared.cta.to.cluster"
-        {
-            let cluster_ptr_ty = module.types.pointer_in(7);
+        if let Some(copy) = rest.strip_prefix("cp.async.bulk.") {
+            let zero = Operand::constant(i32_ty, module.const_int(i32_ty, 0));
+            let mut insts = Vec::with_capacity(2);
+            // The destination of the cluster copies was in shared memory.
+            let is_cta = copy == "global.to.shared.cta" || copy.starts_with("tensor.g2s.cta.");
             let first = arg!(0);
-            let mut params: Vec<TypeId> = item.data.args.iter().map(|arg| arg.ty).collect();
-            params[0] = cluster_ptr_ty;
+            if copy == "global.to.shared.cta" {
+                arg!(5);
+            }
+            let mut call_args = args;
+            if !is_cta && matches!(module.types.get(first.ty), Type::Pointer(3)) {
+                let cluster_ptr_ty = module.types.pointer_in(7);
+                let cast = add_cast(
+                    module,
+                    item.function,
+                    item.block,
+                    CastOp::AddrSpaceCast,
+                    first,
+                    cluster_ptr_ty,
+                    None,
+                );
+                let local = module.functions[item.function]
+                    .inst_result(cast)
+                    .expect("cluster cast");
+                call_args[0] = Operand::local(cluster_ptr_ty, local);
+                insts.push(cast);
+            }
+            if copy == "global.to.shared.cta" {
+                // Two counts of ignored bytes before the cache hint, and an
+                // out-of-bounds flag after its own.
+                call_args.splice(4..4, [zero, zero]);
+                call_args.push(Operand::constant(i1_ty, module.const_int(i1_ty, 0)));
+            }
+            // What is missing now is the group and the valid pattern.
+            let count = Intrinsic::lookup(&item.name).map_or(0, Intrinsic::param_count);
+            while call_args.len() < count {
+                call_args.push(zero);
+            }
+            let params: Vec<TypeId> = call_args.iter().map(|arg| arg.ty).collect();
             let (target, target_ty) = ensure_decl(module, &item.name, void_ty, &params);
             in_place.insert(item.callee);
-            let cast = add_cast(
-                module,
-                item.function,
-                item.block,
-                CastOp::AddrSpaceCast,
-                first,
-                cluster_ptr_ty,
-                None,
-            );
-            let cast_local = module.functions[item.function]
-                .inst_result(cast)
-                .expect("cluster cast");
-            let mut call_args = args;
-            call_args[0] = Operand::local(cluster_ptr_ty, cast_local);
-            let call = add_call(
+            insts.push(add_call(
                 module,
                 item.function,
                 item.block,
@@ -1243,56 +1276,12 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) -> Result<()> {
                 call_args,
                 None,
                 FastMath::default(),
-            );
+            ));
             replace(
                 &mut module.functions[item.function],
                 item.block,
                 item.inst,
-                &[cast, call],
-            );
-            continue;
-        }
-
-        if rest.starts_with("cp.async.bulk.tensor.g2s.") {
-            let cluster_ptr_ty = module.types.pointer_in(7);
-            let first = arg!(0);
-            let mut params: Vec<TypeId> = item.data.args.iter().map(|arg| arg.ty).collect();
-            params[0] = cluster_ptr_ty;
-            params.push(i32_ty);
-            let (target, target_ty) = ensure_decl(module, &item.name, void_ty, &params);
-            in_place.insert(item.callee);
-            let cast = add_cast(
-                module,
-                item.function,
-                item.block,
-                CastOp::AddrSpaceCast,
-                first,
-                cluster_ptr_ty,
-                None,
-            );
-            let cast_local = module.functions[item.function]
-                .inst_result(cast)
-                .expect("cluster cast");
-            let mut call_args = args;
-            call_args[0] = Operand::local(cluster_ptr_ty, cast_local);
-            let zero = module.const_int(i32_ty, 0);
-            call_args.push(Operand::constant(i32_ty, zero));
-            let call = add_call(
-                module,
-                item.function,
-                item.block,
-                target,
-                target_ty,
-                void_ty,
-                call_args,
-                None,
-                FastMath::default(),
-            );
-            replace(
-                &mut module.functions[item.function],
-                item.block,
-                item.inst,
-                &[cast, call],
+                &insts,
             );
             continue;
         }
@@ -1309,13 +1298,10 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) -> Result<()> {
         }
     }
 
-    for function in module.functions.values_mut() {
-        function.flush_inst_replacements();
-    }
+    module.flush_inst_replacements();
     let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
     for id in ids {
-        let name = module.name(module.functions[id].name).to_string();
-        if is_old(&name, module.functions[id].param_count()) && !in_place.contains(&id) {
+        if is_old(module, &module.functions[id]) && !in_place.contains(&id) {
             retire.insert(id);
         }
     }
@@ -1323,13 +1309,62 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) -> Result<()> {
     // when one does.
     if !retire.is_empty() {
         let called = called_functions(module);
+        let mut retire: Vec<FuncId> = retire.into_iter().collect();
+        retire.sort_unstable();
         for id in retire {
             if !called.contains(&id) {
-                module.retire_function(id);
+                declare_replacement(module, id);
             }
         }
     }
     Ok(())
+}
+
+/// Retires an old declaration without calls. One that a single intrinsic
+/// replaces still becomes that one's declaration.
+fn declare_replacement(module: &mut Module, id: FuncId) {
+    let function = &module.functions[id];
+    let name = module.name(function.name).to_string();
+    let Type::Function { ret, params, .. } = module.types.get(function.ty).clone() else {
+        return;
+    };
+    let rest = name.strip_prefix("llvm.nvvm.").unwrap_or(&name);
+    if rest.starts_with("cp.async.bulk.") || rest == "mapa.shared.cluster" {
+        // The one overload type is that of the multicast mask.
+        let mask = [module.types.int(16)];
+        let new = Intrinsic::lookup(&name).and_then(|intrinsic| {
+            let overloads: &[TypeId] = if intrinsic.is_overloaded() {
+                &mask
+            } else {
+                &[]
+            };
+            intrinsic.function_type(&mut module.types, overloads)
+        });
+        if let Some(new) = new {
+            module.redeclare_function(id, new);
+        }
+        return;
+    }
+    let new = match rest {
+        "brev32" | "brev64" => Some("llvm.bitreverse"),
+        "clz.i" => Some("llvm.ctlz"),
+        "popc.i" => Some("llvm.ctpop"),
+        "max.s" | "max.i" | "max.ll" => Some("llvm.smax"),
+        "max.us" | "max.ui" | "max.ull" => Some("llvm.umax"),
+        "min.s" | "min.i" | "min.ll" => Some("llvm.smin"),
+        "min.us" | "min.ui" | "min.ull" => Some("llvm.umin"),
+        _ => None,
+    };
+    if let Some(new) = new {
+        let mut params = vec![ret; params.len()];
+        if rest == "clz.i" {
+            params.push(module.types.int(1));
+        }
+        let new = format!("{new}.{}", crate::parser::mangle_type(&module.types, ret));
+        let (new, _) = ensure_decl(module, &new, ret, &params);
+        module.record_replacement(id, new, None);
+    }
+    module.retire_function(id);
 }
 
 #[cold]

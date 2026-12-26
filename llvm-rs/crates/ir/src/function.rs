@@ -4,11 +4,11 @@ use std::sync::{Arc, OnceLock};
 
 use llvm_rust_support::{Arena, FastHashMap, Idx, Symbol};
 
-use crate::inst::{Attribute, InstId, InstMetadata, Instruction, MetadataAttachment};
+use crate::inst::{Attribute, InstId, InstKind, InstMetadata, Instruction, MetadataAttachment};
 use crate::linkage::{Linkage, Visibility};
-use crate::module::DllStorageClass;
+use crate::module::{DllStorageClass, Replacement};
 use crate::ty::{INVALID_TYPE, TypeId};
-use crate::value::Operand;
+use crate::value::{Operand, OperandKind};
 
 /// Handle to a function in the module arena.
 pub type FuncId = Idx<Function>;
@@ -1265,6 +1265,52 @@ impl Function {
             .or_insert_with(|| (original_len, FastHashMap::default()))
             .1
             .insert(old, new.to_vec());
+    }
+
+    /// Adds the callee of each deferred old call with the callees of the
+    /// calls that replace it, in the order of the old calls.
+    pub(crate) fn record_callee_replacements(
+        &self,
+        caller: FuncId,
+        replaced: &mut Vec<Replacement>,
+    ) {
+        let Some(pending) = self
+            .extras
+            .as_ref()
+            .and_then(|extras| extras.pending_inst_replacements.as_ref())
+        else {
+            return;
+        };
+        let callee = |inst: InstId| match &self.insts[inst].kind {
+            InstKind::Call { data, .. }
+            | InstKind::Invoke { data, .. }
+            | InstKind::CallBr { data, .. } => match data.callee.kind() {
+                OperandKind::Function(callee) => Some(callee),
+                _ => None,
+            },
+            _ => None,
+        };
+        for (id, block) in self.blocks_in_order() {
+            let Some((original_len, replacements)) = pending.get(&id) else {
+                continue;
+            };
+            for &old in &block.insts[..(*original_len).min(block.insts.len())] {
+                let Some(new) = replacements.get(&old) else {
+                    continue;
+                };
+                let Some(old) = callee(old) else {
+                    continue;
+                };
+                let call = replaced.len() as u32;
+                let new = new.iter().filter_map(|&inst| callee(inst));
+                replaced.extend(new.filter(|&new| new != old).map(|new| Replacement {
+                    old,
+                    new,
+                    caller: Some(caller),
+                    call,
+                }));
+            }
+        }
     }
 
     /// Rebuilds every block with deferred replacements, once per block.
