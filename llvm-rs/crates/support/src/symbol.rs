@@ -128,7 +128,9 @@ fn hash_name(name: &str) -> u64 {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(HASH_PRIME);
     }
-    hash
+    // The low bits choose the bucket, and a product's low bits depend on the
+    // low bits of the name only: numbered names would share few buckets.
+    hash ^ (hash >> 32)
 }
 
 impl Interner {
