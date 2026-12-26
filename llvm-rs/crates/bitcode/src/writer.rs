@@ -540,7 +540,9 @@ struct Writer<'a> {
     attr_groups: Vec<u64>,
     paramattr_groups: Vec<(u32, Arc<Vec<Attribute>>)>,
     paramattr_group_ids: FastHashMap<(u32, Arc<Vec<Attribute>>), u64>,
-    paramattr_group_ptr_ids: FastHashMap<(u32, usize), u64>,
+    /// The lists long enough to be worth it, by address: each entry keeps its
+    /// list, so that the address stays that list's.
+    paramattr_group_ptr_ids: FastHashMap<(u32, usize), (u64, Arc<Vec<Attribute>>)>,
     paramattr_lists: Vec<Arc<[u64]>>,
     paramattr_list_ids: FastHashMap<Arc<[u64]>, u32>,
     local_values: Vec<u32>,
@@ -1369,32 +1371,33 @@ impl<'a> Writer<'a> {
             if attrs.is_empty() {
                 continue;
             }
-            // Only wide lists are expensive to hash again. Keeping the
-            // pointer index to them avoids a table entry for every narrow
+            // Only long lists are expensive to hash again. Keeping the
+            // pointer index to them avoids a table entry for every short
             // list, which dominated peak memory on large modules.
-            let cache_pointer = attrs.len() > 8;
+            let long = attrs.len() > 8 || attrs.iter().any(|attr| attr.0.len() > 64);
             let ptr_key = (index, Arc::as_ptr(&attrs) as usize);
-            let cached = cache_pointer
-                .then(|| self.paramattr_group_ptr_ids.get(&ptr_key).copied())
+            let cached = long
+                .then(|| self.paramattr_group_ptr_ids.get(&ptr_key))
                 .flatten();
-            let group = if let Some(id) = cached {
-                id
+            let group = if let Some((id, _)) = cached {
+                *id
             } else {
-                let key = (index, Arc::clone(&attrs));
-                if let Some(id) = self.paramattr_group_ids.get(&key) {
-                    *id
-                } else {
-                    let id = self.paramattr_groups.len() as u64 + 1;
-                    self.paramattr_group_ids.insert(key.clone(), id);
-                    self.paramattr_groups.push(key);
-                    // Only a retained allocation can be keyed by address.
-                    // A content hit leaves `attrs` temporary and its address
-                    // reusable by the next list.
-                    if cache_pointer {
-                        self.paramattr_group_ptr_ids.insert(ptr_key, id);
+                // A list nothing else holds is not seen again.
+                let shared = Arc::strong_count(&attrs) > 1;
+                let key = (index, attrs);
+                let id = match self.paramattr_group_ids.get(&key) {
+                    Some(id) => *id,
+                    None => {
+                        let id = self.paramattr_groups.len() as u64 + 1;
+                        self.paramattr_group_ids.insert(key.clone(), id);
+                        self.paramattr_groups.push(key.clone());
+                        id
                     }
-                    id
+                };
+                if long && shared {
+                    self.paramattr_group_ptr_ids.insert(ptr_key, (id, key.1));
                 }
+                id
             };
             #[cfg(test)]
             if index == function_attr_index() {
@@ -5925,7 +5928,16 @@ impl NameTrie {
 #[derive(Default)]
 struct NameReferences {
     tokens: NameTrie,
+    /// Types that attributes hold a key for, not a name.
+    types: FastHashSet<TypeId>,
     summary: FastHashSet<String>,
+}
+
+impl NameReferences {
+    fn add_attributes(&mut self, module: &Module, text: &str) {
+        add_percent_tokens(text, &mut self.tokens);
+        self.types.extend(module.attribute_key_types(text));
+    }
 }
 
 fn add_percent_tokens(text: &str, tokens: &mut NameTrie) {
@@ -5941,15 +5953,15 @@ fn add_percent_tokens(text: &str, tokens: &mut NameTrie) {
 fn collect_name_references(module: &Module) -> NameReferences {
     let mut references = NameReferences::default();
     for (_, text) in module.attr_groups() {
-        add_percent_tokens(text, &mut references.tokens);
+        references.add_attributes(module, text);
     }
     for function in module.functions.values() {
         for attr in function.ret_attrs.iter().chain(function.attrs.iter()) {
-            add_percent_tokens(&attr.0, &mut references.tokens);
+            references.add_attributes(module, &attr.0);
         }
         for index in 0..function.param_count() {
             for attr in function.param_attrs(index) {
-                add_percent_tokens(&attr.0, &mut references.tokens);
+                references.add_attributes(module, &attr.0);
             }
         }
         for inst in function.insts.values() {
@@ -5960,11 +5972,11 @@ fn collect_name_references(module: &Module) -> NameReferences {
                 _ => continue,
             };
             for attr in data.ret_attrs.iter().chain(data.attrs.iter()) {
-                add_percent_tokens(&attr.0, &mut references.tokens);
+                references.add_attributes(module, &attr.0);
             }
             for attrs in &data.arg_attrs {
                 for attr in attrs.iter() {
-                    add_percent_tokens(&attr.0, &mut references.tokens);
+                    references.add_attributes(module, &attr.0);
                 }
             }
         }
@@ -6001,7 +6013,8 @@ fn unused_opaque_type(
             let name = name.as_deref().expect("named struct");
             let references = names.get_or_insert_with(|| collect_name_references(module));
             let needle = format!("%{name}");
-            !(references.tokens.contains_prefix(needle.as_bytes())
+            !(references.types.contains(&id)
+                || references.tokens.contains_prefix(needle.as_bytes())
                 || references.summary.contains(&needle)
                 || references.summary.contains(name))
         }

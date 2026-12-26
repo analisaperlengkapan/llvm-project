@@ -1315,6 +1315,23 @@ fn recycle_block_items(block: &mut Block, pool: &mut Vec<Vec<Item>>) {
     pool.push(items);
 }
 
+/// The abbreviations of one block: those BLOCKINFO gives every block of its
+/// kind, which the blocks share, then the block's own.
+struct BlockAbbrevs {
+    shared: Option<Arc<Vec<Abbrev>>>,
+    own: Vec<Abbrev>,
+}
+
+impl BlockAbbrevs {
+    #[inline]
+    fn get(&self, index: usize) -> Option<&Abbrev> {
+        let shared = self.shared.as_deref().map_or(&[][..], Vec::as_slice);
+        shared
+            .get(index)
+            .or_else(|| self.own.get(index - shared.len()))
+    }
+}
+
 fn parse_block_body_with_items(
     reader: &mut BitReader<'_>,
     blockinfo: &mut FastHashMap<u32, Arc<Vec<Abbrev>>>,
@@ -1327,10 +1344,13 @@ fn parse_block_body_with_items(
     let is_blockinfo = id == 0;
     let code_len = header.code_len;
     let size = header.size;
-    let mut abbrevs = if is_blockinfo {
-        Arc::new(Vec::new())
-    } else {
-        blockinfo.get(&id).cloned().unwrap_or_default()
+    let mut abbrevs = BlockAbbrevs {
+        shared: if is_blockinfo {
+            None
+        } else {
+            blockinfo.get(&id).cloned()
+        },
+        own: Vec::new(),
     };
     items.clear();
     // A guess from the block's size in words, capped: one item is 112
@@ -1368,7 +1388,7 @@ fn parse_block_body_with_items(
                         Arc::make_mut(blockinfo.entry(bid).or_default()).push(abbrev);
                     }
                 } else {
-                    Arc::make_mut(&mut abbrevs).push(abbrev);
+                    abbrevs.own.push(abbrev);
                 }
             }
             3 => {

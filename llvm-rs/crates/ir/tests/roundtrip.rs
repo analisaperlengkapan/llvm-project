@@ -4029,6 +4029,274 @@ fn deeply_nested_types_parse_without_recursion() {
 }
 
 #[test]
+fn deeply_nested_constants_parse_without_recursion() {
+    // C++ recurses per level: the oracle crashes on 6,000 nested `add`s.
+    const DEPTH: usize = 20_000;
+    for (ty, open, inner, close) in [
+        ("ptr", "getelementptr (i8, ptr ", "@g", ", i64 1)"),
+        (
+            "ptr",
+            "getelementptr (i8, ptr @g, i64 ptrtoint (ptr ",
+            "@g",
+            " to i64))",
+        ),
+        ("i64", "add (i64 ", "ptrtoint (ptr @g to i64)", ", i64 1)"),
+        (
+            "ptr",
+            "inttoptr (i32 trunc (i64 ptrtoint (ptr ",
+            "@g",
+            " to i64) to i32) to ptr)",
+        ),
+        ("ptr", "ptrauth (ptr @g, i32 0, i64 1, ptr ", "@g", ")"),
+        (
+            "i64",
+            "extractelement (<vscale x 2 x i64> insertelement \
+             (<vscale x 2 x i64> poison, i64 ",
+            "ptrtoint (ptr @g to i64)",
+            ", i32 1), i32 0)",
+        ),
+    ] {
+        let value = format!("{}{inner}{}", open.repeat(DEPTH), close.repeat(DEPTH));
+        let source = format!("@g = global i8 0\n@p = global {ty} {value}\n");
+        let module = parse_module(&source).unwrap_or_else(|error| panic!("{open}: {error}"));
+        verify_module(&module).unwrap_or_else(|errors| panic!("{open}: {errors:?}"));
+        // The levels stay, except where C++ folds them too (`i8` offsets).
+        let printed = print_module(&module);
+        let reparsed = parse_module(&printed).unwrap_or_else(|error| panic!("{open}: {error}"));
+        assert_eq!(printed, print_module(&reparsed), "{open}");
+        // The error is found at the innermost level and returned through none.
+        let source = format!(
+            "@g = global i8 0\n@p = global {ty} {}foo",
+            open.repeat(DEPTH)
+        );
+        let error = parse_module(&source).expect_err(open);
+        assert!(error.to_string().contains("`foo`"), "{open}: {error}");
+    }
+}
+
+#[test]
+fn deeply_nested_metadata_parses_without_recursion() {
+    // C++ recurses per level: the oracle crashes on 18,000 nested tuples.
+    const DEPTH: usize = 20_000;
+    for (open, inner, close) in [
+        ("!{", "", "}"),
+        ("!{null, !{i32 1}, ", "null", ", !\"a\"}"),
+        ("!GenericDINode(tag: 1, operands: {", "", "})"),
+        ("!DILocation(line: 1, scope: !2, inlinedAt: ", "null", ")"),
+    ] {
+        let value = format!("{}{inner}{}", open.repeat(DEPTH), close.repeat(DEPTH));
+        let source = format!("!named = !{{!0}}\n!0 = !{{{value}}}\n!2 = distinct !{{}}\n");
+        let module = parse_module(&source).unwrap_or_else(|error| panic!("{open}: {error}"));
+        let printed = print_module(&module);
+        assert!(printed.lines().count() > DEPTH, "{open}");
+        let source = format!("!0 = !{{{}foo", open.repeat(DEPTH));
+        parse_module(&source).expect_err(open);
+    }
+}
+
+#[test]
+fn named_metadata_lists_take_numbers_and_expressions() {
+    // LLParser::parseNamedMetadata.
+    let printed = roundtrip("!n = !{!DIExpression(), !DIExpression(), !0}\n!0 = !{}\n");
+    assert!(
+        printed.contains("!n = !{!DIExpression(), !DIExpression(), !0}"),
+        "{printed}"
+    );
+    // The lexer reads `!` apart from a number or a brace.
+    let printed = roundtrip("! 1 = ! {! 0}\n!n = !{! 1}\n!0 = !{}\n");
+    assert!(
+        printed.contains("!n = !{!0}") && printed.contains("!0 = !{!1}"),
+        "{printed}"
+    );
+    for (list, message, column) in [
+        ("!0, ", "Expected '!' here", 12),
+        ("!{!0}", "expected integer", 9),
+        ("!", "expected integer", 9),
+        ("!\"s\"", "expected integer", 9),
+        ("!99999999999", "expected 32-bit integer (too large)", 9),
+        ("! 99999999999", "expected 32-bit integer (too large)", 10),
+        ("! -1", "expected integer", 10),
+        ("!foo", "Expected '!' here", 8),
+        ("!0 !0", "expected end of metadata node", 11),
+        (
+            "!DIArgList(i32 0)",
+            "found DIArgList outside of function",
+            8,
+        ),
+    ] {
+        let source = format!("!n = !{{{list}}}\n!0 = !{{}}\n");
+        let error = parse_module(&source).expect_err(list);
+        let rendered = error.render("t.ll", &source);
+        assert!(
+            rendered.starts_with(&format!("t.ll:1:{column}: error: parse error: {message}")),
+            "{rendered}"
+        );
+    }
+}
+
+#[test]
+fn debug_arg_lists_hold_typed_values() {
+    // LLParser::parseDIArgList: every operand is a type and a value.
+    let call = |list: &str| {
+        format!(
+            "define void @f(i32 %x) {{\n  call void @llvm.dbg.value(metadata !DIArgList({list}), \
+             metadata !0, metadata !DIExpression())\n  ret void\n}}\n\
+             declare void @llvm.dbg.value(metadata, metadata, metadata)\n!0 = !{{}}\n"
+        )
+    };
+    for list in ["", "i32 %x", "ptr null, i32 %x"] {
+        parse_module(&call(list)).expect(list);
+    }
+    let value = "expected value-as-metadata operand";
+    for (list, message, column) in [
+        ("i32 %x, ", value, 57),
+        ("i32 %x, !DIExpression()", value, 57),
+        ("null", value, 49),
+        ("i32 %x, null", value, 57),
+        ("!0", value, 49),
+        ("i32 %x !0", "expected ')' here", 56),
+    ] {
+        let source = call(list);
+        let error = parse_module(&source).expect_err(list);
+        let rendered = error.render("t.ll", &source);
+        assert!(
+            rendered.starts_with(&format!("t.ll:2:{column}: error: parse error: {message}")),
+            "{list}: {rendered}"
+        );
+    }
+}
+
+#[test]
+fn a_folded_getelementptr_callee_is_a_use() {
+    // The callee is `@g`, or an expression equal to the one stored: a use of
+    // it either way. Two directives of C++'s own output for these modules.
+    for (stored, callee) in [
+        ("ptr @g", "getelementptr (i8, ptr @g, i64 0)"),
+        (
+            "ptr getelementptr (i8, ptr @g, i64 4)",
+            "getelementptr (i8, ptr @g, i64 4)",
+        ),
+    ] {
+        let source = format!(
+            "@g = external global i8\ndefine void @f(ptr %p) {{\n  store {stored}, ptr %p\n  \
+             call void {callee}()\n  ret void\n}}\nuselistorder {stored}, {{ 1, 0 }}\n"
+        );
+        parse_module(&source).unwrap_or_else(|error| panic!("{stored}: {error}"));
+    }
+}
+
+#[test]
+fn a_struct_has_no_size_before_its_definition() {
+    // LLParser needs the size of a type for an alignment that is not written
+    // and for the indices of a getelementptr, at the instruction.
+    let module = |ty: &str, inst: &str| {
+        format!(
+            "{ty}@g = external global i8\ndefine void @f(ptr %p) {{\n  {inst}\n  ret void\n}}\n"
+        )
+    };
+    let late = "%w = type { i32, %late }\n";
+    let opaque = "%w = type { i32, %late }\n%late = type opaque\n";
+    for inst in [
+        "load %w, ptr %p, align 4",
+        "store %w zeroinitializer, ptr %p, align 4",
+        "alloca %w, align 4",
+        "alloca %late, align 4",
+        "getelementptr %w, ptr %p",
+    ] {
+        let source = module(late, inst) + "%late = type { i8 }\n";
+        roundtrip(&source);
+        // Without a definition, the verifier rejects it.
+        let parsed = parse_module(&module(opaque, inst)).expect(inst);
+        assert!(verify_module(&parsed).is_err(), "{inst}");
+    }
+    for (inst, message, column) in [
+        ("load %w, ptr %p", "loading unsized types is not allowed", 8),
+        (
+            "load %late, ptr %p, align 4",
+            "load operand must be a pointer to a first class type",
+            15,
+        ),
+        (
+            "store %w zeroinitializer, ptr %p",
+            "storing unsized types is not allowed",
+            9,
+        ),
+        ("alloca %w", "Cannot allocate unsized type", 10),
+        // The operands are read first.
+        (
+            "cmpxchg ptr %p, %w, i32 0 seq_cst seq_cst",
+            "expected value token",
+            21,
+        ),
+        (
+            "atomicrmw xchg ptr %p, %w zeroinitializer seq_cst",
+            "atomicrmw of unsized type",
+            26,
+        ),
+        (
+            "getelementptr %w, ptr %p, i64 1",
+            "base element of getelementptr must be sized",
+            21,
+        ),
+        (
+            "store ptr getelementptr (%w, ptr @g, i64 1), ptr %p",
+            "base element of getelementptr must be sized",
+            13,
+        ),
+    ] {
+        for (types, line) in [(late, 4), (opaque, 5)] {
+            let source = module(types, inst)
+                + if types == late {
+                    "%late = type { i8 }\n"
+                } else {
+                    ""
+                };
+            let error = parse_module(&source).expect_err(inst);
+            let rendered = error.render("t.ll", &source);
+            assert!(
+                rendered.starts_with(&format!(
+                    "t.ll:{line}:{column}: error: parse error: {message}"
+                )),
+                "{inst}: {rendered}"
+            );
+        }
+    }
+}
+
+#[test]
+fn memory_intrinsic_spellings_that_upgrade_to_one_merge() {
+    // Both declarations become `@llvm.memcpy.p0.p0.i64`, which has no
+    // alignment operand. The calls of the second one kept the old signature
+    // and were rejected: "Expected 4, but got 5".
+    let source = r#"
+declare void @llvm.memcpy.p0i8.p0i8.a0.i64(ptr, ptr, i64, i32, i1)
+declare void @llvm.memcpy.p0i8.p0i8.a1.i64(ptr, ptr, i64, i32, i1)
+define void @f(ptr %a, ptr %b) {
+  call void @llvm.memcpy.p0i8.p0i8.a0.i64(ptr %a, ptr %b, i64 8, i32 1, i1 false)
+  call void @llvm.memcpy.p0i8.p0i8.a1.i64(ptr %a, ptr %b, i64 8, i32 4, i1 false)
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    let lines = |prefix: &str| {
+        printed
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with(prefix))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(lines("declare").len(), 1, "{printed}");
+    assert_eq!(
+        lines("call"),
+        [
+            "call void @llvm.memcpy.p0.p0.i64(ptr align 1 %a, ptr align 1 %b, i64 8, i1 false)",
+            "call void @llvm.memcpy.p0.p0.i64(ptr align 4 %a, ptr align 4 %b, i64 8, i1 false)",
+        ],
+        "{printed}"
+    );
+}
+
+#[test]
 fn nested_inline_metadata_tuples_are_numbered() {
     let source = r#"
 !root = !{!0}

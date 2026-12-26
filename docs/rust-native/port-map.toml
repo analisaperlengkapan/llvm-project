@@ -35,7 +35,7 @@ milestone = "M1"
 status = "partial"
 cpp = ["llvm/lib/IR/Module.cpp", "llvm/lib/IR/Function.cpp", "llvm/lib/IR/Instructions.cpp", "llvm/lib/IR/Constants.cpp", "llvm/lib/IR/Type.cpp", "llvm/lib/IR/Attributes.cpp", "llvm/lib/IR/Metadata.cpp", "llvm/lib/IR/DebugInfoMetadata.cpp", "llvm/lib/IR/InlineAsm.cpp", "llvm/lib/IR/DataLayout.cpp", "llvm/include/llvm/IR", "llvm/include/llvm/BinaryFormat/Dwarf.def"]
 tests = ["llvm/test/Assembler", "llvm/unittests/IR"]
-rust = ["llvm-rs/crates/ir/src/module.rs", "llvm-rs/crates/ir/src/function.rs", "llvm-rs/crates/ir/src/inst.rs", "llvm-rs/crates/ir/src/constant.rs", "llvm-rs/crates/ir/src/ty.rs", "llvm-rs/crates/ir/src/attrs.rs", "llvm-rs/crates/ir/src/debug.rs", "llvm-rs/crates/ir/src/dwarf_names.rs", "llvm-rs/crates/ir/src/inline_asm.rs", "llvm-rs/crates/ir/src/value.rs"]
+rust = ["llvm-rs/crates/ir/src/module.rs", "llvm-rs/crates/ir/src/function.rs", "llvm-rs/crates/ir/src/inst.rs", "llvm-rs/crates/ir/src/constant.rs", "llvm-rs/crates/ir/src/ty.rs", "llvm-rs/crates/ir/src/layout.rs", "llvm-rs/crates/ir/src/attrs.rs", "llvm-rs/crates/ir/src/debug.rs", "llvm-rs/crates/ir/src/dwarf_names.rs", "llvm-rs/crates/ir/src/inline_asm.rs", "llvm-rs/crates/ir/src/value.rs"]
 synced_upstream = "ef06fe5930a5a61971b02cef591ac1532fdea02d"
 notes = "GUIDs: Module::assigned_*_guid (getGUIDIfAssigned); 198656e89 adds no IR-level behaviour beyond the verifier rule; a data layout error at a character that is not ASCII prints the character, C++ its first byte"
 

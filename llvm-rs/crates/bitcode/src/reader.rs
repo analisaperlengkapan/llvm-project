@@ -221,6 +221,7 @@ const MODULE_ASM: u64 = 4;
 const MODULE_ASM_PROPERTY: u64 = 19;
 const MODULE_IFUNC: u64 = 18;
 
+const TYPE_NUMENTRY: u64 = 1;
 const TYPE_VOID: u64 = 2;
 const TYPE_FLOAT: u64 = 3;
 const TYPE_DOUBLE: u64 = 4;
@@ -588,7 +589,7 @@ fn read_bitcode_named_impl(
         asm_features: None,
         asm_cpu: None,
         types: Vec::new(),
-        named_type_slots: FastHashSet::default(),
+        forward_structs: FastHashMap::default(),
         all_ones_constants: FastHashMap::default(),
         unfilled_constants: 0..0,
         all_ones_blocked: FastHashMap::default(),
@@ -617,6 +618,7 @@ fn read_bitcode_named_impl(
         attr_lists: Vec::new(),
         debug_info_version: None,
         need_upgrade_to_dgve: false,
+        variable_expressions: FastHashMap::default(),
         cu_subprograms: Vec::new(),
         attr_budget: bytes.len().saturating_mul(8).saturating_add(4096),
         metadata_budget: bytes.len().saturating_mul(8).saturating_add(4096),
@@ -639,6 +641,8 @@ fn read_bitcode_named_impl(
         saw_guid_list: false,
         saw_module_vst: false,
         summary_modules: Vec::new(),
+        summary_module_slots: FastHashMap::default(),
+        summary_index: SummaryIndex::default(),
         summary_value_guids: FastHashMap::default(),
         summary_flags: 0,
         summary_stack_ids: Vec::new(),
@@ -647,6 +651,8 @@ fn read_bitcode_named_impl(
         summary_type_id_vtables: Vec::new(),
         summary_type_id_vtable_index: FastHashMap::default(),
         function_attr_list_cache: FastHashMap::default(),
+        i1: None,
+        switch_range_values: 0,
     };
     if let Some(triple) = target_triple {
         reader.module.target_triple = Some(
@@ -685,6 +691,7 @@ fn read_bitcode_named_impl(
             "Trying to materialize functions before seeing function blocks",
         ));
     }
+    reader.finish_summary()?;
     // After resolve_globals, which sets initializers (a variable without one
     // is a declaration), and before upgrades that rename globals.
     reader.upgrade_legacy_guids();
@@ -954,6 +961,37 @@ struct ImplicitSectionSplit {
     group: Option<u32>,
 }
 
+/// How many values the case ranges of a module's old switches may have
+/// together: a range of 2^32 takes a few bytes (divergence D-0024).
+const MAX_SWITCH_RANGE_VALUES: u64 = 1 << 20;
+
+/// The module of a summary that names none of the index's modules; the printer
+/// writes it as `^-1`.
+const UNKNOWN_SUMMARY_MODULE: u32 = u32::MAX;
+
+/// The lists of a compile unit that may name entities local to a function.
+#[derive(Clone, Copy)]
+enum CuList {
+    Globals,
+    Imports,
+    Enums,
+}
+
+/// The summaries read so far.
+#[derive(Default)]
+struct SummaryIndex {
+    entries: Vec<GlobalSummary>,
+    /// The entry of each value id and of each GUID.
+    by_value: FastHashMap<u64, usize>,
+    by_guid: FastHashMap<u64, usize>,
+    block_count: u64,
+    /// How many of the module's values were looked at for named ones, which
+    /// all have an entry.
+    scanned_values: usize,
+    /// What the last summary block was, `None` before the first one.
+    combined: Option<bool>,
+}
+
 struct Reader {
     module: Module,
     strtab: Vec<u8>,
@@ -983,7 +1021,9 @@ struct Reader {
     types: Vec<TypeId>,
     /// The named structs in `types`. Searching `types` for each named struct
     /// was quadratic in the size of the type table.
-    named_type_slots: FastHashSet<TypeId>,
+    /// The named structs that `read_types` has not come to yet, by slot, if a
+    /// record refers to a later type.
+    forward_structs: FastHashMap<usize, TypeId>,
     /// Whether a constant is all ones, cached per `ConstId` so a shared
     /// nested aggregate is not rescanned for each use.
     all_ones_constants: FastHashMap<ConstId, bool>,
@@ -1051,6 +1091,8 @@ struct Reader {
     /// for it, and each scan walks every module flag.
     debug_info_version: Option<Option<u128>>,
     need_upgrade_to_dgve: bool,
+    /// Per version 0 global variable: its expression (`variable_expression`).
+    variable_expressions: FastHashMap<MetadataId, MetadataId>,
     cu_subprograms: Vec<(MetadataId, MetadataId)>,
     attr_budget: usize,
     metadata_budget: usize,
@@ -1077,7 +1119,10 @@ struct Reader {
     saw_guid_list: bool,
     /// A module-level value symbol table was read.
     saw_module_vst: bool,
-    summary_modules: Vec<(u64, SummaryModule)>,
+    summary_modules: Vec<SummaryModule>,
+    /// The position in `summary_modules` of each module id.
+    summary_module_slots: FastHashMap<u64, u32>,
+    summary_index: SummaryIndex,
     summary_value_guids: FastHashMap<u64, u64>,
     summary_flags: u64,
     summary_stack_ids: Vec<u64>,
@@ -1090,6 +1135,10 @@ struct Reader {
     /// The function-slot attributes of each attribute list, so globals that
     /// share a wide list do not each scan it.
     function_attr_list_cache: FastHashMap<u64, Option<Arc<Vec<Attribute>>>>,
+    /// The i1 type, once a comparison needed it.
+    i1: Option<TypeId>,
+    /// How many values the case ranges of old switches had so far.
+    switch_range_values: u64,
 }
 
 impl Reader {
@@ -1268,9 +1317,11 @@ impl Reader {
                     let id = record.operands.first().copied().unwrap_or(u64::MAX);
                     let path = bytes_to_utf8(record.operands.slice(1..)?)
                         .ok_or_else(|| Error::bitcode("module path is not valid UTF-8"))?;
+                    let index = self.summary_modules.len();
+                    self.summary_module_slots.insert(id, index as u32);
                     self.summary_modules
-                        .push((id, SummaryModule { path, hash: [0; 5] }));
-                    last = Some(self.summary_modules.len() - 1);
+                        .push(SummaryModule { path, hash: [0; 5] });
+                    last = Some(index);
                 }
                 MST_CODE_HASH => {
                     let Some(index) = last else {
@@ -1280,7 +1331,6 @@ impl Reader {
                         return Err(Error::bitcode("invalid summary hash length"));
                     }
                     for (slot, value) in self.summary_modules[index]
-                        .1
                         .hash
                         .iter_mut()
                         .zip(&record.operands)
@@ -1295,72 +1345,35 @@ impl Reader {
         Ok(())
     }
 
-    fn prepare_summary_modules(
-        &self,
-        combined: bool,
-    ) -> (Vec<SummaryModule>, FastHashMap<u64, u32>) {
-        if !combined {
-            return (vec![SummaryModule::default()], FastHashMap::default());
-        }
-        let mut modules: Vec<_> = self.summary_modules.clone();
-        modules.sort_by(|a, b| a.1.path.cmp(&b.1.path));
-        let mut slots = FastHashMap::default();
-        let mut result = Vec::with_capacity(modules.len());
-        for (index, (id, module)) in modules.into_iter().enumerate() {
-            slots.insert(id, index as u32);
-            result.push(module);
-        }
-        (result, slots)
-    }
-
     fn read_summary(&mut self, block: &Block, combined: bool) -> Result<()> {
         let combined = combined || self.saw_module_strtab;
         let mut version = 3u64;
-        let mut block_count = 0u64;
-        let (modules, module_slots) = self.prepare_summary_modules(combined);
-        let mut entries = Vec::new();
-        let mut by_value = FastHashMap::default();
-        let mut by_guid = FastHashMap::default();
+        if !combined {
+            self.add_named_summary_entries()?;
+        }
+        // A module's summary blocks add to one index.
+        let SummaryIndex {
+            mut entries,
+            mut by_value,
+            mut by_guid,
+            mut block_count,
+            scanned_values,
+            ..
+        } = std::mem::take(&mut self.summary_index);
         let mut pending_type_info = PendingTypeInfo::default();
         let mut pending_allocs: Vec<AllocInfo> = Vec::new();
         let mut pending_callsites: Vec<CallsiteInfo> = Vec::new();
         let mut last_function: Option<(usize, usize)> = None;
-        if !combined {
-            let named: Vec<u64> = self
-                .values
-                .iter()
-                .enumerate()
-                .filter_map(|(id, value)| match value {
-                    ValueRef::Global(global)
-                        if !self
-                            .module
-                            .name(self.module.globals[*global].name)
-                            .is_empty() =>
-                    {
-                        Some(id as u64)
-                    }
-                    ValueRef::Function(function)
-                        if !self
-                            .module
-                            .name(self.module.functions[*function].name)
-                            .is_empty() =>
-                    {
-                        Some(id as u64)
-                    }
-                    _ => None,
-                })
-                .collect();
-            for value_id in named {
-                self.summary_entry(&mut entries, &mut by_value, &mut by_guid, value_id)?;
-            }
-        }
 
         for record in block.records() {
             let operands = &record.operands;
             match record.code {
                 FS_VERSION => version = operands.first().copied().unwrap_or(0),
-                FS_FLAGS => self.summary_flags = operands.first().copied().unwrap_or(0),
-                FS_BLOCK_COUNT => block_count = operands.first().copied().unwrap_or(0),
+                // `ModuleSummaryIndex::setFlags` only sets bits.
+                FS_FLAGS => self.summary_flags |= operands.first().copied().unwrap_or(0),
+                FS_BLOCK_COUNT => {
+                    block_count = block_count.wrapping_add(operands.first().copied().unwrap_or(0));
+                }
                 FS_VALUE_GUID => {
                     let value_id = operands.first().copied().unwrap_or(u64::MAX);
                     let value_guid = if version >= 11 {
@@ -1370,9 +1383,8 @@ impl Reader {
                         operands.get(1).copied().unwrap_or(0)
                     };
                     self.summary_value_guids.insert(value_id, value_guid);
-                    if combined {
-                        self.summary_entry(&mut entries, &mut by_value, &mut by_guid, value_id)?;
-                    }
+                    by_value.remove(&value_id);
+                    self.summary_entry(&mut entries, &mut by_value, &mut by_guid, value_id)?;
                 }
                 FS_PERMODULE | FS_PERMODULE_PROFILE | FS_PERMODULE_RELBF => {
                     let value_id = operands.first().copied().unwrap_or(u64::MAX);
@@ -1538,10 +1550,11 @@ impl Reader {
                 }
                 FS_COMBINED | FS_COMBINED_PROFILE => {
                     let value_id = operands.first().copied().unwrap_or(u64::MAX);
-                    let module = module_slots
+                    let module = self
+                        .summary_module_slots
                         .get(&operands.get(1).copied().unwrap_or(0))
                         .copied()
-                        .unwrap_or(0);
+                        .unwrap_or(UNKNOWN_SUMMARY_MODULE);
                     let raw_flags = operands.get(2).copied().unwrap_or(0);
                     let insts = operands.get(3).copied().unwrap_or(0);
                     let mut func_flags = 0;
@@ -1608,10 +1621,11 @@ impl Reader {
                 }
                 FS_COMBINED_GLOBALVAR_INIT_REFS => {
                     let value_id = operands.first().copied().unwrap_or(u64::MAX);
-                    let module = module_slots
+                    let module = self
+                        .summary_module_slots
                         .get(&operands.get(1).copied().unwrap_or(0))
                         .copied()
-                        .unwrap_or(0);
+                        .unwrap_or(UNKNOWN_SUMMARY_MODULE);
                     let raw_flags = operands.get(2).copied().unwrap_or(0);
                     let (var_flags, ref_start) = if version >= 5 {
                         (operands.get(3).copied().unwrap_or(0), 4)
@@ -1650,10 +1664,11 @@ impl Reader {
                 }
                 FS_COMBINED_ALIAS => {
                     let value_id = operands.first().copied().unwrap_or(u64::MAX);
-                    let module = module_slots
+                    let module = self
+                        .summary_module_slots
                         .get(&operands.get(1).copied().unwrap_or(0))
                         .copied()
-                        .unwrap_or(0);
+                        .unwrap_or(UNKNOWN_SUMMARY_MODULE);
                     let raw_flags = operands.get(2).copied().unwrap_or(0);
                     let aliasee_id = operands.get(3).copied().unwrap_or(u64::MAX);
                     let aliasee = self.summary_guid(aliasee_id).ok();
@@ -1823,11 +1838,73 @@ impl Reader {
                 _ => {}
             }
         }
-        self.summary_type_id_vtable_index.clear_for_reuse();
+        self.summary_index = SummaryIndex {
+            entries,
+            by_value,
+            by_guid,
+            block_count,
+            scanned_values,
+            combined: Some(combined),
+        };
+        Ok(())
+    }
+
+    /// Gives every named global and function read since the last call an entry
+    /// in the index, as C++ does at each one's record.
+    fn add_named_summary_entries(&mut self) -> Result<()> {
+        let mut index = std::mem::take(&mut self.summary_index);
+        for value in index.scanned_values..self.values.len() {
+            let name = match self.values[value] {
+                ValueRef::Global(id) => self.module.globals[id].name,
+                ValueRef::Function(id) => self.module.functions[id].name,
+                ValueRef::Constant(_) => continue,
+            };
+            if !self.module.name(name).is_empty() {
+                self.summary_entry(
+                    &mut index.entries,
+                    &mut index.by_value,
+                    &mut index.by_guid,
+                    value as u64,
+                )?;
+            }
+        }
+        index.scanned_values = self.values.len();
+        self.summary_index = index;
+        Ok(())
+    }
+
+    /// Gives the module the index its summary blocks filled, with the modules
+    /// of a combined index sorted by path.
+    fn finish_summary(&mut self) -> Result<()> {
+        if self.summary_index.combined == Some(false) {
+            self.add_named_summary_entries()?;
+        }
+        let index = std::mem::take(&mut self.summary_index);
+        let Some(combined) = index.combined else {
+            return Ok(());
+        };
+        let mut entries = index.entries;
+        let modules = if combined {
+            let modules = std::mem::take(&mut self.summary_modules);
+            let mut sorted: Vec<(u32, SummaryModule)> = (0..).zip(modules).collect();
+            sorted.sort_by(|a, b| a.1.path.cmp(&b.1.path));
+            let mut positions = vec![0; sorted.len()];
+            for (position, (slot, _)) in (0..).zip(&sorted) {
+                positions[*slot as usize] = position;
+            }
+            for summary in entries.iter_mut().flat_map(|entry| &mut entry.summaries) {
+                if let Some(position) = positions.get(summary.module as usize) {
+                    summary.module = *position;
+                }
+            }
+            sorted.into_iter().map(|(_, module)| module).collect()
+        } else {
+            vec![SummaryModule::default()]
+        };
         self.module.summary = Some(ModuleSummary {
             modules,
             flags: self.summary_flags,
-            block_count,
+            block_count: index.block_count,
             entries,
             type_ids: std::mem::take(&mut self.summary_type_ids),
             type_id_vtables: std::mem::take(&mut self.summary_type_id_vtables),
@@ -1897,6 +1974,10 @@ impl Reader {
     }
 
     fn summary_name(&self, value_id: u64) -> Option<Symbol> {
+        // `FS_VALUE_GUID` gives a value a GUID without a name.
+        if self.summary_value_guids.contains_key(&value_id) {
+            return None;
+        }
         let index = usize::try_from(value_id).ok()?;
         match self.values.get(index).copied()? {
             ValueRef::Global(id) => Some(self.module.globals[id].name),
@@ -2371,44 +2452,68 @@ impl Reader {
         Ok(attrs)
     }
 
-    fn reserve_forward_named(
-        &mut self,
-        target: usize,
-        records: &[&Record],
-        current: usize,
-    ) -> Result<()> {
-        let mut index = 0usize;
-        let mut pending_name: Option<String> = None;
-        for (position, record) in records.iter().enumerate() {
-            if record.code == 1 {
-                continue;
-            }
-            if record.code == TYPE_STRUCT_NAME {
-                pending_name = Some(
-                    bytes_to_utf8(&record.operands)
-                        .ok_or_else(|| Error::bitcode("type name is not valid UTF-8"))?,
-                );
-                continue;
-            }
-            if index == target && position > current {
-                if matches!(record.code, TYPE_STRUCT_NAMED | TYPE_OPAQUE)
-                    && let Some(name) = pending_name.take()
-                {
-                    let id = self.module.types.named(&name);
-                    self.types.push(id);
-                    self.named_type_slots.insert(id);
-                    self.module.register_named_type(id);
-                    return Ok(());
-                }
-                return Err(Error::bitcode(format!(
-                    "unknown forward type index {target}"
-                )));
-            }
-            index += 1;
+    /// Declares the named structs of a type table that has references to later
+    /// types, so that `type_at` finds them: only a named struct can be
+    /// referred to before its record.
+    fn declare_forward_structs(&mut self, records: &[&Record]) -> Result<()> {
+        let refers_forward = |(slot, record): (usize, &&Record)| {
+            let (skip, take) = Self::type_operands(record);
+            let mut types = record.operands.iter().skip(skip).take(take);
+            types.any(|&ty| ty >= slot as u64)
+        };
+        let slots = records
+            .iter()
+            .filter(|record| Self::takes_type_slot(record));
+        if !slots.enumerate().any(refers_forward) {
+            return Ok(());
         }
-        Err(Error::bitcode(format!(
-            "unknown forward type index {target}"
-        )))
+        let mut slot = 0;
+        let mut name = None;
+        let mut unnamed_struct = 0;
+        for record in records {
+            if record.code == TYPE_STRUCT_NAME {
+                let part = bytes_to_utf8(&record.operands)
+                    .ok_or_else(|| Error::bitcode("type name is not valid UTF-8"))?;
+                name.get_or_insert_with(String::new).push_str(&part);
+            }
+            if matches!(record.code, TYPE_STRUCT_NAMED | TYPE_OPAQUE) {
+                let name = name.take().unwrap_or_else(|| {
+                    unnamed_struct += 1;
+                    Self::unnamed_struct_name(unnamed_struct - 1)
+                });
+                let id = self.module.types.named(&name);
+                self.forward_structs.insert(slot, id);
+            } else if record.code == TYPE_TARGET_TYPE {
+                name = None;
+            }
+            slot += usize::from(Self::takes_type_slot(record));
+        }
+        Ok(())
+    }
+
+    /// Whether a record of the type table defines the type of the next slot.
+    fn takes_type_slot(record: &Record) -> bool {
+        !matches!(record.code, TYPE_NUMENTRY | TYPE_STRUCT_NAME)
+    }
+
+    /// The operands of a type record that are types: how many to skip, and at
+    /// most how many to take.
+    fn type_operands(record: &Record) -> (usize, usize) {
+        match record.code {
+            TYPE_POINTER => (0, 1),
+            TYPE_FUNCTION_OLD => (2, usize::MAX),
+            TYPE_FUNCTION | TYPE_STRUCT_ANON | TYPE_STRUCT_NAMED => (1, usize::MAX),
+            TYPE_ARRAY | TYPE_VECTOR => (1, 1),
+            TYPE_TARGET_TYPE => (
+                1,
+                record.operands.first().map_or(0, |&count| count as usize),
+            ),
+            _ => (0, 0),
+        }
+    }
+
+    fn unnamed_struct_name(index: usize) -> String {
+        format!("{}{index}", llvm_rust_ir::UNNAMED_TYPE_PREFIX)
     }
 
     /// `ContainedTypeIDs` of the type table, for typed-pointer bitcode. Each
@@ -2420,14 +2525,10 @@ impl Reader {
         let ids = &mut self.old_type_ids;
         let mut slot = 0u32;
         for record in records {
-            let (skip, take) = match record.code {
-                1 | TYPE_STRUCT_NAME => continue,
-                TYPE_POINTER => (0, 1),
-                TYPE_FUNCTION_OLD => (2, usize::MAX),
-                TYPE_FUNCTION | TYPE_STRUCT_ANON | TYPE_STRUCT_NAMED => (1, usize::MAX),
-                TYPE_ARRAY | TYPE_VECTOR => (1, 1),
-                _ => (0, 0),
-            };
+            if !Self::takes_type_slot(record) {
+                continue;
+            }
+            let (skip, take) = Self::type_operands(record);
             let children: Box<[u32]> = record
                 .operands
                 .iter()
@@ -2636,15 +2737,15 @@ impl Reader {
         let records: Vec<&Record> = block.records().collect();
         let mut pending_name: Option<String> = None;
         let mut unnamed_struct = 0usize;
-        for (position, record) in records.iter().enumerate() {
-            let record = *record;
+        self.declare_forward_structs(&records)?;
+        for &record in &records {
             match record.code {
-                1 => {}
+                TYPE_NUMENTRY => {}
                 TYPE_STRUCT_NAME => {
-                    pending_name = Some(
-                        bytes_to_utf8(&record.operands)
-                            .ok_or_else(|| Error::bitcode("type name is not valid UTF-8"))?,
-                    )
+                    let part = bytes_to_utf8(&record.operands)
+                        .ok_or_else(|| Error::bitcode("type name is not valid UTF-8"))?;
+                    // `convertToString` appends to the name there is.
+                    pending_name.get_or_insert_with(String::new).push_str(&part);
                 }
                 TYPE_OPAQUE => {
                     // LLVM omits the name record for numbered opaque structs,
@@ -2653,14 +2754,12 @@ impl Reader {
                     // non-opaque structs; `assign_numeric_type_names` assigns
                     // the final `%N` spelling.
                     let name = pending_name.take().unwrap_or_else(|| {
-                        let name = format!("{}{unnamed_struct}", llvm_rust_ir::UNNAMED_TYPE_PREFIX);
+                        let name = Self::unnamed_struct_name(unnamed_struct);
                         unnamed_struct += 1;
                         name
                     });
                     let id = self.module.types.define_named_opaque(&name);
-                    if self.named_type_slots.insert(id) {
-                        self.types.push(id);
-                    }
+                    self.types.push(id);
                     self.module.register_named_type(id);
                 }
                 TYPE_TARGET_TYPE => {
@@ -2687,14 +2786,12 @@ impl Reader {
                 }
                 TYPE_STRUCT_NAMED => {
                     let name = pending_name.take().unwrap_or_else(|| {
-                        let name = format!("{}{unnamed_struct}", llvm_rust_ir::UNNAMED_TYPE_PREFIX);
+                        let name = Self::unnamed_struct_name(unnamed_struct);
                         unnamed_struct += 1;
                         name
                     });
                     let id = self.module.types.named(&name);
-                    if self.named_type_slots.insert(id) {
-                        self.types.push(id);
-                    }
+                    self.types.push(id);
                     let packed = record.operands.first().copied().unwrap_or(0) != 0;
                     let mut fields = Vec::new();
                     for operand in record.operands.iter().skip(1) {
@@ -2707,26 +2804,7 @@ impl Reader {
                     self.module.register_named_type(id);
                 }
                 code => {
-                    let forward_pointer = code == TYPE_POINTER
-                        && record.operands.first().copied().unwrap_or(0) as usize
-                            >= self.types.len();
-                    if forward_pointer {
-                        let slot = self.types.len();
-                        let elem_index = record.operands.at(0)? as usize;
-                        if elem_index != slot + 1 {
-                            return Err(Error::bitcode(format!(
-                                "unsupported forward type index {elem_index} at {slot}"
-                            )));
-                        }
-                        self.types.push(INVALID_TYPE);
-                        self.reserve_forward_named(elem_index, &records, position)?;
-                        let ty = self.read_type(code, record)?;
-                        let id = self.module.types.intern(ty);
-                        self.types[slot] = id;
-                        let elem = self.type_at(record.operands.at(0)?)?;
-                        self.record_old_pointer(slot, elem);
-                        self.old_type_elements.insert(slot, elem_index);
-                    } else {
+                    {
                         let ty = self.read_type(code, record)?;
                         let id = self.module.types.intern(ty);
                         self.types.push(id);
@@ -2784,6 +2862,7 @@ impl Reader {
                 }
             }
         }
+        self.forward_structs = FastHashMap::default();
         self.note_old_type_ids(&records);
         Ok(())
     }
@@ -2898,12 +2977,16 @@ impl Reader {
     }
 
     fn type_at(&self, index: u64) -> Result<TypeId> {
-        self.types.get(index as usize).copied().ok_or_else(|| {
-            Error::bitcode(format!(
-                "unknown type index {index} (have {})",
-                self.types.len()
-            ))
-        })
+        let index = index as usize;
+        let ty = self.types.get(index);
+        ty.or_else(|| self.forward_structs.get(&index))
+            .copied()
+            .ok_or_else(|| {
+                Error::bitcode(format!(
+                    "unknown type index {index} (have {})",
+                    self.types.len()
+                ))
+            })
     }
 
     fn read_comdat(&mut self, record: &Record) -> Result<()> {
@@ -2999,14 +3082,7 @@ impl Reader {
                     pointee
                 };
                 let filled = filled.get_or_insert_with(|| attrs[..index].to_vec());
-                let mut text = String::with_capacity(attr.0.len() + 16);
-                text.push_str(&attr.0);
-                text.push('(');
-                llvm_rust_ir::ty::write_type(&mut text, &self.module.types, ty);
-                self.module
-                    .register_attribute_type(text[attr.0.len() + 1..].to_string(), ty);
-                text.push(')');
-                filled.push(Attribute(text));
+                filled.push(self.module.type_attribute(&attr.0, ty));
             } else if let Some(filled) = filled.as_mut() {
                 filled.push(attr.clone());
             }
@@ -3625,19 +3701,17 @@ impl Reader {
                     if attrs.iter().any(|attr| attr.0.starts_with("elementtype")) {
                         continue;
                     }
-                    let mut text = String::from("elementtype(");
-                    llvm_rust_ir::ty::write_type(&mut text, &self.module.types, *pointee);
-                    text.push(')');
-                    let mut attrs = attrs.clone();
-                    attrs.push(Attribute(text));
-                    updates.push((function_id, inst_id, *index, Arc::new(attrs)));
+                    updates.push((function_id, inst_id, *index, *pointee));
                 }
             }
-            for (function_id, inst_id, index, attrs) in updates {
+            for (function_id, inst_id, index, pointee) in updates {
+                let attr = self.module.type_attribute("elementtype", pointee);
                 match &mut self.module.functions[function_id].insts[inst_id].kind {
                     InstKind::Call { data, .. }
                     | InstKind::CallBr { data, .. }
-                    | InstKind::Invoke { data, .. } => data.arg_attrs[index] = attrs,
+                    | InstKind::Invoke { data, .. } => {
+                        Arc::make_mut(&mut data.arg_attrs[index]).push(attr);
+                    }
                     _ => {}
                 }
             }
@@ -3842,11 +3916,8 @@ impl Reader {
                         let pointee = pointee.ok_or_else(|| {
                             Error::bitcode("Missing param element type for x86_intrcc upgrade")
                         })?;
-                        let mut text = String::from("byval(");
-                        llvm_rust_ir::ty::write_type(&mut text, &self.module.types, pointee);
-                        text.push(')');
                         let mut filled = attrs.as_ref().clone();
-                        filled.push(Attribute(text));
+                        filled.push(self.module.type_attribute("byval", pointee));
                         Some(Arc::new(filled))
                     };
                     // The entry keeps `attrs` alive, so its address stays
@@ -4067,7 +4138,7 @@ impl Reader {
     /// with opaque pointers has no element type, so an indirect operand
     /// without `elementtype` is an error there.
     fn upgrade_inline_asm_elementtypes(
-        &self,
+        &mut self,
         callee: Operand,
         arg_type_ids: &ArgTypeIds,
         arg_attrs: &mut [Arc<Vec<Attribute>>],
@@ -4078,8 +4149,9 @@ impl Reader {
         let ConstKind::InlineAsm(asm) = &self.module.constant(id).kind else {
             return Ok(());
         };
+        let constraints = parse_constraints(&asm.constraints);
         let mut arg_no = 0;
-        for constraint in parse_constraints(&asm.constraints) {
+        for constraint in constraints {
             if !constraint.has_arg() {
                 continue;
             }
@@ -4096,10 +4168,7 @@ impl Reader {
                 let element = self
                     .ptr_element_type_by_id(type_id)
                     .ok_or_else(|| Error::bitcode("Missing element type for inline asm upgrade"))?;
-                let mut text = String::from("elementtype(");
-                llvm_rust_ir::ty::write_type(&mut text, &self.module.types, element);
-                text.push(')');
-                Arc::make_mut(attrs).push(Attribute(text));
+                Arc::make_mut(attrs).push(self.module.type_attribute("elementtype", element));
             }
             arg_no += 1;
         }
@@ -4611,11 +4680,7 @@ impl Reader {
             let Some(ty) = ty else {
                 continue;
             };
-            let mut text = String::from(*name);
-            text.push('(');
-            llvm_rust_ir::ty::write_type(&mut text, &self.module.types, ty);
-            text.push(')');
-            attr.0 = text;
+            *attr = self.module.type_attribute(name, ty);
         }
         let fixed = Arc::new(fixed);
         self.fixed_param_attrs.insert(cache_key, Arc::clone(&fixed));
@@ -5374,56 +5439,51 @@ impl Reader {
                 _ => expression = None,
             }
         }
-        if attach.is_none() && expression.is_none() {
-            return self.push_debug(distinct, kind);
-        }
-        let empty_expression = || {
-            Metadata::Debug(Box::new(DebugNode {
-                distinct: false,
-                kind: DebugKind::Expression {
-                    elements: Vec::new(),
-                },
-            }))
-        };
-        let (variable, expression, slot) = match expression {
-            Some(expression) => {
-                let variable = self
-                    .module
-                    .add_metadata(Metadata::Debug(Box::new(DebugNode { distinct, kind })));
-                let slot = self.push_debug_id(
-                    true,
-                    DebugKind::GlobalVariableExpression {
-                        variable: Some(variable),
-                        expression: Some(expression),
-                    },
-                )?;
-                (variable, expression, slot)
-            }
-            None => {
-                let slot = self.push_debug_id(distinct, kind)?;
-                let expression = self.module.add_metadata(empty_expression());
-                (slot, expression, slot)
-            }
-        };
-        let _ = variable;
-        if let Some(global) = attach {
-            let dgve = self
+        if let Some(expression) = expression {
+            let variable = self
                 .module
-                .add_metadata(Metadata::Debug(Box::new(DebugNode {
-                    distinct: true,
-                    kind: DebugKind::GlobalVariableExpression {
-                        variable: Some(slot),
-                        expression: Some(expression),
-                    },
-                })));
-            let mut attachments = self.module.globals[global].metadata().to_vec();
-            attachments.push(MetadataAttachment {
+                .add_metadata(Metadata::Debug(Box::new(DebugNode { distinct, kind })));
+            return self.push_debug(
+                true,
+                DebugKind::GlobalVariableExpression {
+                    variable: Some(variable),
+                    expression: Some(expression),
+                },
+            );
+        }
+        let variable = self.push_debug_id(distinct, kind)?;
+        if let Some(global) = attach {
+            let node = self.variable_expression(variable);
+            self.module.globals[global].push_metadata(MetadataAttachment {
                 kind: "dbg".to_string(),
-                node: dgve,
+                node,
             });
-            self.module.globals[global].set_metadata(attachments);
         }
         Ok(())
+    }
+
+    /// The one expression (`GlobalVariableExpression` in C++) that takes the
+    /// place of a version 0 variable in globals and compile units.
+    fn variable_expression(&mut self, variable: MetadataId) -> MetadataId {
+        if let Some(&node) = self.variable_expressions.get(&variable) {
+            return node;
+        }
+        let debug = |distinct, kind| Metadata::Debug(Box::new(DebugNode { distinct, kind }));
+        let expression = self.module.add_metadata(debug(
+            false,
+            DebugKind::Expression {
+                elements: Vec::new(),
+            },
+        ));
+        let node = self.module.add_metadata(debug(
+            true,
+            DebugKind::GlobalVariableExpression {
+                variable: Some(variable),
+                expression: Some(expression),
+            },
+        ));
+        self.variable_expressions.insert(variable, node);
+        node
     }
 
     fn read_debug_global_variable_expression(&mut self, record: &Record) -> Result<()> {
@@ -7052,20 +7112,8 @@ impl Reader {
         Ok(id)
     }
 
-    fn resolve_type_ref_id(
-        &self,
-        id: MetadataId,
-        types: &HashMap<Vec<u8>, MetadataId>,
-    ) -> MetadataId {
-        if let Metadata::String(bytes) = self.module.metadata(id) {
-            types.get(bytes.as_ref()).copied().unwrap_or(id)
-        } else {
-            id
-        }
-    }
-
     fn resolve_legacy_type_refs(&mut self) {
-        let mut types: HashMap<Vec<u8>, MetadataId> = HashMap::new();
+        let mut types: FastHashMap<&[u8], MetadataId> = FastHashMap::default();
         for (id, metadata) in self.module.metadata.iter() {
             if let Metadata::Debug(debug) = metadata
                 && let DebugKind::CompositeType {
@@ -7074,12 +7122,23 @@ impl Reader {
                 } = &debug.kind
                 && let Metadata::String(bytes) = self.module.metadata(*identifier)
             {
-                types.entry(bytes.to_vec()).or_insert(id);
+                types.entry(bytes).or_insert(id);
             }
         }
         if types.is_empty() {
             return;
         }
+        // By node, not by text: many references share one long identifier.
+        let refs: FastHashMap<MetadataId, MetadataId> = self
+            .module
+            .metadata
+            .iter()
+            .filter_map(|(id, metadata)| match metadata {
+                Metadata::String(bytes) => Some((id, *types.get(bytes.as_ref())?)),
+                _ => None,
+            })
+            .collect();
+        let resolve = |id: MetadataId| refs.get(&id).copied().unwrap_or(id);
         let ids: Vec<MetadataId> = self.module.metadata.iter().map(|(id, _)| id).collect();
         for id in ids {
             // Version-1 bitcode encoded some debug type references as plain
@@ -7091,7 +7150,7 @@ impl Reader {
                 let mut resolved = operands.clone();
                 for operand in &mut resolved {
                     if let MetadataOperand::Node(child) = operand {
-                        *child = self.resolve_type_ref_id(*child, &types);
+                        *child = resolve(*child);
                     }
                 }
                 if let Metadata::Node { operands, .. } = &mut self.module.metadata[id] {
@@ -7130,7 +7189,7 @@ impl Reader {
                     .into_iter()
                     .flatten()
                     {
-                        *field = self.resolve_type_ref_id(*field, &types);
+                        *field = resolve(*field);
                     }
                 }
                 DebugKind::DerivedType {
@@ -7140,7 +7199,7 @@ impl Reader {
                     ..
                 } => {
                     for field in [scope, base_type, extra_data].into_iter().flatten() {
-                        *field = self.resolve_type_ref_id(*field, &types);
+                        *field = resolve(*field);
                     }
                 }
                 DebugKind::Subprogram {
@@ -7150,25 +7209,25 @@ impl Reader {
                     ..
                 } => {
                     for field in [scope, ty, containing_type].into_iter().flatten() {
-                        *field = self.resolve_type_ref_id(*field, &types);
+                        *field = resolve(*field);
                     }
                 }
                 DebugKind::LocalVariable { scope, ty, .. }
                 | DebugKind::GlobalVariable { scope, ty, .. } => {
                     for field in [scope, ty].into_iter().flatten() {
-                        *field = self.resolve_type_ref_id(*field, &types);
+                        *field = resolve(*field);
                     }
                 }
                 DebugKind::ImportedEntity { scope, entity, .. } => {
                     for field in [scope, entity].into_iter().flatten() {
-                        *field = self.resolve_type_ref_id(*field, &types);
+                        *field = resolve(*field);
                     }
                 }
                 DebugKind::TemplateTypeParameter { ty, .. }
                 | DebugKind::TemplateValueParameter { ty, .. }
                 | DebugKind::ObjCProperty { ty, .. } => {
                     if let Some(field) = ty {
-                        *field = self.resolve_type_ref_id(*field, &types);
+                        *field = resolve(*field);
                     }
                 }
                 _ => {}
@@ -7180,8 +7239,16 @@ impl Reader {
     }
 
     fn upgrade_cu_subprograms(&mut self) {
+        // Each unit replaces the one its subprograms have, so the last unit
+        // that lists a subprogram gets it: from the last unit on, the first
+        // one that comes to a list or a subprogram is the only one that counts.
         let pairs = std::mem::take(&mut self.cu_subprograms);
-        for (cu, list) in pairs {
+        let mut seen_lists = FastHashSet::default();
+        let mut seen_subprograms = FastHashSet::default();
+        for (cu, list) in pairs.into_iter().rev() {
+            if !seen_lists.insert(list) {
+                continue;
+            }
             let operands = match self.module.metadata(list) {
                 Metadata::Node { operands, .. } => operands.clone(),
                 _ => continue,
@@ -7192,35 +7259,50 @@ impl Reader {
                 };
                 if let Metadata::Debug(debug) = &mut self.module.metadata[sp]
                     && let DebugKind::Subprogram { unit, .. } = &mut debug.kind
-                    && unit.is_none()
+                    && seen_subprograms.insert(sp)
                 {
                     *unit = Some(cu);
                 }
             }
         }
     }
-    fn debug_scope(&self, id: MetadataId) -> Option<MetadataId> {
-        let mut id = id;
-        let mut seen = HashSet::new();
-        loop {
-            if !seen.insert(id) {
-                return None;
+
+    /// The scope of the entity that `id` names, through the expressions that
+    /// wrap it. `cache` keeps the answer for each of them.
+    fn debug_scope(
+        &self,
+        id: MetadataId,
+        cache: &mut FastHashMap<MetadataId, Option<MetadataId>>,
+    ) -> Option<MetadataId> {
+        let mut current = id;
+        let mut path = Vec::new();
+        let scope = loop {
+            if let Some(&scope) = cache.get(&current) {
+                break scope;
             }
-            match self.module.metadata(id) {
-                Metadata::Debug(debug) => match &debug.kind {
-                    DebugKind::GlobalVariableExpression {
-                        variable: Some(variable),
-                        ..
-                    } => id = *variable,
-                    DebugKind::GlobalVariableExpression { variable: None, .. } => return None,
-                    DebugKind::ImportedEntity { scope, .. }
-                    | DebugKind::CompositeType { scope, .. }
-                    | DebugKind::GlobalVariable { scope, .. } => return *scope,
-                    _ => return None,
-                },
-                _ => return None,
+            let Metadata::Debug(debug) = self.module.metadata(current) else {
+                break None;
+            };
+            match &debug.kind {
+                DebugKind::GlobalVariableExpression { variable, .. } => {
+                    // A cycle ends here: its members have no scope.
+                    cache.insert(current, None);
+                    path.push(current);
+                    match variable {
+                        Some(variable) => current = *variable,
+                        None => break None,
+                    }
+                }
+                DebugKind::ImportedEntity { scope, .. }
+                | DebugKind::CompositeType { scope, .. }
+                | DebugKind::GlobalVariable { scope, .. } => break *scope,
+                _ => break None,
             }
+        };
+        for member in path {
+            cache.insert(member, scope);
         }
+        scope
     }
 
     fn enclosing_subprogram(
@@ -7229,7 +7311,7 @@ impl Reader {
         cache: &mut FastHashMap<MetadataId, Option<MetadataId>>,
     ) -> Option<MetadataId> {
         let mut current = Some(scope);
-        let mut seen = HashSet::new();
+        let mut seen = FastHashSet::default();
         let mut path = Vec::new();
         while let Some(id) = current {
             if let Some(&cached) = cache.get(&id) {
@@ -7271,65 +7353,41 @@ impl Reader {
             .filter(|(name, _)| self.module.name(*name) == "llvm.dbg.cu")
             .flat_map(|(_, nodes)| nodes.iter().copied())
             .collect();
-        let mut moved_by_sp: HashMap<MetadataId, Vec<MetadataId>> = HashMap::new();
+        // In the order found, so that the new lists are numbered alike each run.
+        let mut moved_by_sp: Vec<(MetadataId, Vec<MetadataId>)> = Vec::new();
+        let mut moved_slots: FastHashMap<MetadataId, usize> = FastHashMap::default();
+        let mut scope_cache = FastHashMap::default();
         let mut enclosing_cache: FastHashMap<MetadataId, Option<MetadataId>> =
             FastHashMap::default();
+        // What each list is without its locals, and the locals with their
+        // subprograms; `None` for a list without any. Units that share a list
+        // each get the new one, and each retain the locals.
+        type Locals = Option<(MetadataId, Vec<(MetadataId, MetadataId)>)>;
+        let mut split_lists: FastHashMap<MetadataId, Locals> = FastHashMap::default();
         for cu in cus {
-            let lists = match self.module.metadata(cu) {
-                Metadata::Debug(debug) => match &debug.kind {
-                    DebugKind::CompileUnit {
-                        globals,
-                        imports,
-                        enums,
-                        ..
-                    } => vec![*globals, *imports, *enums],
-                    _ => continue,
-                },
-                _ => continue,
-            };
-            for list in lists.into_iter().flatten() {
-                let operands = match self.module.metadata(list) {
-                    Metadata::Node { operands, .. } => operands.clone(),
-                    _ => continue,
-                };
-                let mut kept = Vec::with_capacity(operands.len());
-                let mut moved = Vec::new();
-                for operand in operands {
-                    let MetadataOperand::Node(id) = operand else {
-                        kept.push(operand);
-                        continue;
-                    };
-                    let scope = self.debug_scope(id).filter(|scope| {
-                        matches!(
-                            self.module.metadata(*scope),
-                            Metadata::Debug(debug)
-                                if matches!(
-                                    debug.kind,
-                                    DebugKind::LexicalBlock { .. }
-                                        | DebugKind::LexicalBlockFile { .. }
-                                        | DebugKind::Subprogram { .. }
-                                )
-                        )
-                    });
-                    match scope
-                        .and_then(|scope| self.enclosing_subprogram(scope, &mut enclosing_cache))
-                    {
-                        Some(sp) => moved.push((sp, id)),
-                        None => kept.push(MetadataOperand::Node(id)),
-                    }
-                }
-                if moved.is_empty() {
+            for field in [CuList::Globals, CuList::Imports, CuList::Enums] {
+                let Some(list) = self.compile_unit_list(cu, field).copied() else {
                     continue;
+                };
+                let locals = split_lists.entry(list).or_insert_with(|| {
+                    self.split_cu_locals(list, &mut scope_cache, &mut enclosing_cache)
+                });
+                let Some((kept, moved)) = locals else {
+                    continue;
+                };
+                if let Some(list) = self.compile_unit_list(cu, field) {
+                    *list = *kept;
                 }
-                if let Metadata::Node { operands, .. } = &mut self.module.metadata[list] {
-                    *operands = kept;
-                }
-                for (sp, entity) in moved {
-                    moved_by_sp.entry(sp).or_default().push(entity);
+                for &mut (sp, entity) in moved {
+                    let slot = *moved_slots.entry(sp).or_insert_with(|| {
+                        moved_by_sp.push((sp, Vec::new()));
+                        moved_by_sp.len() - 1
+                    });
+                    moved_by_sp[slot].1.push(entity);
                 }
             }
         }
-        if moved_by_sp.is_empty() {
+        if split_lists.values().all(Option::is_none) {
             return;
         }
         for (sp, moved) in moved_by_sp {
@@ -7360,6 +7418,79 @@ impl Reader {
         self.module.uniquify_metadata();
     }
 
+    /// A list of the compile unit `cu`.
+    fn compile_unit_list(&mut self, cu: MetadataId, list: CuList) -> Option<&mut MetadataId> {
+        let Metadata::Debug(debug) = &mut self.module.metadata[cu] else {
+            return None;
+        };
+        let DebugKind::CompileUnit {
+            globals,
+            imports,
+            enums,
+            ..
+        } = &mut debug.kind
+        else {
+            return None;
+        };
+        match list {
+            CuList::Globals => globals.as_mut(),
+            CuList::Imports => imports.as_mut(),
+            CuList::Enums => enums.as_mut(),
+        }
+    }
+
+    /// `upgradeOneCULocalsList`: a new list of the entities of `list` that
+    /// are not local to a function, and the subprogram and the node of each
+    /// one that is. `None` if none is.
+    fn split_cu_locals(
+        &mut self,
+        list: MetadataId,
+        scope_cache: &mut FastHashMap<MetadataId, Option<MetadataId>>,
+        enclosing_cache: &mut FastHashMap<MetadataId, Option<MetadataId>>,
+    ) -> Option<(MetadataId, Vec<(MetadataId, MetadataId)>)> {
+        let Metadata::Node { operands, .. } = self.module.metadata(list) else {
+            return None;
+        };
+        let mut kept = Vec::with_capacity(operands.len());
+        let mut moved = Vec::new();
+        for operand in operands {
+            let scope = match operand {
+                MetadataOperand::Node(id) => self.debug_scope(*id, scope_cache),
+                _ => None,
+            };
+            let local = scope.filter(|scope| {
+                matches!(
+                    self.module.metadata(*scope),
+                    Metadata::Debug(debug)
+                        if matches!(
+                            debug.kind,
+                            DebugKind::LexicalBlock { .. }
+                                | DebugKind::LexicalBlockFile { .. }
+                                | DebugKind::Subprogram { .. }
+                        )
+                )
+            });
+            match (operand, local) {
+                (MetadataOperand::Node(id), Some(scope)) => {
+                    // An entity whose scopes lead to no subprogram is dropped.
+                    if let Some(sp) = self.enclosing_subprogram(scope, enclosing_cache) {
+                        moved.push((sp, *id));
+                    }
+                }
+                _ => kept.push(operand.clone()),
+            }
+        }
+        if kept.len() == operands.len() {
+            return None;
+        }
+        let kept = self.module.add_metadata(Metadata::Node {
+            distinct: false,
+            operands: kept,
+        });
+        self.module.metadata_nodes.push(kept);
+        Some((kept, moved))
+    }
+
     fn upgrade_module_flags(&mut self) {
         let Some((_, flags)) = self
             .module
@@ -7376,7 +7507,7 @@ impl Reader {
                     let name = match operands[1] {
                         MetadataOperand::Inline(id) | MetadataOperand::Node(id) => {
                             match self.module.metadata(id) {
-                                Metadata::String(bytes) => Some(bytes.to_vec()),
+                                Metadata::String(bytes) => Some(Arc::clone(bytes)),
                                 _ => None,
                             }
                         }
@@ -7403,14 +7534,14 @@ impl Reader {
                 }
                 _ => continue,
             };
-            let name = String::from_utf8_lossy(&name);
+            let name = name.as_ref();
             let (ty, old) = value;
-            let new = if name == "PIC Level"
-                || name == "branch-target-enforcement"
-                || name.starts_with("sign-return-address")
+            let new = if name == b"PIC Level"
+                || name == b"branch-target-enforcement"
+                || name.starts_with(b"sign-return-address")
             {
                 if old == 1 || old == 7 { Some(8) } else { None }
-            } else if name == "PIE Level" && old == 1 {
+            } else if name == b"PIE Level" && old == 1 {
                 Some(7)
             } else {
                 None
@@ -7431,80 +7562,62 @@ impl Reader {
         if !self.need_upgrade_to_dgve {
             return;
         }
-        let empty_expr = self
-            .module
-            .add_metadata(Metadata::Debug(Box::new(DebugNode {
-                distinct: false,
-                kind: DebugKind::Expression {
-                    elements: Vec::new(),
-                },
-            })));
-        let wrap = |reader: &mut Reader, variable: MetadataId| {
-            reader
-                .module
-                .add_metadata(Metadata::Debug(Box::new(DebugNode {
-                    distinct: true,
-                    kind: DebugKind::GlobalVariableExpression {
-                        variable: Some(variable),
-                        expression: Some(empty_expr),
-                    },
-                })))
+        let is_variable = |module: &Module, node: MetadataId| {
+            matches!(
+                module.metadata(node),
+                Metadata::Debug(debug) if matches!(debug.kind, DebugKind::GlobalVariable { .. })
+            )
         };
-        let mut lists = Vec::new();
-        for (_, nodes) in self.module.named_metadata.iter() {
-            for &node in nodes {
-                if let Metadata::Debug(debug) = self.module.metadata(node)
-                    && let DebugKind::CompileUnit {
-                        globals: Some(list),
-                        ..
-                    } = &debug.kind
-                {
-                    lists.push(*list);
-                }
-            }
-        }
+        let mut seen_lists = FastHashSet::default();
+        let lists: Vec<MetadataId> = self
+            .module
+            .named_metadata
+            .iter()
+            .filter(|(name, _)| self.module.name(*name) == "llvm.dbg.cu")
+            .flat_map(|(_, units)| units)
+            .filter_map(|&unit| match self.module.metadata(unit) {
+                Metadata::Debug(debug) => match debug.kind {
+                    DebugKind::CompileUnit { globals, .. } => globals,
+                    _ => None,
+                },
+                _ => None,
+            })
+            .filter(|list| seen_lists.insert(*list))
+            .collect();
         for list in lists {
-            let Some(Metadata::Node { operands, .. }) = Some(&self.module.metadata(list)) else {
+            let Metadata::Node { operands, .. } = self.module.metadata(list) else {
                 continue;
             };
-            let old: Vec<MetadataId> = operands
+            let variables: Vec<(usize, MetadataId)> = operands
                 .iter()
-                .filter_map(|operand| match operand {
-                    MetadataOperand::Node(id) => Some(*id),
+                .enumerate()
+                .filter_map(|(index, operand)| match operand {
+                    MetadataOperand::Node(node) if is_variable(&self.module, *node) => {
+                        Some((index, *node))
+                    }
                     _ => None,
                 })
                 .collect();
-            for (index, variable) in old.into_iter().enumerate() {
-                if matches!(
-                    self.module.metadata(variable),
-                    Metadata::Debug(debug) if matches!(debug.kind, DebugKind::GlobalVariable { .. })
-                ) {
-                    let replacement = wrap(self, variable);
-                    if let Metadata::Node { operands, .. } = &mut self.module.metadata[list] {
-                        operands[index] = MetadataOperand::Node(replacement);
-                    }
+            for (index, variable) in variables {
+                let node = self.variable_expression(variable);
+                if let Metadata::Node { operands, .. } = &mut self.module.metadata[list] {
+                    operands[index] = MetadataOperand::Node(node);
                 }
             }
         }
         let globals: Vec<_> = self.module.globals.iter().map(|(id, _)| id).collect();
         for global in globals {
-            let old: Vec<(usize, MetadataId)> = self.module.globals[global]
-                .metadata()
-                .iter()
-                .enumerate()
-                .filter(|(_, attachment)| attachment.kind == "dbg")
-                .map(|(index, attachment)| (index, attachment.node))
-                .collect();
             let mut attachments = self.module.globals[global].metadata().to_vec();
-            for (index, node) in old {
-                if matches!(
-                    self.module.metadata(node),
-                    Metadata::Debug(debug) if matches!(debug.kind, DebugKind::GlobalVariable { .. })
-                ) {
-                    attachments[index].node = wrap(self, node);
+            let mut changed = false;
+            for attachment in &mut attachments {
+                if attachment.kind == "dbg" && is_variable(&self.module, attachment.node) {
+                    attachment.node = self.variable_expression(attachment.node);
+                    changed = true;
                 }
             }
-            self.module.globals[global].set_metadata(attachments);
+            if changed {
+                self.module.globals[global].set_metadata(attachments);
+            }
         }
     }
 
@@ -9236,25 +9349,11 @@ impl Reader {
             let value = record.operands.at(0)? as usize;
             let name = self.intern_value_name(record.operands.slice(name_start..)?)?;
             match self.values.get(value).copied() {
-                Some(ValueRef::Global(id)) => {
-                    self.module.rename_global(id, name);
-                    continue;
-                }
-                Some(ValueRef::Function(id)) => {
-                    self.module.rename_function(id, name);
-                    continue;
-                }
-                _ => {}
-            }
-            let unnamed: Vec<_> = self
-                .module
-                .globals
-                .iter()
-                .filter(|(id, _)| self.module.is_unnamed_global(*id))
-                .map(|(id, _)| id)
-                .collect();
-            if let [id] = unnamed.as_slice() {
-                self.module.rename_global(*id, name);
+                Some(ValueRef::Global(id)) => self.module.rename_global(id, name),
+                Some(ValueRef::Function(id)) => self.module.rename_function(id, name),
+                // Setting the name of a constant does nothing.
+                Some(ValueRef::Constant(_)) => {}
+                None => return Err(Error::bitcode("Invalid record")),
             }
         }
         Ok(())
@@ -10011,6 +10110,13 @@ impl Reader {
                         let high =
                             decode_signed(record.operands.at(cursor)?) as u64 & (mask as u64);
                         cursor += 1;
+                        if low <= high {
+                            self.switch_range_values =
+                                self.switch_range_values.saturating_add(high - low);
+                            if self.switch_range_values >= MAX_SWITCH_RANGE_VALUES {
+                                return Err(Error::bitcode("switch case ranges are too large"));
+                            }
+                        }
                         let mut current = low;
                         while current <= high {
                             values.push(current as u128 & mask);
@@ -11968,14 +12074,15 @@ impl Reader {
         })
     }
 
-    fn i1_type(&self) -> Result<TypeId> {
-        self.module
-            .types
-            .iter()
-            .find_map(|(id, ty)| match ty {
-                Type::Int(1) => Some(id),
-                _ => None,
-            })
+    fn i1_type(&mut self) -> Result<TypeId> {
+        if self.i1.is_none() {
+            self.i1 = self
+                .module
+                .types
+                .iter()
+                .find_map(|(id, ty)| matches!(ty, Type::Int(1)).then_some(id));
+        }
+        self.i1
             .ok_or_else(|| Error::bitcode("module has no i1 type"))
     }
 }
@@ -12589,7 +12696,7 @@ mod tests {
             old_type_ids: OldTypeIds::default(),
             constant_type_index: None,
             types: Vec::new(),
-            named_type_slots: FastHashSet::default(),
+            forward_structs: FastHashMap::default(),
             all_ones_constants: FastHashMap::default(),
             unfilled_constants: 0..0,
             all_ones_blocked: FastHashMap::default(),
@@ -12622,6 +12729,7 @@ mod tests {
             attr_lists: Vec::new(),
             debug_info_version: None,
             need_upgrade_to_dgve: false,
+            variable_expressions: FastHashMap::default(),
             cu_subprograms: Vec::new(),
             attr_budget: 4096,
             metadata_budget: 4096,
@@ -12644,6 +12752,8 @@ mod tests {
             saw_guid_list: false,
             saw_module_vst: false,
             summary_modules: Vec::new(),
+            summary_module_slots: FastHashMap::default(),
+            summary_index: SummaryIndex::default(),
             summary_value_guids: FastHashMap::default(),
             summary_flags: 0,
             summary_stack_ids: Vec::new(),
@@ -12652,6 +12762,8 @@ mod tests {
             summary_type_id_vtables: Vec::new(),
             summary_type_id_vtable_index: FastHashMap::default(),
             function_attr_list_cache: FastHashMap::default(),
+            i1: None,
+            switch_range_values: 0,
         }
     }
 
@@ -13608,6 +13720,199 @@ mod tests {
                 "summary counts must be rejected"
             );
         }
+    }
+
+    fn block_of(records: &[(u64, &[u64])]) -> Block {
+        Block {
+            id: 0,
+            code_len: 0,
+            items: records
+                .iter()
+                .map(|&(code, operands)| {
+                    Item::Record(Record {
+                        code,
+                        operands: operands.to_vec().into(),
+                        blob: None,
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    /// The name of each entry of a module's summary, and how many summaries it
+    /// has.
+    fn summary_entries(module: &Module) -> Vec<(Option<&str>, usize)> {
+        let summary = module.summary.as_ref().expect("summary");
+        let entries = summary.entries.iter();
+        entries
+            .map(|entry| {
+                let name = entry.name.map(|name| module.name(name));
+                (name, entry.summaries.len())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn summary_blocks_of_a_module_add_to_one_index() {
+        // C++ gives every summary block the module's one index: `setFlags`
+        // only sets bits, the block counts add up, a later block keeps the
+        // entries of an earlier one, and a global gets its entry at its own
+        // record, so also one between or after the blocks.
+        let mut reader = test_reader(Vec::new());
+        reader.module = llvm_rust_ir::parse_module(
+            "@a = global i32 0\n@b = global i32 0\n@c = global i32 0\n@d = global i32 0\n",
+        )
+        .expect("parse globals");
+        let mut globals = reader
+            .module
+            .globals
+            .iter()
+            .map(|(id, _)| ValueRef::Global(id))
+            .collect::<Vec<_>>()
+            .into_iter();
+        for (value, count, flags) in [(0, 2, 8), (1, 3, 0x200)] {
+            reader.values.extend(globals.next());
+            // [value, flags, variable flags, references...]
+            let block = block_of(&[
+                (FS_VERSION, &[13]),
+                (FS_FLAGS, &[flags]),
+                (FS_PERMODULE_GLOBALVAR_INIT_REFS, &[value, 0, 0]),
+                (FS_BLOCK_COUNT, &[count]),
+            ]);
+            reader.read_summary(&block, false).expect("read summary");
+        }
+        reader.values.extend(globals);
+        reader.finish_summary().expect("finish the summary");
+        let summary = reader.module.summary.as_ref().expect("summary");
+        assert_eq!(summary.block_count, 5);
+        assert_eq!(summary.flags, 0x208);
+        assert_eq!(
+            summary_entries(&reader.module),
+            [
+                (Some("a"), 1),
+                (Some("b"), 1),
+                (Some("c"), 0),
+                (Some("d"), 0)
+            ]
+        );
+    }
+
+    #[test]
+    fn summary_guid_records_make_entries_without_a_name() {
+        // `getOrInsertValueInfo(RefGUID)`, in the summary of a module too: for
+        // a value the module does not have, and for one that it names.
+        let mut reader = test_reader(Vec::new());
+        reader.module = llvm_rust_ir::parse_module("@a = global i32 0\n").expect("parse global");
+        let (global, _) = reader.module.globals.iter().next().expect("global");
+        reader.values.push(ValueRef::Global(global));
+        let block = block_of(&[
+            (FS_VERSION, &[13]),
+            (FS_VALUE_GUID, &[5, 0, 77]),
+            (FS_VALUE_GUID, &[0, 0, 99]),
+            (FS_PERMODULE_GLOBALVAR_INIT_REFS, &[0, 0, 0, 5]),
+        ]);
+        reader.read_summary(&block, false).expect("read summary");
+        reader.finish_summary().expect("finish the summary");
+        assert_eq!(
+            summary_entries(&reader.module),
+            [(Some("a"), 0), (None, 0), (None, 1)]
+        );
+        let entries = &reader.module.summary.as_ref().expect("summary").entries;
+        assert_eq!((entries[1].guid, entries[2].guid), (77, 99));
+    }
+
+    #[test]
+    fn a_summary_of_an_unknown_module_stays_unknown() {
+        // C++ prints the slot of a module path it does not find: -1.
+        let mut reader = test_reader(Vec::new());
+        reader.summary_modules = ["z.o", "a.o"]
+            .map(|path| SummaryModule {
+                path: path.to_string(),
+                ..SummaryModule::default()
+            })
+            .to_vec();
+        reader.summary_module_slots = FastHashMap::from_iter([(0, 0), (1, 1)]);
+        let block = block_of(&[
+            (FS_VERSION, &[13]),
+            (FS_VALUE_GUID, &[0, 0, 7]),
+            (FS_COMBINED_GLOBALVAR_INIT_REFS, &[0, 42, 0, 0]),
+            (FS_COMBINED_GLOBALVAR_INIT_REFS, &[0, 0, 0, 0]),
+        ]);
+        reader.read_summary(&block, true).expect("read summary");
+        reader.finish_summary().expect("finish the summary");
+        let printed = llvm_rust_ir::print_module(&reader.module);
+        assert!(printed.contains("variable: (module: ^-1, "), "{printed}");
+        assert!(printed.contains("variable: (module: ^1, "), "{printed}");
+    }
+
+    #[test]
+    fn a_module_symbol_table_names_globals_and_functions_only() {
+        // `recordValue`: the name of a constant has no effect, and a value
+        // that the module does not have is an error.
+        let mut reader = test_reader(Vec::new());
+        reader.module = llvm_rust_ir::parse_module("@0 = global i32 0\n").expect("parse global");
+        let (global, _) = reader.module.globals.iter().next().expect("global");
+        let i32_ty = reader.module.types.int(32);
+        let constant = reader.module.const_int(i32_ty, 0);
+        reader.values = vec![ValueRef::Global(global), ValueRef::Constant(constant)];
+        let entry = |value| block_of(&[(VST_ENTRY, &[value, u64::from(b'x')])]);
+        reader.read_module_vst(&entry(1)).expect("name a constant");
+        assert!(reader.module.is_unnamed_global(global));
+        let error = reader.read_module_vst(&entry(2)).expect_err("no value 2");
+        assert!(error.message.contains("Invalid record"), "{error}");
+        reader.read_module_vst(&entry(0)).expect("name the global");
+        assert_eq!(reader.module.name(reader.module.globals[global].name), "x");
+    }
+
+    /// The number of cases an old switch on an integer of `bits` bits gets
+    /// from one case for the range from `low` to `high`.
+    fn old_switch_range(bits: u32, low: u64, high: u64) -> Result<usize> {
+        let mut reader = test_reader(Vec::new());
+        reader.module = llvm_rust_ir::parse_module("define void @f() {\n  ret void\n}\n")
+            .expect("parse function");
+        let (id, function) = reader.module.functions.iter().next().expect("function");
+        let blocks = function.blocks_in_order().map(|(id, _)| id).collect();
+        let ty = reader.module.types.int(bits);
+        reader.types.push(ty);
+        let condition = reader.module.const_int(ty, 0);
+        reader.values.push(ValueRef::Constant(condition));
+        let mut state = FuncState {
+            id,
+            base: 1,
+            next_value: 1,
+            value_limit: 1,
+            locals: Vec::new(),
+            blocks,
+            current_block: 0,
+            deferred_phis: Vec::new(),
+            pending_bundles: Vec::new(),
+            last_debug_loc: None,
+            type_ids: FastHashMap::default(),
+            result_type_id: NO_TYPE_ID,
+        };
+        // Magic, type, condition, default, one case of one item that is no
+        // single value: low, high; the case's block.
+        let record = Record {
+            code: FUNC_INST_SWITCH,
+            operands: vec![0x4b5 << 16, 0, 1, 0, 1, 1, 0, low << 1, high << 1, 0].into(),
+            blob: None,
+        };
+        match reader.decode_old_switch(&record, 1, &mut state)?.0 {
+            InstKind::Switch { cases, .. } => Ok(cases.len()),
+            _ => panic!("expected a switch"),
+        }
+    }
+
+    #[test]
+    fn old_switch_ranges_are_bounded() {
+        assert_eq!(old_switch_range(32, 0, 3).expect("a small range"), 4);
+        // divergence D-0024
+        let error = old_switch_range(32, 0, u64::from(u32::MAX)).expect_err("a huge range");
+        assert!(error.message.contains("too large"), "{error}");
+        // The last value is the largest of the type, where C++ starts again
+        // at 0.
+        assert_eq!(old_switch_range(8, 255, 255).expect("one value"), 1);
+        assert_eq!(old_switch_range(8, 0, 255).expect("every value"), 256);
     }
 
     #[test]

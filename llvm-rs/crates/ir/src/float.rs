@@ -286,16 +286,8 @@ fn finite_parts(bits: u128, kind: FloatKind) -> Option<(bool, u128, i32)> {
 /// step, so the result matches it even where a correctly rounded conversion
 /// would not.
 fn decimal_digits(mantissa: u128, exponent: i32, precision: usize) -> Option<(String, i64)> {
-    use crate::parser::BigUint;
+    use crate::parser::{BigUint, FIVE_POW_13};
 
-    // 5^13 is the largest power of five in a u32.
-    const FIVE_POW_13: u32 = 1_220_703_125;
-    fn mul_pow5(value: &mut BigUint, count: usize) {
-        for _ in 0..count / 13 {
-            value.mul_small(FIVE_POW_13);
-        }
-        value.mul_small(5u32.pow((count % 13) as u32));
-    }
     fn div_pow5(value: &mut BigUint, count: usize) {
         for _ in 0..count / 13 {
             value.div_small(FIVE_POW_13);
@@ -314,7 +306,7 @@ fn decimal_digits(mantissa: u128, exponent: i32, precision: usize) -> Option<(St
     let mut integer = BigUint::from_u128(mantissa);
     let negative = usize::try_from(-exponent).unwrap_or(0);
     let positive = usize::try_from(exponent).unwrap_or(0);
-    mul_pow5(&mut integer, negative);
+    integer.mul_pow5(negative);
     let bit_len = integer.bit_len() + positive;
     // Drop the digits C++ estimates are beyond `precision` (196/59 is a
     // slight overestimate of log2(10)), truncating. 10^t is 2^t * 5^t.
@@ -332,7 +324,7 @@ fn decimal_digits(mantissa: u128, exponent: i32, precision: usize) -> Option<(St
         // m * 5^n / 10^t is m * 5^(n - t) / 2^t: build that smaller product
         // rather than divide the large one by 5^t.
         let mut integer = BigUint::from_u128(mantissa);
-        mul_pow5(&mut integer, negative - tens);
+        integer.mul_pow5(negative - tens);
         integer.shr_assign(tens);
         integer
     } else {

@@ -11,12 +11,16 @@ use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, ConstantPool};
 use crate::debug::{DebugKind, DebugNode};
 use crate::function::{BlockId, FuncId, Function, LOCAL_SLOT_PREFIX, LocalId};
 use crate::inst::{
-    BinOp, CastOp, FastMath, FcmpPred, GepIndex, IcmpPred, InstId, InstKind, Instruction, IntFlags,
-    MetadataAttachment,
+    Attribute, BinOp, CastOp, FastMath, FcmpPred, GepIndex, IcmpPred, InstId, InstKind,
+    Instruction, IntFlags, MetadataAttachment,
 };
+use crate::layout::{LayoutSpecs, TypeLayouts};
 use crate::linkage::{Linkage, Visibility};
 use crate::summary::ModuleSummary;
-use crate::ty::{FloatKind, INVALID_TYPE, Type, TypeId, TypeTable, write_u64};
+use crate::ty::{
+    ATTRIBUTE_TYPE_KEY, FloatKind, INVALID_TYPE, Type, TypeId, TypeTable, write_attribute_type,
+    write_u64,
+};
 use crate::value::{Operand, OperandKind};
 
 /// Handle to a global variable.
@@ -935,12 +939,9 @@ pub struct Module {
     pub summary: Option<ModuleSummary>,
     pub target_triple: Option<String>,
     /// Read with [`Module::data_layout`], write with
-    /// [`Module::set_data_layout`]: the setter bumps `layout_generation`, which
-    /// keys every cache that depends on the layout.
+    /// [`Module::set_data_layout`], which also sets what depends on it.
     data_layout: Option<String>,
-    /// The layout's `A<n>`: every alloca asks for it.
-    alloca_addrspace: u32,
-    layout_generation: u64,
+    layout_specs: LayoutSpecs,
     pub module_asm: Vec<ModuleAsm>,
     pub metadata: Arena<Metadata>,
     pub metadata_nodes: Vec<MetadataId>,
@@ -949,11 +950,8 @@ pub struct Module {
     expansion_names: Option<ExpansionNames>,
     /// Filled while `expand_removed_const_exprs` runs.
     scalable_types: ScalableTypes,
-    /// Sizedness by type, with the `TypeTable` generation it was built for.
-    sized_types: RwLock<(u64, FastHashMap<TypeId, TypeSizing>)>,
-    /// Bit widths by type, with the `TypeTable` generation and data layout
-    /// they were built for.
-    bit_widths: RwLock<(u64, u64, FastHashMap<TypeId, Option<u64>>)>,
+    /// Reset with the data layout.
+    type_layouts: RwLock<TypeLayouts>,
     metadata_liveness_cache: OnceLock<(Vec<MetadataId>, FastHashSet<MetadataId>)>,
     metadata_strings: FastHashMap<Arc<[u8]>, MetadataId>,
     metadata_values: FastHashMap<(TypeId, ConstId), MetadataId>,
@@ -979,6 +977,9 @@ pub struct Module {
     /// number of live attributes that use it. Group bodies are replaced
     /// wholesale, so their spellings are released with the group.
     attribute_types: FastHashMap<String, (TypeId, u32)>,
+    /// Whether an attribute holds a key for its type instead of a spelling
+    /// ([`crate::ty::write_attribute_type`]).
+    pub(crate) has_attribute_type_keys: bool,
     /// The type spellings each attribute group contributed, by group id.
     attr_group_type_keys: FastHashMap<u32, Vec<String>>,
     attr_groups: Vec<(u32, String)>,
@@ -1080,10 +1081,43 @@ impl Module {
 
     /// Records the type handle for a canonical type-attribute spelling.
     pub fn register_attribute_type(&mut self, text: String, ty: TypeId) {
+        self.has_attribute_type_keys |= text.starts_with(ATTRIBUTE_TYPE_KEY);
         self.attribute_types
             .entry(text)
             .and_modify(|(_, count)| *count += 1)
             .or_insert((ty, 1));
+    }
+
+    /// The types that attribute text holds keys for.
+    pub fn attribute_key_types(&self, text: &str) -> Vec<TypeId> {
+        if !self.has_attribute_type_keys {
+            return Vec::new();
+        }
+        crate::parser::split_attribute_body(text)
+            .into_iter()
+            .filter_map(|attr| Some(self.attribute_type_key(attr)?.1))
+            .collect()
+    }
+
+    /// The attribute `name(ty)`, with its type recorded.
+    pub fn type_attribute(&mut self, name: &str, ty: TypeId) -> Attribute {
+        let mut text = String::with_capacity(name.len() + 16);
+        text.push_str(name);
+        text.push('(');
+        write_attribute_type(&mut text, &self.types, ty);
+        self.register_attribute_type(text[name.len() + 1..].to_string(), ty);
+        text.push(')');
+        Attribute(text)
+    }
+
+    /// The name and the type of an attribute that holds a key for its type
+    /// ([`write_attribute_type`]).
+    pub(crate) fn attribute_type_key<'a>(&self, attr: &'a str) -> Option<(&'a str, TypeId)> {
+        let (name, key) = attr.strip_suffix(')')?.split_once('(')?;
+        if !key.starts_with(ATTRIBUTE_TYPE_KEY) {
+            return None;
+        }
+        Some((name, self.attribute_type(key)?))
     }
 
     /// Returns the type handle recorded for a type-attribute spelling.
@@ -9446,9 +9480,10 @@ impl Module {
         };
         let mut current = source_ty;
         for (position, index) in indices.iter_mut().enumerate() {
-            let current_ty = (current != INVALID_TYPE).then(|| self.types.get(current).clone());
+            let in_struct =
+                current != INVALID_TYPE && matches!(self.types.get(current), Type::Struct { .. });
             #[allow(clippy::collapsible_if)]
-            if position > 0 && matches!(current_ty, Some(Type::Struct { .. })) {
+            if position > 0 && in_struct {
                 if let Some((elem_ty, scalar)) = self.scalar_from_splat(index.ty, index.value) {
                     index.ty = elem_ty;
                     index.value = Operand::constant(elem_ty, scalar);
@@ -10480,12 +10515,12 @@ mod tests {
             "e-p0:32:32-p0:32:64-p:32:32-f32:32-f32:64-f032:32-a:64:64-a0:32:32".to_string(),
         ));
         let ptr = module.types.pointer_in(0);
-        assert_eq!(module.pointer_size(0), 4);
+        assert_eq!(module.pointer_bits(0).div_ceil(8), 4);
         assert_eq!(module.abi_alignment(ptr), 4);
         assert_eq!(module.preferred_alignment(ptr), 4);
 
         let ptr1 = module.types.pointer_in(1);
-        assert_eq!(module.pointer_size(1), 4);
+        assert_eq!(module.pointer_bits(1).div_ceil(8), 4);
         assert_eq!(module.abi_alignment(ptr1), 4);
 
         let float_ty = module.types.float(FloatKind::Float);
@@ -10515,7 +10550,7 @@ mod tests {
         let mut module = Module::new();
         module.set_data_layout(Some("e-p0:36:32-v64:256".to_string()));
         let ptr2 = module.types.pointer_in(2);
-        assert_eq!(module.pointer_size(2), 5);
+        assert_eq!(module.pointer_bits(2).div_ceil(8), 5);
         assert_eq!(module.pointer_bits(2), 36);
         assert_eq!(module.abi_alignment(ptr2), 4);
         let vector = module.types.intern(Type::Vector {
@@ -10532,7 +10567,7 @@ mod tests {
 
         module.set_data_layout(Some("e-p0:32:32-pe200:64:64:64:32".to_string()));
         let ptr200 = module.types.pointer_in(200);
-        assert_eq!(module.pointer_size(200), 8);
+        assert_eq!(module.pointer_bits(200).div_ceil(8), 8);
         assert_eq!(module.abi_alignment(ptr200), 8);
         assert_eq!(module.preferred_alignment(ptr200), 8);
     }
@@ -11630,669 +11665,33 @@ impl Module {
         self.data_layout.as_deref()
     }
 
-    /// Replaces the data layout and invalidates every layout-keyed cache.
+    /// Replaces the data layout. No type is measured in the new one yet.
     pub fn set_data_layout(&mut self, layout: Option<String>) {
-        self.alloca_addrspace = layout
+        self.layout_specs = layout
             .as_deref()
-            .and_then(|layout| {
-                layout
-                    .split('-')
-                    .rev()
-                    .find_map(|part| part.strip_prefix('A'))
-                    .and_then(|value| value.parse().ok())
-            })
-            .unwrap_or(0);
+            .map_or_else(LayoutSpecs::default, LayoutSpecs::parse);
+        self.type_layouts = RwLock::default();
         self.data_layout = layout;
-        self.layout_generation = self.layout_generation.wrapping_add(1);
     }
 
     /// Returns the data layout's default program address space.
     pub fn program_address_space(&self) -> u32 {
-        self.data_layout
-            .as_deref()
-            .and_then(|layout| {
-                layout
-                    .split('-')
-                    .rev()
-                    .find_map(|part| part.strip_prefix('P'))
-                    .and_then(|value| value.parse().ok())
-            })
-            .unwrap_or(0)
+        self.layout_specs.program_addrspace
     }
 
     /// Returns the data layout's default alloca address space.
     pub fn alloca_address_space(&self) -> u32 {
-        self.alloca_addrspace
+        self.layout_specs.alloca_addrspace
     }
 
-    /// Returns the ABI alignment of a type from the module data layout.
-    pub fn abi_alignment(&self, ty: TypeId) -> u64 {
-        self.alignment_for(ty, false)
+    pub(crate) fn layout_specs(&self) -> &LayoutSpecs {
+        &self.layout_specs
     }
 
-    /// Returns the preferred alignment of a type from the module data layout.
-    pub fn preferred_alignment(&self, ty: TypeId) -> u64 {
-        self.alignment_for(ty, true)
-    }
-
-    fn layout_spec(&self, key: &str) -> Option<(u64, Option<u64>)> {
-        let layout = self.data_layout.as_deref()?;
-        let key = normalize_layout_key(key)?;
-        let mut spec = None;
-        for part in layout.split('-') {
-            let Some((name, rest)) = part.split_once(':') else {
-                continue;
-            };
-            if normalize_layout_key(name) != Some(key) {
-                continue;
-            }
-            let mut values = rest.split(':');
-            let Some(abi) = values.next().and_then(|value| value.parse::<u64>().ok()) else {
-                continue;
-            };
-            let preferred = values
-                .next()
-                .and_then(|value| value.parse::<u64>().ok())
-                .map(|value| value / 8);
-            spec = Some((abi / 8, preferred));
-        }
-        spec
-    }
-
-    /// Decodes `p[addrspace]:size:abi[:preferred[:index]]` in bits.
-    fn pointer_layout(&self, addrspace: u32) -> Option<(u64, u64, u64)> {
-        let layout = self.data_layout.as_deref()?;
-        let mut exact = None;
-        let mut address_space_zero = None;
-        for part in layout.split('-') {
-            let Some((name, rest)) = part.split_once(':') else {
-                continue;
-            };
-            let Some(spec_addrspace) = parse_pointer_addrspace(name) else {
-                continue;
-            };
-            let mut values = rest.split(':');
-            let Some(size) = values.next().and_then(|value| value.parse::<u64>().ok()) else {
-                continue;
-            };
-            let Some(abi) = values.next().and_then(|value| value.parse::<u64>().ok()) else {
-                continue;
-            };
-            if size == 0 || size > MAX_POINTER_BITS {
-                continue;
-            }
-            let size_bits = size;
-            let abi = (abi / 8).max(1);
-            let preferred = values
-                .next()
-                .and_then(|value| value.parse::<u64>().ok())
-                .map(|value| (value / 8).max(1))
-                .unwrap_or(abi);
-            let spec = (size_bits, abi, preferred);
-            if spec_addrspace == 0 {
-                address_space_zero = Some(spec);
-            }
-            if spec_addrspace == addrspace {
-                exact = Some(spec);
-            }
-        }
-        exact.or(address_space_zero)
-    }
-
-    fn pointer_size(&self, addrspace: u32) -> u64 {
-        self.pointer_bits(addrspace).div_ceil(8)
-    }
-
-    fn pointer_bits(&self, addrspace: u32) -> u64 {
-        self.pointer_layout(addrspace)
-            .map(|(size_bits, _, _)| size_bits)
-            .unwrap_or(64)
-    }
-
-    /// `DataLayout::getAddressSizeInBits`: the index width of the address
-    /// space's pointers, or their width when the layout gives none.
-    pub(crate) fn address_bits(&self, addrspace: u32) -> u64 {
-        let spec = |wanted: u32| {
-            let layout = self.data_layout.as_deref()?;
-            layout.split('-').rev().find_map(|part| {
-                let (name, rest) = part.split_once(':')?;
-                (parse_pointer_addrspace(name)? == wanted).then_some(rest)
-            })
-        };
-        let Some(spec) = spec(addrspace).or_else(|| spec(0)) else {
-            return 64;
-        };
-        let mut fields = spec.split(':');
-        let size = fields.next();
-        fields
-            .nth(2)
-            .or(size)
-            .and_then(|bits| bits.parse().ok())
-            .unwrap_or(64)
-    }
-
-    fn pointer_alignment(&self, addrspace: u32, preferred: bool) -> u64 {
-        self.pointer_layout(addrspace)
-            .map(|(_, abi, pref)| if preferred { pref } else { abi })
-            .unwrap_or(8)
-    }
-
-    fn aggregate_alignment(&self) -> (u64, u64) {
-        self.layout_spec("a")
-            .map(|(abi, pref)| (abi, pref.unwrap_or(abi)))
-            .unwrap_or((1, 8))
-    }
-
-    /// Identifies the current data layout for the caches. It changes on every
-    /// [`Module::set_data_layout`], so a lookup costs O(1) however long the
-    /// layout string is.
-    fn layout_fingerprint(&self) -> u64 {
-        self.layout_generation
-    }
-
-    pub(crate) fn type_bit_width(&self, ty: TypeId) -> Option<u64> {
-        // Scalars, nearly every query, need neither the cache nor the layout
-        // fingerprint (a hash of the whole data layout string).
-        match self.types.get(ty) {
-            Type::Int(bits) | Type::Byte(bits) => return Some(u64::from(*bits)),
-            Type::Float(kind) => return Some(u64::from(kind.bits())),
-            Type::Pointer(addrspace) => return Some(self.pointer_bits(*addrspace)),
-            Type::X86Mmx => return Some(64),
-            _ => {}
-        }
-        let generation = self.types.generation();
-        let layout = self.layout_fingerprint();
-        if let Ok(cache) = self.bit_widths.read()
-            && cache.0 == generation
-            && cache.1 == layout
-            && let Some(&width) = cache.2.get(&ty)
-        {
-            return width;
-        }
-        enum Frame {
-            Eval(TypeId),
-            Finish(TypeId),
-        }
-        let mut computed: FastHashMap<TypeId, Option<u64>> = FastHashMap::default();
-        let mut values: Vec<Option<u64>> = Vec::new();
-        let mut stack = vec![Frame::Eval(ty)];
-        while let Some(frame) = stack.pop() {
-            match frame {
-                Frame::Eval(id) => {
-                    if let Some(&width) = computed.get(&id) {
-                        values.push(width);
-                        continue;
-                    }
-                    if let Ok(cache) = self.bit_widths.read()
-                        && cache.0 == generation
-                        && cache.1 == layout
-                        && let Some(&width) = cache.2.get(&id)
-                    {
-                        computed.insert(id, width);
-                        values.push(width);
-                        continue;
-                    }
-                    let width = match self.types.get(id) {
-                        Type::Int(bits) | Type::Byte(bits) => Some(u64::from(*bits)),
-                        Type::Float(kind) => Some(u64::from(kind.bits())),
-                        Type::Pointer(addrspace) => Some(self.pointer_bits(*addrspace)),
-                        Type::Array { elem, .. } | Type::Vector { elem, .. } => {
-                            stack.push(Frame::Finish(id));
-                            stack.push(Frame::Eval(*elem));
-                            continue;
-                        }
-                        Type::Struct { .. } => self.type_store_size(id).checked_mul(8),
-                        Type::X86Mmx => Some(64),
-                        Type::Target { name, types, ints } => {
-                            match self.target_layout(name, types, ints) {
-                                TargetLayout::Pointer(addrspace) => {
-                                    Some(self.pointer_bits(addrspace))
-                                }
-                                TargetLayout::Int(bits) => Some(u64::from(bits)),
-                                TargetLayout::Array { elem_bits, len } => {
-                                    Some(self.target_array_size(elem_bits, len).checked_mul(8)?)
-                                }
-                                TargetLayout::ScalableVector { elem_bits, len } => {
-                                    Some(u64::from(elem_bits).checked_mul(len)?)
-                                }
-                                TargetLayout::Void => None,
-                            }
-                        }
-                        _ => None,
-                    };
-                    computed.insert(id, width);
-                    values.push(width);
-                }
-                Frame::Finish(id) => {
-                    let elem_width = values.pop().unwrap_or(None);
-                    let len = match self.types.get(id) {
-                        Type::Array { len, .. } => *len,
-                        Type::Vector { len, .. } => u64::from(*len),
-                        _ => unreachable!("only arrays and vectors push a finish frame"),
-                    };
-                    let width = elem_width.and_then(|bits| bits.checked_mul(len));
-                    computed.insert(id, width);
-                    values.push(width);
-                }
-            }
-        }
-        let result = values.pop().unwrap_or(None);
-        if let Ok(mut cache) = self.bit_widths.write() {
-            if cache.0 != generation || cache.1 != layout {
-                cache.0 = generation;
-                cache.1 = layout;
-                cache.2.clear_for_reuse();
-            }
-            cache.2.extend(computed);
-        }
-        result
-    }
-
-    /// Returns true when a type has a complete by-value layout:
-    /// `Type::isSized`.
-    pub fn is_sized_type(&self, ty: TypeId) -> bool {
-        self.type_sizing(ty).sized
-    }
-
-    /// `Type::isScalableTy`: a scalable vector, or a type that contains one.
-    pub fn is_scalable_type(&self, ty: TypeId) -> bool {
-        self.type_sizing(ty).scalable
-    }
-
-    fn type_sizing(&self, ty: TypeId) -> TypeSizing {
-        const FIXED: TypeSizing = TypeSizing {
-            sized: true,
-            scalable: false,
-        };
-        let is_scalar = |id: TypeId| {
-            matches!(
-                self.types.get(id),
-                Type::Int(_) | Type::Byte(_) | Type::Float(_) | Type::Pointer(_) | Type::X86Mmx
-            )
-        };
-        // Scalars, nearly every query, are sized without the cache's lock.
-        if is_scalar(ty) {
-            return FIXED;
-        }
-        let generation = self.types.generation();
-        {
-            let cache = self
-                .sized_types
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if cache.0 == generation
-                && let Some(&sizing) = cache.1.get(&ty)
-            {
-                return sizing;
-            }
-        }
-        let mut cache = self
-            .sized_types
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cache.0 != generation {
-            cache.0 = generation;
-            cache.1.clear_for_reuse();
-        }
-        if let Some(&sizing) = cache.1.get(&ty) {
-            return sizing;
-        }
-        // Post-order walk with an explicit stack: input depth must not grow
-        // the Rust stack, and shared or recursive types must be visited once.
-        let mut stack = vec![(ty, false)];
-        let mut active = FastHashSet::default();
-        while let Some((id, exit)) = stack.pop() {
-            if cache.1.contains_key(&id) {
-                continue;
-            }
-            if !exit {
-                if !active.insert(id) {
-                    cache.1.insert(id, TypeSizing::default());
-                    continue;
-                }
-                stack.push((id, true));
-                match self.types.get(id) {
-                    Type::Array { elem, .. } | Type::Vector { elem, .. } => {
-                        stack.push((*elem, false));
-                    }
-                    Type::Struct { fields, .. } if !self.types.is_opaque(id) => {
-                        for field in fields.iter().rev() {
-                            stack.push((*field, false));
-                        }
-                    }
-                    _ => {}
-                }
-            } else {
-                active.remove(&id);
-                let of = |id: &TypeId| cache.1.get(id).copied().unwrap_or_default();
-                let sizing = match self.types.get(id) {
-                    _ if is_scalar(id) => FIXED,
-                    Type::Array { elem, .. } => of(elem),
-                    Type::Vector { elem, scalable, .. } => TypeSizing {
-                        sized: of(elem).sized,
-                        scalable: *scalable,
-                    },
-                    Type::Struct { fields, .. } if !self.types.is_opaque(id) => {
-                        let scalable = fields.iter().any(|field| of(field).scalable);
-                        // `containsHomogeneousScalableVectorTypes`: the only
-                        // struct with a scalable element that has a size.
-                        let one_scalable_vector = fields.first().is_some_and(|first| {
-                            matches!(self.types.get(*first), Type::Vector { scalable: true, .. })
-                                && fields.iter().all(|field| field == first)
-                        });
-                        TypeSizing {
-                            sized: one_scalable_vector
-                                || !scalable && fields.iter().all(|field| of(field).sized),
-                            scalable,
-                        }
-                    }
-                    Type::Target { name, types, ints } => {
-                        let layout = self.target_layout(name, types, ints);
-                        TypeSizing {
-                            sized: !matches!(layout, TargetLayout::Void),
-                            scalable: matches!(layout, TargetLayout::ScalableVector { .. }),
-                        }
-                    }
-                    _ => TypeSizing::default(),
-                };
-                cache.1.insert(id, sizing);
-            }
-        }
-        cache.1.get(&ty).copied().unwrap_or_default()
-    }
-
-    /// Returns the allocation size of a type in bytes.
-    pub fn type_alloc_size(&self, ty: TypeId) -> u64 {
-        let mut cache = LayoutCache::default();
-        self.type_alloc_size_cached(ty, &mut cache)
-    }
-
-    /// The allocation size of a type. Only a type whose elements are not in
-    /// `cache` yet is measured recursively.
-    pub(crate) fn type_alloc_size_cached(&self, ty: TypeId, cache: &mut LayoutCache) -> u64 {
-        match self.types.get(ty) {
-            Type::Array { elem, len } => {
-                if let Some(size) = cache.alloc_size.get(&ty) {
-                    return *size;
-                }
-                let size = self.type_alloc_size_cached(*elem, cache).wrapping_mul(*len);
-                cache.alloc_size.insert(ty, size);
-                size
-            }
-            Type::Struct { packed, .. } => {
-                let size = self.struct_size_cached(ty, cache);
-                if *packed {
-                    size
-                } else {
-                    align_to(size, self.alignment_for_cached(ty, false, cache))
-                }
-            }
-            _ => {
-                let store = self.type_store_size_cached(ty, cache);
-                align_to(store, self.alignment_for_cached(ty, false, cache))
-            }
-        }
-    }
-
-    /// `StructLayout::getSizeInBytes`.
-    fn struct_size_cached(&self, ty: TypeId, cache: &mut LayoutCache) -> u64 {
-        if let Some(size) = cache.struct_size.get(&ty) {
-            return *size;
-        }
-        let Type::Struct { fields, packed, .. } = self.types.get(ty) else {
-            return 0;
-        };
-        // A recursive struct (invalid IR, rejected by the verifier) must not
-        // recurse without end: while its fields are measured, it measures as
-        // zero.
-        cache.struct_size.insert(ty, 0);
-        let mut offset = 0u64;
-        let mut align = 1u64;
-        for field in fields {
-            if !*packed {
-                let field_align = self.alignment_for_cached(*field, false, cache);
-                align = align.max(field_align);
-                offset = align_to(offset, field_align);
-            }
-            offset = offset.wrapping_add(self.type_alloc_size_cached(*field, cache));
-        }
-        let size = align_to(offset, align);
-        cache.struct_size.insert(ty, size);
-        size
-    }
-
-    /// Returns the store size of a type in bytes.
-    pub fn type_store_size(&self, ty: TypeId) -> u64 {
-        let mut cache = LayoutCache::default();
-        self.type_store_size_cached(ty, &mut cache)
-    }
-
-    fn type_store_size_cached(&self, ty: TypeId, cache: &mut LayoutCache) -> u64 {
-        match self.types.get(ty) {
-            Type::Int(bits) | Type::Byte(bits) => u64::from(*bits).div_ceil(8),
-            Type::Float(kind) => u64::from(kind.bits()).div_ceil(8),
-            Type::Pointer(addrspace) => self.pointer_size(*addrspace),
-            Type::Array { .. } => size_through_bits(self.type_alloc_size_cached(ty, cache)),
-            Type::Vector { .. } => self.type_bit_width(ty).map_or(0, |bits| bits.div_ceil(8)),
-            Type::Target { name, types, ints } => match self.target_layout(name, types, ints) {
-                TargetLayout::Pointer(addrspace) => self.pointer_size(addrspace),
-                TargetLayout::Int(bits) => u64::from(bits).div_ceil(8),
-                TargetLayout::Array { elem_bits, len } => self.target_array_size(elem_bits, len),
-                TargetLayout::ScalableVector { elem_bits, len } => {
-                    u64::from(elem_bits).saturating_mul(len).div_ceil(8)
-                }
-                TargetLayout::Void => 0,
-            },
-            Type::Struct { .. } => size_through_bits(self.struct_size_cached(ty, cache)),
-            Type::X86Mmx => 8,
-            _ => 0,
-        }
-    }
-
-    fn integer_alignment(&self, bits: u32, preferred: bool) -> u64 {
-        const DEFAULTS: [(u32, u64, u64); 5] =
-            [(1, 1, 1), (8, 1, 1), (16, 2, 2), (32, 4, 4), (64, 4, 8)];
-        let mut best: Option<(u32, u64, u64)> = None;
-        let mut largest = DEFAULTS[4];
-        let mut consider = |width: u32, abi: u64, pref: u64| {
-            if width >= largest.0 {
-                largest = (width, abi, pref);
-            }
-            if width >= bits && best.is_none_or(|(best_width, _, _)| width <= best_width) {
-                best = Some((width, abi, pref));
-            }
-        };
-        for &(width, abi, pref) in &DEFAULTS {
-            consider(width, abi, pref);
-        }
-        let mut exact = None;
-        if let Some(layout) = self.data_layout.as_deref() {
-            for part in layout.split('-') {
-                let Some(rest) = part.strip_prefix('i') else {
-                    continue;
-                };
-                let Some((width, rest)) = rest.split_once(':') else {
-                    continue;
-                };
-                let Ok(width) = width.parse::<u32>() else {
-                    continue;
-                };
-                let mut values = rest.split(':');
-                let Some(abi) = values.next().and_then(|value| value.parse::<u64>().ok()) else {
-                    continue;
-                };
-                let pref = values.next().and_then(|value| value.parse::<u64>().ok());
-                if width == bits {
-                    exact = Some((abi / 8, pref.map(|value| value / 8)));
-                }
-                let pref = pref.unwrap_or(abi);
-                consider(width, (abi / 8).max(1), (pref / 8).max(1));
-            }
-        }
-        if let Some((abi, pref)) = exact {
-            return if preferred { pref.unwrap_or(abi) } else { abi };
-        }
-        let (_, abi, pref) = best.unwrap_or(largest);
-        if preferred { pref } else { abi }
-    }
-
-    fn alignment_for(&self, ty: TypeId, preferred: bool) -> u64 {
-        if !matches!(self.types.get(ty), Type::Array { .. } | Type::Struct { .. }) {
-            return self.scalar_alignment(ty, preferred).unwrap_or(1);
-        }
-        let mut cache = LayoutCache::default();
-        self.alignment_for_cached(ty, preferred, &mut cache)
-    }
-
-    fn scalar_alignment(&self, ty: TypeId, preferred: bool) -> Option<u64> {
-        Some(match self.types.get(ty) {
-            Type::Int(bits) | Type::Byte(bits) => self.integer_alignment(*bits, preferred),
-            Type::Float(kind) => {
-                let fallback = || {
-                    let bytes = u64::from(kind.bits()).div_ceil(8);
-                    bytes.next_power_of_two().max(1)
-                };
-                if self.data_layout.is_none() {
-                    return Some(fallback());
-                }
-                let key = format!("f{}", kind.bits());
-                self.layout_spec(&key)
-                    .map(|(abi, pref)| if preferred { pref.unwrap_or(abi) } else { abi })
-                    .unwrap_or_else(fallback)
-            }
-            Type::Pointer(addrspace) => self.pointer_alignment(*addrspace, preferred),
-            Type::Vector { elem, .. } => {
-                let bits = self.type_bit_width(ty).unwrap_or(0);
-                self.vector_alignment(bits, preferred, || self.alignment_for(*elem, preferred))
-            }
-            Type::Target { name, types, ints } => match self.target_layout(name, types, ints) {
-                TargetLayout::Pointer(addrspace) => self.pointer_alignment(addrspace, preferred),
-                TargetLayout::Int(bits) => self.integer_alignment(bits, preferred),
-                TargetLayout::Array { elem_bits, .. } => {
-                    self.integer_alignment(elem_bits, preferred)
-                }
-                TargetLayout::ScalableVector { elem_bits, len } => {
-                    self.vector_alignment(u64::from(elem_bits) * len, preferred, || {
-                        self.integer_alignment(elem_bits, preferred)
-                    })
-                }
-                TargetLayout::Void => 1,
-            },
-            _ => return None,
-        })
-    }
-
-    fn alignment_for_cached(&self, ty: TypeId, preferred: bool, cache: &mut LayoutCache) -> u64 {
-        if let Some(align) = cache.alignment(ty, preferred) {
-            return align;
-        }
-        let align = match self.types.get(ty) {
-            Type::Array { elem, .. } => self.alignment_for_cached(*elem, preferred, cache),
-            Type::Struct { fields, packed, .. } => {
-                if *packed && !preferred {
-                    1
-                } else {
-                    // As in `struct_size_cached`: a recursive struct
-                    // aligns to 1 while its fields are measured.
-                    cache.set_alignment(ty, preferred, 1);
-                    let layout = if *packed {
-                        1
-                    } else {
-                        fields
-                            .iter()
-                            .map(|field| self.alignment_for_cached(*field, false, cache))
-                            .max()
-                            .unwrap_or(1)
-                    };
-                    let (abi, pref) = self.aggregate_alignment();
-                    (if preferred { pref } else { abi }).max(layout)
-                }
-            }
-            _ => self.scalar_alignment(ty, preferred).unwrap_or(1),
-        };
-        cache.set_alignment(ty, preferred, align);
-        align
-    }
-
-    fn target_layout(&self, name: &str, types: &[TypeId], ints: &[u32]) -> TargetLayout {
-        match name {
-            "spirv.Image" | "spirv.SignedImage" => TargetLayout::Pointer(0),
-            "spirv.IntegralConstant" | "spirv.Literal" => TargetLayout::Void,
-            "spirv.Type" => {
-                let size = ints.get(1).copied().unwrap_or(0);
-                let alignment = ints.get(2).copied().unwrap_or(0);
-                if size > 0 && alignment > 0 {
-                    TargetLayout::Array {
-                        elem_bits: alignment,
-                        len: u64::from(size) * 8 / u64::from(alignment),
-                    }
-                } else {
-                    TargetLayout::Int(32)
-                }
-            }
-            "spirv.Padding" | "dx.Padding" => TargetLayout::Array {
-                elem_bits: 8,
-                len: u64::from(ints.first().copied().unwrap_or(0)),
-            },
-            "amdgpu.stridemark" => TargetLayout::Void,
-            _ if name.starts_with("spirv.") => TargetLayout::Pointer(0),
-            "llvm.test.vectorelement" => TargetLayout::Int(32),
-            _ if name.starts_with("dx.") => TargetLayout::Pointer(0),
-            "wasm.funcref" | "wasm.externref" => TargetLayout::Pointer(0),
-            "aarch64.svcount" => TargetLayout::ScalableVector {
-                elem_bits: 1,
-                len: 16,
-            },
-            "riscv.vector.tuple" => {
-                let min_len = types
-                    .first()
-                    .and_then(|ty| match self.types.get(*ty) {
-                        Type::Vector {
-                            len,
-                            scalable: true,
-                            ..
-                        } => Some(u64::from(*len)),
-                        _ => None,
-                    })
-                    .unwrap_or(1);
-                TargetLayout::ScalableVector {
-                    elem_bits: 8,
-                    len: min_len.max(8) * u64::from(ints.first().copied().unwrap_or(1)),
-                }
-            }
-            "amdgcn.named.barrier" => TargetLayout::Int(8),
-            _ => TargetLayout::Void,
-        }
-    }
-
-    fn target_array_size(&self, elem_bits: u32, len: u64) -> u64 {
-        let elem_size = u64::from(elem_bits).div_ceil(8);
-        let align = self.integer_alignment(elem_bits, false).max(1);
-        elem_size
-            .div_ceil(align)
-            .saturating_mul(align)
-            .saturating_mul(len)
-    }
-
-    fn vector_alignment<F>(&self, bits: u64, preferred: bool, element_alignment: F) -> u64
-    where
-        F: FnOnce() -> u64,
-    {
-        if let Some((abi, pref)) = self.layout_spec(&format!("v{bits}")) {
-            return if preferred { pref.unwrap_or(abi) } else { abi };
-        }
-        if self
-            .data_layout
-            .as_deref()
-            .is_some_and(|layout| layout.split('-').any(|part| part == "ve"))
-        {
-            return element_alignment();
-        }
-        bits.div_ceil(8).next_power_of_two().max(1)
+    pub(crate) fn type_layouts(&self) -> &RwLock<TypeLayouts> {
+        &self.type_layouts
     }
 }
-
-const MAX_POINTER_BITS: u64 = (1 << 24) - 1;
 
 /// `DataLayout::parse`, for its errors and their messages: the parser and
 /// the bitcode reader reject what it rejects, and the layout itself is read
@@ -12316,7 +11715,7 @@ fn layout_format_error(format: &str) -> String {
 }
 
 /// `to_integer(Str, Value, 10)` into an `unsigned`: decimal digits only.
-fn layout_integer(text: &str) -> Option<u32> {
+pub(crate) fn layout_integer(text: &str) -> Option<u32> {
     if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
@@ -12338,7 +11737,7 @@ fn layout_addrspace(text: &str) -> core::result::Result<u32, String> {
 
 /// DataLayout.cpp's parseAddrSpaceAndName: `<number>`, `(<name>)` or
 /// `<number>(<name>)`.
-fn layout_addrspace_and_name(text: &str) -> core::result::Result<(u32, &str), String> {
+pub(crate) fn layout_addrspace_and_name(text: &str) -> core::result::Result<(u32, &str), String> {
     if text.is_empty() {
         return Err("address space component cannot be empty".to_string());
     }
@@ -12573,100 +11972,6 @@ fn validate_pointer_spec<'a>(
     Ok(())
 }
 
-fn normalize_layout_key(name: &str) -> Option<(u8, u32)> {
-    let (specifier, rest) = name.split_at_checked(1)?;
-    let specifier = *specifier.as_bytes().first()?;
-    match specifier {
-        b'a' => {
-            if rest.is_empty() || rest.parse::<u32>().ok() == Some(0) {
-                Some((b'a', 0))
-            } else {
-                None
-            }
-        }
-        b'i' | b'f' | b'v' => Some((specifier, rest.parse::<u32>().ok()?)),
-        _ => None,
-    }
-}
-
-/// The address space of a pointer specification's first component, `None`
-/// for any other specification: `p[<flags>][<number>][(<name>)]`, as
-/// [`validate_pointer_spec`] checks it.
-fn parse_pointer_addrspace(name: &str) -> Option<u32> {
-    let rest = name.strip_prefix('p')?;
-    // Almost every one is `p` or `p<number>`, and each pointer type asks.
-    if rest.is_empty() {
-        return Some(0);
-    }
-    if let Some(addrspace) = layout_integer(rest) {
-        return Some(addrspace);
-    }
-    let rest = rest.trim_start_matches(['e', 'u', 'z', 'o']);
-    if rest.is_empty() {
-        return Some(0);
-    }
-    layout_addrspace_and_name(rest)
-        .ok()
-        .map(|(addrspace, _)| addrspace)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TargetLayout {
-    Void,
-    Pointer(u32),
-    Int(u32),
-    Array { elem_bits: u32, len: u64 },
-    ScalableVector { elem_bits: u32, len: u64 },
-}
-
-/// `Type::isSized` and `Type::isScalableTy`.
-#[derive(Clone, Copy, Debug, Default)]
-struct TypeSizing {
-    sized: bool,
-    scalable: bool,
-}
-
-/// `alignTo`: sizes wrap at 2^64 in C++.
-fn align_to(size: u64, align: u64) -> u64 {
-    match size % align.max(1) {
-        0 => size,
-        over => size.wrapping_add(align - over),
-    }
-}
-
-/// `DataLayout::getTypeStoreSize` measures arrays and structs in bits, so
-/// that size wraps at 2^61 bytes. `getTypeAllocSize` counts bytes.
-fn size_through_bits(bytes: u64) -> u64 {
-    bytes & (u64::MAX >> 3)
-}
-
-/// Sizes and alignments of the types measured so far.
-#[derive(Default)]
-pub(crate) struct LayoutCache {
-    abi_alignment: FastHashMap<TypeId, u64>,
-    preferred_alignment: FastHashMap<TypeId, u64>,
-    alloc_size: FastHashMap<TypeId, u64>,
-    struct_size: FastHashMap<TypeId, u64>,
-}
-
-impl LayoutCache {
-    fn alignment(&self, ty: TypeId, preferred: bool) -> Option<u64> {
-        if preferred {
-            self.preferred_alignment.get(&ty).copied()
-        } else {
-            self.abi_alignment.get(&ty).copied()
-        }
-    }
-
-    fn set_alignment(&mut self, ty: TypeId, preferred: bool, align: u64) {
-        if preferred {
-            self.preferred_alignment.insert(ty, align);
-        } else {
-            self.abi_alignment.insert(ty, align);
-        }
-    }
-}
-
 pub fn canonicalize_data_layout(layout: &str, triple: Option<&str>) -> String {
     let mut parts: Vec<String> = layout.split('-').map(str::to_string).collect();
     let triple = triple.unwrap_or("");
@@ -12758,7 +12063,7 @@ fn retarget_operand_type(types: &TypeTable, operand: &mut Operand, expected: Typ
     Ok(())
 }
 
-fn operand_const_id(operand: Operand) -> Option<ConstId> {
+pub(crate) fn operand_const_id(operand: Operand) -> Option<ConstId> {
     match operand.kind() {
         OperandKind::Const(id) => Some(id),
         _ => None,

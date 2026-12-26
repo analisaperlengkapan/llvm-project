@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use llvm_rust_ir::attrs::{captures_text, fp_class_mask, fp_class_names};
 use llvm_rust_ir::names::{unescape_bytes, write_quoted_bytes};
-use llvm_rust_ir::ty::{write_i128, write_type, write_u64};
+use llvm_rust_ir::ty::{write_attribute_type, write_i128, write_u64};
 use llvm_rust_ir::{Attribute, Module, TypeId, TypeTable};
 use llvm_rust_support::{Error, FastHashMap, Result};
 
@@ -883,13 +883,15 @@ fn string_attribute_kind(text: &str) -> Option<Vec<u8>> {
     escapes_are_valid(&rest.as_bytes()[1..rest.len() - 1]).then_some(kind)
 }
 
-/// Whether `unescape_bytes` accepts `bytes`: every `\` starts two hex digits.
+/// Whether `unescape_bytes` accepts `bytes`: a second `\` or two hex digits
+/// follow every `\`.
 fn escapes_are_valid(bytes: &[u8]) -> bool {
     let mut index = 0;
     while let Some(offset) = bytes[index..].iter().position(|&byte| byte == b'\\') {
         let at = index + offset;
-        match bytes.get(at + 1..at + 3) {
-            Some([high, low]) if high.is_ascii_hexdigit() && low.is_ascii_hexdigit() => {
+        match bytes.get(at + 1..).unwrap_or_default() {
+            [b'\\', ..] => index = at + 2,
+            [high, low, ..] if high.is_ascii_hexdigit() && low.is_ascii_hexdigit() => {
                 index = at + 3;
             }
             _ => return false,
@@ -1382,6 +1384,10 @@ pub(crate) fn decode_attribute_group(
     let mut legacy_memory = MemoryEffects::unknown();
     let mut legacy_memory_seen = false;
     let mut modern_memory = None;
+    // Whether the old `no-frame-pointer-elim` is "true", if it is there, and
+    // whether `no-frame-pointer-elim-non-leaf` is.
+    let mut frame_pointer_elim: Option<bool> = None;
+    let mut frame_pointer_non_leaf = false;
     let mut cursor = 2;
     while cursor < record.operands.len() {
         match record.operands[cursor] {
@@ -1438,20 +1444,10 @@ pub(crate) fn decode_attribute_group(
                         attrs.push(Attribute("null_pointer_is_valid".to_string()));
                     }
                     (b"null-pointer-is-valid", Some(_)) => {}
-                    (b"no-frame-pointer-elim", Some(b"true")) => {
-                        attrs.push(Attribute("\"frame-pointer\"=\"all\"".to_string()));
+                    (b"no-frame-pointer-elim", value) => {
+                        frame_pointer_elim = Some(value == Some(b"true"));
                     }
-                    (b"no-frame-pointer-elim", Some(_)) => {
-                        attrs.push(Attribute("\"frame-pointer\"=\"none\"".to_string()));
-                    }
-                    (b"no-frame-pointer-elim-non-leaf", _) => {
-                        if !attrs
-                            .iter()
-                            .any(|attr| attr.0 == "\"frame-pointer\"=\"all\"")
-                        {
-                            attrs.push(Attribute("\"frame-pointer\"=\"non-leaf\"".to_string()));
-                        }
-                    }
+                    (b"no-frame-pointer-elim-non-leaf", _) => frame_pointer_non_leaf = true,
                     (b"uniform-work-group-size", Some(b"true")) => {
                         attrs.push(Attribute("\"uniform-work-group-size\"".to_string()));
                     }
@@ -1620,7 +1616,7 @@ pub(crate) fn decode_attribute_group(
                     let mut text = String::with_capacity(name.len() + 16);
                     text.push_str(name);
                     text.push('(');
-                    write_type(&mut text, types, ty);
+                    write_attribute_type(&mut text, types, ty);
                     named_types.push((text[name.len() + 1..].to_string(), ty));
                     text.push(')');
                     attrs.push(Attribute(text));
@@ -1634,6 +1630,17 @@ pub(crate) fn decode_attribute_group(
                 )));
             }
         }
+    }
+    // `UpgradeAttributes`: "all" goes before "non-leaf", which goes before
+    // "none", and the result before a `frame-pointer` of the group.
+    let frame_pointer = match (frame_pointer_elim, frame_pointer_non_leaf) {
+        (Some(true), _) => Some("all"),
+        (_, true) => Some("non-leaf"),
+        (Some(false), false) => Some("none"),
+        (None, false) => None,
+    };
+    if let Some(value) = frame_pointer {
+        attrs.push(Attribute(format!("\"frame-pointer\"=\"{value}\"")));
     }
     if legacy_memory_seen {
         if is_aarch64 && index == FUNCTION_INDEX {
@@ -1651,37 +1658,7 @@ pub(crate) fn decode_attribute_group(
         };
         insert_memory_attribute(&mut attrs, Attribute(text));
     }
-    upgrade_attributes(&mut attrs);
     Ok((group_id, index, attrs))
-}
-
-fn upgrade_attributes(attrs: &mut Vec<Attribute>) {
-    let mut frame_pointer = None;
-    let mut upgraded = Vec::with_capacity(attrs.len());
-    for attr in attrs.drain(..) {
-        match attr.0.as_str() {
-            "\"no-frame-pointer-elim\"=\"true\"" => frame_pointer = Some("all"),
-            "\"no-frame-pointer-elim\"=\"false\"" => {
-                if frame_pointer != Some("all") {
-                    frame_pointer = Some("none");
-                }
-            }
-            "\"no-frame-pointer-elim-non-leaf\"" => {
-                if frame_pointer != Some("all") {
-                    frame_pointer = Some("non-leaf");
-                }
-            }
-            "\"uniform-work-group-size\"=\"true\"" => {
-                upgraded.push(Attribute("\"uniform-work-group-size\"".to_string()));
-            }
-            "\"uniform-work-group-size\"=\"false\"" => {}
-            _ => upgraded.push(attr),
-        }
-    }
-    if let Some(value) = frame_pointer {
-        upgraded.push(Attribute(format!("\"frame-pointer\"=\"{value}\"")));
-    }
-    *attrs = upgraded;
 }
 
 fn read_c_string(operands: &[u64], cursor: &mut usize) -> Result<Vec<u8>> {
@@ -2452,5 +2429,42 @@ mod tests {
         let mut values = attrs(&["align 8", "noundef", "align 16", r#""k"="a""#, r#""k"="b""#]);
         deduplicate_attributes(&mut values);
         assert_eq!(values, attrs(&["align 16", "noundef", r#""k"="b""#]));
+    }
+
+    #[test]
+    fn old_frame_pointer_attributes_become_one() {
+        // `UpgradeAttributes`: `no-frame-pointer-elim`="true" goes before
+        // `no-frame-pointer-elim-non-leaf`, in any order, and the result
+        // before a `frame-pointer` of the group.
+        const ELIM: &str = "no-frame-pointer-elim";
+        const NON_LEAF: &str = "no-frame-pointer-elim-non-leaf";
+        for (group, expected) in [
+            (&[(ELIM, "true"), (NON_LEAF, "")][..], "all"),
+            (&[(NON_LEAF, ""), (ELIM, "true")], "all"),
+            (&[(NON_LEAF, ""), (ELIM, "false")], "non-leaf"),
+            (&[(ELIM, "false")], "none"),
+            (&[("frame-pointer", "all"), (NON_LEAF, "")], "non-leaf"),
+            (&[(ELIM, "false"), ("frame-pointer", "all")], "none"),
+        ] {
+            let mut operands = vec![1, u64::from(FUNCTION_INDEX)];
+            for (kind, value) in group {
+                operands.push(4);
+                for text in [kind, value] {
+                    operands.extend(text.bytes().map(u64::from));
+                    operands.push(0);
+                }
+            }
+            let record = Record {
+                code: 3,
+                operands: operands.into(),
+                blob: None,
+            };
+            let (_, _, mut attrs) =
+                decode_attribute_group(&record, &TypeTable::new(), &[], None, &mut Vec::new())
+                    .expect("decode the group");
+            deduplicate_attributes(&mut attrs);
+            let expected = format!("\"frame-pointer\"=\"{expected}\"");
+            assert_eq!(attrs, [Attribute(expected)], "{group:?}");
+        }
     }
 }

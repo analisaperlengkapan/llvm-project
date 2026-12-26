@@ -1,5 +1,6 @@
 //! Deterministic textual LLVM IR printer.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
@@ -277,12 +278,7 @@ fn write_pointer_operand_type(out: &mut String, addrspace: u32) {
 
 /// `Metadata::print`: a numbered node as `!N = <node>`, anything else
 /// (a string, a value, an expression) as it is written as an operand.
-fn write_metadata_dump(
-    module: &Module,
-    id: MetadataId,
-    ids: &FastHashMap<MetadataId, u32>,
-    out: &mut String,
-) {
+fn write_metadata_dump(module: &Module, id: MetadataId, ids: &MetadataNumbers, out: &mut String) {
     let numbered = match module.metadata(id) {
         Metadata::Debug(node) => !matches!(
             node.kind,
@@ -459,48 +455,27 @@ fn print_module_into(
     // Attribute text comes from untrusted IR. RandomState prevents an input
     // from choosing colliding bodies for every group.
     let mut group_positions: HashMap<String, u32> = HashMap::with_capacity(groups.len());
-    let mut referenced = FastHashSet::default();
-    for id in &ordered_functions {
-        let function = &module.functions[*id];
-        if let Some(raw) = function.attr_group() {
-            referenced.insert(raw);
-        } else {
-            for attr in function.attrs.iter() {
-                if let Some(raw) = attr
-                    .0
-                    .trim()
-                    .strip_prefix('#')
-                    .and_then(|id| id.parse().ok())
-                {
-                    referenced.insert(raw);
-                }
-            }
-        }
-        for (_, inst) in function.insts.iter() {
-            if let InstKind::Call { data, .. }
-            | InstKind::CallBr { data, .. }
-            | InstKind::Invoke { data, .. } = &inst.kind
-            {
-                if let Some(raw) = data.attr_group {
-                    referenced.insert(raw);
-                } else {
-                    for attr in data.attrs.iter() {
-                        if let Some(raw) = attr
-                            .0
-                            .trim()
-                            .strip_prefix('#')
-                            .and_then(|id| id.parse().ok())
-                        {
-                            referenced.insert(raw);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    for (_, global) in module.globals.iter() {
-        if let Some(raw) = global.attr_group {
-            referenced.insert(raw);
+    // Numbered as `SlotTracker` does: the groups of the variables, then those
+    // of the functions, then those of the calls.
+    let mut variable_groups = FastHashSet::default();
+    for id in module.ordered_globals() {
+        if let Some(raw) = module.globals[id].attr_group
+            && variable_groups.insert(raw)
+            && let Some(text) = module.attr_group_text(raw)
+        {
+            let (text, comment) = group_body_and_comment_cached(
+                text,
+                module
+                    .attr_group_attributes(raw)
+                    .map(|attrs| attrs.as_slice()),
+            );
+            let printed = *group_positions.entry(text.clone()).or_insert_with(|| {
+                let index = group_texts.len() as u32;
+                group_texts.push(text);
+                group_comments_text.push(comment);
+                index
+            });
+            group_map.insert(raw, printed);
         }
     }
     for id in &ordered_functions {
@@ -564,14 +539,21 @@ fn print_module_into(
             }
         }
     }
-    for (raw, text) in groups {
-        if !referenced.contains(raw) || group_map.contains_key(raw) {
-            continue;
-        }
+    // The walk ends once every group has its number: most modules name them all
+    // early, and only an unused group makes it read every call.
+    let mut unnumbered: FastHashSet<u32> = groups
+        .iter()
+        .map(|(raw, _)| *raw)
+        .filter(|raw| !group_map.contains_key(raw))
+        .collect();
+    let mut number_call_group = |raw: u32| {
+        let Some(text) = module.attr_group_text(raw) else {
+            return;
+        };
         let (text, comment) = group_body_and_comment_cached(
             text,
             module
-                .attr_group_attributes(*raw)
+                .attr_group_attributes(raw)
                 .map(|attrs| attrs.as_slice()),
         );
         let printed = *group_positions.entry(text.clone()).or_insert_with(|| {
@@ -580,7 +562,37 @@ fn print_module_into(
             group_comments_text.push(comment);
             index
         });
-        group_map.insert(*raw, printed);
+        group_map.insert(raw, printed);
+    };
+    let calls = ordered_functions.iter().flat_map(|id| {
+        let function = &module.functions[*id];
+        function
+            .blocks_in_order()
+            .flat_map(|(_, block)| &block.insts)
+            .filter_map(|inst| match &function.insts[*inst].kind {
+                InstKind::Call { data, .. }
+                | InstKind::CallBr { data, .. }
+                | InstKind::Invoke { data, .. } => Some(data),
+                _ => None,
+            })
+    });
+    for data in calls {
+        if unnumbered.is_empty() {
+            break;
+        }
+        if let Some(raw) = data.attr_group {
+            if unnumbered.remove(&raw) {
+                number_call_group(raw);
+            }
+            continue;
+        }
+        for attr in data.attrs.iter() {
+            if let Some(raw) = parse_group_ref(&attr.0)
+                && unnumbered.remove(&raw)
+            {
+                number_call_group(raw);
+            }
+        }
     }
 
     let (ordered_metadata, metadata_ids) = metadata_numbering(module);
@@ -651,7 +663,7 @@ fn print_module_into(
     }
     let has_later_sections = !module.functions.is_empty()
         || !module.attr_groups().is_empty()
-        || !module.metadata_nodes.is_empty()
+        || !ordered_metadata.is_empty()
         || !module.named_metadata.is_empty();
     if (!globals.is_empty() || !aliases.is_empty() || !ifuncs.is_empty()) && has_later_sections {
         out.push('\n');
@@ -689,7 +701,9 @@ fn print_module_into(
             None => inline_comment.as_deref(),
         };
         if let Some(text) = comment {
-            let _ = writeln!(out, "; Function Attrs: {text}");
+            out.push_str("; Function Attrs: ");
+            write_attributes(out, module, text);
+            out.push('\n');
         }
         if function.is_declaration {
             let name = module.name(function.name);
@@ -728,7 +742,9 @@ fn print_module_into(
             out.push_str("\n\n");
         }
         for (group, text) in group_texts.iter().enumerate() {
-            let _ = writeln!(out, "attributes #{group} = {{ {text} }}");
+            let _ = write!(out, "attributes #{group} = {{ ");
+            write_attributes(out, module, text);
+            out.push_str(" }\n");
         }
     }
     print_metadata(
@@ -886,12 +902,15 @@ fn write_value_summary(
     slots: &FastHashMap<u64, u32>,
     type_slots: &FastHashMap<u64, u32>,
 ) {
-    let _ = write!(
-        out,
-        "{}: (module: ^{}, flags: (",
-        value.kind.name(),
-        value.module
-    );
+    let _ = write!(out, "{}: (module: ^", value.kind.name());
+    match value.module {
+        // A module that the index does not have.
+        u32::MAX => out.push_str("-1"),
+        module => {
+            let _ = write!(out, "{module}");
+        }
+    }
+    out.push_str(", flags: (");
     write_summary_flags(out, value.flags);
     out.push(')');
     match &value.kind {
@@ -1337,19 +1356,23 @@ fn write_summary_flags(out: &mut String, flags: SummaryFlags) {
     );
 }
 
-fn metadata_numbering(module: &Module) -> (Vec<MetadataId>, FastHashMap<MetadataId, u32>) {
+fn metadata_numbering(module: &Module) -> (Vec<MetadataId>, MetadataNumbers) {
     let ordered = module.ordered_metadata();
     let mut ids = FastHashMap::with_capacity_and_hasher(ordered.len(), Default::default());
     for (index, id) in ordered.iter().enumerate() {
         ids.insert(*id, index as u32);
     }
-    (ordered, ids)
+    let numbers = MetadataNumbers {
+        numbers: ids,
+        constants: RefCell::default(),
+    };
+    (ordered, numbers)
 }
 
 fn print_metadata(
     module: &Module,
     ordered: &[MetadataId],
-    ids: &FastHashMap<MetadataId, u32>,
+    ids: &MetadataNumbers,
     has_previous: bool,
     out: &mut String,
     emit: &mut dyn FnMut(&str) -> std::io::Result<()>,
@@ -1390,7 +1413,7 @@ fn write_named_metadata(
     module: &Module,
     name: Symbol,
     nodes: &[MetadataId],
-    ids: &FastHashMap<MetadataId, u32>,
+    ids: &MetadataNumbers,
     out: &mut String,
 ) {
     out.push('!');
@@ -1411,12 +1434,7 @@ fn write_named_metadata(
     out.push('}');
 }
 
-fn write_metadata_node(
-    module: &Module,
-    id: MetadataId,
-    ids: &FastHashMap<MetadataId, u32>,
-    out: &mut String,
-) {
+fn write_metadata_node(module: &Module, id: MetadataId, ids: &MetadataNumbers, out: &mut String) {
     let Metadata::Node { operands, .. } = module.metadata(id) else {
         write_metadata_inline(module, id, ids, out);
         return;
@@ -1461,7 +1479,7 @@ fn debug_value_sep(out: &mut String, first: &mut bool) {
 fn write_debug_ref(
     module: &Module,
     value: Option<MetadataId>,
-    ids: &FastHashMap<MetadataId, u32>,
+    ids: &MetadataNumbers,
     out: &mut String,
 ) {
     match value {
@@ -1479,7 +1497,7 @@ fn write_debug_ref(
 fn write_debug_string(
     module: &Module,
     value: Option<MetadataId>,
-    ids: &FastHashMap<MetadataId, u32>,
+    ids: &MetadataNumbers,
     out: &mut String,
 ) {
     if let Some(id) = value
@@ -1524,7 +1542,7 @@ fn debug_constant_int(module: &Module, id: MetadataId) -> Option<i128> {
 fn write_debug_int_or_meta(
     module: &Module,
     value: Option<MetadataId>,
-    ids: &FastHashMap<MetadataId, u32>,
+    ids: &MetadataNumbers,
     out: &mut String,
 ) {
     // The reader keeps a negative constant sign-extended past its width.
@@ -1566,7 +1584,7 @@ fn debug_generic_bound_constant(module: &Module, id: MetadataId) -> Option<i64> 
 fn write_debug_signed_or_meta(
     module: &Module,
     value: Option<MetadataId>,
-    ids: &FastHashMap<MetadataId, u32>,
+    ids: &MetadataNumbers,
     out: &mut String,
 ) {
     match value.and_then(|id| i64::try_from(debug_constant_int(module, id)?).ok()) {
@@ -1656,7 +1674,7 @@ fn write_di_flags(out: &mut String, value: u64) {
 fn write_debug_record(
     module: &Module,
     record: &DebugRecord,
-    ids: &FastHashMap<MetadataId, u32>,
+    ids: &MetadataNumbers,
     out: &mut String,
 ) {
     out.push_str("#dbg_");
@@ -1694,7 +1712,7 @@ fn write_debug_record(
 fn write_debug_location(
     module: &Module,
     location: &DebugLocation,
-    ids: &FastHashMap<MetadataId, u32>,
+    ids: &MetadataNumbers,
     out: &mut String,
 ) {
     out.push_str("!DILocation(line: ");
@@ -1723,12 +1741,7 @@ fn write_debug_location(
     out.push(')');
 }
 
-fn write_debug_node(
-    module: &Module,
-    node: &DebugNode,
-    ids: &FastHashMap<MetadataId, u32>,
-    out: &mut String,
-) {
+fn write_debug_node(module: &Module, node: &DebugNode, ids: &MetadataNumbers, out: &mut String) {
     out.push('!');
     out.push_str(node.tag());
     out.push('(');
@@ -3008,12 +3021,7 @@ fn write_debug_node(
     out.push(')');
 }
 
-fn write_metadata_inline(
-    module: &Module,
-    id: MetadataId,
-    ids: &FastHashMap<MetadataId, u32>,
-    out: &mut String,
-) {
+fn write_metadata_inline(module: &Module, id: MetadataId, ids: &MetadataNumbers, out: &mut String) {
     match module.metadata(id) {
         Metadata::String(text) => {
             out.push('!');
@@ -3022,7 +3030,7 @@ fn write_metadata_inline(
         Metadata::Value { ty, value } => {
             write_type(out, &module.types, *ty);
             out.push(' ');
-            write_constant(module, *value, out);
+            write_constant_iter(module, *value, out, &mut ids.constants.borrow_mut());
         }
         Metadata::LocalValue {
             function,
@@ -3289,6 +3297,45 @@ fn body_and_comment_from_attribute_slice(attrs: &[crate::Attribute]) -> (String,
         }
     }
     (body, (!comment.is_empty()).then_some(comment))
+}
+
+/// Writes attribute text, with the spelling of each type that an attribute
+/// holds a key for.
+#[inline]
+fn write_attributes(out: &mut String, module: &Module, text: &str) {
+    if module.has_attribute_type_keys {
+        write_attributes_with_type_keys(out, module, text);
+    } else {
+        out.push_str(text);
+    }
+}
+
+/// [`write_attributes`] for one attribute in a message.
+pub(crate) fn printed_attribute(module: &Module, text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    write_attributes(&mut out, module, text);
+    out
+}
+
+#[cold]
+fn write_attributes_with_type_keys(out: &mut String, module: &Module, text: &str) {
+    for (index, attr) in crate::parser::split_attribute_body(text)
+        .into_iter()
+        .enumerate()
+    {
+        if index > 0 {
+            out.push(' ');
+        }
+        match module.attribute_type_key(attr) {
+            Some((name, ty)) => {
+                out.push_str(name);
+                out.push('(');
+                write_type(out, &module.types, ty);
+                out.push(')');
+            }
+            None => out.push_str(attr),
+        }
+    }
 }
 
 fn sorted_attribute_text(attrs: &[crate::Attribute]) -> String {
@@ -4096,6 +4143,7 @@ fn print_global(
         out.push_str(", align ");
         write_i128(out, i128::from(align));
     }
+    write_global_attachments(module, global, cache, out);
     if let Some(group) = global.attr_group {
         out.push_str(" #");
         write_u64(
@@ -4103,7 +4151,6 @@ fn print_global(
             u64::from(group_map.get(&group).copied().unwrap_or(group)),
         );
     }
-    write_global_attachments(module, global, cache, out);
     out.push('\n');
 }
 
@@ -4171,7 +4218,7 @@ fn print_function(
     }
     write_optional_calling_conv(out, function.calling_conv);
     for attr in function.ret_attrs.iter() {
-        out.push_str(&attr.0);
+        write_attributes(out, module, &attr.0);
         out.push(' ');
     }
     write_type_cached(out, &module.types, ret, cache);
@@ -4186,7 +4233,7 @@ fn print_function(
         let attrs = sorted_attribute_text(function.param_attrs(index));
         if !attrs.is_empty() {
             out.push(' ');
-            out.push_str(&attrs);
+            write_attributes(out, module, &attrs);
         }
         if function.local_name(index as u32).is_some() {
             out.push_str(" %");
@@ -4228,7 +4275,7 @@ fn print_function(
                 }
             } else if !is_group_attribute(&attr.0) && !attr.0.starts_with('"') {
                 out.push(' ');
-                out.push_str(&attr.0);
+                write_attributes(out, module, &attr.0);
             }
         }
     }
@@ -5370,7 +5417,7 @@ fn write_call(
     out.push(' ');
     write_optional_calling_conv(out, calling_conv);
     for attr in ret_attrs {
-        out.push_str(&attr.0);
+        write_attributes(out, module, &attr.0);
         out.push(' ');
     }
     let callee_addrspace = match callee.kind() {
@@ -5407,7 +5454,7 @@ fn write_call(
         out.push(' ');
         if let Some(attrs) = arg_attrs.get(index) {
             for attr in attrs.iter() {
-                out.push_str(&attr.0);
+                write_attributes(out, module, &attr.0);
                 out.push(' ');
             }
         }
@@ -5437,7 +5484,7 @@ fn write_call(
                     write_u64(out, u64::from(*group));
                 }
             } else {
-                out.push_str(&attr.0);
+                write_attributes(out, module, &attr.0);
             }
         }
     }
@@ -5765,10 +5812,7 @@ fn write_shuffle_mask(
             out.push_str(" poison");
         }
         ConstKind::Aggregate(values)
-            if !values.is_empty()
-                && !values
-                    .iter()
-                    .all(|value| cache.constants.is_zero(module, *value)) =>
+            if !values.is_empty() && !cache.constants.is_zero(module, id) =>
         {
             print_elements(out, values, &mut cache.constants);
         }
@@ -5792,7 +5836,7 @@ fn write_shuffle_mask(
 /// What printing a module computes once and reuses for every value: the
 /// metadata numbering, and what printing constants caches.
 struct PrintCache<'a> {
-    metadata_ids: FastHashMap<MetadataId, u32>,
+    metadata_ids: MetadataNumbers,
     /// Type text by id: one function signature or struct literal is printed
     /// once per operand otherwise.
     types: FastHashMap<TypeId, String>,
@@ -5805,6 +5849,21 @@ struct PrintCache<'a> {
     use_list_orders: FastHashMap<FuncId, Vec<UseListOrder>>,
     /// Instructions whose text `instruction_texts` collects.
     capture: Option<&'a mut InstructionCapture>,
+}
+
+/// The number of each metadata node that has one, and what printing the
+/// constants in metadata caches: many nodes may share a constant.
+#[derive(Default)]
+struct MetadataNumbers {
+    numbers: FastHashMap<MetadataId, u32>,
+    constants: RefCell<ConstantCache>,
+}
+
+impl MetadataNumbers {
+    #[inline]
+    fn get(&self, id: &MetadataId) -> Option<&u32> {
+        self.numbers.get(id)
+    }
 }
 
 /// What printing constants computes once per module, because many users,
@@ -5838,7 +5897,7 @@ impl ConstantCache {
         let constant = module.constant(id);
         let ConstKind::Aggregate(elems) = &constant.kind else {
             let form = AggregateForm {
-                zero: is_zero_constant(module, id),
+                zero: is_zero_scalar(module, id),
                 uniform_vector: false,
             };
             self.aggregate_forms.insert(id, form);
@@ -5848,7 +5907,7 @@ impl ConstantCache {
             .iter()
             .any(|elem| matches!(module.constant(*elem).kind, ConstKind::Aggregate(_)))
         {
-            let zero = elems.iter().all(|elem| is_zero_constant(module, *elem));
+            let zero = elems.iter().all(|elem| is_zero_scalar(module, *elem));
             let uniform_vector = !elems.is_empty()
                 && matches!(module.types.get(constant.ty), Type::Vector { .. })
                 && {
@@ -5873,7 +5932,7 @@ impl ConstantCache {
             let constant = module.constant(id);
             let ConstKind::Aggregate(elems) = &constant.kind else {
                 let form = AggregateForm {
-                    zero: is_zero_constant(module, id),
+                    zero: is_zero_scalar(module, id),
                     uniform_vector: false,
                 };
                 self.aggregate_forms.insert(id, form);
@@ -5881,11 +5940,10 @@ impl ConstantCache {
             };
             if expanded {
                 let zero = elems.iter().all(|elem| match module.constant(*elem).kind {
-                    ConstKind::Aggregate(_) => self
-                        .aggregate_forms
-                        .get(elem)
-                        .map_or_else(|| is_zero_constant(module, *elem), |form| form.zero),
-                    _ => is_zero_constant(module, *elem),
+                    ConstKind::Aggregate(_) => {
+                        self.aggregate_forms.get(elem).is_some_and(|form| form.zero)
+                    }
+                    _ => is_zero_scalar(module, *elem),
                 });
                 let uniform_vector = !elems.is_empty()
                     && matches!(module.types.get(constant.ty), Type::Vector { .. })
@@ -5919,11 +5977,11 @@ impl ConstantCache {
         self.aggregate_forms[&id]
     }
 
-    /// `is_zero_constant`, with each aggregate's answer kept.
+    /// Whether `id` is all zero, with each aggregate's answer kept.
     fn is_zero(&mut self, module: &Module, id: ConstId) -> bool {
         match module.constant(id).kind {
             ConstKind::Aggregate(_) => self.aggregate_form(module, id).zero,
-            _ => is_zero_constant(module, id),
+            _ => is_zero_scalar(module, id),
         }
     }
 }
@@ -5967,7 +6025,7 @@ fn write_constant_iter(module: &Module, id: ConstId, out: &mut String, cache: &m
                 }
                 OperandKind::Local(_) => out.push_str("%<local>"),
                 OperandKind::Metadata(id) => {
-                    write_metadata_inline(module, id, &FastHashMap::default(), out)
+                    write_metadata_inline(module, id, &MetadataNumbers::default(), out)
                 }
             },
             ConstantTask::TypedOperand(ty, operand) => {
@@ -6447,21 +6505,16 @@ fn scalable_splat_value(
     Some((module.constant(value_id).ty, value_id))
 }
 
-fn is_zero_constant(module: &Module, id: ConstId) -> bool {
-    let mut seen = FastHashSet::default();
-    let mut stack = vec![id];
-    while let Some(id) = stack.pop() {
-        if !seen.insert(id) {
-            continue;
-        }
-        match &module.constant(id).kind {
-            ConstKind::Int(0) | ConstKind::Null | ConstKind::ZeroInitializer => {}
-            ConstKind::Float(0) | ConstKind::Float128(0) => {}
-            ConstKind::Aggregate(elems) => stack.extend(elems.iter().copied()),
-            _ => return false,
-        }
-    }
-    true
+/// Whether a constant that is not an aggregate is zero.
+fn is_zero_scalar(module: &Module, id: ConstId) -> bool {
+    matches!(
+        module.constant(id).kind,
+        ConstKind::Int(0)
+            | ConstKind::Null
+            | ConstKind::ZeroInitializer
+            | ConstKind::Float(0)
+            | ConstKind::Float128(0)
+    )
 }
 
 fn byte_array_bytes(module: &Module, elems: &[ConstId]) -> Option<Vec<u8>> {

@@ -17,6 +17,7 @@ pub mod inline_asm;
 pub mod inst;
 mod intrinsic_attrs;
 mod intrinsics;
+mod layout;
 pub mod linkage;
 pub mod module;
 pub mod names;

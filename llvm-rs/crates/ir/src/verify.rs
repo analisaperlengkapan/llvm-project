@@ -1730,6 +1730,10 @@ fn verify_gep(
             return;
         }
     };
+    if !module.is_sized_type(source_ty) {
+        errors.push(Error::verify("GEP into unsized type!"));
+        return;
+    }
     let mut vector_len = base_len;
     let mut current = source_ty;
     for (position, index) in indices.iter().enumerate() {
@@ -2565,6 +2569,9 @@ fn verify_instruction(
             ..
         } => {
             check_operand(module, function, *ptr, errors, "load pointer");
+            if !module.is_sized_type(*ty) {
+                errors.push(Error::verify("loading unsized types is not allowed"));
+            }
             if ordering.is_atomic() {
                 if align.is_none() {
                     errors.push(Error::verify("atomic load requires an explicit alignment"));
@@ -2588,6 +2595,9 @@ fn verify_instruction(
         } => {
             check_operand(module, function, *value, errors, "store value");
             check_operand(module, function, *ptr, errors, "store pointer");
+            if !module.is_sized_type(value.ty) {
+                errors.push(Error::verify("storing unsized types is not allowed"));
+            }
             if ordering.is_atomic() {
                 if align.is_none() {
                     errors.push(Error::verify("atomic store requires an explicit alignment"));

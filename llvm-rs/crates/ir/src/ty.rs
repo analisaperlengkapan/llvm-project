@@ -835,6 +835,68 @@ pub fn write_type(out: &mut String, table: &TypeTable, id: TypeId) {
 /// the call stack.
 const TYPE_TEXT_RECURSION_LIMIT: u32 = 64;
 
+/// The longest type spelling that an attribute such as `sret(T)` keeps in its
+/// text.
+///
+/// Every use of the type repeats that text, and an alias of a target type
+/// that names another one twice doubles it, so a long spelling is replaced by
+/// a key: `type N`, which no type is spelled as. The module maps the key to
+/// the type, and the printer writes the spelling.
+const ATTRIBUTE_TYPE_TEXT_LIMIT: usize = 256;
+
+/// How the key of a type with a long spelling starts.
+pub(crate) const ATTRIBUTE_TYPE_KEY: &str = "type ";
+
+/// Writes what the text of a type attribute holds for its type: the spelling,
+/// or the key of a type whose spelling is long or not known yet.
+pub fn write_attribute_type(out: &mut String, table: &TypeTable, id: TypeId) {
+    if needs_attribute_key(table, id) {
+        out.push_str(ATTRIBUTE_TYPE_KEY);
+        write_u64(out, u64::from(id));
+    } else {
+        write_type(out, table, id);
+    }
+}
+
+/// Whether a spelling passes the limit, after reading at most that much, or
+/// holds a type that the bitcode reader has yet to number.
+fn needs_attribute_key(table: &TypeTable, id: TypeId) -> bool {
+    let mut left = ATTRIBUTE_TYPE_TEXT_LIMIT;
+    let mut stack = Vec::new();
+    let mut next = Some(id);
+    while let Some(id) = next {
+        let (own, nested): (usize, &[TypeId]) = match table.get(id) {
+            Type::Struct {
+                name: Some(name), ..
+            } => {
+                if name.starts_with(UNNAMED_TYPE_PREFIX) {
+                    return true;
+                }
+                (1 + name.len(), &[])
+            }
+            Type::Struct { fields, .. } => (2, fields),
+            Type::Array { elem, .. } | Type::Vector { elem, .. } => {
+                (6, core::slice::from_ref(elem))
+            }
+            Type::Function { ret, params, .. } => {
+                stack.push(*ret);
+                (2, params)
+            }
+            Type::Target { name, types, ints } => (10 + name.len() + 3 * ints.len(), types),
+            _ => (2, &[]),
+        };
+        // Each nested type takes at least a character. `own` is never zero:
+        // the walk must end for any graph of types.
+        if own + nested.len() > left {
+            return true;
+        }
+        left -= own;
+        stack.extend_from_slice(nested);
+        next = stack.pop();
+    }
+    false
+}
+
 fn write_type_at_depth(out: &mut String, table: &TypeTable, id: TypeId, depth: u32) {
     let ty = table.get(id);
     if write_leaf_type(out, ty) {

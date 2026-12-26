@@ -1828,6 +1828,218 @@ declare void @f(ptr byval({ {}, %"with space" }))
 }
 
 #[test]
+fn a_long_attribute_type_is_printed_in_full() {
+    // An attribute keeps a key for such a type; the text must never show it.
+    // As `llvm-as -disable-verify | llvm-dis` prints it.
+    let long = format!("target(\"a\"{})", ", i8".repeat(200));
+    let named = format!("%{}", "n".repeat(300));
+    let source = format!(
+        r#"{named} = type {{ i32 }}
+
+@g = global i8 0 #0
+
+declare void @r(ptr sret({long}) align 8, ptr byval({named}))
+
+; Function Attrs: nounwind
+define void @f(ptr %a) #1 {{
+  call void @r(ptr sret({long}) align 8 %a, ptr byval({named}) %a)
+  call void asm sideeffect "", "*m"(ptr elementtype({long}) %a)
+  ret void
+}}
+
+attributes #0 = {{ "x"="(type 2)" }}
+attributes #1 = {{ nounwind "k"="sret(type 1)" }}
+"#
+    );
+    let mut module = parse_module(&source).expect("parse");
+    let printed = print_module(&module);
+    assert!(printed.ends_with(&source), "{printed}");
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(print_module(&read), printed);
+}
+
+#[test]
+fn attribute_groups_are_numbered_as_in_cxx() {
+    // `SlotTracker`: variables, then functions, then calls. The expected
+    // numbers are `llvm-as | llvm-dis`'s.
+    let source = r#"
+@g = global i8 0 #7
+@h = global i8 0 #6
+@i = global i8 0, !x !0 #7
+declare void @d() #9
+define void @f() #6 {
+  call void @d() #5
+  call void @d() #3
+  ret void
+}
+attributes #3 = { "a3" }
+attributes #5 = { "a5" }
+attributes #6 = { "a6" }
+attributes #7 = { "a7" }
+attributes #9 = { "a9" }
+!0 = !{}
+"#;
+    let mut module = parse_module(source).expect("parse");
+    let bytes = write_bitcode(&mut module).expect("write");
+    for module in [module, read_bitcode(&bytes).expect("read")] {
+        let printed = print_module(&module);
+        for expected in [
+            "@g = global i8 0 #0",
+            "@h = global i8 0 #1",
+            "@i = global i8 0, !x !0 #0",
+            "declare void @d() #2",
+            "define void @f() #1 {",
+            "call void @d() #3",
+            "call void @d() #4",
+            "attributes #0 = { \"a7\" }",
+            "attributes #3 = { \"a5\" }",
+        ] {
+            assert!(printed.contains(expected), "{expected}\n{printed}");
+        }
+    }
+}
+
+#[test]
+fn an_attribute_type_is_not_spelled_out() {
+    // The spelling of `%t60` has 2^60 types. An empty name must not make a
+    // type count for nothing when the spelling is measured.
+    for name in ["a", ""] {
+        let mut source = format!("%t0 = type target(\"{name}\")\n");
+        for k in 1..=60 {
+            writeln!(
+                source,
+                "%t{k} = type target(\"{name}\", %t{0}, %t{0})",
+                k - 1
+            )
+            .expect("write alias");
+        }
+        source.push_str("declare void @f(ptr sret(%t60))\n");
+        let mut module = parse_module(&source).expect("parse");
+        verify_module(&module).expect("verify");
+        let bytes = write_bitcode(&mut module).expect("write");
+        let mut read = read_bitcode(&bytes).expect("read");
+        verify_module(&read).expect("verify what was read");
+        let again = write_bitcode(&mut read).expect("write again");
+        assert!(bytes.len() < 1024 && again.len() < 1024);
+    }
+}
+
+#[test]
+fn a_type_that_only_an_attribute_names_is_written() {
+    // The writer drops named types without a body that nothing uses.
+    let name = "n".repeat(300);
+    for (body, attribute) in [
+        ("{}", "byval"),
+        ("opaque", "elementtype"),
+        ("opaque", "preallocated"),
+    ] {
+        let source = format!(
+            "%{name} = type {body}\ndeclare void @f(ptr {attribute}(%{name}))\n\
+             define void @g() #0 {{\n  ret void\n}}\n\
+             %m{name} = type {body}\n\
+             attributes #0 = {{ preallocated(%m{name}) }}\n"
+        );
+        let mut module = parse_module(&source).expect("parse");
+        let bytes = write_bitcode(&mut module).expect("write");
+        let printed = print_module(&read_bitcode(&bytes).expect("read"));
+        assert!(
+            printed.contains(&format!("(ptr {attribute}(%{name}))")),
+            "{printed}"
+        );
+        assert!(
+            printed.contains(&format!("{{ preallocated(%m{name}) }}")),
+            "{printed}"
+        );
+    }
+}
+
+#[test]
+fn verifier_messages_spell_a_long_attribute_type() {
+    let long = format!("target(\"a\"{})", ", i8".repeat(200));
+    for ty in [&long, "{ i8 }"] {
+        let module = parse_module(&format!("declare void @f(i32 byval({ty}))\n")).expect("parse");
+        let errors = verify_module(&module).expect_err("byval on an integer");
+        let error = errors[0].to_string();
+        assert!(
+            error.contains(&format!("'byval({ty})' applied to incompatible type")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn an_attribute_names_an_unnamed_struct_by_its_number() {
+    // The reader numbers such structs last. The attributes were spelled
+    // before that, with the name the reader had given: `%"\00unnamed_type_1"`,
+    // which no parser accepts.
+    let source = "\
+%0 = type { i32 }
+%1 = type { [2 x %0] }
+
+declare void @f(ptr sret(%1), ptr byval([2 x %0]))
+
+define void @g(ptr %p) {
+  call void @f(ptr sret(%1) %p, ptr byval([2 x %0]) %p)
+  ret void
+}
+";
+    let mut module = parse_module(source).expect("parse");
+    let bytes = write_bitcode(&mut module).expect("write");
+    let printed = print_module(&read_bitcode(&bytes).expect("read"));
+    for line in ["declare void @f(", "  call void @f("] {
+        let line = printed
+            .lines()
+            .find(|text| text.starts_with(line))
+            .expect(line);
+        assert!(
+            line.contains("sret(%0)") && line.contains("byval([2 x %1])"),
+            "{printed}"
+        );
+    }
+    let again = parse_module(&printed).expect("parse what was printed");
+    assert!(print_module(&again).ends_with(&printed), "{printed}");
+}
+
+#[test]
+fn a_replaced_call_leaves_no_attribute_group() {
+    // The upgrade replaces the first call and drops its attributes.
+    let source = "\
+declare i32 @llvm.nvvm.abs.i(i32)
+declare void @d()
+define i32 @f(i32 %x) {
+  %r = call i32 @llvm.nvvm.abs.i(i32 %x) #4
+  call void @d() #6
+  ret i32 %r
+}
+attributes #4 = { \"a4\" }
+attributes #6 = { \"a6\" }
+";
+    let printed = print_module(&parse_module(source).expect("parse"));
+    assert!(!printed.contains("\"a4\""), "{printed}");
+    assert!(printed.contains("{ \"a6\" }"), "{printed}");
+}
+
+#[test]
+fn a_backslash_in_a_string_attribute_roundtrips() {
+    // `UnEscapeLexed`: the first `"` ends a string, `\\` is one backslash,
+    // and one that starts no escape stands for itself. The expected text is
+    // `llvm-as | llvm-dis`'s.
+    let source = r#"
+declare void @f(ptr "k1"="a\\b" "k2"="\41\\" "k3"="a\22b" "k4"="\" "k5"="a\\22" "k6"="\0Ay\qz")
+"#;
+    let expected = r#""k1"="a\\b" "k2"="A\\" "k3"="a\22b" "k4"="\\" "k5"="a\\22" "k6"="\0Ay\\qz")"#;
+    let mut module = parse_module(source).expect("parse");
+    assert!(print_module(&module).contains(expected));
+    let bytes = write_bitcode(&mut module).expect("write");
+    let mut read = read_bitcode(&bytes).expect("read");
+    let printed = print_module(&read);
+    assert!(printed.contains(expected), "{printed}");
+    write_bitcode(&mut read).expect("write again");
+    parse_module(&printed).expect("parse what was printed");
+}
+
+#[test]
 fn typed_attribute_does_not_expand_unrelated_type_graph() {
     let mut source = String::from(
         "declare void @take(ptr byval(i8))\n%t0 = type { i8, i8 }\nattributes #0 = { memory(argmem: read) }\ndefine void @use() #0 { ret void }\n",
@@ -4743,6 +4955,69 @@ fn typed_pointer_records_take_the_element_type_of_their_own_pointer() {
         verify_module(&read).expect("verify");
         assert_eq!(body(&print_module(&read)), body(&expected), "{name}");
     }
+}
+
+#[test]
+fn compile_units_that_share_lists_read_as_in_cxx() {
+    // `upgradeCUSubprograms` gives the subprogram the last unit (it got the
+    // first), and `upgradeCULocals` gives each unit a new list of imports and
+    // the subprogram the import once per unit (the shared list was changed in
+    // place). From `rn_typed_bitcode.py`; the `.ll` file is the C++ oracle's.
+    compare_with_cxx_output("typed_pointer_shared_unit_lists");
+}
+
+#[test]
+fn a_named_struct_is_found_before_its_record() {
+    // `%a = type { void (%a*)* }`: only a struct right after the pointer to
+    // it was found ("unsupported forward type index"). From
+    // `rn_typed_bitcode.py`; the `.ll` file is the C++ oracle's.
+    compare_with_cxx_output("typed_pointer_forward_struct_in_signature");
+}
+
+/// Reads the fixture `name`.bc and expects the text of `name`.ll.
+fn compare_with_cxx_output(name: &str) {
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let bytes = fs::read(fixtures.join(format!("{name}.bc"))).expect("fixture");
+    let expected = fs::read_to_string(fixtures.join(format!("{name}.ll"))).expect("C++ output");
+    let printed = print_module(&read_bitcode(&bytes).expect("read"));
+    // Without the module's name, which the tools give it.
+    let body = |text: &str| {
+        text.lines()
+            .filter(|line| !line.starts_with("; ModuleID") && !line.starts_with("source_filename"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(body(&printed).trim(), body(&expected).trim(), "{name}");
+}
+
+#[test]
+fn an_old_global_variable_gets_one_expression() {
+    // Version 0 `DIGlobalVariable`s of `@g` and of a constant, the first
+    // twice in the list of the compile unit. C++ gives each variable one
+    // `DIGlobalVariableExpression` (`GlobalVariableExpression` in
+    // `MetadataLoader`), which the attachment and the list share; each place
+    // had an expression of its own. From `rn_typed_bitcode.py
+    // old_global_variables`; the `.ll` file is the C++ oracle's.
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let print = |name: &str| {
+        let bytes = fs::read(fixtures.join(name)).expect("fixture");
+        print_module(&read_bitcode(&bytes).expect("read"))
+    };
+    let body = |text: &str| {
+        text.lines()
+            .skip_while(|line| !line.starts_with('@'))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let expected = fs::read_to_string(fixtures.join("typed_pointer_old_global_variables.ll"))
+        .expect("C++ output");
+    let printed = print("typed_pointer_old_global_variables.bc");
+    assert_eq!(body(&printed), body(&expected));
+    // divergence D-0025: a null element makes the debug info invalid, so the
+    // reader drops it.
+    let printed = print("typed_pointer_old_global_variables_null.bc");
+    assert!(printed.contains("@g = global i32 7, !guid !0"), "{printed}");
+    assert!(!printed.contains("!llvm.dbg.cu"), "{printed}");
 }
 
 #[test]
