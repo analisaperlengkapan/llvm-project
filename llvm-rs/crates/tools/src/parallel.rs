@@ -128,6 +128,42 @@ entry:
         );
     }
 
+    /// The block starts at its first metadata line, after the last line that
+    /// is neither metadata, a comment nor blank.
+    #[test]
+    fn metadata_suffix_is_the_last_block() {
+        let define = "define void @f() {\n  ret void\n}\n";
+        for (tail, block) in [
+            ("!0 = !{}\n!1 = !{}\n", Some("!0 = !{}\n!1 = !{}\n")),
+            // Without a line end after the last line, in more than one byte.
+            (
+                "!0 = !{!\"\u{e9}\"}\n; \u{e9}",
+                Some("!0 = !{!\"\u{e9}\"}\n; \u{e9}"),
+            ),
+            // Blank lines and comments belong to the block only once it began.
+            (
+                "\n; a\n  !0 = !{}\n\n; b\n!1 = !{}\n\n",
+                Some("  !0 = !{}\n\n; b\n!1 = !{}\n\n"),
+            ),
+            (
+                "!0 = !{}\r\n\r\n!1 = !{}\r\n",
+                Some("!0 = !{}\r\n\r\n!1 = !{}\r\n"),
+            ),
+            // A definition that is no metadata starts the search again.
+            ("!0 = !{}\n@g = global i8 0\n!1 = !{}\n", Some("!1 = !{}\n")),
+            ("!0 = !{}\n@g = global i8 0\n", None),
+            ("; a\n\n", None),
+            ("", None),
+        ] {
+            let source = format!("{define}{tail}");
+            let found = metadata_suffix_start(&source).map(|start| &source[start..]);
+            assert_eq!(found, block, "{tail:?}");
+        }
+        // Metadata alone has nothing to parse beside it.
+        assert_eq!(metadata_suffix_start("!0 = !{}\n"), None);
+        assert_eq!(metadata_suffix_start(""), None);
+    }
+
     #[test]
     fn chunked_metadata_preserves_forward_redirects() {
         let source = r#"define void @f() {
