@@ -73,17 +73,20 @@ pub fn parse_module_without_debug_info_upgrade(
 }
 
 /// Finds a trailing top-level block that contains only metadata definitions.
+///
+/// Reads the lines from the end, up to the first that is no metadata: a module
+/// without such a block costs one line, not a pass over all its text.
 pub fn metadata_suffix_start(source: &str) -> Option<usize> {
-    let mut offset = 0;
+    let mut offset = source.len();
     let mut start = None;
-    for line in source.split_inclusive('\n') {
+    for line in source.split_inclusive('\n').rev() {
+        offset -= line.len();
         let trimmed = line.trim_start();
         if trimmed.starts_with('!') {
-            start.get_or_insert(offset);
+            start = Some(offset);
         } else if !trimmed.is_empty() && !trimmed.starts_with(';') {
-            start = None;
+            break;
         }
-        offset += line.len();
     }
     let start = start?;
     let prefix = &source[..start];

@@ -656,9 +656,16 @@ impl Effective {
     }
 }
 
-/// Attribute lists longer than this are kept by address: many calls may
-/// share one, and reading it for each of them would not be linear.
+/// Attribute lists with more attributes than `LONG_LIST`, or with one of more
+/// than `LONG_TEXT` bytes, are kept by address: many calls may share one, and
+/// reading it for each of them would not be linear. In text every call has a
+/// list of its own, so `LONG_TEXT` is well above the type names of C++.
 const LONG_LIST: usize = 8;
+const LONG_TEXT: usize = 1024;
+
+fn is_long_list(attrs: &[Attribute]) -> bool {
+    attrs.len() > LONG_LIST || attrs.iter().any(|attr| attr.0.len() > LONG_TEXT)
+}
 
 const RECENT_LISTS: usize = 32;
 
@@ -675,7 +682,9 @@ fn list_key(attrs: &[Attribute]) -> ListKey {
 pub(crate) struct AttrCheckCache {
     groups: FastHashMap<u32, AttrFacts>,
     long_lists: FastHashMap<ListKey, AttrFacts>,
-    recent: [(ListKey, AttrFacts); RECENT_LISTS],
+    /// The last two lists of each slot. With one, two lists that every call
+    /// uses can put each other out, which depends on their addresses.
+    recent: [[(ListKey, AttrFacts); 2]; RECENT_LISTS],
     effective_groups: FastHashMap<u32, Rc<Effective>>,
     effective_lists: FastHashMap<ListKey, Rc<Effective>>,
     types: TypeMeasures,
@@ -700,12 +709,16 @@ impl AttrCheckCache {
         let key = list_key(attrs);
         // Lists are at least 8 bytes apart.
         let slot = (key.0 >> 3).wrapping_mul(0x9e37_79b1) >> 16 & (RECENT_LISTS - 1);
-        if self.recent[slot].0 == key {
-            return self.recent[slot].1;
+        let recent = &mut self.recent[slot];
+        if recent[0].0 == key {
+            return recent[0].1;
         }
-        if attrs.len() > LONG_LIST
-            && let Some(facts) = self.long_lists.get(&key)
-        {
+        if recent[1].0 == key {
+            recent.swap(0, 1);
+            return recent[0].1;
+        }
+        let is_long = is_long_list(attrs);
+        if is_long && let Some(facts) = self.long_lists.get(&key) {
             return *facts;
         }
         // LLParser merges the groups over the attributes written directly,
@@ -727,10 +740,12 @@ impl AttrCheckCache {
                 }
             }
         }
-        if attrs.len() > LONG_LIST {
+        if is_long {
             self.long_lists.insert(key, facts);
         }
-        self.recent[slot] = (key, facts);
+        let recent = &mut self.recent[slot];
+        recent[1] = recent[0];
+        recent[0] = (key, facts);
         facts
     }
 

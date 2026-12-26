@@ -268,7 +268,44 @@ def shared_zero_shuffle_mask(n):
     return tb.module(body)
 
 
-# Name, base N and generator.
+def shared_long_attribute_names(n):
+    """N calls that take turns at 64 lists of one parameter attribute, whose
+    name has 2N bytes: a check may read a list once, not once per call. The
+    text has the name at every call."""
+    lists = 64
+
+    def body(w):
+        w.enter(tb.PARAMATTR_GROUP_BLOCK, 3)
+        for k in range(lists):
+            # [group, parameter 1, a string attribute without a value]
+            name = f"{k:02}".ljust(2 * n, "k")
+            w.record(tb.PARAMATTR_GRP_ENTRY, [k + 1, 1, 3] + chars(name) + [0])
+        w.end()
+        w.enter(tb.PARAMATTR_BLOCK, 3)
+        for k in range(lists):
+            w.record(tb.PARAMATTR_ENTRY, [k + 1])
+        w.end()
+        w.types([
+            (tb.TYPE_VOID, []),
+            (TYPE_OPAQUE_POINTER, [0]),
+            (tb.TYPE_FUNCTION, [0, 0, 1]),
+        ])
+        # FUNCTION: [strtab offset, size, type, cc, isproto, linkage, ...]
+        w.record(tb.MODULE_FUNCTION, [0, 1, 2, 0, 0, 0, 0, 0, 0, 0])
+        w.enter(tb.FUNCTION_BLOCK, 4)
+        w.record(tb.INST_DECLAREBLOCKS, [1])
+        for k in range(n):
+            # CALL: [paramattrs, explicit type, fnty, callee, args], IDs
+            # relative to 2: the function itself and its parameter.
+            w.record(tb.INST_CALL, [k % lists + 1, 1 << 15, 2, 2, 1])
+        w.record(tb.INST_RET, [])
+        w.end()
+
+    return module(body, b"f")
+
+
+# Generator, base N, and True if the text repeats what the file shares, so that
+# only reading can be linear.
 SHAPES = [
     (forward_struct_pointers, 2000),
     (summary_blocks, 1000),
@@ -281,4 +318,5 @@ SHAPES = [
     (shared_block_abbreviations, 1000),
     (shared_zero_metadata, 1000),
     (shared_zero_shuffle_mask, 1000),
+    (shared_long_attribute_names, 2000, True),
 ]
