@@ -1384,6 +1384,13 @@ def nested_vector_bitcasts(n):
     return f"@g = global <{n} x {ty}> {value}\n"
 
 
+@shape(2000, rust_only=True)
+def deeply_nested_vector_bitcasts(n):
+    # At 8 * 500 a copy of the vector per level still takes less time than
+    # the probe looks at. C++ overflows its stack on this many levels.
+    return nested_vector_bitcasts(n)
+
+
 @shape(1000, rust_only=True)
 def phi_removed_constexprs(n):
     # `or` is no longer a constant expression: C++ rejects the text, while
