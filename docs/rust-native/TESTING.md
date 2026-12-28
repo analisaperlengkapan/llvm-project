@@ -51,8 +51,10 @@ turn a failure into a false PASS: M0 hit this twice.
 
 The **ledger** `status/lit-ledger.json` records the result of every test and
 whether it exercises a Rust tool. With `--check`, a test that passed in the
-ledger and fails now is a regression and fails CI. The pass count only goes
-up (ratchet). A test that cannot pass for a principled reason (for example it
+ledger and fails now is a regression and fails CI. So does a ledger that is
+out of date: a test passes that it lists as failing, or it was recorded for
+another upstream commit. The pass count only goes up (ratchet), and an
+improvement cannot be lost before it is recorded. A test that cannot pass for a principled reason (for example it
 checks a C++-only debug flag) is listed with a reason in the ledger notes
 during triage (`rn-lit-triage` skill). From M6 on, this includes tests that
 check exact output a heuristic produces differently by design (ADR-0010,
@@ -82,7 +84,7 @@ Later milestones compare objects with `llvm-readobj --all` and
 
 ```sh
 cargo xtask sweep                        # counts, compared with C++
-cargo xtask sweep --check                # fail when a file got worse
+cargo xtask sweep --check                # fail when a file is not as recorded
 cargo xtask sweep --update               # after an improvement: record it
 cargo xtask sweep --show rejects         # group the files of a state by cause
 cargo xtask sweep Transforms/InstCombine # part of the tree
@@ -99,9 +101,11 @@ are explained at the top of the script.
   side takes about half a minute on 48 cores. The C++ results depend only on
   the oracle and the file, and are kept in `build/sweep`.
 - The ledger `status/ir-sweep.txt` lists every file that is not the same, one
-  per line. It is a ratchet: a file whose state gets worse fails the check.
-  A file that is not in the ledger was the same, or is new after an upstream
-  sync; only the first fails.
+  per line. It is a ratchet: a file whose state gets worse fails the check,
+  and so does one that got better until `--update` records it, or a ledger of
+  another upstream commit. A file that is not in the ledger was the same.
+- After an upstream merge the files changed under us. `--check --synced` then
+  fails only on a crash, and reports the rest for `--update` to record.
 - Work down the ledger with `--show`: one cause often covers hundreds of
   files.
 
@@ -140,11 +144,13 @@ Details:
 
 `rn-fuzz.yml` runs every target:
 - daily for 15 minutes each, with the corpus cached across runs;
-- for 2 minutes on pull requests that touch the crates.
+- for 2 minutes each on every pull request.
 
-A finding in `assemble` or `disassemble` fails the run. `roundtrip` still
-fails on the known gaps below, so its findings are uploaded without failing
-the run until that backlog is empty. Every run uploads its findings.
+A finding in any target fails the run, and the ruleset requires the run
+before a merge. Every run uploads its findings. Fuzzing starts from random
+mutations, so a pull request can meet a bug that was there before it: fix
+that bug, in the same pull request or one that goes first. Running the job
+again until it passes hides it.
 
 Every crash becomes a test (rule R7):
 1. minimize the input, or reduce it by hand to a readable one;
@@ -156,16 +162,12 @@ Every crash becomes a test (rule R7):
 4. assert what Rust does on it in a Rust test (`fuzz/regressions/README.md`
    says where). The replay alone only proves the absence of a panic.
 
-Known `roundtrip` gaps, found by the first campaign and not fixed yet:
-- the bitcode writer and reader disagree on attribute encodings: enum
-  attribute codes the reader does not know, parameter attributes, integer
-  attributes, `denormal_fpenv` modes, `nofpclass` names;
-- the bitcode writer rejects metadata strings in some operand positions,
-  and some function constants;
-- printing a parsed module and parsing it again changes the text;
-- a second bitcode write/read cycle changes the module;
-- a few printed modules do not parse again (forward references to functions,
-  alignments that are not a power of two).
+`roundtrip` compares text with text, so it excuses only what C++ text loses
+as well (`comparable_text` and `prints_two_types_alike` in
+`crates/tools/src/fuzz.rs`): the order of predecessors in a comment, x87
+pseudo-infinities, and debug-info types such as `!DIBasicType(size: 0)` that
+print like another one. A module with such types is still compared outside its
+numbered metadata nodes; other nodes that print alike are findings.
 
 The M1 exit gate asks for 24 hours without a finding.
 
