@@ -9,7 +9,11 @@
 use std::collections::HashSet;
 
 use llvm_rust_bitcode::{NUL_IN_ATTRIBUTE, read_bitcode, write_bitcode};
-use llvm_rust_ir::{Module, parse_module, print_module, verify_module};
+use llvm_rust_ir::{
+    Module, parse_module, parse_module_without_debug_info_upgrade, print_module, verify_module,
+};
+
+use crate::parallel::parse_in_parts;
 
 /// The fuzz targets, by name, for `cargo xtask fuzz` and the regression test.
 pub const TARGETS: &[(&str, fn(&[u8]))] = &[
@@ -19,13 +23,45 @@ pub const TARGETS: &[(&str, fn(&[u8]))] = &[
 ];
 
 /// `llvm-as`: parse textual IR and verify it; print a module that verifies.
+/// A metadata block that is parsed apart from the rest, as in a large module,
+/// must not change the result.
 pub fn assemble(data: &[u8]) {
-    let Some(module) = parse(data) else {
+    let module = parse(data);
+    if let Ok(source) = core::str::from_utf8(data)
+        && let Some(mut in_parts) = parse_in_parts(source)
+    {
+        let mut module = parse_module_without_debug_info_upgrade(source)
+            .expect("only the parts of the module parse");
+        assert!(
+            has_same_entries(&in_parts, &module),
+            "parsing the module in parts gives entries other ids"
+        );
+        assert_eq!(
+            print_module(&in_parts),
+            print_module(&module),
+            "parsing the module in parts changes it"
+        );
+        assert!(
+            write_bitcode(&mut in_parts).ok() == write_bitcode(&mut module).ok(),
+            "parsing the module in parts changes its bitcode"
+        );
+    }
+    let Some(module) = module else {
         return;
     };
     if verify_module(&module).is_ok() {
         let _ = print_module(&module);
     }
+}
+
+/// Whether the metadata, types and constants of two modules are the same, each
+/// with the same id. Text and bitcode show other ids for few modules only,
+/// such as those where uniquing finds equal cycles.
+pub(crate) fn has_same_entries(a: &Module, b: &Module) -> bool {
+    a.metadata == b.metadata
+        && a.metadata_nodes == b.metadata_nodes
+        && a.types.iter().eq(b.types.iter())
+        && a.constants.iter().eq(b.constants.iter())
 }
 
 /// `llvm-dis`: read bitcode, verify it, and print whatever the reader

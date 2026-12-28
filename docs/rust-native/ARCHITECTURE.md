@@ -76,10 +76,16 @@ count. Rules:
 
 - Parallel phases produce per-function results that are merged in function
   order, never in completion order.
+- Work that is split gives what the serial code gives, whatever the number of
+  CPUs. `llvm-as-rust` once cut the metadata of a large module into as many
+  parts as there were CPUs, and wrote other bitcode, with other metadata
+  numbers for some modules, on each kind of machine. The fuzz target
+  `assemble` compares the two parsers, down to the id of each entry.
 - Hash maps are never iterated to produce output. Use ordered or index-based
   tables, or sort before emitting.
 - CI checks determinism by running the same build twice and with 1 vs N
-  threads (rule R2).
+  threads (rule R2), on each corpus file as it is and, for text, after a
+  comment that makes it large enough for the parallel parser.
 
 ## Errors, diagnostics, panics
 

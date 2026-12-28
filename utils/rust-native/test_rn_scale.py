@@ -357,6 +357,15 @@ class ScalingProbe(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn("functions: rust as not confirmed at 64N (timed out after 120 s)", output)
 
+    def test_a_failure_of_cxx_at_64n_is_not_one_of_the_tool_that_reads_its_output(self):
+        run = rn_scale.ToolRun("functions", "rust dis (C++)", (([], False), ([], False)), (1, 8))
+        measured = ({}, {"C++ as": "timed out after 120 s"}, {}, {})
+        problem, described = rn_scale.time_at_64n(None, run, measured)
+        self.assertIsNone(problem)
+        self.assertEqual(described, "not run at 64N (C++ as: timed out after 120 s)")
+        problem, _ = rn_scale.time_at_64n(None, run, ({}, {}, {}, {}))
+        self.assertEqual(problem, "not confirmed at 64N (its input was not written)")
+
     def test_the_time_of_several_runs(self):
         samples = [(0.2, 0.004), (0.19, 0.0), (0.2, 0.002)]
         for judge, expected in [
@@ -392,6 +401,105 @@ class ScalingProbe(unittest.TestCase):
         seconds, error = rn_scale.cpu_seconds([sys.executable, "-c", script], 60.0)
         self.assertIsNone(seconds)
         self.assertEqual(error, "exit 1: tool: x.ll:1:1: error: no such thing")
+
+    def count_in_parts(
+        self, cost, cpus=(3, 5), shape="metadata_nodes", in_one=lambda size: 10**8 + 300 * size
+    ) -> tuple[int, str, list]:
+        """Probes a shape that ends with metadata; `cost` gives the count of a
+        source in parts from its size without what `IN_PARTS` puts before it,
+        and `in_one` that of the same source on one CPU."""
+        calls = []
+
+        def instruction_count(valgrind, command, reject=False, *, timeout, cpu=0, second_cpu=None):
+            if not command[-1].endswith(".parts.ll"):
+                return 1000 + 10 * source_size(command), ""
+            source = Path(command[-1]).read_text()
+            self.assertTrue(source.startswith(rn_scale.IN_PARTS))
+            size = len(source) - len(rn_scale.IN_PARTS)
+            calls.append((Path(command[-1]).name, {cpu, second_cpu} - {None}, reject))
+            return cost(size) if second_cpu is not None else (in_one(size), "")
+
+        def best_of(command, count, timeout, reject=False):
+            return 0.001, ""
+
+        with mock.patch.object(rn_scale.os, "sched_getaffinity", lambda _: set(cpus)):
+            code, output = self.probe(best_of, shape, instruction_count)
+        return code, output, calls
+
+    def test_metadata_is_also_read_in_parts(self):
+        code, output, calls = self.count_in_parts(lambda size: (10**8 + 300 * size, ""))
+        self.assertEqual(code, 0, output)
+        self.assertIn("1 shapes parsed in parts, 0 problem(s)", output)
+        expected = [
+            (f"metadata_nodes-{n}.parts.ll", cpus, False)
+            for n, cpus in [(500, {3, 5}), (4000, {3, 5}), (4000, {3}), (32000, {3, 5})]
+        ]
+        self.assertEqual(calls, expected)
+
+    def test_parts_must_be_merged_unless_the_shape_is_listed(self):
+        merged = lambda size: (int(0.9 * (10**8 + 300 * size)), "")
+        dropped = lambda size: (int(1.6 * (10**8 + 300 * size)), "")
+        listed = "metadata_nested_constant"
+        self.assertIn(listed, rn_scale.NOT_MERGED)
+        for shape, cost, code, message in [
+            ("metadata_nodes", merged, 0, "0 problem(s)"),
+            ("metadata_nodes", dropped, 1, "executes 1.60 times"),
+            ("metadata_nodes", dropped, 1, "the parts were dropped"),
+            (listed, dropped, 0, "0 problem(s)"),
+            (listed, merged, 1, "the parts were merged"),
+        ]:
+            with self.subTest(shape=shape, message=message):
+                result, output, _ = self.count_in_parts(cost, shape=shape)
+                self.assertEqual(result, code, output)
+                self.assertIn(message, output)
+
+    def test_a_quadratic_merge_of_the_parts_fails(self):
+        # 2% of the instructions at 8N, which has about 450 KB of metadata.
+        large = len(rn_scale.SHAPES["metadata_nodes"][1](32000))
+        code, output, _ = self.count_in_parts(
+            lambda size: (int(10**8 + 300 * size + 6 * size * size / large), "")
+        )
+        self.assertEqual(code, 1, output)
+        self.assertRegex(
+            output,
+            r"metadata_nodes: rust as in parts executes 30\d instructions for each byte"
+            r" from N/8 to N, and 30\d from N to 8N",
+        )
+
+    def test_parts_that_cannot_be_counted_fail(self):
+        code, output, _ = self.count_in_parts(lambda size: (None, "exit 1 under valgrind: no"))
+        self.assertEqual(code, 1, output)
+        self.assertIn("rust as in parts was not counted (exit 1 under valgrind: no)", output)
+
+    def test_one_cpu_has_no_parts(self):
+        code, output, calls = self.count_in_parts(lambda size: (None, "not called"), cpus=(0,))
+        self.assertEqual((code, calls), (0, []), output)
+        self.assertIn("one CPU, so no shape was parsed in parts", output)
+
+    def test_which_shapes_end_with_metadata(self):
+        for source, expected in [
+            ("define void @f() {\n}\n!0 = !{}\n\n", True),
+            ("!0 = !{}", True),
+            ("!0 = !{}\n!1 = !{}\ndeclare void @f()\n", False),
+            (b"BC", False),
+        ]:
+            self.assertEqual(rn_scale.ends_with_metadata(source), expected, source)
+
+    def test_an_instruction_count_runs_on_one_cpu_or_two(self):
+        pinned = []
+
+        def run(command, *, preexec_fn, **_):
+            preexec_fn()
+            return SimpleNamespace(returncode=0, stderr=b"I refs: 1,234")
+
+        with (
+            mock.patch.object(rn_scale.os, "sched_setaffinity", lambda _, cpus: pinned.append(cpus)),
+            mock.patch.object(rn_scale.subprocess, "run", run),
+        ):
+            for cpus in ({"cpu": 2}, {"cpu": 2, "second_cpu": 3}):
+                count = rn_scale.instruction_count("valgrind", ["tool"], timeout=1.0, **cpus)
+                self.assertEqual(count, (1234, ""))
+        self.assertEqual(pinned, [{2}, {2, 3}])
 
     def test_without_valgrind_the_time_verdict_stands(self):
         def best_of(command, count, timeout, reject=False):

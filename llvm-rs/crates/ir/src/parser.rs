@@ -74,7 +74,10 @@ pub fn parse_module_without_debug_info_upgrade(
     parse_module_with_options(source, |_| {}, false)
 }
 
-/// Finds a trailing top-level block that contains only metadata definitions.
+/// Finds where the lines of metadata at the end of a module start.
+///
+/// Other constructs can follow a node on its line: [`parse_metadata_block`]
+/// rejects those.
 ///
 /// Reads the lines from the end, up to the first that is no metadata: a module
 /// without such a block costs one line, not a pass over all its text.
@@ -98,23 +101,42 @@ pub fn metadata_suffix_start(source: &str) -> Option<usize> {
     Some(start)
 }
 
-/// A parsed function/global prefix waiting for metadata chunks.
+/// About where the metadata at the end of a module starts. It has no functions
+/// and few constants, and can be most of the text, so an estimate of their
+/// number leaves it out.
+///
+/// A binary search for the first line of metadata. It is off where lines are
+/// long, blank lines or comments are between the metadata, or not all of it is
+/// at the end.
+fn estimate_metadata_start(source: &str) -> usize {
+    let source = source.as_bytes();
+    let (mut low, mut high) = (0, source.len());
+    while high - low > 4096 {
+        let middle = low + (high - low) / 2;
+        let line_end = source[middle..high].iter().position(|&byte| byte == b'\n');
+        match line_end.map(|len| middle + len + 1) {
+            Some(line) if line < high && source[line] != b'!' => low = line,
+            _ => high = middle,
+        }
+    }
+    high
+}
+
+/// A parsed function/global prefix waiting for the metadata block.
 pub struct PrefixParse<'a> {
     parser: Parser<'a>,
 }
 
-pub fn parse_prefix(source: &str) -> core::result::Result<PrefixParse<'_>, ParseError> {
-    let mut parser = Parser::new(Lexer::new(source));
+/// Parses what is before `split` in `source`, where its metadata block starts.
+pub fn parse_prefix(
+    source: &str,
+    split: usize,
+) -> core::result::Result<PrefixParse<'_>, ParseError> {
+    let mut parser = Parser::new(Lexer::new(&source[..split]));
+    // The word counts wherever it is, as for one parser.
     parser.record_uses = source.contains("uselistorder");
     parser.intern_exprs = parser.record_uses;
-    parser
-        .module
-        .functions
-        .reserve((source.len() / 512).clamp(4, 1 << 20));
-    parser
-        .module
-        .constants
-        .reserve((source.len() / 128).clamp(16, 1 << 22));
+    parser.reserve_for(split);
     parser.ensure(2);
     parser.parse_top_level()?;
     if let Some(error) = parser.lex_error {
@@ -135,24 +157,39 @@ impl PrefixParse<'_> {
         self.parser.drop_invalid_debug_info = false;
     }
 
-    /// Merges raw metadata chunks and finishes the module pipeline.
-    pub fn merge_chunks_and_finish(
+    /// Merges the metadata block of the source and finishes the module, as if
+    /// one parser had read both.
+    ///
+    /// That parser finds equal nodes as it reads them, and the ids of all
+    /// later entries depend on what it finds. The two parsers here do not see
+    /// each other's nodes. The merge gives the block the prefix's entries for
+    /// equal strings, values and expressions. It does not look for other
+    /// nodes: a prefix with a definition or such a node is an error, and the
+    /// caller parses the source in one go.
+    pub fn merge_metadata_and_finish(
         mut self,
-        chunks: Vec<(
-            Module,
-            Vec<(u32, MetadataId)>,
-            FastHashMap<MetadataId, MetadataId>,
-        )>,
+        block: MetadataBlock<'_>,
     ) -> core::result::Result<Module, ParseError> {
-        if !self.parser.metadata_redirects.is_empty() {
-            return Err(Error::parse("split metadata merge is unsupported"));
+        let unsupported = || Error::parse("split metadata merge is unsupported");
+        if self.parser.next_metadata_order != 0
+            || !self.parser.metadata_redirects.is_empty()
+            || !self.parser.debug_node_cache.is_empty()
+            || !self.parser.module.has_only_simple_metadata()
+        {
+            return Err(unsupported());
         }
         let dest_slots: Vec<(u32, MetadataId)> = self.parser.metadata_slots.iter().collect();
+        let mut expressions: Vec<(MetadataId, MetadataId)> = block
+            .expressions
+            .iter()
+            .filter_map(|(text, &id)| Some((id, *self.parser.di_expression_cache.get(text)?)))
+            .collect();
+        expressions.extend(block.empty_expression.zip(self.parser.empty_di_expression));
         let (slots, redirects) = self
             .parser
             .module
-            .merge_metadata_chunks(chunks, &dest_slots)
-            .ok_or_else(|| Error::parse("split metadata merge is unsupported"))?;
+            .merge_metadata_block(block, &dest_slots, &expressions)
+            .ok_or_else(unsupported)?;
         for (number, id) in slots {
             self.parser.metadata_slots.set(number, id);
         }
@@ -161,27 +198,41 @@ impl PrefixParse<'_> {
     }
 }
 
-/// Parses one raw metadata chunk. Cross-chunk references stay as placeholders.
-pub fn parse_metadata_chunk(
-    source: &str,
-) -> core::result::Result<
-    (
-        Module,
-        Vec<(u32, MetadataId)>,
-        FastHashMap<MetadataId, MetadataId>,
-    ),
-    ParseError,
-> {
+/// The metadata block at the end of a module, parsed on its own.
+pub struct MetadataBlock<'a> {
+    pub(crate) module: Module,
+    /// The entry of each number that the block defines or refers to.
+    pub(crate) slots: Vec<(u32, MetadataId)>,
+    /// The entries that parsing found equal to others.
+    pub redirects: FastHashMap<MetadataId, MetadataId>,
+    /// The numbers whose definition was such an entry, with that entry.
+    pub(crate) redirected_numbers: Vec<(u32, MetadataId)>,
+    /// The expressions written in place, by their text, and the empty one.
+    expressions: FastHashMap<&'a str, MetadataId>,
+    empty_expression: Option<MetadataId>,
+}
+
+/// Parses the metadata block of a module. What it does not define stays a
+/// placeholder. Anything but metadata in it is an error, as the merge would
+/// lose it.
+pub fn parse_metadata_block(source: &str) -> core::result::Result<MetadataBlock<'_>, ParseError> {
     let mut parser = Parser::new(Lexer::new(source));
     parser.record_uses = false;
+    parser.metadata_only = true;
+    parser.redirected_numbers = Some(Vec::new());
     parser.ensure(2);
     parser.parse_top_level()?;
     if let Some(error) = parser.lex_error {
         return Err(error);
     }
-    let slots = parser.metadata_slots.iter().collect();
-    let redirects = std::mem::take(&mut parser.metadata_redirects);
-    Ok((parser.module, slots, redirects))
+    Ok(MetadataBlock {
+        redirected_numbers: parser.redirected_numbers.take().unwrap_or_default(),
+        slots: parser.metadata_slots.iter().collect(),
+        redirects: std::mem::take(&mut parser.metadata_redirects),
+        expressions: std::mem::take(&mut parser.di_expression_cache),
+        empty_expression: parser.empty_di_expression,
+        module: parser.module,
+    })
 }
 
 /// Parses a module and reports how much of the source has been consumed.
@@ -206,14 +257,7 @@ fn parse_module_with_options<'a>(
     parser.record_uses = source.contains("uselistorder");
     parser.intern_exprs = parser.record_uses;
     parser.release = Some(Box::new(release));
-    parser
-        .module
-        .functions
-        .reserve((source.len() / 512).clamp(4, 1 << 20));
-    parser
-        .module
-        .constants
-        .reserve((source.len() / 128).clamp(16, 1 << 22));
+    parser.reserve_for(estimate_metadata_start(source));
     parser.ensure(2);
     parser.parse_top_level()?;
     if let Some(error) = parser.lex_error {
@@ -8074,6 +8118,8 @@ struct Parser<'a> {
     /// Whether to drop debug info the C++ reader would reject once the
     /// module is parsed: off when the caller runs `UpgradeDebugInfo`.
     drop_invalid_debug_info: bool,
+    /// Whether the source is a [`MetadataBlock`].
+    metadata_only: bool,
     /// LLParser's `PendingDbgRecords` and `PendingDbgInsts`: each debug
     /// record's location and each `!dbg` attachment must be a DILocation
     /// once the module is parsed. Only where each was written is kept, 4
@@ -8110,6 +8156,8 @@ struct Parser<'a> {
     metadata_operand_scratch: Vec<MetadataOperand>,
     metadata_line_cache: FastHashMap<&'a str, MetadataId>,
     metadata_redirects: FastHashMap<MetadataId, MetadataId>,
+    /// The numbers in `metadata_redirects`, for [`MetadataBlock`] only.
+    redirected_numbers: Option<Vec<(u32, MetadataId)>>,
     metadata_resolved: Vec<bool>,
     next_metadata_order: u32,
     function_shape: Option<(usize, usize, usize, usize)>,
@@ -8199,6 +8247,7 @@ impl<'a> Parser<'a> {
             lex_error: None,
             finished: false,
             drop_invalid_debug_info: true,
+            metadata_only: false,
             body_functions: Vec::new(),
             record_location_spans: Vec::new(),
             legacy_record_ordinals: Vec::new(),
@@ -8224,6 +8273,7 @@ impl<'a> Parser<'a> {
             metadata_operand_scratch: Vec::new(),
             metadata_line_cache: FastHashMap::default(),
             metadata_redirects: FastHashMap::default(),
+            redirected_numbers: None,
             metadata_resolved: Vec::new(),
             next_metadata_order: 0,
             function_shape: None,
@@ -8428,6 +8478,11 @@ impl<'a> Parser<'a> {
                     return Err(Error::parse_at(message, span));
                 }
                 return Ok(());
+            }
+            if self.metadata_only
+                && !matches!(self.peek_kind(), TokenKind::Meta(_) | TokenKind::Punct('!'))
+            {
+                return Err(self.error("expected metadata"));
             }
             match self.peek_kind().clone() {
                 TokenKind::Ident(text) => match &*text {
@@ -8858,8 +8913,7 @@ impl<'a> Parser<'a> {
                 }
                 let id = self.metadata_ref(number)?;
                 self.note_metadata_definition(id);
-                self.metadata_redirects.insert(id, cached);
-                self.metadata_slots.set(number, cached);
+                self.redirect_number(number, id, cached);
                 *self.module.metadata.get_mut(id) = Metadata::Node {
                     distinct: false,
                     operands: Vec::new(),
@@ -8996,8 +9050,7 @@ impl<'a> Parser<'a> {
             }
             let id = self.metadata_ref(number)?;
             self.note_metadata_definition(id);
-            self.metadata_redirects.insert(id, cached);
-            self.metadata_slots.set(number, cached);
+            self.redirect_number(number, id, cached);
             *self.module.metadata.get_mut(id) = Metadata::Node {
                 distinct: false,
                 operands: Vec::new(),
@@ -9082,8 +9135,7 @@ impl<'a> Parser<'a> {
                         Metadata::Node { operands: cached, .. } if cached == &operands
                     )
                 {
-                    self.metadata_redirects.insert(id, existing);
-                    self.metadata_slots.set(number, existing);
+                    self.redirect_number(number, id, existing);
                     *self.module.metadata.get_mut(id) = Metadata::Node {
                         distinct: false,
                         operands: Vec::new(),
@@ -9117,8 +9169,7 @@ impl<'a> Parser<'a> {
             let (metadata, _) = self.parse_metadata_node_with_resolution(false)?;
             if let Some(hash) = hash_debug_entry(&metadata) {
                 if let Some(existing) = self.cached_debug_node(hash, &metadata) {
-                    self.metadata_redirects.insert(id, existing);
-                    self.metadata_slots.set(number, existing);
+                    self.redirect_number(number, id, existing);
                     *self.module.metadata.get_mut(id) = Metadata::Node {
                         distinct: false,
                         operands: Vec::new(),
@@ -11026,6 +11077,23 @@ impl<'a> Parser<'a> {
             true
         } else {
             false
+        }
+    }
+
+    /// Reserves room for what `len` bytes of globals and functions define.
+    fn reserve_for(&mut self, len: usize) {
+        let module = &mut self.module;
+        module.functions.reserve((len / 512).clamp(4, 1 << 20));
+        module.constants.reserve((len / 128).clamp(16, 1 << 22));
+    }
+
+    /// Makes the definition of `number`, the entry `id`, another name of the
+    /// equal node `existing`.
+    fn redirect_number(&mut self, number: u32, id: MetadataId, existing: MetadataId) {
+        self.metadata_redirects.insert(id, existing);
+        self.metadata_slots.set(number, existing);
+        if let Some(numbers) = &mut self.redirected_numbers {
+            numbers.push((number, id));
         }
     }
 
@@ -19331,6 +19399,38 @@ fn block_use_counts(function: &Function) -> Vec<usize> {
 mod tests {
     use super::*;
     use crate::{print_module, verify_module};
+
+    #[test]
+    fn the_start_of_the_metadata_is_estimated() {
+        let functions = |count: usize| {
+            (0..count)
+                .map(|n| format!("define void @f{n}() {{\n  ret void, !dbg !{n}\n}}\n"))
+                .collect::<String>()
+        };
+        let metadata = |count: usize| {
+            (0..count)
+                .map(|n| format!("!{n} = !{{i32 {n}}}\n"))
+                .collect::<String>()
+        };
+        for (before, after) in [(0, 5000), (300, 5000), (5000, 5000), (5000, 300), (5000, 0)] {
+            let source = functions(before);
+            let start = source.len();
+            let source = source + &metadata(after);
+            let found = estimate_metadata_start(&source);
+            assert!(found.abs_diff(start) <= 4096, "{found} for {start}");
+        }
+        // The estimate may be off elsewhere, but it stays inside the source.
+        for source in [
+            String::new(),
+            "x".repeat(10_000),
+            "\n".repeat(10_000),
+            metadata(500) + &functions(5000),
+            functions(500) + &"x".repeat(100_000),
+            metadata(500) + &"\u{e9}".repeat(10_000),
+        ] {
+            assert!(estimate_metadata_start(&source) <= source.len());
+        }
+    }
 
     #[test]
     fn mangle_matches_agrees_with_mangle_type() {

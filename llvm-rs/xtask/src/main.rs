@@ -667,44 +667,66 @@ fn determinism() -> Result {
         .filter(|path| matches!(path.extension().and_then(|e| e.to_str()), Some("ll" | "bc")))
         .collect();
     inputs.sort();
+    // llvm-as-rust parses a source of this size on two threads, where metadata
+    // follows a function. The comment must not change the result. The second
+    // variant takes texts without a function there. It cannot replace the
+    // first: a target or the source's name must come before a function.
+    let long_comment = format!("; {}\n", "x".repeat(8 * 1024 * 1024));
+    let function = "declare void @a.function.before.it()\n";
     let mut checked = 0;
     let mut failures = Vec::new();
     for input in &inputs {
-        let tool = if input.extension().is_some_and(|e| e == "ll") {
-            "llvm-as-rust"
+        let source = fs::read(input).map_err(|error| format!("{}: {error}", input.display()))?;
+        // The tools write the name of the input to the output.
+        let (tool, same_name, variants) = if input.extension().is_some_and(|e| e == "ll") {
+            let with_comment = |text: &[u8]| [long_comment.as_bytes(), text].concat();
+            let with_function = [function.as_bytes(), &source].concat();
+            let variants = vec![
+                vec![with_comment(&source), source],
+                vec![with_comment(&with_function), with_function],
+            ];
+            ("llvm-as-rust", scratch.join("in.ll"), variants)
         } else {
-            "llvm-dis-rust"
+            ("llvm-dis-rust", scratch.join("in.bc"), vec![vec![source]])
         };
-        let mut outputs = Vec::new();
-        for (index, pinned) in [false, false, true].into_iter().enumerate() {
-            let out = scratch.join(format!("out{index}"));
-            let mut command = if pinned {
-                let mut c = Command::new("taskset");
-                c.args(["-c", "0"]).arg(release.join(tool));
-                c
-            } else {
-                Command::new(release.join(tool))
-            };
-            let status = command
-                .arg(input)
-                .arg("-o")
-                .arg(&out)
-                .stderr(std::process::Stdio::null())
-                .status()
-                .map_err(|error| error.to_string())?;
-            outputs.push(status.success().then(|| fs::read(&out).unwrap_or_default()));
+        let mut accepted = false;
+        let mut differs = false;
+        for same_output in variants {
+            let mut outputs = Vec::new();
+            for contents in same_output {
+                fs::write(&same_name, contents).map_err(|error| error.to_string())?;
+                for pinned in [false, false, true] {
+                    let out = scratch.join("out");
+                    let mut command = if pinned {
+                        let mut c = Command::new("taskset");
+                        c.args(["-c", "0"]).arg(release.join(tool));
+                        c
+                    } else {
+                        Command::new(release.join(tool))
+                    };
+                    let status = command
+                        .arg(&same_name)
+                        .arg("-o")
+                        .arg(&out)
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .map_err(|error| error.to_string())?;
+                    outputs.push(status.success().then(|| fs::read(&out).unwrap_or_default()));
+                }
+            }
+            // Inputs the tool rejects are skipped; rejection itself must be stable.
+            accepted |= outputs.iter().any(Option::is_some);
+            differs |= outputs.iter().any(|output| *output != outputs[0]);
         }
-        // Inputs the tool rejects are skipped; rejection itself must be stable.
-        if outputs.iter().all(Option::is_none) {
-            continue;
-        }
-        checked += 1;
-        if !(outputs[0] == outputs[1] && outputs[1] == outputs[2]) {
+        checked += usize::from(accepted);
+        if differs {
             failures.push(input.display().to_string());
         }
     }
     if failures.is_empty() {
-        println!("xtask determinism: {checked} inputs identical across 2 runs and 1 vs N threads");
+        println!(
+            "xtask determinism: {checked} inputs identical across 2 runs and 1 vs N threads, texts also after a comment of 8 MiB"
+        );
         Ok(())
     } else {
         Err(format!(

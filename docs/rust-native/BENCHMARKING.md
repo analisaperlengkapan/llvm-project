@@ -148,7 +148,8 @@ times as large a part. It fails in two cases:
 - Its time grows from 8N to 64N by more than 2.5 times the limit
   (`--larger-ceiling`). A linear tool reached 1.9 times, because its data leave
   the cache; one with a quadratic part of a quarter of the time at 8N is at
-  2.75.
+  2.75. A part under about a fifth passes if the instruction count does not
+  show it either.
 - Its time in the kernel, for work such as zeroing fresh pages, grows faster
   than the input by over a tenth of the tool's time.
 
@@ -157,7 +158,7 @@ instructions at 8N, as a linear one is, and are caught by this: one that copies
 memory, one that walks a list, and one for which the kernel maps pages.
 
 Until 2026-12 a tool over 1.25 times the limit failed whatever its
-instructions, and nothing below that was looked at again. A linear shape of
+instructions, and below that only the instructions counted. A linear shape of
 48,000 attribute lists failed that way in CI (10.4x the time for 8.29x input;
 its instructions grow 7.96x), and the tool with the busy kernel passed.
 
@@ -171,6 +172,17 @@ linear reader of 5 KB seem to grow by 0.8% in CI. What every size has does not
 count in the added bytes, and growth that is not linear is larger there.
 About half of the measurements are like that; until 2026-12 they were not
 checked at all.
+
+All of this runs on one CPU, where `llvm-as-rust` has one parser. It reads a
+source of 8 MiB or more that ends with metadata with two, on two threads, and
+merges what they read. Every shape whose last line is metadata is therefore
+also assembled on two CPUs, after a comment of 8 MiB, at N/8, N and 8N, and
+fails when a byte added from N to 8N costs more instructions than one from N/8
+to N. It also fails when the parts were dropped instead of merged, which shows
+in the instructions: over 1.25 times those of one parser. `NOT_MERGED` lists
+the shapes with metadata that a merge cannot take, and those must be dropped.
+A new shape that ends with metadata gets this without a change to the probe,
+unless a merge cannot take it either.
 
 Ratios of CPU time on the same machine in the same run do not depend
 on its speed, so `rn-oracle-gates` runs the probe on every push and PR.

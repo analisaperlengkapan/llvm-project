@@ -76,6 +76,14 @@ than the rest, so a linear tool can seem to grow by some percent; what is the
 same at every size does not count in the added bytes, while growth that is not
 linear is larger there. A tool that could not be counted fails the check,
 because nothing shows that it is linear.
+
+All of this runs on one CPU, where llvm-as-rust has one parser. For a source
+of 8 MiB or more that ends with metadata it has two, on two threads, and
+merges what they read. Each shape that ends with metadata is therefore also
+assembled on two CPUs, after a comment of 8 MiB, at N/8, N and 8N. Its
+instructions decide: the bytes from N to 8N must not cost more each than those
+from N/8 to N, which leaves out the comment. At N they must also show that the
+parts were merged: NOT_MERGED lists the shapes where they are dropped.
 """
 
 from __future__ import annotations
@@ -1899,11 +1907,19 @@ VALGRIND_SLOWDOWN = 50
 
 
 def instruction_count(
-    valgrind: str, command: list[str], reject: bool = False, *, timeout: float, cpu: int = CPU
+    valgrind: str,
+    command: list[str],
+    reject: bool = False,
+    *,
+    timeout: float,
+    cpu: int = CPU,
+    second_cpu: int | None = None,
 ) -> tuple[int | None, str]:
     """Instructions one run executes (cachegrind's `I refs`), or None and the
-    reason it could not be counted. Pinned to one CPU like `cpu_seconds`, so
-    the tool's thread pool, and with it the count, is the same on any host."""
+    reason it could not be counted. Pinned to one CPU like `cpu_seconds`, or to
+    two, so the tool's thread pool, and with it the count, is the same on any
+    host."""
+    cpus = {cpu} if second_cpu is None else {cpu, second_cpu}
     with tempfile.TemporaryDirectory() as scratch:
         full = [
             valgrind,
@@ -1918,7 +1934,7 @@ def instruction_count(
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 timeout=timeout * VALGRIND_SLOWDOWN,
-                preexec_fn=lambda: os.sched_setaffinity(0, {cpu}),
+                preexec_fn=lambda: os.sched_setaffinity(0, cpus),
             )
         except FileNotFoundError:
             return None, f"{valgrind} not found"
@@ -1957,8 +1973,8 @@ COUNT_NOISE = 1.005
 def added_bytes_cost_more(
     costs: tuple[int, int, int], sizes: tuple[int, int, int], max_growth: float
 ) -> bool:
-    """Whether a byte added from 8N to 64N costs more than one added from N to
-    8N, given the counts and the input sizes at N, 8N and 64N."""
+    """Whether a byte added from the second size to the third costs more than
+    one added from the first to the second, given the counts at the three."""
     added_costs = costs[1] - costs[0], costs[2] - costs[1]
     added_sizes = sizes[1] - sizes[0], sizes[2] - sizes[1]
     if min(added_sizes) <= 0:
@@ -1995,6 +2011,9 @@ def time_at_64n(
     """What is wrong with the time of `run` from 8N to 64N, and that time.
     `measured` is what `measure` gave for the shape at 64N."""
     _, errors, sizes, commands = measured
+    if run.key.endswith("(C++)") and "C++ as" in errors:
+        # No fault of the tool that reads what C++ writes.
+        return None, f"not run at 64N (C++ as: {errors['C++ as']})"
     if run.key in errors or run.key not in sizes:
         error = f"not confirmed at 64N ({errors.get(run.key, 'its input was not written')})"
         return error, error
@@ -2083,6 +2102,80 @@ def check_fast_runs(args, runs: list[ToolRun]) -> list[str]:
         if problem:
             problems.append(problem)
     return problems
+
+
+# llvm-as-rust reads a source of this size with two parsers, if it ends with
+# metadata that follows a function.
+IN_PARTS = f"; {'x' * (8 << 20)}\ndeclare void @a.function.before.it()\n"
+
+# Shapes with metadata that a merge of the parts cannot take. The parts are
+# then dropped, and one parser reads the whole source.
+NOT_MERGED = {
+    "debug_invalid_record_per_block": "a node written in a debug record",
+    "debug_subprograms_with_many_flags": "nodes defined between the functions",
+    "metadata_nested_constant": "a constant with a type that the module names",
+}
+
+# Two parsers take 0.7 to 0.95 times the instructions of one, and at least 1.6
+# times when the parts are dropped.
+MAX_COST_OF_PARTS = 1.25
+
+
+def ends_with_metadata(source: str | bytes) -> bool:
+    """Whether the last line is a metadata node or list."""
+    return isinstance(source, str) and source.rstrip("\n").rpartition("\n")[2][:1] == "!"
+
+
+def check_in_parts(args, names: list[str]) -> list[str]:
+    """The problems of llvm-as-rust with the shapes `names` where it reads the
+    metadata block on a second thread."""
+    cpus = sorted(os.sched_getaffinity(0))[:2]
+
+    def judge(name: str) -> str | None:
+        base, generate, _, _ = SHAPES[name]
+        counts, sizes = [], []
+        for size in (max(1, base // 8), base, base * 8):
+            source = generate(size)
+            path = args.out / f"{name}-{size}.parts.ll"
+            path.write_text(IN_PARTS + source)
+            command = [str(args.rust_bin / "llvm-as-rust"), "-disable-verify", "-o", os.devnull]
+            # One CPU has one parser.
+            for second_cpu in (cpus[1], None) if size == base else (cpus[1],):
+                count, error = instruction_count(
+                    args.valgrind,
+                    [*command, str(path)],
+                    timeout=args.timeout,
+                    cpu=cpus[0],
+                    second_cpu=second_cpu,
+                )
+                if not count:
+                    path.unlink()
+                    return f"{name}: rust as in parts was not counted ({error or 'no instructions'})"
+                if second_cpu is None:
+                    in_one = count
+                else:
+                    counts.append(count)
+            path.unlink()
+            sizes.append(len(source.encode()))
+        cost = counts[1] / in_one
+        if (cost > MAX_COST_OF_PARTS) != (name in NOT_MERGED):
+            return (
+                f"{name}: rust as in parts executes {cost:.2f} times the instructions of one"
+                f" parser: the parts were {'dropped' if cost > MAX_COST_OF_PARTS else 'merged'},"
+                f" and NOT_MERGED says otherwise"
+            )
+        if not added_bytes_cost_more(tuple(counts), tuple(sizes), args.max_growth):
+            return None
+        first, second = (
+            (counts[i + 1] - counts[i]) / (sizes[i + 1] - sizes[i]) for i in range(2)
+        )
+        return (
+            f"{name}: rust as in parts executes {first:.0f} instructions for each byte"
+            f" from N/8 to N, and {second:.0f} from N to 8N"
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+        return [problem for problem in pool.map(judge, names) if problem]
 
 
 def measure(
@@ -2354,6 +2447,20 @@ def main() -> int:
             f"\nrn_scale: {len(fast)} runs under {args.min_ms:g} ms judged by"
             f" their instructions, {len(found)} problem(s)"
         )
+        problems.extend(found)
+
+    in_parts = [
+        name
+        for name, (base, generate, _, _) in SHAPES.items()
+        if (not args.shape or name in args.shape)
+        and name not in REJECTED
+        and ends_with_metadata(generate(base))
+    ]
+    if in_parts and len(os.sched_getaffinity(0)) < 2:
+        print("\nrn_scale: one CPU, so no shape was parsed in parts")
+    elif in_parts:
+        found = check_in_parts(args, in_parts)
+        print(f"\nrn_scale: {len(in_parts)} shapes parsed in parts, {len(found)} problem(s)")
         problems.extend(found)
 
     if problems:
