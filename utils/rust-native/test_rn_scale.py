@@ -357,6 +357,15 @@ class ScalingProbe(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn("functions: rust as not confirmed at 64N (timed out after 120 s)", output)
 
+    def test_a_failure_of_cxx_at_64n_is_not_one_of_the_tool_that_reads_its_output(self):
+        run = rn_scale.ToolRun("functions", "rust dis (C++)", (([], False), ([], False)), (1, 8))
+        measured = ({}, {"C++ as": "timed out after 120 s"}, {}, {})
+        problem, described = rn_scale.time_at_64n(None, run, measured)
+        self.assertIsNone(problem)
+        self.assertEqual(described, "not run at 64N (C++ as: timed out after 120 s)")
+        problem, _ = rn_scale.time_at_64n(None, run, ({}, {}, {}, {}))
+        self.assertEqual(problem, "not confirmed at 64N (its input was not written)")
+
     def test_the_time_of_several_runs(self):
         samples = [(0.2, 0.004), (0.19, 0.0), (0.2, 0.002)]
         for judge, expected in [

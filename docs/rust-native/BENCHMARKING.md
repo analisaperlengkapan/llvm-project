@@ -148,7 +148,8 @@ times as large a part. It fails in two cases:
 - Its time grows from 8N to 64N by more than 2.5 times the limit
   (`--larger-ceiling`). A linear tool reached 1.9 times, because its data leave
   the cache; one with a quadratic part of a quarter of the time at 8N is at
-  2.75.
+  2.75. A part under about a fifth passes if the instruction count does not
+  show it either.
 - Its time in the kernel, for work such as zeroing fresh pages, grows faster
   than the input by over a tenth of the tool's time.
 
@@ -157,7 +158,7 @@ instructions at 8N, as a linear one is, and are caught by this: one that copies
 memory, one that walks a list, and one for which the kernel maps pages.
 
 Until 2026-12 a tool over 1.25 times the limit failed whatever its
-instructions, and nothing below that was looked at again. A linear shape of
+instructions, and below that only the instructions counted. A linear shape of
 48,000 attribute lists failed that way in CI (10.4x the time for 8.29x input;
 its instructions grow 7.96x), and the tool with the busy kernel passed.
 

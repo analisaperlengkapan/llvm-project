@@ -1995,6 +1995,9 @@ def time_at_64n(
     """What is wrong with the time of `run` from 8N to 64N, and that time.
     `measured` is what `measure` gave for the shape at 64N."""
     _, errors, sizes, commands = measured
+    if run.key.endswith("(C++)") and "C++ as" in errors:
+        # No fault of the tool that reads what C++ writes.
+        return None, f"not run at 64N (C++ as: {errors['C++ as']})"
     if run.key in errors or run.key not in sizes:
         error = f"not confirmed at 64N ({errors.get(run.key, 'its input was not written')})"
         return error, error
