@@ -27,10 +27,17 @@ Each file gets one state:
 A file is not counted when C++ gives no answer to compare with: it crashes,
 or its llvm-dis rejects the bitcode its llvm-as wrote. The ledger
 (docs/rust-native/status/ir-sweep.txt) lists every file that is not `same`,
-and works as a ratchet: with --check, a file whose state got worse fails.
+and works as a ratchet. With --check, the command fails when a file is worse
+than its state in the ledger, and also when the ledger is out of date: a file
+is better than it says, or it was recorded for another upstream commit. An
+improvement that is not recorded could be lost again unnoticed. --update
+records this run.
+
+After an upstream merge the files changed under us, so nothing but a crash can
+be blamed on llvm-rs: --synced reports the rest, for the daily sync to record.
 
 Usage:
-  rn_sweep.py [--update | --check] [--show STATE] [path-prefix ...]
+  rn_sweep.py [--update | --check [--synced]] [--show STATE] [path-prefix ...]
 """
 
 from __future__ import annotations
@@ -71,8 +78,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 4)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--update", action="store_true", help="rewrite the ledger with this run")
-    mode.add_argument("--check", action="store_true", help="fail when a file got worse")
-    return parser.parse_args()
+    mode.add_argument("--check", action="store_true",
+                      help="fail when a file got worse, or the ledger is out of date")
+    parser.add_argument("--synced", action="store_true",
+                        help="with --check, before --update after an upstream merge: only a crash fails")
+    args = parser.parse_args()
+    if args.synced and not args.check:
+        parser.error("--synced needs --check")
+    return args
 
 
 def module_text(text: str) -> str:
@@ -254,24 +267,31 @@ def show(args: argparse.Namespace, states: dict[str, str], rust: dict[str, tuple
 
 def compare(ledger: dict[str, str], states: dict[str, str], rust: dict[str, tuple[int, str]],
             synced: bool) -> int:
-    """The ratchet: 1 when a file got worse than its state in the ledger. A
-    file that the ledger does not list was `same`; when upstream was `synced`
-    since, it may also be new, so it is reported and does not fail."""
-    worse = [(path, ledger.get(path, "same"), state) for path, state in states.items()
-             if RANK[state] > RANK[ledger.get(path, "same")]]
-    better = sum(RANK[states[path]] < RANK[state] for path, state in ledger.items() if path in states)
-    failures = 0
-    for path, before, after in worse:
-        new = synced and path not in ledger
-        failures += not new
-        print(f"{'NEW' if new else 'WORSE'} {path}: {before} -> {after}")
-        if after in ("message", "rejects", "crash"):
+    """The ratchet: 1 when a file is not in the state the ledger gives it. A
+    file that the ledger does not list was `same`. When upstream was `synced`
+    since, a file may be new or changed, and only a crash fails."""
+    def before(path: str) -> str:
+        return ledger.get(path, "same")
+
+    worse = [path for path, state in states.items() if RANK[state] > RANK[before(path)]]
+    better = [path for path, state in states.items() if RANK[state] < RANK[before(path)]]
+    for path in worse:
+        print(f"{'CHANGED' if synced else 'WORSE'} {path}: {before(path)} -> {states[path]}")
+        if states[path] in ("message", "rejects", "crash"):
             print("    " + rust[path][1].strip().replace("\n", "\n    ")[:600])
-    print(f"rn_sweep: {failures} files got worse, {better} better, "
-          f"{len(worse) - failures} new and different")
-    if better:
-        print("rn_sweep: run with --update to record the better ones")
-    return 1 if failures else 0
+    for path in better[:50]:
+        print(f"BETTER {path}: {before(path)} -> {states[path]}")
+    print(f"rn_sweep: {len(worse)} files are worse than the ledger says, {len(better)} better")
+    crashes = [path for path in worse if states[path] == "crash"]
+    if synced:
+        if crashes:
+            print(f"rn_sweep: FAIL: llvm-rs crashes on {len(crashes)} files (rule R7)")
+        return 1 if crashes else 0
+    if worse:
+        print("rn_sweep: FAIL: files got worse")
+    elif better:
+        print("rn_sweep: FAIL: out of date; run with --update to record the better ones")
+    return 1 if worse or better else 0
 
 
 def main() -> int:
@@ -307,8 +327,13 @@ def main() -> int:
     base, ledger = read_ledger(args.ledger)
     if not base:
         sys.exit(f"rn_sweep: no ledger at {args.ledger}")
-    # After an upstream sync the files changed under us.
-    return compare(ledger, states, rust, synced=upstream_base() != base)
+    if args.synced or upstream_base() == base:
+        return compare(ledger, states, rust, args.synced)
+    print(f"rn_sweep: the ledger is of upstream {base}, "
+          f"this tree of {upstream_base() or 'an unknown commit (is there a local main?)'}")
+    compare(ledger, states, rust, synced=True)
+    print("rn_sweep: FAIL: out of date; run with --update to record this upstream commit")
+    return 1
 
 
 if __name__ == "__main__":

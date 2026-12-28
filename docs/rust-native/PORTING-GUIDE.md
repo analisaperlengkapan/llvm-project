@@ -44,9 +44,11 @@ For each step:
 1. Write a failing test: a unit test, a corpus file, or a lit test that the
    ledger shows failing.
 2. Implement.
-3. Run `cargo xtask ci`, `cargo xtask diff` and `cargo xtask lit --check`.
-4. If tests newly pass, run `cargo xtask lit --update`, which moves the
-   ratchet up.
+3. Run `cargo xtask ci`, `cargo xtask diff`, `cargo xtask lit --check` and
+   `cargo xtask sweep --check`.
+4. When a check says that its ledger is out of date, because tests newly pass
+   or files got better, run it with `--update`, which moves the ratchet up. CI
+   fails on an improvement that is not recorded.
 5. Commit: `llvm-rs(<crate>): <what changed>`.
 
 Match LLVM's diagnostics where lit checks them (`CHECK: error: ...`). If an

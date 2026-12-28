@@ -73,18 +73,62 @@ class SweepTest(unittest.TestCase):
 
     def test_the_ratchet_fails_on_a_worse_file(self):
         listed = {"a": "text", "b": "rejects", "gone": "crash"}
-        self.assertEqual(self.check(listed, {"a": "text", "b": "same", "c": "same"}, False)[0], 0)
+        self.assertEqual(self.check(listed, {"a": "text", "b": "rejects", "c": "same"}, False)[0], 0)
         for path, state in [("a", "accepts"), ("b", "crash"), ("c", "text")]:
             now = {"a": "text", "b": "rejects", "c": "same", path: state}
             status, output = self.check(listed, now, False)
             self.assertEqual(status, 1, path)
             self.assertIn(f"WORSE {path}", output)
 
-    def test_after_a_sync_an_unlisted_file_may_be_new(self):
-        status, output = self.check({"a": "text"}, {"a": "text", "new": "rejects"}, True)
+    def test_the_ratchet_fails_on_a_better_file_that_is_not_recorded(self):
+        for state in ("same", "text"):
+            status, output = self.check({"a": "rejects"}, {"a": state}, False)
+            self.assertEqual(status, 1, state)
+            self.assertIn(f"BETTER a: rejects -> {state}", output)
+            self.assertIn("--update", output)
+        # These two take turns, as acceptance does not change.
+        self.assertEqual(self.check({"a": "text"}, {"a": "message"}, False)[0], 0)
+
+    def test_after_a_sync_only_a_crash_fails(self):
+        listed = {"a": "text", "b": "rejects"}
+        status, output = self.check(listed, {"a": "rejects", "b": "same", "new": "text"}, True)
         self.assertEqual(status, 0)
-        self.assertIn("NEW new", output)
-        self.assertEqual(self.check({"a": "text"}, {"a": "rejects"}, True)[0], 1)
+        self.assertIn("CHANGED new: same -> text", output)
+        self.assertIn("CHANGED a: text -> rejects", output)
+        status, output = self.check(listed, {"a": "text", "new": "crash"}, True)
+        self.assertEqual(status, 1)
+        self.assertIn("crashes on 1 files", output)
+
+    def run_check(self, base: str, *options: str) -> tuple[int, str]:
+        """--check on one file that is `same`, with a ledger of upstream `old`
+        that says so, in a tree of upstream `base`."""
+        same = [0, rn_sweep.digest("t")]
+        listed = mock.Mock(stdout=b"a.ll\0")
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as scratch:
+            tool = Path(scratch) / "llvm-rust-sweep"
+            tool.touch()
+            ledger = Path(scratch) / "ledger.txt"
+            rn_sweep.write_ledger(ledger, "old", {"a.ll": "same"}, 0)
+            argv = ["rn_sweep.py", "--check", "--rust-bin", scratch, "--ledger", str(ledger), *options]
+            with (
+                mock.patch.object(sys, "argv", argv),
+                mock.patch.object(rn_sweep.subprocess, "run", return_value=listed),
+                mock.patch.object(rn_sweep, "reference", return_value={"a.ll": same}),
+                mock.patch.object(rn_sweep, "sweep_chunk", return_value={"a.ll": (0, "t")}),
+                mock.patch.object(rn_sweep, "upstream_base", return_value=base),
+                contextlib.redirect_stdout(output),
+            ):
+                status = rn_sweep.main()
+        return status, output.getvalue()
+
+    def test_a_ledger_of_another_upstream_commit_fails(self):
+        self.assertEqual(self.run_check("old")[0], 0)
+        for base in ("new", ""):
+            status, output = self.run_check(base)
+            self.assertEqual(status, 1, base)
+            self.assertIn("out of date", output)
+        self.assertEqual(self.run_check("new", "--synced")[0], 0)
 
     def test_the_ledger_reads_back(self):
         states = {"b b.ll": "text", "a.ll": "crash", "c.ll": "same"}
