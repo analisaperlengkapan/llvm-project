@@ -98,6 +98,27 @@ pub fn metadata_suffix_start(source: &str) -> Option<usize> {
     Some(start)
 }
 
+/// About where the metadata at the end of a module starts. It has no functions
+/// and few constants, and can be most of the text, so an estimate of their
+/// number leaves it out.
+///
+/// A binary search for the first line of metadata. It is off where lines are
+/// long, blank lines or comments are between the metadata, or not all of it is
+/// at the end.
+fn estimate_metadata_start(source: &str) -> usize {
+    let source = source.as_bytes();
+    let (mut low, mut high) = (0, source.len());
+    while high - low > 4096 {
+        let middle = low + (high - low) / 2;
+        let line_end = source[middle..high].iter().position(|&byte| byte == b'\n');
+        match line_end.map(|len| middle + len + 1) {
+            Some(line) if line < high && source[line] != b'!' => low = line,
+            _ => high = middle,
+        }
+    }
+    high
+}
+
 /// A parsed function/global prefix waiting for metadata chunks.
 pub struct PrefixParse<'a> {
     parser: Parser<'a>,
@@ -107,14 +128,7 @@ pub fn parse_prefix(source: &str) -> core::result::Result<PrefixParse<'_>, Parse
     let mut parser = Parser::new(Lexer::new(source));
     parser.record_uses = source.contains("uselistorder");
     parser.intern_exprs = parser.record_uses;
-    parser
-        .module
-        .functions
-        .reserve((source.len() / 512).clamp(4, 1 << 20));
-    parser
-        .module
-        .constants
-        .reserve((source.len() / 128).clamp(16, 1 << 22));
+    parser.reserve_for(source.len());
     parser.ensure(2);
     parser.parse_top_level()?;
     if let Some(error) = parser.lex_error {
@@ -206,14 +220,7 @@ fn parse_module_with_options<'a>(
     parser.record_uses = source.contains("uselistorder");
     parser.intern_exprs = parser.record_uses;
     parser.release = Some(Box::new(release));
-    parser
-        .module
-        .functions
-        .reserve((source.len() / 512).clamp(4, 1 << 20));
-    parser
-        .module
-        .constants
-        .reserve((source.len() / 128).clamp(16, 1 << 22));
+    parser.reserve_for(estimate_metadata_start(source));
     parser.ensure(2);
     parser.parse_top_level()?;
     if let Some(error) = parser.lex_error {
@@ -11029,6 +11036,13 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Reserves room for what `len` bytes of globals and functions define.
+    fn reserve_for(&mut self, len: usize) {
+        let module = &mut self.module;
+        module.functions.reserve((len / 512).clamp(4, 1 << 20));
+        module.constants.reserve((len / 128).clamp(16, 1 << 22));
+    }
+
     fn metadata_ref(&mut self, number: u32) -> Result<MetadataId> {
         if let Some(id) = self.metadata_slots.get(number) {
             return Ok(id);
@@ -19331,6 +19345,38 @@ fn block_use_counts(function: &Function) -> Vec<usize> {
 mod tests {
     use super::*;
     use crate::{print_module, verify_module};
+
+    #[test]
+    fn the_start_of_the_metadata_is_estimated() {
+        let functions = |count: usize| {
+            (0..count)
+                .map(|n| format!("define void @f{n}() {{\n  ret void, !dbg !{n}\n}}\n"))
+                .collect::<String>()
+        };
+        let metadata = |count: usize| {
+            (0..count)
+                .map(|n| format!("!{n} = !{{i32 {n}}}\n"))
+                .collect::<String>()
+        };
+        for (before, after) in [(0, 5000), (300, 5000), (5000, 5000), (5000, 300), (5000, 0)] {
+            let source = functions(before);
+            let start = source.len();
+            let source = source + &metadata(after);
+            let found = estimate_metadata_start(&source);
+            assert!(found.abs_diff(start) <= 4096, "{found} for {start}");
+        }
+        // The estimate may be off elsewhere, but it stays inside the source.
+        for source in [
+            String::new(),
+            "x".repeat(10_000),
+            "\n".repeat(10_000),
+            metadata(500) + &functions(5000),
+            functions(500) + &"x".repeat(100_000),
+            metadata(500) + &"\u{e9}".repeat(10_000),
+        ] {
+            assert!(estimate_metadata_start(&source) <= source.len());
+        }
+    }
 
     #[test]
     fn mangle_matches_agrees_with_mangle_type() {
