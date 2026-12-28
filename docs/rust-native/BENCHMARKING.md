@@ -144,6 +144,11 @@ for that. Without valgrind the time verdict stands.
 A tool that takes less than 25 ms on the larger module (`--min-ms`) is not
 judged by its time, most of which is process start-up. Its instructions
 decide, against the same limit, and it fails when they cannot be counted.
+Over the limit, they are counted once more at 64N, and the tool fails when a
+byte added from 8N to 64N costs more than one added from N to 8N. The headers
+and the path in a small bitcode file cost less than the rest, which made a
+linear reader of 5 KB seem to grow by 0.8% in CI. What every size has does not
+count in the added bytes, and growth that is not linear is larger there.
 About half of the measurements are like that; until 2026-12 they were not
 checked at all.
 

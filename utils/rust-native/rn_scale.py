@@ -61,8 +61,13 @@ A tool that takes less than --min-ms at 8N is not timed: process start-up is
 too large a part of so short a run. About half of the measurements are like
 that, and there the instruction count alone decides, against the same limit.
 Those counts do not depend on the load, so --jobs of them run at once after
-the timed part. A tool that could not be counted fails the check, because
-nothing shows that it is linear.
+the timed part. A tool over the limit is counted once more at 64N, and fails
+when the bytes from 8N to 64N cost more each than those from N to 8N. Small
+bitcode is in part headers and the path of its source, which cost less to read
+than the rest, so a linear tool can seem to grow by some percent; what is the
+same at every size does not count in the added bytes, while growth that is not
+linear is larger there. A tool that could not be counted fails the check,
+because nothing shows that it is linear.
 """
 
 from __future__ import annotations
@@ -1905,10 +1910,24 @@ def over_limit(
 COUNT_NOISE = 1.005
 
 
+def added_bytes_cost_more(
+    costs: tuple[int, int, int], sizes: tuple[int, int, int], max_growth: float
+) -> bool:
+    """Whether a byte added from 8N to 64N costs more than one added from N to
+    8N, given the counts and the input sizes at N, 8N and 64N."""
+    added_costs = costs[1] - costs[0], costs[2] - costs[1]
+    added_sizes = sizes[1] - sizes[0], sizes[2] - sizes[1]
+    if min(added_sizes) <= 0:
+        # The input does not grow with N, so a linear tool costs the same.
+        return over_limit(costs[1:], sizes[1:], max_growth, COUNT_NOISE)
+    return over_limit(added_costs, added_sizes, max_growth, COUNT_NOISE)
+
+
 class FastRun(NamedTuple):
     """A tool that is too fast on a shape to be judged by its time."""
 
-    what: str
+    shape: str
+    key: str
     # The command at N and at 8N, each with whether it must reject its input.
     commands: tuple[tuple[list[str], bool], tuple[list[str], bool]]
     sizes: tuple[int, int]
@@ -1927,21 +1946,51 @@ def check_fast_runs(args, runs: list[FastRun]) -> list[str]:
         finally:
             cpus.put(cpu)
 
-    def judge(run: FastRun) -> str | None:
+    def judge(run: FastRun) -> tuple[str | None, tuple[int, int] | None]:
+        """What is wrong with `run`, with its counts if that is its growth."""
         (small, small_error), (large, large_error) = (count(*command) for command in run.commands)
+        what = f"{run.shape}: {run.key}"
         if not small or not large:
             why = small_error or large_error or "no instructions counted"
-            return f"{run.what} is too fast to time, and was not counted ({why})"
+            return f"{what} is too fast to time, and was not counted ({why})", None
         if not over_limit((small, large), run.sizes, args.max_growth, COUNT_NOISE):
-            return None
+            return None, None
         return (
-            f"{run.what} executes {large / small:.2f}x the instructions from N to 8N"
+            f"{what} executes {large / small:.2f}x the instructions from N to 8N"
             f" for {run.sizes[1] / run.sizes[0]:.2f}x input"
             f" ({small / 1e6:.2f}M->{large / 1e6:.2f}M)"
+        ), (small, large)
+
+    def confirm(run: FastRun, counts: tuple[int, int]) -> str | None:
+        """What a third count, at 64N, says about a tool that seems to grow."""
+        base, generate, rust_only, reader_only = SHAPES[run.shape]
+        _, errors, sizes, commands = measure(
+            args, run.shape, base * 64, generate, rust_only, reader_only, 1
+        )
+        if run.key in errors or run.key not in sizes:
+            return f"not confirmed at 64N ({errors.get(run.key, 'its input was not written')})"
+        third, error = count(*commands[run.key])
+        if not third:
+            return f"not confirmed at 64N ({error or 'no instructions counted'})"
+        if not added_bytes_cost_more((*counts, third), (*run.sizes, sizes[run.key]), args.max_growth):
+            return None
+        return (
+            f"{third / counts[1]:.2f}x from 8N to 64N for {sizes[run.key] / run.sizes[1]:.2f}x input"
+            f" (->{third / 1e6:.2f}M)"
         )
 
     with concurrent.futures.ThreadPoolExecutor(min(args.jobs, cpus.qsize())) as pool:
-        return [problem for problem in pool.map(judge, runs) if problem]
+        first = list(pool.map(judge, runs))
+    problems = []
+    # One by one: the tools of one shape write and read the same files.
+    for run, (problem, counts) in zip(runs, first):
+        if counts:
+            print(f"\n{problem}: counting again at 64N")
+            confirmed = confirm(run, counts)
+            problem = f"{problem}; {confirmed}" if confirmed else None
+        if problem:
+            problems.append(problem)
+    return problems
 
 
 def measure(
@@ -2178,7 +2227,8 @@ def main() -> int:
         if not small_errors and not large_errors:
             fast.extend(
                 FastRun(
-                    f"{name}: {key}",
+                    name,
+                    key,
                     (small_commands[key], large_commands[key]),
                     (small_bytes[key], large_bytes[key]),
                 )

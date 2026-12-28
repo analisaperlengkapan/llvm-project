@@ -10,6 +10,7 @@ Run by `cargo xtask ci`, or directly:
 
 import contextlib
 import io
+import math
 import re
 import sys
 import tempfile
@@ -18,6 +19,10 @@ from pathlib import Path
 from unittest import mock
 
 import rn_scale
+
+
+# N, 8N and 64N of the shape that the tests use.
+FUNCTIONS_SIZES = [rn_scale.SHAPES["functions"][0] * times for times in (1, 8, 64)]
 
 
 def source_size(command: list[str]) -> int:
@@ -264,14 +269,69 @@ class ScalingProbe(unittest.TestCase):
         def best_of(command, count, timeout, reject=False):
             return source_size(command) * 1e-8, ""
 
+        # The cost per byte grows by this factor each time the input is 8x.
         for factor, expected in [(1.004, 0), (1.006, 1)]:
 
             def instruction_count(valgrind, command, reject=False, *, timeout, cpu=0):
                 size = source_size(command)
-                return int(size * 100 * (factor if size > 500_000 else 1.0)), ""
+                return int(size * 100 * factor ** math.log(size, 8)), ""
 
             code, output = self.probe(best_of, instruction_count=instruction_count)
             self.assertEqual(code, expected, output)
+
+    def test_a_fast_tool_over_the_limit_is_counted_again_at_a_larger_size(self):
+        def best_of(command, count, timeout, reject=False):
+            return source_size(command) * 1e-8, ""
+
+        sizes = [len(rn_scale.SHAPES["functions"][1](n)) for n in FUNCTIONS_SIZES]
+
+        def cheap_start(valgrind, command, reject=False, *, timeout, cpu=0):
+            # Linear: 100 per byte, but for the first bytes, which are free.
+            # So many that 64N is over 8 times the cost of 8N, too.
+            return (source_size(command) - sizes[0] // 3) * 100, ""
+
+        def slowly_quadratic(valgrind, command, reject=False, *, timeout, cpu=0):
+            # 1% over linear from N to 8N, as above, and 8% from 8N to 64N.
+            size = source_size(command)
+            return size * 100 + size * size * 100 // (sizes[0] * 700), ""
+
+        code, output = self.probe(best_of, instruction_count=cheap_start)
+        self.assertIn("counting again at 64N", output)
+        self.assertEqual(code, 0, output)
+        code, output = self.probe(best_of, instruction_count=slowly_quadratic)
+        self.assertIn("counting again at 64N", output)
+        self.assertEqual(code, 1, output)
+        self.assertRegex(output, r"functions: rust dis executes .*; [\d.]+x from 8N to 64N")
+
+    def test_added_bytes_are_compared_without_what_every_size_has(self):
+        def grows(cost, size=lambda n: 600 + 5 * n):
+            ns = (1000, 8000, 64000)
+            return rn_scale.added_bytes_cost_more(
+                tuple(int(cost(n)) for n in ns), tuple(size(n) for n in ns), 8.0
+            )
+
+        self.assertFalse(grows(lambda n: 8500 * n))
+        self.assertFalse(grows(lambda n: 1_000_000 + 8500 * n))
+        self.assertTrue(grows(lambda n: 1_000_000 + 8500 * n + n * n / 100))
+        self.assertTrue(grows(lambda n: 1_000_000 + 8500 * n + 100 * n * math.log(n)))
+        # An input that is the same at every size.
+        self.assertFalse(grows(lambda n: 1_000_000, lambda n: 600))
+        self.assertTrue(grows(lambda n: 1_000_000 + n, lambda n: 600))
+
+    def test_a_fast_tool_that_fails_at_the_larger_size_fails(self):
+        larger = len(rn_scale.SHAPES["functions"][1](FUNCTIONS_SIZES[2]))
+
+        def best_of(command, count, timeout, reject=False):
+            if source_size(command) >= larger:
+                return None, "exit 1"
+            return source_size(command) * 1e-8, ""
+
+        def quadratic(valgrind, command, reject=False, *, timeout, cpu=0):
+            return source_size(command) ** 2, ""
+
+        code, output = self.probe(best_of, instruction_count=quadratic)
+        self.assertEqual(code, 1, output)
+        self.assertIn("not confirmed at 64N (exit 1)", output)
 
     def test_a_rejected_shape_is_counted_as_a_rejection(self):
         rejects = []
