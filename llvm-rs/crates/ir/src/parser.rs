@@ -1604,8 +1604,12 @@ impl<'a> Lexer<'a> {
             match byte {
                 // As in LLLexer, a line end is white space.
                 b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+                // As in LLLexer, either line end ends the comment.
                 b';' => {
-                    while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
+                    while self
+                        .peek_byte()
+                        .is_some_and(|byte| byte != b'\n' && byte != b'\r')
+                    {
                         self.pos += 1;
                     }
                 }

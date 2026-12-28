@@ -20,7 +20,7 @@ fn swap_line_breaks(source: &str) -> String {
                     }
                 }
             }
-            ';' => while chars.next_if(|ch| *ch != '\n').is_some() {},
+            ';' => while chars.next_if(|ch| !matches!(ch, '\n' | '\r')).is_some() {},
             '/' if chars.peek() == Some(&'*') => {
                 result.push(ch);
                 let mut previous = ' ';
@@ -40,8 +40,26 @@ fn swap_line_breaks(source: &str) -> String {
     result
 }
 
-#[test]
-fn line_breaks_are_white_space() {
+/// `source` with a carriage return for every line feed outside of strings.
+fn return_carriages(source: &str) -> String {
+    let (mut in_string, mut in_comment) = (false, false);
+    let replace = |ch| {
+        match ch {
+            '"' if !in_comment => in_string = !in_string,
+            ';' if !in_string => in_comment = true,
+            '\n' if !in_string => {
+                in_comment = false;
+                return '\r';
+            }
+            _ => {}
+        }
+        ch
+    };
+    source.chars().map(replace).collect()
+}
+
+/// Checks that each text of the corpus gives the same module after `change`.
+fn check_corpus(change: fn(&str) -> String) {
     let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus");
     let mut checked = 0;
     for entry in std::fs::read_dir(corpus).expect("corpus") {
@@ -51,13 +69,44 @@ fn line_breaks_are_white_space() {
         }
         let source = std::fs::read_to_string(&path).expect("read");
         let expected = print_module(&parse_module(&source).expect("parse"));
-        let swapped = swap_line_breaks(&source);
-        let module = parse_module(&swapped)
-            .unwrap_or_else(|error| panic!("{}: {error}\n{swapped}", path.display()));
+        let changed = change(&source);
+        let module = parse_module(&changed)
+            .unwrap_or_else(|error| panic!("{}: {error}\n{changed}", path.display()));
         assert_eq!(print_module(&module), expected, "{}", path.display());
         checked += 1;
     }
     assert!(checked > 100, "{checked} files");
+}
+
+#[test]
+fn line_breaks_are_white_space() {
+    check_corpus(swap_line_breaks);
+}
+
+#[test]
+fn a_carriage_return_ends_a_line() {
+    check_corpus(return_carriages);
+}
+
+/// LLLexer ends a line comment at a line feed or a carriage return. What
+/// followed the latter used to be lost with the comment.
+#[test]
+fn a_carriage_return_ends_a_comment() {
+    let source = "\
+; a\r@a = global i32 0
+; b\r\n@b = global i32 1 ; b\r@c = global i32 2 ;\r
+define i32 @f() { ; f\r  ret i32 0 ; f\r}
+!0 = !{i32 1} ; 0\r!1 = !{i32 2}
+!2 = !{i32 1} ; 0\r!3 = !{i32 3} ; 3
+!n = !{!0, !1, ; n\r!2, !3}
+; no line end";
+    let same = source.replace('\r', "\n");
+    let print = |source| print_module(&parse_module(source).expect(source));
+    let printed = print(source);
+    assert_eq!(printed, print(&same));
+    for part in ["@a", "@b", "@c", "ret i32 0", "!n = !{!0, !1, !0, !2}"] {
+        assert!(printed.contains(part), "{part}: {printed}");
+    }
 }
 
 /// The label of a block may be a word or a string that could go on with the
