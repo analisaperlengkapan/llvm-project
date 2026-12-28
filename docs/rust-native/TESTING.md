@@ -122,8 +122,8 @@ targets are thin wrappers around `llvm_rust_tools::fuzz`:
 
 | Target | Code path | A finding is |
 | --- | --- | --- |
-| `assemble` | llvm-as: parse, verify, print | a panic, hang (>10 s) or >2 GB |
-| `disassemble` | llvm-dis: read bitcode, verify, print | the same |
+| `assemble` | llvm-as: parse, verify, print; a metadata block parsed apart, as in a large module, gives the same | a panic, hang (>10 s) or >2 GB, or a difference |
+| `disassemble` | llvm-dis: read bitcode, verify, print | a panic, hang (>10 s) or >2 GB |
 | `roundtrip` | modules that verify: print → parse → print gives the same text; a second bitcode write/read cycle changes nothing | the same, or a difference |
 
 Details:
