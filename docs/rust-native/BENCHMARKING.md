@@ -173,6 +173,17 @@ count in the added bytes, and growth that is not linear is larger there.
 About half of the measurements are like that; until 2026-12 they were not
 checked at all.
 
+All of this runs on one CPU, where `llvm-as-rust` has one parser. It reads a
+source of 8 MiB or more that ends with metadata with two, on two threads, and
+merges what they read. Every shape whose last line is metadata is therefore
+also assembled on two CPUs, after a comment of 8 MiB, at N/8, N and 8N, and
+fails when a byte added from N to 8N costs more instructions than one from N/8
+to N. It also fails when the parts were dropped instead of merged, which shows
+in the instructions: over 1.25 times those of one parser. `NOT_MERGED` lists
+the shapes with metadata that a merge cannot take, and those must be dropped.
+A new shape that ends with metadata gets this without a change to the probe,
+unless a merge cannot take it either.
+
 Ratios of CPU time on the same machine in the same run do not depend
 on its speed, so `rn-oracle-gates` runs the probe on every push and PR.
 `--cxx` adds C++ `llvm-as` and `llvm-dis` columns from `build/oracle-perf`
