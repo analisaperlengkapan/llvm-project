@@ -712,15 +712,52 @@ needs no test.
     ret void
   }
   ```
-  Also an alignment of 3, and the same for `memcpy` and `memmove`.
+  Also an alignment of 3 or of more than 2^32, and the same for `memcpy` and
+  `memmove`.
 - **C++** (oracle at upstream b2a02fa0943d, assertions on): the upgrade reads
   the argument with `cast<ConstantInt>(...)->getMaybeAlignValue()`. A value
-  that is not a constant fails the `cast` assertion, and 3 fails `Alignment is
-  neither 0 nor a power of 2`.
+  that is not a constant fails the `cast` assertion, 3 fails `Alignment is
+  neither 0 nor a power of 2`, and 2^33 `Alignment too large.`
 - **Rust:** rejects the module: `memory intrinsic call has no alignment to
   upgrade`. Alignments that C++ accepts upgrade as in C++.
 - **Reason:** ADR-0010 exception 1.
 - **Upstream:** not reported yet. Found while fixing the `roundtrip` findings.
+
+## D-0033: a NUL character in the name of an intrinsic
+
+- **Input:** `llvm-as` on
+  `declare ptr @llvm.dx.resource.getbasepointer.p0.x(target("a\00b", i32))`.
+  The name of a target type is a string and can have a NUL; a name cannot.
+- **C++** (oracle at upstream b2a02fa0943d, assertions on): makes the name of
+  the intrinsic from its types and fails the assertion `Null bytes are not
+  allowed in names`.
+- **Rust:** rejects the module: `a target type gives the intrinsic '...' a name
+  with a NUL character`. The type is accepted everywhere else, as in C++.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found by the `roundtrip` fuzz target.
+
+## D-0034: a string attribute whose key needs escapes
+
+- **Input:** `llvm-as | llvm-dis` on `define void @f() "a\\bc" { ret void }`,
+  or a key with a quote, a control character or a byte over 127.
+- **C++** (oracle at upstream b2a02fa0943d): `Attribute::getAsString` escapes
+  the value and prints the key as it is: `"a\bc"`. `llvm-as` reads that as the
+  two bytes `a` and 0xBC, and does not read a key with a quote at all.
+- **Rust:** escapes the key like the value: `"a\\bc"`. The bitcode is the same.
+- **Reason:** ADR-0010 exception 2.
+- **Upstream:** not reported yet. Found in the review of the `roundtrip` fixes.
+
+## D-0035: a constant `getelementptr` with scalable lanes
+
+- **Input:** `llvm-as` on
+  `@g = global <vscale x 2 x ptr> getelementptr (i8, <vscale x 2 x ptr>
+  zeroinitializer, i64 1)`, or a scalable vector as an index.
+- **C++** (oracle at upstream b2a02fa0943d, assertions on): LLParser casts the
+  type to `FixedVectorType`, and the assertion fails.
+- **Rust:** rejects the module: `constant getelementptr cannot make a scalable
+  vector`.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in the review of the `roundtrip` fixes.
 
 ## Closed
 

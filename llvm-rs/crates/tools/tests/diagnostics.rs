@@ -402,6 +402,41 @@ const REJECTED: &[(&str, &str, &str)] = &[
         "declare void @f()\ndefine void @g() {\n  call void @f() #0\n  ret void\n}\nattributes #0 = { align=8 nounwind }\n",
         "llvm-as: assembly parsed, but does not verify as correct!\nAttribute 'align 8' does not apply to functions!\n  call void @f() #0\n",
     ),
+    (
+        "an undefined value comes before the upgrade of a declared intrinsic",
+        "declare void @llvm.memset.p0i8.i64(ptr, i8, i64, i32, i1)\ndefine void @f(ptr %p) {\n  call void @u()\n  call void @llvm.memset.p0i8.i64(ptr %p, i8 0, i64 1, i32 3, i1 0)\n  ret void\n}\n",
+        "llvm-as: <stdin>:3:13: error: use of undefined value '@u'\n  call void @u()\n            ^\n",
+    ),
+    (
+        "and before one of the first upgrades",
+        "declare i16 @llvm.convert.to.fp16.f32()\ndefine void @f() {\n  call void @u()\n  call i16 @llvm.convert.to.fp16.f32()\n  ret void\n}\n",
+        "llvm-as: <stdin>:3:13: error: use of undefined value '@u'\n  call void @u()\n            ^\n",
+    ),
+    (
+        "a lane that is a pointer of 20 bits",
+        "target datalayout = \"p:20:32\"\n@g = global ptr getelementptr (<8 x ptr>, ptr null, i64 0, i64 1)\n",
+        "llvm-as: <stdin>:2:17: error: getelementptr into vector with non-byte-addressable element type\n@g = global ptr getelementptr (<8 x ptr>, ptr null, i64 0, i64 1)\n                ^\n",
+    ),
+    (
+        "an inrange that ends before it starts",
+        "@a = external global i8\n@g = global ptr getelementptr inrange(8, 0) (i8, ptr @a, i64 1)\n",
+        "llvm-as: <stdin>:2:17: error: expected end to be larger than start\n@g = global ptr getelementptr inrange(8, 0) (i8, ptr @a, i64 1)\n                ^\n",
+    ),
+    (
+        "an empty inrange",
+        "@a = external global i8\n@g = global ptr getelementptr inrange(8, 8) (i8, ptr @a, i64 1)\n",
+        "llvm-as: <stdin>:2:17: error: expected end to be larger than start\n@g = global ptr getelementptr inrange(8, 8) (i8, ptr @a, i64 1)\n                ^\n",
+    ),
+    (
+        "an inrange that is empty in 64 bits",
+        "@a = external global i8\n@g = global ptr getelementptr inrange(0, 18446744073709551616) (i8, ptr @a, i64 1)\n",
+        "llvm-as: <stdin>:2:17: error: expected end to be larger than start\n@g = global ptr getelementptr inrange(0, 18446744073709551616) (i8, ptr @a, i64 1)\n                ^\n",
+    ),
+    (
+        "an inrange comes before the indices",
+        "@a = external global i8\n@g = global ptr getelementptr inrange(8, 0) (i8, ptr @a, float 1.0)\n",
+        "llvm-as: <stdin>:2:17: error: expected end to be larger than start\n@g = global ptr getelementptr inrange(8, 0) (i8, ptr @a, float 1.0)\n                ^\n",
+    ),
 ];
 
 #[test]

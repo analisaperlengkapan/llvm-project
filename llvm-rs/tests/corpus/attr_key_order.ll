@@ -9,6 +9,15 @@ define void @g(ptr "z" "b c" "b" %p) #0 {
   ret void
 }
 
+; Both are the same group.
+define void @m() #3 {
+  ret void
+}
+
+define void @n() "b!" "b" {
+  ret void
+}
+
 ; Each has an attribute of its own that the group overrides.
 declare void @h() "b"="1" nounwind #0
 declare void @i() "b!"="1" #0
@@ -22,3 +31,4 @@ declare void @l() align 8 #2
 attributes #0 = { "b!"="x" "b c"="d e" "b" nounwind }
 attributes #1 = { memory(none) "c"="1" }
 attributes #2 = { align=16 nounwind }
+attributes #3 = { "b!" "b" }

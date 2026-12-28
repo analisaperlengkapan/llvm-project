@@ -1700,6 +1700,15 @@ def attributes_that_one_wide_group_overrides(n):
     return s
 
 
+@shape(1000)
+def attributes_that_one_wide_group_overrides_in_part(n):
+    # The function has one more, and they all end with the same attributes.
+    s = "attributes #0 = { " + " ".join(f'"a{k}"' for k in range(n)) + " }\n"
+    for k in range(n):
+        s += f'define void @f{k}() "a{k}"="{k}" "z" #0 {{\n  call void @f{k}() "a{n - 1 - k}" cold #0\n  ret void\n}}\n'
+    return s
+
+
 @shape(2000)
 def groups_of_one_function(n):
     groups = " ".join(f"#{k}" for k in range(n))

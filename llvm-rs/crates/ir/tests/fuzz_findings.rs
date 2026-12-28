@@ -129,6 +129,58 @@ fn an_old_memory_intrinsic_without_an_alignment_rejects_the_module() {
             "{align}: {error}"
         );
     }
+    let error = parse_error(
+        "declare void @llvm.memset.p0.i64(ptr, i8, i64, i64, i1)\n\
+         define void @f(ptr %p) {\n  \
+           call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 8, i64 8589934592, i1 false)\n  \
+           ret void\n}\n",
+    );
+    assert!(error.ends_with("no alignment to upgrade"), "{error}");
+}
+
+#[test]
+fn a_constant_getelementptr_with_scalable_lanes_rejects_the_module() {
+    // divergence D-0035: C++ fails an assertion on each of these.
+    for operands in [
+        "<vscale x 2 x ptr> zeroinitializer, i64 1",
+        "ptr null, <vscale x 2 x i64> zeroinitializer",
+        "ptr null, <vscale x 2 x i64> splat (i64 1)",
+    ] {
+        let error = parse_error(&format!(
+            "@g = global <vscale x 2 x ptr> getelementptr (i8, {operands})\n"
+        ));
+        assert!(error.ends_with("cannot make a scalable vector"), "{error}");
+    }
+}
+
+#[test]
+fn a_key_that_needs_escapes_is_printed_with_them() {
+    // divergence D-0034: C++ prints the bytes of the key, and reads another
+    // key back.
+    let source = "define void @f() \"a\\\\bc\" \"q\\22\"=\"v\\22\" {\n  ret void\n}\n";
+    let printed = print_module(&parse_module(source).expect("parses"));
+    assert!(
+        printed.contains("{ \"a\\\\bc\" \"q\\22\"=\"v\\22\" }"),
+        "{printed}"
+    );
+    let again = print_module(&parse_module(&printed).expect("parses again"));
+    assert_eq!(printed, again);
+}
+
+#[test]
+fn a_nul_character_from_a_type_in_the_name_of_an_intrinsic_rejects_the_module() {
+    // divergence D-0033: C++ fails an assertion on each of these.
+    let declared = "declare ptr @llvm.dx.resource.getbasepointer.p0.old(target(\"a\\00b\", i32))\n";
+    let called = "define ptr @f(target(\"a\\00b\", i32) %a) {\n  \
+                    %p = call ptr @llvm.dx.resource.getbasepointer(target(\"a\\00b\", i32) %a)\n  \
+                    ret ptr %p\n}\n";
+    for source in [declared, called] {
+        let error = parse_error(source);
+        assert!(error.ends_with("a name with a NUL character"), "{error}");
+    }
+    // The type itself is valid.
+    let module = parse_module("declare void @f(target(\"a\\00b\"))\n").expect("parses");
+    assert!(print_module(&module).contains("@f(target(\"a\\00b\"))"));
 }
 
 fn nvvm_call(ret: &str, name: &str, params: &str, args: &str) -> String {

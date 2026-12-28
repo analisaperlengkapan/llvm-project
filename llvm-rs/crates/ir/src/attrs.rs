@@ -281,11 +281,15 @@ fn compare_keys(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// The bytes that text with `\xx` escapes stands for.
+/// The bytes that text with `\\` and `\xx` escapes stands for.
 fn unescaped(text: &str) -> impl Iterator<Item = u8> {
     let mut rest = text.as_bytes();
     core::iter::from_fn(move || {
         let digit = |byte: u8| (byte as char).to_digit(16).map(|digit| digit as u8);
+        if let [b'\\', b'\\', tail @ ..] = rest {
+            rest = tail;
+            return Some(b'\\');
+        }
         if let [b'\\', high, low, tail @ ..] = rest
             && let (Some(high), Some(low)) = (digit(*high), digit(*low))
         {

@@ -3083,7 +3083,7 @@ fn group_body_and_comment(text: &str) -> (String, Option<String>) {
         let mut seen_string = false;
         let canonical = attrs.iter().all(|attr| {
             if attr.starts_with('"') {
-                if previous_string.is_some_and(|previous| previous > *attr) {
+                if previous_string.is_some_and(|previous| !in_string_order(previous, attr)) {
                     return false;
                 }
                 previous_string = Some(*attr);
@@ -3216,24 +3216,27 @@ fn group_body_and_comment_cached(
     let Some(attrs) = attrs else {
         return group_body_and_comment(text);
     };
+    if text.contains("align ") && attrs.iter().any(|attr| attr.0.starts_with("align ")) {
+        // `Attribute::getAsString` with InAttrGrp. A group's text has no
+        // space inside an attribute.
+        let attrs: Vec<String> = attrs
+            .iter()
+            .map(|attr| crate::parser::normalize_group_attribute(attr.clone()).0)
+            .collect();
+        return group_body_and_comment(&attrs.join(" "));
+    }
     if text.contains("align(") || text.contains("alignstack(") || text.contains("=\"\"") {
         return group_body_and_comment(text);
-    }
-    if text.contains("align ") && attrs.iter().any(|attr| attr.0.starts_with("align ")) {
-        // `Attribute::getAsString` with InAttrGrp.
-        let attrs: Vec<_> = attrs
-            .iter()
-            .map(|attr| match attr.0.strip_prefix("align ") {
-                Some(value) => Attribute(format!("align={value}")),
-                None => attr.clone(),
-            })
-            .collect();
-        return sorted_attribute_text_and_comment(&attrs);
     }
     if attributes_are_canonical(attrs) {
         return body_and_comment_from_attribute_slice(attrs);
     }
     sorted_attribute_text_and_comment(attrs)
+}
+
+/// Whether the string attribute `next` may follow `previous` in a set.
+fn in_string_order(previous: &str, next: &str) -> bool {
+    crate::attrs::compare_string_attributes(previous, next).is_le()
 }
 
 fn attributes_are_canonical(attrs: &[crate::Attribute]) -> bool {
@@ -3250,7 +3253,7 @@ fn attributes_are_canonical(attrs: &[crate::Attribute]) -> bool {
     for attr in attrs {
         let text = attr.0.as_str();
         if text.starts_with('"') {
-            if previous_string.is_some_and(|previous| previous > text) {
+            if previous_string.is_some_and(|previous| !in_string_order(previous, text)) {
                 return false;
             }
             previous_string = Some(text);

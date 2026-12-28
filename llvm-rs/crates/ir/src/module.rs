@@ -9158,12 +9158,13 @@ impl Module {
                     ConstKind::Undef => Some(self.const_undef(ty)),
                     ConstKind::Poison => Some(self.const_poison(ty)),
                     ConstKind::Null | ConstKind::ZeroInitializer
-                        if gep.indices.iter().all(|index| {
-                            operand_const_id(index.value).is_some_and(|id| {
-                                matches!(self.constant(id).kind, ConstKind::Int(0))
-                                    || is_zero_aggregate(self, id)
-                            })
-                        }) =>
+                        if gep.inrange.is_none()
+                            && gep.indices.iter().all(|index| {
+                                operand_const_id(index.value).is_some_and(|id| {
+                                    matches!(self.constant(id).kind, ConstKind::Int(0))
+                                        || is_zero_aggregate(self, id)
+                                })
+                            }) =>
                     {
                         Some(self.const_null(ty))
                     }

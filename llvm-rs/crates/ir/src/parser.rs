@@ -265,7 +265,10 @@ fn finish_parsed_module(
         .iter()
         .any(|(_, function)| parser.module.name(function.name).starts_with("llvm."));
     if has_intrinsics {
-        upgrade_convert_fp16_intrinsics(&mut parser.module)?;
+        let upgraded = upgrade_convert_fp16_intrinsics(&mut parser.module);
+        if undefined.is_none() {
+            upgraded?;
+        }
     }
     if parser.drop_invalid_debug_info {
         parser.module.drop_invalid_debug_info(false);
@@ -328,91 +331,15 @@ fn finish_parsed_module(
             }
         }
     }
-    let declares = |spelling: &str| intrinsic_names.contains(spelling);
-    if has_intrinsics {
-        upgrade_ctlz_signatures(&mut parser.module)?;
-        if declares("llvm.flt.rounds")
-            || declares("llvm.aarch64.neon.addp")
-            || declares("llvm.aarch64.sve.rev")
-            || declares("llvm.aarch64.sme.ftmopa")
-            || declares("llvm.experimental.vector.reduce")
-            || declares("llvm.wasm.laneselect")
-            || declares("llvm.experimental.vp.strided")
-        {
-            upgrade_legacy_intrinsic_names(&mut parser.module);
-        }
-        if declares("bfdot") || declares("bfmmla") || declares("bfmlal") {
-            upgrade_bf16_intrinsics(&mut parser.module);
-        }
-        if declares("llvm.masked.") {
-            upgrade_masked_intrinsics(&mut parser.module)?;
-        }
-        if declares("llvm.va_")
-            || declares("llvm.eh.typeid")
-            || declares("llvm.experimental.vector.")
-            || declares("llvm.powi")
-            || declares("llvm.objectsize")
-            || declares("llvm.var.annotation")
-            || declares("llvm.ptr.annotation")
-            || declares("llvm.annotation.")
-        {
-            upgrade_annotation_intrinsics(&mut parser.module);
-        }
-        if declares("llvm.lifetime") {
-            upgrade_lifetime_intrinsics(&mut parser.module);
-        }
-        if declares("llvm.coro.end") {
-            upgrade_coro_end_intrinsic(&mut parser.module);
-        }
-        if declares("llvm.objectsize") {
-            upgrade_objectsize_intrinsics(&mut parser.module);
-        }
-        if declares("llvm.stackprotectorcheck") {
-            remove_stackprotectorcheck(&mut parser.module);
-        }
-        if declares("llvm.vector.splice") || declares("llvm.experimental.vector.splice") {
-            upgrade_vector_splice(&mut parser.module);
-        }
-        if declares("llvm.x86.avx512.mask3") {
-            upgrade_x86_mask3_intrinsics(&mut parser.module);
-        }
-        if declares("llvm.experimental.stepvector")
-            || declares("llvm.experimental.vector.partial.reduce.add")
-            || declares("llvm.experimental.vector.reverse")
-            || declares("llvm.invariant.group.barrier")
-        {
-            upgrade_experimental_names(&mut parser.module);
-        }
-        if declares("llvm.amdgcn.alignbit")
-            || declares("llvm.amdgcn.ldexp")
-            || declares("llvm.arm.neon.vclz")
-            || declares("llvm.arm.neon.vcnt")
-            || declares("llvm.aarch64.neon.ld")
-            || declares("llvm.aarch64.neon.st")
-            || declares("llvm.wasm.laneselect")
-            || declares("llvm.wasm.dot")
-            || declares("llvm.wasm.fma")
-            || declares("llvm.wasm.fms")
-            || declares(".thread.pointer")
-        {
-            upgrade_target_names(&mut parser.module);
-        }
-        if declares("llvm.amdgcn.") {
-            upgrade_amdgpu_wmma(&mut parser.module);
-            upgrade_amdgpu_atomics(&mut parser.module)?;
-        }
-        if declares("llvm.aarch64.sve") {
-            crate::sve::upgrade_aarch64_intrinsics(&mut parser.module);
-        }
-        if declares("llvm.nvvm") {
-            crate::nvvm::upgrade_nvvm_intrinsics(&mut parser.module)?;
-        }
-        if declares("llvm.x86.sse41.ptest") {
-            upgrade_ptest_intrinsics(&mut parser.module);
-        }
-        if declares("llvm.mem") {
-            upgrade_mem_intrinsics(&mut parser.module)?;
-        }
+    if has_intrinsics
+        && let Err(error) = upgrade_intrinsic_calls(&mut parser.module, &intrinsic_names)
+    {
+        // C++ upgrades last.
+        let Some(undefined) = undefined else {
+            return Err(error);
+        };
+        check_unmatched_intrinsics(&parser.module, unmatched_intrinsics)?;
+        return Err(undefined);
     }
     // Both passes return at once when the module has nothing to upgrade; a
     // search of the source for that would cost more than the passes.
@@ -434,6 +361,7 @@ fn finish_parsed_module(
             &mut unique_names,
         );
         upgrade_intrinsic_declarations(&mut parser.module);
+        check_intrinsic_names(&parser.module)?;
         check_unmatched_intrinsics(&parser.module, unmatched_intrinsics)?;
     }
     if let Some(error) = undefined {
@@ -456,6 +384,99 @@ fn finish_parsed_module(
     parser.module.renumber_unnamed_locals();
     parser.module.assign_unnamed_slots();
     Ok(parser.module)
+}
+
+/// Upgrades the calls of the old intrinsics in `names`, the names of the
+/// intrinsics of the module, one per line.
+fn upgrade_intrinsic_calls(
+    module: &mut Module,
+    names: &str,
+) -> core::result::Result<(), ParseError> {
+    let declares = |spelling: &str| names.contains(spelling);
+    upgrade_ctlz_signatures(module)?;
+    if declares("llvm.flt.rounds")
+        || declares("llvm.aarch64.neon.addp")
+        || declares("llvm.aarch64.sve.rev")
+        || declares("llvm.aarch64.sme.ftmopa")
+        || declares("llvm.experimental.vector.reduce")
+        || declares("llvm.wasm.laneselect")
+        || declares("llvm.experimental.vp.strided")
+    {
+        upgrade_legacy_intrinsic_names(module);
+    }
+    if declares("bfdot") || declares("bfmmla") || declares("bfmlal") {
+        upgrade_bf16_intrinsics(module);
+    }
+    if declares("llvm.masked.") {
+        upgrade_masked_intrinsics(module)?;
+    }
+    if declares("llvm.va_")
+        || declares("llvm.eh.typeid")
+        || declares("llvm.experimental.vector.")
+        || declares("llvm.powi")
+        || declares("llvm.objectsize")
+        || declares("llvm.var.annotation")
+        || declares("llvm.ptr.annotation")
+        || declares("llvm.annotation.")
+    {
+        upgrade_annotation_intrinsics(module);
+    }
+    if declares("llvm.lifetime") {
+        upgrade_lifetime_intrinsics(module);
+    }
+    if declares("llvm.coro.end") {
+        upgrade_coro_end_intrinsic(module);
+    }
+    if declares("llvm.objectsize") {
+        upgrade_objectsize_intrinsics(module);
+    }
+    if declares("llvm.stackprotectorcheck") {
+        remove_stackprotectorcheck(module);
+    }
+    if declares("llvm.vector.splice") || declares("llvm.experimental.vector.splice") {
+        upgrade_vector_splice(module);
+    }
+    if declares("llvm.x86.avx512.mask3") {
+        upgrade_x86_mask3_intrinsics(module);
+    }
+    if declares("llvm.experimental.stepvector")
+        || declares("llvm.experimental.vector.partial.reduce.add")
+        || declares("llvm.experimental.vector.reverse")
+        || declares("llvm.invariant.group.barrier")
+    {
+        upgrade_experimental_names(module);
+    }
+    if declares("llvm.amdgcn.alignbit")
+        || declares("llvm.amdgcn.ldexp")
+        || declares("llvm.arm.neon.vclz")
+        || declares("llvm.arm.neon.vcnt")
+        || declares("llvm.aarch64.neon.ld")
+        || declares("llvm.aarch64.neon.st")
+        || declares("llvm.wasm.laneselect")
+        || declares("llvm.wasm.dot")
+        || declares("llvm.wasm.fma")
+        || declares("llvm.wasm.fms")
+        || declares(".thread.pointer")
+    {
+        upgrade_target_names(module);
+    }
+    if declares("llvm.amdgcn.") {
+        upgrade_amdgpu_wmma(module);
+        upgrade_amdgpu_atomics(module)?;
+    }
+    if declares("llvm.aarch64.sve") {
+        crate::sve::upgrade_aarch64_intrinsics(module);
+    }
+    if declares("llvm.nvvm") {
+        crate::nvvm::upgrade_nvvm_intrinsics(module)?;
+    }
+    if declares("llvm.x86.sse41.ptest") {
+        upgrade_ptest_intrinsics(module);
+    }
+    if declares("llvm.mem") {
+        upgrade_mem_intrinsics(module)?;
+    }
+    Ok(())
 }
 
 /// An intrinsic declaration as the module has it before the upgrades.
@@ -732,21 +753,27 @@ impl AttributeCombiner {
         }
     }
 
-    /// Whether `group` overrides every attribute in place, so that the two
-    /// together are `group`.
-    fn overrides(&mut self, module: &Module, group: u32, inline: &[Attribute]) -> bool {
+    /// The attributes in place that `group` does not override.
+    fn not_overridden<'a>(
+        &mut self,
+        module: &Module,
+        group: u32,
+        inline: &[&'a Attribute],
+    ) -> Vec<&'a Attribute> {
         let keys = self.keys.entry(group).or_insert_with(|| {
             let text = module.attr_group_text(group).unwrap_or_default();
             let keys = split_attribute_body(text).into_iter().map(attribute_key);
             keys.map(str::to_string).collect()
         });
-        inline.iter().all(|attr| {
+        let overridden = |attr: &Attribute| {
             let text = attr.0.trim();
             // These meet in one `memory` attribute, or say nothing.
             !is_memory_attribute(text)
                 && !crate::attrs::is_absent_vscale_range(text)
                 && keys.contains(attribute_key(text))
-        })
+        };
+        let inline = inline.iter().copied();
+        inline.filter(|attr| !overridden(attr)).collect()
     }
 
     fn next_group(&mut self) -> Option<u32> {
@@ -785,9 +812,13 @@ impl AttributeCombiner {
         }
         // Many functions can each have an attribute of their own that the one
         // group overrides: merging them would cost functions x group size.
-        if !inline.is_empty() && !groups.is_empty() {
-            let group = self.combine(module, groups.clone(), &[])?;
-            if let Some(group) = group.filter(|&group| self.overrides(module, group, inline)) {
+        let mut inline: Vec<&Attribute> = inline.iter().collect();
+        if !inline.is_empty()
+            && !groups.is_empty()
+            && let Some(group) = self.combine(module, groups.clone(), &[])?
+        {
+            inline = self.not_overridden(module, group, &inline);
+            if inline.is_empty() {
                 return Ok(Some(group));
             }
         }
@@ -1362,55 +1393,29 @@ fn normalize_function_aligns(parser: &mut Parser<'_>) {
     let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
     for id in ids {
         let function = &mut module.functions[id];
-        let attr_group = function.attr_group();
+        // The attributes of groups come after those in place.
         let mut align = None;
-        {
-            let attrs = Arc::make_mut(&mut function.attrs);
-            attrs.retain(|attr| {
-                let text = attr.0.trim();
-                if let Some(group) = text.strip_prefix('#').and_then(|id| id.parse().ok())
-                    && empty_groups.contains(&group)
-                {
-                    if let Some(&value) = group_aligns.get(&group) {
-                        align = Some(value);
-                    }
-                    return false;
-                }
-                if let Some(value) = text.strip_prefix("align ")
-                    && let Ok(value) = value.trim().parse()
-                {
-                    align = Some(value);
-                    return false;
-                }
-                true
-            });
-        }
-        if let Some(group) = attr_group
-            && empty_groups.contains(&group)
-        {
-            if let Some(&value) = group_aligns.get(&group) {
-                align = Some(value);
+        let mut group_align = None;
+        let attrs = Arc::make_mut(&mut function.attrs);
+        attrs.retain(|attr| {
+            let text = attr.0.trim();
+            if let Some(group) = text.strip_prefix('#').and_then(|id| id.parse().ok()) {
+                group_align = group_aligns.get(&group).copied().or(group_align);
+                return !empty_groups.contains(&group);
             }
-            function.set_attr_group(None);
-        }
-        for attr in function.attrs.iter() {
-            let Some(group) = attr
-                .0
-                .trim()
-                .strip_prefix('#')
-                .and_then(|id| id.parse().ok())
-            else {
-                continue;
+            let Some(value) = text.strip_prefix("align ") else {
+                return true;
             };
-            if let Some(&value) = group_aligns.get(&group) {
-                align = Some(value);
+            align = value.trim().parse().ok();
+            align.is_none()
+        });
+        if let Some(group) = function.attr_group() {
+            group_align = group_aligns.get(&group).copied().or(group_align);
+            if empty_groups.contains(&group) {
+                function.set_attr_group(None);
             }
         }
-        if let Some(group) = function.attr_group()
-            && let Some(&value) = group_aligns.get(&group)
-        {
-            align = Some(value);
-        }
+        let align = group_align.or(align);
         if align.is_some() {
             function.set_align(align);
         }
@@ -2927,7 +2932,7 @@ fn is_type_attribute(name: &str) -> bool {
     )
 }
 
-fn normalize_group_attribute(attr: Attribute) -> Attribute {
+pub(crate) fn normalize_group_attribute(attr: Attribute) -> Attribute {
     let text = attr.0;
     if let Some(value) = text
         .strip_prefix("alignstack(")
@@ -3693,6 +3698,21 @@ fn upgraded_bit_count_call(
 
 /// Reports the first call of an undeclared intrinsic that no upgrade has
 /// given a valid type.
+/// A name has no NUL character, but the name of a target type can have one,
+/// and the name of an intrinsic is made of its types (divergence D-0033).
+fn check_intrinsic_names(module: &Module) -> Result<()> {
+    for (_, function) in module.functions.iter() {
+        let name = module.name(function.name);
+        if name.starts_with("llvm.") && name.contains('\0') {
+            return Err(Error::parse(format!(
+                "a target type gives the intrinsic '{}' a name with a NUL character",
+                name.escape_default()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn check_unmatched_intrinsics(module: &Module, unmatched: Vec<UnmatchedIntrinsic>) -> Result<()> {
     for UnmatchedIntrinsic { id, message, span } in unmatched {
         let function = &module.functions[id];
@@ -4101,7 +4121,10 @@ pub fn upgrade_mem_intrinsics(module: &mut Module) -> Result<()> {
                 }
                 let align = match args[3].kind() {
                     OperandKind::Const(id) => match module.constant(id).kind {
-                        crate::constant::ConstKind::Int(value) => u64::try_from(value).ok(),
+                        crate::constant::ConstKind::Int(value) => {
+                            let align = u64::try_from(value).ok();
+                            align.filter(|align| *align <= MAX_ALIGNMENT)
+                        }
                         _ => None,
                     },
                     _ => None,
@@ -7117,7 +7140,7 @@ pub fn upgrade_intrinsic_declarations(module: &mut Module) {
                 let bits = module.types.get(scalar).int_bits()?;
                 Some((
                     arg_no,
-                    into_attributes(intrinsic_attributes(&resize_ranges(&text, bits), false)),
+                    into_attributes(intrinsic_attributes(&resize_ranges(text, bits), false)),
                 ))
             })
             .collect();
@@ -12010,6 +12033,8 @@ impl<'a> Parser<'a> {
         // list ends, at the first token that is not an attribute.
         let mut misplaced = None;
         let mut builtin = None;
+        // After the section and the clauses like it, `align` is no attribute.
+        let mut after_list = false;
         loop {
             let in_list = match self.peek_kind() {
                 TokenKind::AttrGroup(_) | TokenKind::Str(_) => true,
@@ -12033,7 +12058,9 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::Str(_) => attrs.push(self.parse_attribute_token()?),
                 TokenKind::Ident(text) => {
-                    if crate::attrs::is_attribute_keyword(&text) {
+                    if crate::attrs::is_attribute_keyword(&text)
+                        && !(after_list && &*text == "align")
+                    {
                         if &*text == "builtin" {
                             builtin = Some(self.peek().span);
                         }
@@ -12041,6 +12068,7 @@ impl<'a> Parser<'a> {
                             self.parse_placed_attribute(AttrPlace::Function, &mut misplaced)?,
                         );
                     } else {
+                        after_list |= matches!(&*text, "section" | "partition" | "comdat");
                         match &*text {
                             "personality" => {
                                 self.advance();
@@ -12091,6 +12119,7 @@ impl<'a> Parser<'a> {
                                 function.set_prologue(Some(value));
                             }
                             "align" => {
+                                self.advance();
                                 let value = self.parse_alignment()?;
                                 function.set_align(Some(value));
                             }
@@ -14851,11 +14880,11 @@ impl<'a> Parser<'a> {
             current = match types.get(current) {
                 Type::Array { elem, .. } => *elem,
                 Type::Vector { elem, .. } => {
-                    if types
-                        .get(*elem)
-                        .int_bits()
-                        .is_some_and(|bits| bits % 8 != 0)
-                    {
+                    let bits = match types.get(*elem) {
+                        Type::Pointer(addrspace) => Some(self.module.pointer_bits(*addrspace)),
+                        elem => elem.int_bits().map(u64::from),
+                    };
+                    if bits.is_some_and(|bits| bits % 8 != 0) {
                         return Err(Error::parse_at(
                             "getelementptr into vector with non-byte-addressable element type",
                             span,
@@ -14897,10 +14926,38 @@ impl<'a> Parser<'a> {
                 value,
             })
             .collect();
+        let inrange = match inrange {
+            Some((lower, upper)) => {
+                // The bounds have the width of an index.
+                let types = &self.module.types;
+                let scalar = match types.get(ptr.ty) {
+                    Type::Vector { elem, .. } => types.get(*elem),
+                    scalar => scalar,
+                };
+                let bits = match scalar {
+                    Type::Pointer(addrspace) => self.module.address_bits(*addrspace),
+                    _ => 64,
+                };
+                let unused = 128 - bits.clamp(1, 128) as u32;
+                let wrap = |bound: i128| bound << unused >> unused;
+                let (lower, upper) = (wrap(lower), wrap(upper));
+                if lower >= upper {
+                    let message = "expected end to be larger than start";
+                    return Err(Error::parse_at(message, span));
+                }
+                Some((lower, upper))
+            }
+            None => None,
+        };
         let base_width = self.vector_width(ptr.ty);
         let mut width = base_width;
         for index in &indices {
             width = self.check_gep_index(index.ty, width, span)?;
+        }
+        if let Some((_, true)) = width {
+            // C++ has no such constant and asserts (divergence D-0035).
+            let message = "constant getelementptr cannot make a scalable vector";
+            return Err(Error::parse_at(message, span));
         }
         if !indices.is_empty() {
             self.check_gep_base(source_ty, span)?;
@@ -14934,7 +14991,7 @@ impl<'a> Parser<'a> {
             ),
             _ => false,
         };
-        if inrange.is_none() && indices.iter().all(no_offset) {
+        if indices.is_empty() || inrange.is_none() && indices.iter().all(no_offset) {
             return Ok(if base_width.is_none() && width.is_some() {
                 self.const_splat(result_ty, ptr.ty, ptr_const)
             } else {
