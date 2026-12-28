@@ -30,15 +30,9 @@ fn an_aliasee_needs_a_type_unless_it_starts_with_a_cast_or_gep() {
 }
 
 #[test]
-fn an_ifunc_with_an_undefined_resolver_does_not_verify() {
-    // LLParser rejects the reference ("use of undefined value '@i'"); the
-    // Rust parser leaves it to the verifier.
-    let module = parse_module("@t = ifunc void (), ptr @i\n").expect("parses");
-    let errors = verify_module(&module).expect_err("an undefined resolver");
-    assert!(
-        format!("{errors:?}").contains("ifunc @t resolver is undefined"),
-        "{errors:?}"
-    );
+fn an_ifunc_with_an_undefined_resolver_does_not_parse() {
+    let error = parse_error("@t = ifunc void (), ptr @i\n");
+    assert!(error.ends_with("use of undefined value '@i'"), "{error}");
 }
 
 #[test]
@@ -117,6 +111,24 @@ fn a_vp_strided_declaration_without_parameters_keeps_its_name() {
                   }\n";
     let module = parse_module(source).expect("parses");
     assert!(print_module(&module).contains("@llvm.experimental.vp.strided.load.v4i32.i64()"));
+}
+
+#[test]
+fn an_old_memory_intrinsic_without_an_alignment_rejects_the_module() {
+    // divergence D-0032: C++ fails an assertion on each of these.
+    for align in ["%n", "3", "-1", "undef"] {
+        let source = format!(
+            "declare void @llvm.memset.p0.i32(ptr, i8, i32, i32, i1)\n\
+             define void @f(ptr %p, i32 %n) {{\n  \
+               call void @llvm.memset.p0.i32(ptr %p, i8 0, i32 8, i32 {align}, i1 false)\n  \
+               ret void\n}}\n"
+        );
+        let error = parse_error(&source);
+        assert!(
+            error.ends_with("memory intrinsic call has no alignment to upgrade"),
+            "{align}: {error}"
+        );
+    }
 }
 
 fn nvvm_call(ret: &str, name: &str, params: &str, args: &str) -> String {

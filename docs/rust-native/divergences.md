@@ -673,6 +673,54 @@ needs no test.
 - **Reason:** ADR-0010 exception 1.
 - **Upstream:** not reported yet. Found in the review of the port.
 
+## D-0030: a NUL character in a string attribute
+
+- **Input:** `llvm-as` on `define void @f() "a\00b"="c" { ret void }`, or a NUL
+  in the value.
+- **C++** (oracle at upstream b2a02fa0943d): writes the bytes and a NUL that
+  ends them, so the record ends at the first NUL. `llvm-dis` cannot read the
+  file: `Invalid attribute group entry`.
+- **Rust:** writes no file: `a string attribute with a NUL character has no
+  bitcode form: "a\00b"="c"`. The textual form works.
+- **Reason:** ADR-0010 exception 2.
+- **Upstream:** not reported yet. Found by the `roundtrip` fuzz target.
+
+## D-0031: `dso_local_equivalent` of a later function in another address space
+
+- **Input:** `llvm-as` on
+  ```llvm
+  @g = global ptr dso_local_equivalent @f
+  define void @f() addrspace(1) { ret void }
+  ```
+- **C++** (oracle at upstream b2a02fa0943d): `validateEndOfModule` replaces the
+  placeholder, which is in address space 0, and fails the assertion
+  `replaceAllUses of value with new value of different type!`.
+- **Rust:** reports at the name what C++ reports when the function comes first:
+  `constant expression type mismatch: got type 'ptr addrspace(1)' but expected
+  'ptr'`.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found while fixing the `roundtrip` findings.
+
+## D-0032: old memory intrinsic whose alignment is no alignment
+
+- **Input:** `llvm-as` on
+  ```llvm
+  declare void @llvm.memset.p0.i64(ptr, i8, i64, i32, i1)
+  define void @f(ptr %p, i32 %align) {
+    call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 8, i32 %align, i1 false)
+    ret void
+  }
+  ```
+  Also an alignment of 3, and the same for `memcpy` and `memmove`.
+- **C++** (oracle at upstream b2a02fa0943d, assertions on): the upgrade reads
+  the argument with `cast<ConstantInt>(...)->getMaybeAlignValue()`. A value
+  that is not a constant fails the `cast` assertion, and 3 fails `Alignment is
+  neither 0 nor a power of 2`.
+- **Rust:** rejects the module: `memory intrinsic call has no alignment to
+  upgrade`. Alignments that C++ accepts upgrade as in C++.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found while fixing the `roundtrip` findings.
+
 ## Closed
 
 None yet.

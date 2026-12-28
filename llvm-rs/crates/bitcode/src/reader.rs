@@ -725,7 +725,7 @@ fn read_bitcode_named_impl(
         llvm_rust_ir::upgrade_intrinsic_declarations(&mut reader.module);
     }
     llvm_rust_ir::upgrade_legacy_intrinsic_names(&mut reader.module);
-    llvm_rust_ir::upgrade_mem_intrinsics(&mut reader.module);
+    llvm_rust_ir::upgrade_mem_intrinsics(&mut reader.module)?;
     llvm_rust_ir::upgrade_bf16_intrinsics(&mut reader.module);
     llvm_rust_ir::upgrade_intrinsic_declarations(&mut reader.module);
     let function_ids: Vec<_> = reader.module.functions.iter().map(|(id, _)| id).collect();
@@ -8253,8 +8253,10 @@ impl Reader {
                     });
                     index += 2;
                 }
-                self.module
-                    .normalize_gep_indices(source_ty, ty, &mut operands);
+                // The first operand is the pointer, not an index.
+                if let Some((_, indices)) = operands.split_first_mut() {
+                    self.module.normalize_gep_indices(source_ty, ty, indices);
+                }
                 let mut operands = operands.into_iter();
                 let ptr = operands
                     .next()
@@ -8318,8 +8320,10 @@ impl Reader {
                     });
                     index += 2;
                 }
-                self.module
-                    .normalize_gep_indices(source_ty, ty, &mut operands);
+                // The first operand is the pointer, not an index.
+                if let Some((_, indices)) = operands.split_first_mut() {
+                    self.module.normalize_gep_indices(source_ty, ty, indices);
+                }
                 let mut operands = operands.into_iter();
                 let ptr = operands
                     .next()
@@ -8372,8 +8376,10 @@ impl Reader {
                     });
                     index += 2;
                 }
-                self.module
-                    .normalize_gep_indices(source_ty, ty, &mut operands);
+                // The first operand is the pointer, not an index.
+                if let Some((_, indices)) = operands.split_first_mut() {
+                    self.module.normalize_gep_indices(source_ty, ty, indices);
+                }
                 let mut operands = operands.into_iter();
                 let ptr = operands
                     .next()

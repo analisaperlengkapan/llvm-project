@@ -18,6 +18,9 @@ pub(crate) const PARAMATTR_GRP_CODE_ENTRY: u64 = 3;
 
 const FUNCTION_INDEX: u32 = u32::MAX;
 
+/// `IntegerType::MAX_INT_BITS`.
+const MAX_INT_BITS: u64 = 1 << 23;
+
 /// Expands `#N` references and returns the concrete attributes in `attrs`.
 ///
 /// LLVM applies numbered groups after inline attributes, so a group wins over
@@ -335,10 +338,18 @@ pub(crate) fn encode_attribute(attr: &Attribute) -> Result<Vec<u64>> {
     Ok(operands)
 }
 
+/// How the error for a string attribute that bitcode cannot hold starts.
+pub const NUL_IN_ATTRIBUTE: &str = "a string attribute with a NUL character has no bitcode form";
+
 /// Appends one encoded attribute to `operands`.
 pub(crate) fn encode_attribute_into(attr: &Attribute, operands: &mut Vec<u64>) -> Result<()> {
     let text = attr.0.trim();
     if let Some((kind, value)) = parse_string_attribute(text)? {
+        // A NUL ends the string in the record. C++ writes one inside it, and
+        // cannot read the file back (divergence D-0030).
+        if kind.contains(&0) || value.as_ref().is_some_and(|value| value.contains(&0)) {
+            return Err(Error::bitcode(format!("{NUL_IN_ATTRIBUTE}: {text}")));
+        }
         operands.push(if value.is_some() { 4 } else { 3 });
         operands.extend(kind.into_iter().map(u64::from));
         operands.push(0);
@@ -437,16 +448,20 @@ pub(crate) fn encode_attribute_into(attr: &Attribute, operands: &mut Vec<u64>) -
                 encode_signed(upper as i64),
             ]);
         } else {
-            let lower_len = wide_range_word_count(lower, bitwidth);
-            let upper_len = wide_range_word_count(upper, bitwidth);
+            let lower = wide_range_words(lower, bitwidth);
+            let upper = wide_range_words(upper, bitwidth);
             operands.extend_from_slice(&[
                 7,
                 92,
                 u64::from(bitwidth),
-                lower_len as u64 | ((upper_len as u64) << 32),
+                lower.len() as u64 | ((upper.len() as u64) << 32),
             ]);
-            push_wide_range_words(lower, bitwidth, operands);
-            push_wide_range_words(upper, bitwidth, operands);
+            operands.extend(
+                lower
+                    .iter()
+                    .chain(&upper)
+                    .map(|&word| encode_signed(word as i64)),
+            );
         }
         return Ok(());
     }
@@ -625,12 +640,8 @@ fn parse_range_attribute(text: &str) -> Result<Option<(u32, i128, i128)>> {
     let bitwidth = ty
         .strip_prefix('i')
         .and_then(|value| value.parse::<u32>().ok())
-        .filter(|value| (1..=128).contains(value))
-        .ok_or_else(|| {
-            Error::bitcode(format!(
-                "constant range attributes wider than 128 bits are not supported in `{text}`"
-            ))
-        })?;
+        .filter(|value| *value != 0)
+        .ok_or_else(|| Error::bitcode(format!("invalid range attribute `{text}`")))?;
     let (lower, upper) = bounds
         .split_once(',')
         .ok_or_else(|| Error::bitcode(format!("invalid range attribute `{text}`")))?;
@@ -688,63 +699,69 @@ fn canonical_range_bound(bitwidth: u32, value: i128, text: &str) -> Result<i128>
     })
 }
 
-fn wide_range_word_count(value: i128, bitwidth: u32) -> usize {
-    let mask = if bitwidth >= 128 {
-        u128::MAX
-    } else {
-        (1u128 << bitwidth) - 1
-    };
-    let bits = (value as u128) & mask;
-    let active_bits = if bits == 0 {
-        0
-    } else {
-        128 - bits.leading_zeros()
-    };
-    if active_bits == 0 {
-        1
-    } else {
-        ((active_bits - 1) / 64 + 1) as usize
-    }
+/// The high word of a negative number of `bitwidth` bits.
+fn high_word_mask(bitwidth: u32) -> u64 {
+    u64::MAX >> ((64 - bitwidth % 64) % 64)
 }
 
-fn push_wide_range_words(value: i128, bitwidth: u32, out: &mut Vec<u64>) {
-    let mask = if bitwidth >= 128 {
-        u128::MAX
-    } else {
-        (1u128 << bitwidth) - 1
-    };
-    let bits = (value as u128) & mask;
-    for index in 0..wide_range_word_count(value, bitwidth) {
-        out.push(encode_signed((bits >> (64 * index)) as u64 as i64));
+/// The words of `value` as a number of `bitwidth` bits, without the high
+/// ones that are zero (`APInt::getActiveWords`; there is always one).
+fn wide_range_words(value: i128, bitwidth: u32) -> Vec<u64> {
+    let total = bitwidth.div_ceil(64) as usize;
+    let mut words = vec![value as u64, (value >> 64) as u64];
+    if value < 0 {
+        words.resize(total, u64::MAX);
+        words[total - 1] &= high_word_mask(bitwidth);
     }
+    while words.len() > 1 && words.last() == Some(&0) {
+        words.pop();
+    }
+    words
 }
 
+/// Reads what `wide_range_words` writes, as a signed number.
 fn read_wide_range(
     operands: &[u64],
     cursor: &mut usize,
     words: u32,
     bitwidth: u32,
 ) -> Result<i128> {
-    if words == 0 || words > 2 {
+    let total = bitwidth.div_ceil(64) as usize;
+    let count = words as usize;
+    if count == 0 || count > total {
         return Err(Error::bitcode("invalid range word count"));
     }
-    let mut bits = 0u128;
-    for index in 0..words {
-        let word = decode_signed(
-            *operands
-                .get(*cursor)
-                .ok_or_else(|| Error::bitcode("truncated range attribute"))?,
-        );
-        bits |= (word as u64 as u128) << (64 * index);
-        *cursor += 1;
-    }
+    let end = cursor
+        .checked_add(count)
+        .filter(|end| *end <= operands.len())
+        .ok_or_else(|| Error::bitcode("truncated range attribute"))?;
+    let words = &operands[*cursor..end];
+    *cursor = end;
+    let word = |index: usize| {
+        words
+            .get(index)
+            .map_or(0, |&word| decode_signed(word) as u64)
+    };
     // Omitted high words are zero, even when the low word has bit 63 set.
-    if bitwidth >= 128 {
-        Ok(bits as i128)
-    } else {
-        let shift = 128 - bitwidth;
-        Ok(((bits << shift) as i128) >> shift)
+    let value = (u128::from(word(0)) | u128::from(word(1)) << 64) as i128;
+    if bitwidth <= 128 {
+        let unused = 128 - bitwidth;
+        return Ok(value << unused >> unused);
     }
+    // The text form has bounds of 128 bits: the words above must extend them.
+    let extends = if value < 0 {
+        count == total
+            && (2..total - 1).all(|index| word(index) == u64::MAX)
+            && word(total - 1) == high_word_mask(bitwidth)
+    } else {
+        (2..count).all(|index| word(index) == 0)
+    };
+    if !extends {
+        return Err(Error::bitcode(
+            "bounds of a constant range wider than 128 bits are not supported",
+        ));
+    }
+    Ok(value)
 }
 
 fn parse_initializes_attribute(text: &str) -> Result<Option<Vec<(i64, i64)>>> {
@@ -1479,10 +1496,8 @@ pub(crate) fn decode_attribute_group(
                     .operands
                     .get(cursor + 2)
                     .ok_or_else(|| Error::bitcode("truncated range attribute"))?;
-                if bitwidth == 0 || bitwidth > 128 {
-                    return Err(Error::bitcode(
-                        "constant range attributes wider than 128 bits are not supported",
-                    ));
+                if bitwidth == 0 || bitwidth > MAX_INT_BITS {
+                    return Err(Error::bitcode("invalid range bit width"));
                 }
                 let bitwidth = u32::try_from(bitwidth)
                     .map_err(|_| Error::bitcode("range bit width overflow"))?;

@@ -335,6 +335,20 @@ fn print_module_into(
 ) -> std::io::Result<()> {
     let program_addrspace = module.program_address_space();
     let mut emitted_blank = false;
+    let ordered_functions = module.ordered_functions();
+    let globals = module.ordered_globals();
+    let aliases = module.ordered_aliases();
+    let ifuncs = module.ordered_ifuncs();
+    let named_types = ordered_named_types(module);
+    let (ordered_metadata, metadata_ids) = metadata_numbering(module);
+    // A blank line comes before each section, so none ends the text: what
+    // the module has but does not print must not count.
+    let has_globals = !globals.is_empty() || !aliases.is_empty() || !ifuncs.is_empty();
+    let has_metadata = !ordered_metadata.is_empty() || !module.named_metadata.is_empty();
+    let has_body = has_globals
+        || !ordered_functions.is_empty()
+        || has_metadata
+        || named_types.iter().any(|&id| module.types.is_defined(id));
     if let Some(value) = &module.source_filename {
         out.push_str("source_filename = ");
         write_quoted_bytes(out, value.as_bytes());
@@ -353,7 +367,7 @@ fn print_module_into(
     if (module.source_filename.is_some()
         || module.data_layout().is_some()
         || module.target_triple.is_some())
-        && module.has_body()
+        && (has_body || !module.module_asm.is_empty())
     {
         out.push('\n');
     }
@@ -392,22 +406,11 @@ fn print_module_into(
                 rest = next;
             }
         }
-        let has_following_body = module
-            .named_types
-            .iter()
-            .any(|&id| module.types.is_defined(id))
-            || !module.globals.is_empty()
-            || !module.functions.is_empty()
-            || !module.comdats.is_empty()
-            || !module.attr_groups().is_empty()
-            || !module.metadata_nodes.is_empty()
-            || !module.named_metadata.is_empty();
-        if has_following_body {
+        if has_body {
             out.push('\n');
         }
     }
 
-    let named_types = ordered_named_types(module);
     for &id in &named_types {
         if !module.types.is_defined(id) {
             continue;
@@ -442,7 +445,6 @@ fn print_module_into(
         out.push('\n');
     }
 
-    let ordered_functions = module.ordered_functions();
     let mut group_map = FastHashMap::default();
     let mut inline_groups: FastHashMap<FuncId, u32> = FastHashMap::default();
     let groups = module.attr_groups();
@@ -591,7 +593,6 @@ fn print_module_into(
         }
     }
 
-    let (ordered_metadata, metadata_ids) = metadata_numbering(module);
     let mut use_list_orders: FastHashMap<FuncId, Vec<UseListOrder>> = FastHashMap::default();
     for order in &module.use_list_orders {
         if let (Some(function), UseListTarget::Block(_)) = (order.function, order.target) {
@@ -609,7 +610,6 @@ fn print_module_into(
         use_list_orders,
         capture,
     };
-    let globals = module.ordered_globals();
     for (index, id) in globals.iter().enumerate() {
         if index != 0 {
             flush_full(out, emit, chunked)?;
@@ -623,8 +623,6 @@ fn print_module_into(
             out,
         );
     }
-    let aliases = module.ordered_aliases();
-    let ifuncs = module.ordered_ifuncs();
     if !globals.is_empty() && (!aliases.is_empty() || !ifuncs.is_empty()) {
         out.push('\n');
     }
@@ -657,11 +655,7 @@ fn print_module_into(
             out,
         );
     }
-    let has_later_sections = !module.functions.is_empty()
-        || !module.attr_groups().is_empty()
-        || !ordered_metadata.is_empty()
-        || !module.named_metadata.is_empty();
-    if (!globals.is_empty() || !aliases.is_empty() || !ifuncs.is_empty()) && has_later_sections {
+    if has_globals && (!ordered_functions.is_empty() || !group_texts.is_empty() || has_metadata) {
         out.push('\n');
     }
     if chunked && !out.is_empty() {
@@ -6347,10 +6341,6 @@ fn write_constant_cached(
         ConstKind::String(bytes) => {
             out.push('c');
             write_quoted_bytes(out, bytes);
-        }
-        ConstKind::MetadataString(text) => {
-            out.push('!');
-            write_quoted_bytes(out, text);
         }
         ConstKind::Expr(_) => write_constant_iter(module, id, out, cache),
         ConstKind::Global(id) => {

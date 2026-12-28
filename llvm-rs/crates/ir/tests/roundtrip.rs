@@ -1217,7 +1217,10 @@ fn personality_rejects_global_address_space_mismatch() {
     let source =
         "@g = global i32 0\ndefine void @f() personality ptr addrspace(1) @g {\n  ret void\n}\n";
     let error = parse_module(source).expect_err("mismatched personality address space must fail");
-    assert!(error.message.contains("address space"), "{error}");
+    assert_eq!(
+        error.message,
+        "'@g' defined with type 'ptr' but expected 'ptr addrspace(1)'"
+    );
 
     let valid = "@g = global i32 0\ndefine void @f() personality ptr @g {\n  ret void\n}\n";
     let module = parse_module(valid).expect("matching personality address space");
@@ -2710,12 +2713,12 @@ fn verifier_rejects_alias_to_declaration() {
 }
 
 #[test]
-fn verifier_rejects_alias_without_target() {
+fn rejects_alias_without_target() {
     let source = r#"
 @alias_int = alias i32, ptr @missing
 "#;
-    let module = parse_module(source).expect("parse alias");
-    verify_module(&module).expect_err("alias to a missing target must fail verification");
+    let error = parse_module(source).expect_err("alias to a missing target");
+    assert_eq!(error.message, "use of undefined value '@missing'");
 }
 
 #[test]
@@ -3312,7 +3315,11 @@ define void @f() {
 declare void @later() addrspace(1)
 "#;
     let error = parse_module(source).expect_err("address space mismatch must fail");
-    assert!(error.message.contains("address space"), "{error}");
+    assert_eq!(
+        error.message,
+        "invalid forward reference to function 'later' with wrong type: \
+         expected 'ptr addrspace(1)' but was 'ptr'"
+    );
 }
 
 #[test]

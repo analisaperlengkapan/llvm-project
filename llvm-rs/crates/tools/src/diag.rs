@@ -5,7 +5,7 @@
 //! location with a one-based byte column, the `error: ` label, the message,
 //! then the source line with tabs expanded to 8 columns and a caret line.
 
-use llvm_rust_support::Error;
+use llvm_rust_support::{Error, ErrorKind};
 
 const TAB_STOP: usize = 8;
 
@@ -21,6 +21,9 @@ pub fn buffer_name(path: Option<&str>) -> &str {
 /// by the source line and the caret line. `program` is `argv[0]` as given.
 /// The result ends with a newline.
 pub fn render_source_error(program: &str, buffer: &str, source: &str, error: &Error) -> String {
+    if error.kind == ErrorKind::FatalUsage {
+        return format!("LLVM ERROR: {}\n", error.message);
+    }
     let mut out = String::new();
     if !program.is_empty() {
         out.push_str(program);

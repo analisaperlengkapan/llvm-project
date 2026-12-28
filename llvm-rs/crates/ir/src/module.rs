@@ -399,7 +399,6 @@ enum MetadataValueKey {
     Scalar(ConstantKey),
     Aggregate(TypeId, Vec<u32>),
     String(TypeId, Vec<u8>),
-    MetadataString(TypeId, Vec<u8>),
     Unsupported(TypeId, ConstId),
 }
 
@@ -1067,18 +1066,6 @@ struct Reachability {
 }
 
 impl Module {
-    /// Returns true when the module has anything to print after its header.
-    pub fn has_body(&self) -> bool {
-        !self.module_asm.is_empty()
-            || self.named_types.iter().any(|&id| self.types.is_defined(id))
-            || !self.globals.is_empty()
-            || !self.functions.is_empty()
-            || !self.comdats.is_empty()
-            || !self.attr_groups().is_empty()
-            || !self.metadata_nodes.is_empty()
-            || !self.named_metadata.is_empty()
-            || self.summary.is_some()
-    }
     /// Creates an empty module.
     pub fn new() -> Self {
         Self::default()
@@ -1746,14 +1733,6 @@ impl Module {
                             const_map[value.index()] = Some(id);
                             values.push(Some(id));
                         }
-                        ConstKind::MetadataString(bytes) => {
-                            let id = self.add_constant(Constant::new(
-                                ty,
-                                ConstKind::MetadataString(bytes.clone()),
-                            ));
-                            const_map[value.index()] = Some(id);
-                            values.push(Some(id));
-                        }
                         ConstKind::Expr(_)
                         | ConstKind::Global(_)
                         | ConstKind::Function(_)
@@ -1802,7 +1781,7 @@ impl Module {
         let constant = self.constants.get(root);
         if !matches!(
             constant.kind,
-            ConstKind::Aggregate(_) | ConstKind::String(_) | ConstKind::MetadataString(_)
+            ConstKind::Aggregate(_) | ConstKind::String(_)
         ) {
             return keys.intern(
                 ConstantKey::new(constant)
@@ -1839,12 +1818,6 @@ impl Module {
                         }
                         ConstKind::String(bytes) => {
                             let key = keys.intern(MetadataValueKey::String(ty, bytes.clone()));
-                            cache.insert(id, key);
-                            values.push(key);
-                        }
-                        ConstKind::MetadataString(bytes) => {
-                            let key =
-                                keys.intern(MetadataValueKey::MetadataString(ty, bytes.clone()));
                             cache.insert(id, key);
                             values.push(key);
                         }
@@ -3371,7 +3344,13 @@ impl Module {
                     live_stack.push(id);
                 }
             }
-            for (inst_id, inst) in function.insts.iter() {
+            // In block order: an upgrade adds instructions at the end of the
+            // arena, and leaves those it replaces there.
+            for inst_id in function
+                .blocks_in_order()
+                .flat_map(|(_, block)| block.insts.iter().copied())
+            {
+                let inst = &function.insts[inst_id];
                 let inst_metadata = function.inst_metadata.get(inst_id);
                 live_stack.extend(inst_metadata.nodes());
                 for record in inst_metadata.debug_records {
@@ -6944,6 +6923,10 @@ impl Module {
             );
             function.set_local_type(old_result, item.to);
             function.set_inst_result(inttoptr, Some(old_result));
+            // The reader gives what follows the cast to the new last one.
+            let attachments = function.inst_metadata.all_metadata(item.inst);
+            function.inst_metadata.set_metadata(inttoptr, attachments);
+            function.inst_metadata.set_debug_loc(item.inst, None);
             function.defer_inst_replacement(
                 item.block,
                 original_len,
@@ -8240,10 +8223,7 @@ impl Module {
             | ConstKind::ZeroInitializer
             | ConstKind::Aggregate(_)
             | ConstKind::Expr(_) => Some((UseListTarget::Const(constant), None)),
-            ConstKind::String(_)
-            | ConstKind::MetadataString(_)
-            | ConstKind::BlockAddress { .. }
-            | ConstKind::InlineAsm(_) => None,
+            ConstKind::String(_) | ConstKind::BlockAddress { .. } | ConstKind::InlineAsm(_) => None,
         }
     }
 
@@ -8819,6 +8799,42 @@ impl Module {
         id
     }
 
+    /// `ConstantFoldExtractElementInstruction` for a vector whose lanes are
+    /// known; one built by an expression stays.
+    fn fold_extract_element(
+        &mut self,
+        ty: TypeId,
+        vector: ConstId,
+        index: ConstId,
+    ) -> Option<ConstId> {
+        let kind = &self.constant(vector).kind;
+        let index = &self.constant(index).kind;
+        if matches!(kind, ConstKind::Poison)
+            || matches!(index, ConstKind::Undef | ConstKind::Poison)
+        {
+            return Some(self.const_poison(ty));
+        }
+        if matches!(kind, ConstKind::Undef) {
+            return Some(self.const_undef(ty));
+        }
+        let index = match *index {
+            ConstKind::Int(index) => index,
+            ConstKind::ZeroInitializer => 0,
+            _ => return None,
+        };
+        let Type::Vector { len, scalable, .. } = *self.types.get(self.constant(vector).ty) else {
+            return None;
+        };
+        if index >= u128::from(len) {
+            return (!scalable).then(|| self.const_poison(ty));
+        }
+        match kind {
+            ConstKind::Aggregate(elements) => elements.get(index as usize).copied(),
+            ConstKind::ZeroInitializer | ConstKind::Null => Some(self.const_null_value(ty)),
+            _ => None,
+        }
+    }
+
     /// Whether `bitcast (bitcast (src to mid) to dst)` may become one
     /// `bitcast (src to dst)`: case 18 of `CastInst::isEliminableCastPair`
     /// without a data layout, as `foldConstantCastPair` calls it. A pointer
@@ -9103,6 +9119,11 @@ impl Module {
                     }
                 }
                 Some(self.const_aggregate(ty, elements))
+            }
+            ConstExpr::ExtractElement { vector, index } => {
+                let vector = operand_const_id(*vector)?;
+                let index = operand_const_id(*index)?;
+                self.fold_extract_element(ty, vector, index)
             }
             ConstExpr::Gep(gep) => {
                 let base = operand_const_id(gep.ptr)?;
@@ -9566,10 +9587,11 @@ impl Module {
                     && let OperandKind::Const(value) = index.value.kind()
                 {
                     let vector_ty = self.types.vector(index.ty, len, scalable);
-                    let kind = if matches!(self.constant(value).kind, ConstKind::Int(0)) {
-                        ConstKind::ZeroInitializer
-                    } else {
-                        ConstKind::Aggregate(vec![value; len as usize])
+                    let kind = match self.constant(value).kind {
+                        ConstKind::Int(0) => ConstKind::ZeroInitializer,
+                        ConstKind::Undef => ConstKind::Undef,
+                        ConstKind::Poison => ConstKind::Poison,
+                        _ => ConstKind::Aggregate(vec![value; len as usize]),
                     };
                     index.ty = vector_ty;
                     index.value = Operand::constant(

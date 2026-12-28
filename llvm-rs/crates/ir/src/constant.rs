@@ -34,8 +34,6 @@ pub enum ConstKind {
     Aggregate(Vec<ConstId>),
     /// `c"..."` byte string.
     String(Vec<u8>),
-    /// Metadata string, spelled `!"..."`.
-    MetadataString(Vec<u8>),
     /// Constant expression such as a GEP or a pointer cast.
     Expr(ConstExpr),
     Global(GlobalId),

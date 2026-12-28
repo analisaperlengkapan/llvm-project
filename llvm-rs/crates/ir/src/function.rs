@@ -1247,6 +1247,9 @@ impl Function {
     /// were appended. Deferring lets an upgrade pass replace many calls in
     /// one block without scanning the block once per call; call
     /// [`Function::flush_inst_replacements`] before anyone reads the block.
+    ///
+    /// The new instructions take the place in the source from the old one, as
+    /// those of an `IRBuilder` do; other metadata is up to the caller.
     pub(crate) fn defer_inst_replacement(
         &mut self,
         block: BlockId,
@@ -1254,6 +1257,26 @@ impl Function {
         old: InstId,
         new: &[InstId],
     ) {
+        if let Some(location) = self.inst_metadata.debug_loc(old) {
+            for &inst in new {
+                if self.inst_metadata.debug_loc(inst).is_none() {
+                    self.inst_metadata.set_debug_loc(inst, Some(location));
+                }
+            }
+        }
+        if let Some(&first) = new.first()
+            && first != old
+        {
+            let records = self.inst_metadata.debug_records(old).to_vec();
+            if !records.is_empty() {
+                self.inst_metadata.set_debug_records(old, Vec::new());
+                self.inst_metadata.set_debug_records(first, records);
+            }
+        }
+        // The old one may be among the new ones, changed in place.
+        if !new.contains(&old) {
+            self.inst_metadata.clear(old);
+        }
         let extras = self
             .extras
             .get_or_insert_with(|| Box::new(FunctionExtras::default()));

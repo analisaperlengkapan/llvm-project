@@ -520,7 +520,7 @@ fn range_width(text: &str) -> Option<u32> {
 }
 
 /// The bounds of `range(iN lower, upper)`, up to 128 bits.
-fn range_bounds(text: &str) -> Option<(i128, i128)> {
+pub(crate) fn range_bounds(text: &str) -> Option<(i128, i128)> {
     let inner = text.strip_prefix("range(i")?.strip_suffix(')')?;
     let (lower, upper) = inner.split_once(' ')?.1.split_once(',')?;
     Some((lower.trim().parse().ok()?, upper.trim().parse().ok()?))
@@ -1750,7 +1750,111 @@ pub(crate) fn verify_function_attributes(
         return report.fail("Attribute 'elementtype' can only be applied to a callsite.");
     }
     if facts.has(NAKED) {
+        let errors = report.errors.len();
         verify_naked(id, function, &mut report);
+        if report.errors.len() > errors {
+            return;
+        }
+    }
+    verify_calling_convention(
+        module,
+        function,
+        (ret, params, varargs),
+        checked,
+        &mut report,
+    );
+}
+
+/// The restrictions of a function's calling convention, from
+/// `Verifier::visitFunction`.
+fn verify_calling_convention(
+    module: &Module,
+    function: &Function,
+    (ret, params, varargs): (TypeId, &[TypeId], bool),
+    checked: &mut AttrCheckCache,
+    report: &mut Report<'_>,
+) {
+    // The numbers of `CallingConv.h`.
+    const FAST: u32 = 8;
+    const COLD: u32 = 9;
+    const PTX_KERNEL: u32 = 71;
+    const PTX_DEVICE: u32 = 72;
+    const SPIR_KERNEL: u32 = 76;
+    const INTEL_OCL_BI: u32 = 77;
+    const X86_INTR: u32 = 83;
+    const AMDGPU_VS: u32 = 87;
+    const AMDGPU_CS: u32 = 90;
+    const AMDGPU_KERNEL: u32 = 91;
+    const AMDGPU_HS: u32 = 93;
+    const AMDGPU_CS_CHAIN: u32 = 104;
+    const AMDGPU_CS_CHAIN_PRESERVE: u32 = 105;
+    const AMDGPU_GFX_WHOLE_WAVE: u32 = 124;
+
+    let mut param_kinds = |index: usize| checked.facts(module, function.param_attrs(index)).kinds;
+    match function.calling_conv {
+        X86_INTR => {
+            if !params.is_empty() && param_kinds(0) & BYVAL == 0 {
+                report.fail("Calling convention parameter requires byval");
+            }
+            return;
+        }
+        kernel @ (AMDGPU_KERNEL
+        | SPIR_KERNEL
+        | AMDGPU_CS_CHAIN
+        | AMDGPU_CS_CHAIN_PRESERVE
+        | AMDGPU_HS
+        | AMDGPU_VS..=AMDGPU_CS) => {
+            if !matches!(kernel, AMDGPU_HS | AMDGPU_VS..=AMDGPU_CS)
+                && !module.types.get(ret).is_void()
+            {
+                return report.fail("Calling convention requires void return type");
+            }
+            // `hasStructRetAttr` looks at the first two parameters.
+            if (0..params.len().min(2)).any(|index| param_kinds(index) & SRET != 0) {
+                return report.fail("Calling convention does not allow sret");
+            }
+            if kernel != SPIR_KERNEL {
+                let stack = module.alloca_address_space();
+                for (index, ty) in params.iter().enumerate() {
+                    let kinds = param_kinds(index);
+                    let refused = [
+                        (BYVAL, "byval"),
+                        (PREALLOCATED, "preallocated"),
+                        (INALLOCA, "inalloca"),
+                    ];
+                    if let Some((_, name)) = refused.iter().find(|(kind, _)| kinds & kind != 0) {
+                        return report.fail(format!("Calling convention disallows {name}"));
+                    }
+                    if kinds & BYREF != 0
+                        && matches!(module.types.get(*ty), Type::Pointer(space) if *space == stack)
+                    {
+                        return report.fail("Calling convention disallows stack byref");
+                    }
+                }
+            }
+        }
+        PTX_KERNEL => {
+            let list = checked.effective(module, &function.attrs);
+            for name in ["nvvm.abi_preserve", "nvvm.abi_preserve_control"] {
+                if list.string(name).is_some() {
+                    return report.fail(format!("'{name}' is not allowed on kernel functions"));
+                }
+            }
+        }
+        AMDGPU_GFX_WHOLE_WAVE => {
+            let is_i1 = |ty: &TypeId| matches!(module.types.get(*ty), Type::Int(1));
+            if !params.first().is_some_and(is_i1) {
+                return report.fail("Calling convention requires first argument to be i1");
+            }
+            if param_kinds(0) & INREG != 0 {
+                return report.fail("Calling convention requires first argument to not be inreg");
+            }
+        }
+        FAST | COLD | INTEL_OCL_BI | PTX_DEVICE => {}
+        _ => return,
+    }
+    if varargs {
+        report.fail("Calling convention does not support varargs or perfect forwarding!");
     }
 }
 

@@ -3765,7 +3765,7 @@ define void @caller() {
 #[test]
 fn roundtrips_function_partition_prefalign_and_phi_fastmath() {
     let source = r#"
-declare cc124 void @f()
+declare cc124 void @f(i1)
 
 define void @g() partition "part" prefalign(8) {
 entry:
@@ -3783,7 +3783,7 @@ next:
     verify_module(&read).expect("verify partition and phi fastmath after bitcode");
     let text = print_module(&read);
     assert!(
-        text.contains("declare amdgpu_gfx_whole_wave void @f()"),
+        text.contains("declare amdgpu_gfx_whole_wave void @f(i1)"),
         "calling convention 124 did not print by name:\n{text}"
     );
     assert!(
@@ -6360,5 +6360,22 @@ define void @h(ptr %p) {
         "call i32 @f(i32 1, float inreg 0.0",
     ] {
         assert!(printed.contains(expected), "{expected}\n{printed}");
+    }
+}
+
+#[test]
+fn a_string_attribute_with_a_nul_is_not_written() {
+    // C++ writes a record that its own reader rejects ("Invalid attribute
+    // group entry"): divergence D-0030.
+    for attribute in [r#""a\00b""#, r#""a\00b"="c""#, r#""a"="b\00c""#] {
+        let source = format!("define void @f() {attribute} {{\n  ret void\n}}\n");
+        let mut module = parse_module(&source).expect("parses");
+        verify_module(&module).expect("verifies");
+        assert!(print_module(&module).contains(attribute));
+        let error = write_bitcode(&mut module).expect_err("has no bitcode form");
+        assert_eq!(
+            error.message,
+            format!("a string attribute with a NUL character has no bitcode form: {attribute}")
+        );
     }
 }
