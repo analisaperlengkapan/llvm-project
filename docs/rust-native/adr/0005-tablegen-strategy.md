@@ -22,7 +22,9 @@ checked in) shows the problem at a small scale.
   `llvm-tblgen-rs --dump-json` for the same inputs (M2 exit gate).
 - Generated Rust is produced at build time (`build.rs` or an xtask step whose
   output is checked by CI) and never edited by hand. Checked-in generated
-  tables such as `intrinsic_attrs.rs` move to generation in M2.
+  tables such as `intrinsic_attrs.rs` move to generation in M2. Until then
+  `utils/rust-native/gen_intrinsics.py` writes that table from the output of
+  the oracle's `llvm-min-tblgen`, by hand after a sync.
 
 ## Consequences
 

@@ -16,6 +16,8 @@ pub mod function;
 pub mod inline_asm;
 pub mod inst;
 mod intrinsic_attrs;
+mod intrinsic_legacy;
+mod intrinsic_types;
 mod intrinsics;
 mod layout;
 pub mod linkage;
@@ -24,6 +26,7 @@ pub mod names;
 mod nvvm;
 pub mod parser;
 pub mod print;
+mod struct_returns;
 pub mod summary;
 mod sve;
 pub mod ty;
@@ -32,6 +35,7 @@ pub mod verify;
 mod verify_attrs;
 mod verify_debug;
 mod verify_globals;
+mod verify_intrinsics;
 
 pub use attrs::{
     ALLOCKIND_ALIGNED, ALLOCKIND_ALLOC, ALLOCKIND_FREE, ALLOCKIND_REALLOC, ALLOCKIND_UNINITIALIZED,
@@ -71,6 +75,7 @@ pub use parser::{
     upgrade_mem_intrinsics,
 };
 pub use print::{print_module, print_module_chunks};
+pub use struct_returns::upgrade_struct_returns;
 pub use ty::{FloatKind, Type, TypeId, TypeTable, UNNAMED_TYPE_PREFIX};
 pub use value::{Operand, OperandKind};
 pub use verify::{

@@ -73,7 +73,9 @@ needs no test.
     fails in `FunctionType::getParamType`.
   - Without assertions, it reads past the operand list.
 - **Rust:** rejects the module: `call to @llvm.nvvm.atomic.add.gen.f.sys.f32
-  has no argument 1, which its upgrade reads`. The upgrades that C++ gates
+  has no argument 1, which its upgrade reads`. For the cluster intrinsic,
+  which kept its name, the verifier reports that the type is no signature of
+  it: `intrinsic has incorrect number of args`. The upgrades that C++ gates
   on arity (`brev32`, `brev64`, `clz.i`, `popc.i` with one parameter;
   `min.*` and `max.*` with two) leave other calls alone, as in C++.
 - **Reason:** ADR-0010 exception 1.
@@ -618,6 +620,58 @@ needs no test.
 - **Reason:** ADR-0010 exception 1.
 - **Upstream:** not reported yet. Found in the audit of the reader's running
   time.
+
+## D-0026: a variable with the name of an undeclared intrinsic
+
+- **Input:** `llvm-as` on a call of an intrinsic without a declaration, in a
+  module whose variable or alias has the name of the declaration:
+  `@llvm.smax.i32 = global i32 0` and `call i32 @llvm.smax(i32 1, i32 2)`.
+- **C++** (oracle at upstream 9b8fbbe26435):
+  `getOrInsertIntrinsicDeclarationImpl` casts the variable to a function, which
+  fails the assertion `isa<To>(Val)`. The same happens when an upgrade gives
+  a declared intrinsic the name of a variable. Without assertions the variable
+  gets the name `@llvm.smax.i32.invalid` and the output is right.
+- **Rust:** does what C++ does without assertions.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in the review of the port.
+
+## D-0027: two calls of one undeclared intrinsic that return a named struct
+
+- **Input:** `llvm-as` on two calls of an intrinsic that is not overloaded, has
+  no declaration and is called with a named struct as its result:
+  `call %S @llvm.x86.addcarry.64(i8 1, i64 1, i64 2)`. For an NVPTX triple also
+  one that is overloaded: `call %S @llvm.usub.with.overflow(i32 1, i32 2)`.
+- **C++** (oracle at upstream 9b8fbbe26435): `UpgradeIntrinsicFunction` makes a
+  new declaration for each call. The second gets the name
+  `@llvm.x86.addcarry.64.1` (`@llvm.usub.with.overflow1` for NVPTX), which is
+  no intrinsic, so nothing later can generate code for it.
+- **Rust:** gives both calls the declaration `@llvm.x86.addcarry.64`.
+- **Reason:** ADR-0010 exception 2.
+- **Upstream:** not reported yet. Found in the review of the port.
+
+## D-0028: a literal struct from an intrinsic declared with a named one
+
+- **Input:** `llvm-as` on `declare %S @llvm.sadd.with.overflow.i32(i32, i32)`
+  with `%S = type { i32, i1 }`, and a call of it that returns `{ i32, i1 }`.
+- **C++** (oracle at upstream 9b8fbbe26435): `UpgradeIntrinsicCall` expects each
+  call to return the struct of the declaration, and crashes.
+- **Rust:** keeps the call. It has the type of the new declaration already.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in the review of the port.
+
+## D-0029: old annotations with strings in another address space
+
+- **Input:** `llvm-as` on a call of `llvm.var.annotation` or
+  `llvm.ptr.annotation` with four arguments, whose strings are in an address
+  space other than 0:
+  `declare void @llvm.var.annotation(ptr, ptr addrspace(4), ptr addrspace(4), i32)`.
+- **C++** (oracle at upstream 9b8fbbe26435): `UpgradeIntrinsicCall` adds a null
+  pointer of address space 0 as the fifth argument, where the new declaration
+  has a pointer like the strings. `CallInst::init` fails the assertion
+  `Calling a function with a bad signature!`.
+- **Rust:** adds a null pointer of the right address space.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in the review of the port.
 
 ## Closed
 

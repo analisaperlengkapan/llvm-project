@@ -2820,11 +2820,11 @@ $"quoted name" = comdat any
 @samesize = global i32 4, comdat($samesize)
 @"quoted global" = global i32 5, comdat($"quoted name")
 
-define void @any() comdat {
+define void @f() comdat($any) {
   ret void
 }
 
-define void @largest() comdat($largest) align 16 {
+define void @g() comdat($largest) align 16 {
   ret void
 }
 "#;
@@ -2840,8 +2840,8 @@ define void @largest() comdat($largest) align 16 {
         "@exact = global i32 1, comdat",
         "@largest = global i32 2, section \".data.largest\", comdat, align 8",
         "@\"quoted global\" = global i32 5, comdat($\"quoted name\")",
-        "define void @any() comdat {",
-        "define void @largest() comdat align 16 {",
+        "define void @f() comdat($any) {",
+        "define void @g() comdat($largest) align 16 {",
     ] {
         assert!(
             printed.contains(expected),
@@ -8105,6 +8105,34 @@ fn parse_errors_point_where_llparser_points() {
     let error = parse_module(source).expect_err("redefinition");
     assert_eq!(error.message, "redefinition of global '@a'");
     assert_eq!(error.span.expect("a located error").start, 18);
+}
+
+#[test]
+fn a_variable_and_a_function_cannot_share_a_name() {
+    for (source, expected) in [
+        (
+            "@f = global i32 0\ndeclare void @f()\n",
+            "redefinition of function '@f'",
+        ),
+        (
+            "@f = global i32 0\ndefine void @f() {\n  ret void\n}\n",
+            "redefinition of function '@f'",
+        ),
+        (
+            "declare void @f()\n@f = global i32 0\n",
+            "redefinition of global '@f'",
+        ),
+        (
+            "declare void @f()\n@f = alias i32, ptr @g\n@g = global i32 0\n",
+            "redefinition of global '@f'",
+        ),
+    ] {
+        let error = parse_module(source).expect_err(source);
+        assert_eq!(error.message, expected);
+    }
+    // A call before the variable is a forward reference to it.
+    let source = "define void @g() {\n  call void @f()\n  ret void\n}\n@f = global i32 0\n";
+    parse_module(source).expect("a call of a variable");
 }
 
 /// A value of an instruction is printed after a message as the whole

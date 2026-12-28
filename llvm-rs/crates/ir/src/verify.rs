@@ -11,6 +11,7 @@ use crate::inst::{
     AtomicOrdering, AtomicRmwOp, CallData, CastOp, CmpXchgData, GepIndex, InsertValueData, InstId,
     InstKind, Instruction, LandingPadClause, TailKind,
 };
+use crate::intrinsic_types::Intrinsic;
 use crate::linkage::{Linkage, Visibility};
 use crate::module::{Global, GlobalId, GlobalKind, Metadata, MetadataId, MetadataOperand, Module};
 use crate::ty::{Type, TypeId, TypeTable};
@@ -18,6 +19,7 @@ use crate::value::{Operand, OperandKind};
 use crate::verify_attrs::{
     AttrCheckCache, Call, ELEMENTTYPE, verify_call_attributes, verify_function_attributes,
 };
+use crate::verify_intrinsics::verify_intrinsic_call;
 
 /// Verification error type.
 pub type VerifyError = Error;
@@ -26,8 +28,9 @@ pub type VerifyError = Error;
 pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
     let mut errors = verify_module_globals(module);
     let mut checked = AttrCheckCache::default();
+    let taken = FastHashSet::default();
     for (id, function) in module.functions.iter() {
-        verify_function_entry(module, id, function, &mut checked, &mut errors);
+        verify_function_entry(module, id, function, &taken, &mut checked, &mut errors);
     }
     verify_module_tail(module, errors)
 }
@@ -223,12 +226,13 @@ pub fn verify_function_errors(module: &Module, id: FuncId) -> Vec<VerifyError> {
 
 /// Verifies a group of functions, sharing attribute-group checks across them.
 pub fn verify_functions_errors(module: &Module, ids: &[FuncId]) -> Vec<Vec<VerifyError>> {
+    let taken = FastHashSet::default();
     let mut checked = AttrCheckCache::default();
     ids.iter()
         .map(|&id| {
             let mut errors = Vec::new();
             if let Some(function) = module.functions.try_get(id) {
-                verify_function_entry(module, id, function, &mut checked, &mut errors);
+                verify_function_entry(module, id, function, &taken, &mut checked, &mut errors);
             }
             errors
         })
@@ -239,6 +243,7 @@ fn verify_function_entry(
     module: &Module,
     id: FuncId,
     function: &Function,
+    taken: &FastHashSet<FuncId>,
     checked: &mut AttrCheckCache,
     errors: &mut Vec<VerifyError>,
 ) {
@@ -310,7 +315,6 @@ fn verify_function_entry(
         checked,
         errors,
     );
-    verify_intrinsic_signature(module, function, ret, &params, errors);
     if function.is_declaration {
         if function.comdat().is_some() {
             errors.push(Error::verify(format!(
@@ -318,7 +322,13 @@ fn verify_function_entry(
                 module.name(function.name)
             )));
         }
+        verify_intrinsic_declaration(module, id, function, taken, errors);
         return;
+    }
+    if module.name(function.name).starts_with("llvm.") {
+        let mut error = Error::verify("llvm intrinsics cannot be defined!");
+        push_dumps(&mut error, &[Dump::Function(id)]);
+        errors.push(error);
     }
     if function.entry().is_none() {
         errors.push(Error::verify(format!(
@@ -333,7 +343,16 @@ pub fn verify_module_tail(
     module: &Module,
     mut errors: Vec<VerifyError>,
 ) -> Result<(), Vec<VerifyError>> {
-    verify_intrinsic_users(module, &mut errors);
+    let taken = intrinsics_with_address_taken(module);
+    if !taken.is_empty() {
+        // The module is invalid. An intrinsic whose address is taken has its
+        // error where the intrinsic is, so the functions are checked again.
+        errors = verify_module_globals(module);
+        let mut checked = AttrCheckCache::default();
+        for (id, function) in module.functions.iter() {
+            verify_function_entry(module, id, function, &taken, &mut checked, &mut errors);
+        }
+    }
     crate::verify_globals::verify_global_variables(module, &mut errors);
     verify_metadata(module, &mut errors);
     crate::verify_debug::verify_debug_info(module, &mut errors);
@@ -364,6 +383,8 @@ pub(crate) enum Dump {
     Param(FuncId, LocalId),
     /// A function as an operand: `ptr @f`.
     Function(FuncId),
+    /// A declaration in full: `declare void @f()`.
+    Declaration(FuncId),
     /// A global as an operand: `ptr @g`.
     Global(GlobalId),
     /// A constant as an operand: `ptr null`.
@@ -403,6 +424,7 @@ impl Dump {
             Dump::Block(func, block) => format!("{DUMP_MARK}B {} {}", func.raw(), block.raw()),
             Dump::Param(func, local) => format!("{DUMP_MARK}P {} {local}", func.raw()),
             Dump::Function(func) => format!("{DUMP_MARK}F {}", func.raw()),
+            Dump::Declaration(func) => format!("{DUMP_MARK}D {}", func.raw()),
             Dump::Global(global) => format!("{DUMP_MARK}G {}", global.raw()),
             Dump::Constant(id) => format!("{DUMP_MARK}C {}", id.raw()),
             Dump::NamedMetadata(index) => format!("{DUMP_MARK}N {index}"),
@@ -430,6 +452,7 @@ impl Dump {
             "B" => Dump::Block(FuncId::from_raw(number()?), BlockId::from_raw(number()?)),
             "P" => Dump::Param(FuncId::from_raw(number()?), number()?),
             "F" => Dump::Function(FuncId::from_raw(number()?)),
+            "D" => Dump::Declaration(FuncId::from_raw(number()?)),
             "G" => Dump::Global(GlobalId::from_raw(number()?)),
             "C" => Dump::Constant(ConstId::from_raw(number()?)),
             "N" => Dump::NamedMetadata(number()?),
@@ -607,8 +630,8 @@ fn render_dumps(module: &Module, errors: &mut [VerifyError]) {
 /// An intrinsic may only be the callee of a call with its own function type,
 /// as `Function::hasAddressTaken` sees it in the C++ verifier. Any other use
 /// (a global initializer, a constant, an argument, a stored value) takes its
-/// address.
-fn verify_intrinsic_users(module: &Module, errors: &mut Vec<VerifyError>) {
+/// address. These are the intrinsics with such a use.
+fn intrinsics_with_address_taken(module: &Module) -> FastHashSet<FuncId> {
     let intrinsics: FastHashSet<FuncId> = module
         .functions
         .iter()
@@ -617,10 +640,10 @@ fn verify_intrinsic_users(module: &Module, errors: &mut Vec<VerifyError>) {
         })
         .map(|(id, _)| id)
         .collect();
-    if intrinsics.is_empty() {
-        return;
-    }
     let mut taken: FastHashSet<FuncId> = FastHashSet::default();
+    if intrinsics.is_empty() {
+        return taken;
+    }
     let mut visited: FastHashSet<crate::constant::ConstId> = FastHashSet::default();
     let mut visit = |operand: &Operand, taken: &mut FastHashSet<FuncId>| {
         let mut stack = Vec::new();
@@ -719,11 +742,53 @@ fn verify_intrinsic_users(module: &Module, errors: &mut Vec<VerifyError>) {
             }
         }
     }
-    for (id, _) in module.functions.iter() {
-        if taken.contains(&id) {
-            errors.push(Error::verify("Invalid user of intrinsic instruction!"));
-        }
+    taken
+}
+
+/// The checks of `visitFunction` for the declaration of an intrinsic.
+fn verify_intrinsic_declaration(
+    module: &Module,
+    id: FuncId,
+    function: &Function,
+    taken: &FastHashSet<FuncId>,
+    errors: &mut Vec<VerifyError>,
+) {
+    if taken.contains(&id) {
+        errors.push(Error::verify("Invalid user of intrinsic instruction!"));
+    } else if !function.is_placeholder
+        && let Some(message) = intrinsic_declaration_error(module, function)
+    {
+        let mut error = Error::verify(message);
+        push_dumps(&mut error, &[Dump::Declaration(id)]);
+        errors.push(error);
     }
+}
+
+/// Why a declaration is not the intrinsic of its name, if so:
+/// its type is no signature of it, or its name does not carry its types.
+fn intrinsic_declaration_error(module: &Module, function: &Function) -> Option<String> {
+    let name = module.name(function.name);
+    let intrinsic = Intrinsic::lookup(name)?;
+    let overloads = match intrinsic.match_signature(&module.types, function.ty) {
+        Ok(overloads) => overloads,
+        Err(message) => {
+            let is_upgraded = crate::intrinsic_legacy::is_upgraded_signature(
+                &module.types,
+                intrinsic,
+                name,
+                function.ty,
+            );
+            return (!is_upgraded).then_some(message);
+        }
+    };
+    let expected = intrinsic.mangled_name(&module.types, &overloads);
+    (!expected.matches(name)).then(|| {
+        let suffix = if expected.has_unnamed { ".0" } else { "" };
+        format!(
+            "Intrinsic name not mangled correctly for type arguments! Should be: {}{suffix}",
+            expected.text
+        )
+    })
 }
 
 fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
@@ -1223,14 +1288,6 @@ fn is_fp_select_type(module: &Module, ty: TypeId) -> bool {
     }
 }
 
-fn is_fp_scalar_or_vector(module: &Module, ty: TypeId) -> bool {
-    match module.types.get(ty) {
-        Type::Float(_) => true,
-        Type::Vector { elem, .. } => matches!(module.types.get(*elem), Type::Float(_)),
-        _ => false,
-    }
-}
-
 /// For every type, whether it reaches a cycle through what it contains
 /// directly (array and vector elements, struct fields). One depth-first walk
 /// with an explicit stack covers every type: asking each named struct on its
@@ -1285,223 +1342,6 @@ fn types_reaching_a_cycle(types: &TypeTable) -> Vec<bool> {
         }
     }
     reaches
-}
-
-/// Whether `Intrinsic::isSignatureValid` accepts a function named like an
-/// intrinsic, as far as this port checks signatures.
-pub(crate) fn intrinsic_signature_is_valid(module: &Module, function: &Function) -> bool {
-    // A placeholder has no type yet.
-    if !module.types.is_valid(function.ty) {
-        return false;
-    }
-    let Type::Function { ret, params, .. } = module.types.get(function.ty) else {
-        return false;
-    };
-    let mut errors = Vec::new();
-    verify_intrinsic_signature(module, function, *ret, params, &mut errors);
-    errors.is_empty()
-}
-
-/// `Intrinsic::isSignatureValid`'s message for llvm.ctlz and llvm.cttz,
-/// `[llvm_anyint_ty] (LLVMMatchType<0>, llvm_i1_ty)`, or `None` when the
-/// signature is valid.
-pub(crate) fn bit_count_signature_error(
-    module: &Module,
-    ret: TypeId,
-    params: &[TypeId],
-    varargs: bool,
-) -> Option<String> {
-    let types = &module.types;
-    if !is_int_or_int_vector(module, ret) {
-        return Some(format!(
-            "intrinsic return type (overload type 0) expected any integer or integer vector, but got {}",
-            types.display(ret)
-        ));
-    }
-    if params.len() != 2 {
-        return Some(format!(
-            "intrinsic has incorrect number of args. Expected 2, but got {}",
-            params.len()
-        ));
-    }
-    if params[0] != ret {
-        return Some(format!(
-            "intrinsic argument 0 type (matching overload type 0) expected {}, but got {}",
-            types.display(ret),
-            types.display(params[0])
-        ));
-    }
-    if !matches!(types.get(params[1]), Type::Int(1)) {
-        return Some(format!(
-            "intrinsic argument 1 type expected i1, but got {}",
-            types.display(params[1])
-        ));
-    }
-    if varargs {
-        return Some("intrinsic was defined with variable arguments!".to_string());
-    }
-    None
-}
-
-fn intrinsic_base_is(name: &str, base: &str) -> bool {
-    name == base
-        || name
-            .strip_prefix(base)
-            .is_some_and(|rest| rest.starts_with('.'))
-}
-
-fn is_int_or_int_vector(module: &Module, ty: TypeId) -> bool {
-    match module.types.get(ty) {
-        Type::Int(_) | Type::Byte(_) => true,
-        Type::Vector { elem, .. } => module.types.get(*elem).int_bits().is_some(),
-        _ => false,
-    }
-}
-
-fn verify_intrinsic_signature(
-    module: &Module,
-    function: &Function,
-    ret: TypeId,
-    params: &[TypeId],
-    errors: &mut Vec<VerifyError>,
-) {
-    let name = module.name(function.name);
-    if !name.starts_with("llvm.") {
-        return;
-    }
-    let unary_math = [
-        "llvm.ceil",
-        "llvm.floor",
-        "llvm.trunc",
-        "llvm.round",
-        "llvm.roundeven",
-        "llvm.nearbyint",
-        "llvm.rint",
-        "llvm.sqrt",
-        "llvm.fabs",
-        "llvm.sin",
-        "llvm.cos",
-        "llvm.exp",
-        "llvm.exp2",
-        "llvm.log",
-        "llvm.log2",
-        "llvm.log10",
-    ];
-    if ["llvm.memset", "llvm.memcpy", "llvm.memmove"]
-        .iter()
-        .any(|base| intrinsic_base_is(name, base))
-    {
-        if params.len() != 4 {
-            errors.push(Error::verify(format!(
-                "intrinsic has incorrect number of args. Expected 4, but got {}",
-                params.len()
-            )));
-        }
-        return;
-    }
-    if unary_math.iter().any(|base| intrinsic_base_is(name, base)) {
-        if params.len() != 1 {
-            errors.push(Error::verify(format!(
-                "intrinsic has incorrect number of args. Expected 1, but got {}",
-                params.len()
-            )));
-        } else if ret != params[0] || !is_fp_scalar_or_vector(module, ret) {
-            errors.push(Error::verify(format!(
-                "intrinsic @{name} must take and return the same floating-point type"
-            )));
-        }
-        return;
-    }
-    if ["llvm.ctlz", "llvm.cttz"]
-        .iter()
-        .any(|base| intrinsic_base_is(name, base))
-    {
-        let varargs = matches!(
-            module.types.get(function.ty),
-            Type::Function { varargs: true, .. }
-        );
-        if let Some(message) = bit_count_signature_error(module, ret, params, varargs) {
-            errors.push(Error::verify(message));
-        }
-        return;
-    }
-    if ["llvm.umax", "llvm.umin", "llvm.smax", "llvm.smin"]
-        .iter()
-        .any(|base| intrinsic_base_is(name, base))
-    {
-        if params.len() != 2 {
-            errors.push(Error::verify(format!(
-                "intrinsic @{name} expects two arguments"
-            )));
-        } else if ret != params[0] || params[0] != params[1] || !is_int_or_int_vector(module, ret) {
-            errors.push(Error::verify(format!(
-                "intrinsic @{name} must use the same integer type for its return and arguments"
-            )));
-        }
-        return;
-    }
-    if name.starts_with("llvm.vector.reduce.fadd") {
-        let valid = params.len() == 2
-            && ret == params[0]
-            && matches!(module.types.get(params[1]), Type::Vector { elem, .. } if *elem == ret)
-            && is_fp_scalar_or_vector(module, ret);
-        if !valid {
-            errors.push(Error::verify(format!(
-                "intrinsic @{name} must take a scalar accumulator and a matching vector"
-            )));
-        }
-        return;
-    }
-    if name.starts_with("llvm.vector.deinterleave3") {
-        let Type::Struct { fields, .. } = module.types.get(ret) else {
-            errors.push(Error::verify(format!(
-                "intrinsic @{name} must return a struct of three vectors"
-            )));
-            return;
-        };
-        let Some((input_elem, input_len, input_scalable)) = (params.len() == 1)
-            .then(|| {
-                if let Type::Vector {
-                    elem,
-                    len,
-                    scalable,
-                } = module.types.get(params[0])
-                {
-                    Some((*elem, *len, *scalable))
-                } else {
-                    None
-                }
-            })
-            .flatten()
-        else {
-            errors.push(Error::verify(format!(
-                "intrinsic @{name} must take one vector argument"
-            )));
-            return;
-        };
-        if fields.len() != 3 || input_len % 3 != 0 {
-            errors.push(Error::verify(format!(
-                "intrinsic @{name} requires three output vectors and an input vector length divisible by 3"
-            )));
-            return;
-        }
-        let expected_len = input_len / 3;
-        let valid = fields.iter().all(|field| {
-            matches!(
-                module.types.get(*field),
-                Type::Vector {
-                    elem,
-                    len,
-                    scalable,
-                } if *elem == input_elem && *len == expected_len && *scalable == input_scalable
-            )
-        });
-        if !valid {
-            errors.push(Error::verify(format!(
-                "intrinsic @{name} output vectors must each be one third of the input vector"
-            )));
-        }
-    }
 }
 
 fn is_first_class_type(module: &Module, ty: TypeId) -> bool {
@@ -1854,30 +1694,6 @@ fn verify_masked_memory_alignment(module: &Module, data: &CallData, errors: &mut
         errors.push(Error::verify(
             "invalid alignment argument for masked memory intrinsic",
         ));
-    }
-}
-
-/// Verifier::visitIntrinsicCall for `llvm.is.fpclass`: the test mask has
-/// only the ten FPClassTest bits. C++ reports it with no value after it.
-fn verify_is_fpclass_mask(module: &Module, data: &CallData, errors: &mut Vec<VerifyError>) {
-    let OperandKind::Function(id) = data.callee.kind() else {
-        return;
-    };
-    let Some(function) = module.functions.try_get(id) else {
-        return;
-    };
-    if !intrinsic_base_is(module.name(function.name), "llvm.is.fpclass") {
-        return;
-    }
-    let Some(OperandKind::Const(mask)) = data.args.get(1).map(|arg| arg.kind()) else {
-        return;
-    };
-    if let ConstKind::Int(value) = module.constant(mask).kind
-        && value & !0x3ff != 0
-    {
-        errors.push(without_dump(Error::verify(
-            "unsupported bits for llvm.is.fpclass test mask",
-        )));
     }
 }
 
@@ -2743,7 +2559,7 @@ fn verify_instruction(
                 };
                 if verify_call_attributes(module, &call, checked, errors) {
                     verify_masked_memory_alignment(module, data, errors);
-                    verify_is_fpclass_mask(module, data, errors);
+                    verify_intrinsic_call(module, data, errors);
                     verify_inline_asm_call(module, function, inst_id, inst, checked, errors);
                     verify_call_result(module, data, errors);
                 }
@@ -2871,7 +2687,7 @@ fn verify_instruction(
                     tail: TailKind::None,
                 };
                 if verify_call_attributes(module, &call, checked, errors) {
-                    verify_is_fpclass_mask(module, data, errors);
+                    verify_intrinsic_call(module, data, errors);
                     verify_inline_asm_call(module, function, inst_id, inst, checked, errors);
                     verify_call_result(module, data, errors);
                 }

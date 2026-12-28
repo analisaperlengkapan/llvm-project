@@ -118,9 +118,6 @@ fn old_name(name: &str) -> bool {
     let Some(rest) = name.strip_prefix("llvm.aarch64.sve.") else {
         return false;
     };
-    if rest == "ld2.sret" || rest == "ld3.sret" || rest == "ld4.sret" {
-        return true;
-    }
     if let Some(ld) = rest.strip_prefix("ld") {
         let mut chars = ld.chars();
         if matches!(chars.next(), Some('2' | '3' | '4')) {
@@ -151,7 +148,7 @@ fn ld_count(rest: &str) -> Option<usize> {
         _ => return None,
     };
     let tail = &rest[1..];
-    (tail.is_empty() || tail.starts_with(".nxv") || tail.starts_with(".sret")).then_some(n)
+    (tail.is_empty() || tail.starts_with(".nxv")).then_some(n)
 }
 
 pub(crate) fn upgrade_aarch64_intrinsics(module: &mut Module) {
@@ -583,9 +580,7 @@ pub(crate) fn upgrade_aarch64_intrinsics(module: &mut Module) {
         }
     }
 
-    for function in module.functions.values_mut() {
-        function.flush_inst_replacements();
-    }
+    module.flush_inst_replacements();
     // Most modules have no old intrinsic to retire: scan for callers only
     // when one does.
     if !old_ids.is_empty() {

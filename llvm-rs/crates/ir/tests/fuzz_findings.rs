@@ -62,14 +62,6 @@ fn an_nvvm_upgrade_that_reads_a_missing_argument_rejects_the_module() {
             "call to @llvm.nvvm.atomic.cas.gen.i.sys.i32 has no argument 2",
         ),
         (
-            "declare void @llvm.nvvm.cp.async.bulk.global.to.shared.cluster()\n\
-             define void @f() {\n\
-               call void @llvm.nvvm.cp.async.bulk.global.to.shared.cluster()\n\
-               ret void\n\
-             }\n",
-            "call to @llvm.nvvm.cp.async.bulk.global.to.shared.cluster has no argument 0",
-        ),
-        (
             "declare i32 @llvm.nvvm.ldg.global.i.i32.p0(ptr)\n\
              define i32 @f(ptr %p) {\n\
                %r = call i32 @llvm.nvvm.ldg.global.i.i32.p0(ptr %p)\n\
@@ -82,6 +74,18 @@ fn an_nvvm_upgrade_that_reads_a_missing_argument_rejects_the_module() {
         let error = parse_error(source);
         assert!(error.contains(expected), "{error}");
     }
+    // An intrinsic that kept its name is an old one only with the old types.
+    let source = "declare void @llvm.nvvm.cp.async.bulk.global.to.shared.cluster()\n\
+                  define void @f() {\n\
+                    call void @llvm.nvvm.cp.async.bulk.global.to.shared.cluster()\n\
+                    ret void\n\
+                  }\n";
+    let module = parse_module(source).expect("parses");
+    let errors = verify_module(&module).expect_err("no signature of the intrinsic");
+    assert_eq!(
+        errors[0].message,
+        "intrinsic has incorrect number of args. Expected 9, but got 0"
+    );
 }
 
 #[test]

@@ -25,11 +25,13 @@ use crate::inst::{
     LandingPadClause, MetadataAttachment, OperandBundle, SyncScope, TailKind, alignment,
     append_metadata_attachment, merge_metadata_attachments,
 };
+use crate::intrinsic_legacy::{is_upgraded_signature, replacement_overloads};
+use crate::intrinsic_types::{Intrinsic, MangledName};
 use crate::linkage::{Linkage, Visibility};
 use crate::module::{
     CodeModel, ComdatSelection, DllStorageClass, Global, GlobalId, GlobalKind, Metadata,
-    MetadataId, MetadataOperand, Module, ThreadLocal, UseListOrder as ModuleUseListOrder,
-    UseListTarget, canonicalize_section_name, operand_const_id,
+    MetadataId, MetadataOperand, Module, Replacement, ThreadLocal,
+    UseListOrder as ModuleUseListOrder, UseListTarget, canonicalize_section_name, operand_const_id,
 };
 use crate::names::{
     decode_name_bytes, quote_bytes, unescape_lexed_bytes, unescape_lexed_name, write_quoted_bytes,
@@ -266,30 +268,46 @@ fn finish_parsed_module(
     parser.module.renumber_unnamed_locals();
     parser.module.assign_unnamed_slots();
     parser.module.use_list_orders = parser.finalize_uselistorder();
+    let mut written_declarations = Vec::new();
+    // A call can name a variable, which has the use then.
+    let mut variables: FastHashSet<FuncId> = FastHashSet::default();
+    parser.implicit_functions.retain(|id, symbol| {
+        let is_variable = parser
+            .module
+            .global_named(*symbol)
+            .is_some_and(|id| parser.module.types.is_valid(parser.module.globals[id].ty));
+        if is_variable {
+            variables.insert(*id);
+        }
+        !is_variable
+    });
     if has_intrinsics {
+        written_declarations =
+            written_intrinsic_declarations(&parser.module, &parser.implicit_functions);
+        crate::struct_returns::upgrade_undeclared_struct_returns(
+            &mut parser.module,
+            parser.implicit_functions.keys().copied(),
+        );
+    }
+    let mut unique_names = UniqueNames::default();
+    let unmatched_intrinsics = if has_intrinsics {
         // LLParser's validateEndOfModule declares an intrinsic called before
         // any declaration once per call, from that call's own type.
         resolve_implicit_intrinsics(
             &mut parser.module,
             &mut parser.implicit_functions,
             &parser.implicit_spans,
-        )?;
-    }
-    let legacy_declarations = if has_intrinsics {
-        collect_legacy_intrinsic_declarations(&parser.module)
+            &mut unique_names,
+        )?
     } else {
         Vec::new()
     };
-    let original_order: FastHashMap<FuncId, u32> = if has_intrinsics {
-        parser
-            .module
-            .functions
-            .iter()
-            .map(|(id, _)| (id, parser.module.function_order_of(id)))
-            .collect()
-    } else {
-        FastHashMap::default()
-    };
+    let mut undeclared = Vec::new();
+    if has_intrinsics {
+        crate::struct_returns::upgrade_struct_returns(&mut parser.module);
+        undeclared = declared_intrinsics(&parser.module, &parser.implicit_functions);
+    }
+    let first_new = parser.module.functions.len();
     // The upgrade passes below rewrite intrinsic functions by name, so each
     // runs only when a function name has a spelling it rewrites. The names
     // are few; a search of the whole source per pass would read it 45 times.
@@ -305,7 +323,7 @@ fn finish_parsed_module(
     }
     let declares = |spelling: &str| intrinsic_names.contains(spelling);
     if has_intrinsics {
-        upgrade_ctlz_signatures(&mut parser.module, &parser.implicit_functions)?;
+        upgrade_ctlz_signatures(&mut parser.module)?;
         if declares("llvm.flt.rounds")
             || declares("llvm.aarch64.neon.addp")
             || declares("llvm.aarch64.sve.rev")
@@ -368,6 +386,7 @@ fn finish_parsed_module(
             || declares("llvm.wasm.dot")
             || declares("llvm.wasm.fma")
             || declares("llvm.wasm.fms")
+            || declares(".thread.pointer")
         {
             upgrade_target_names(&mut parser.module);
         }
@@ -395,76 +414,27 @@ fn finish_parsed_module(
     strip_invalid_tbaa(&mut parser.module);
     parser.module.upgrade_alias_scope_domains();
     if has_intrinsics {
-        // Each legacy declaration is looked up again after remangling, by the
-        // name it is remangled to: for ctlz and cttz, the one derived from the
-        // upgraded type.
+        redeclare_upgraded_intrinsics(&mut parser.module, &written_declarations);
+        remangle_intrinsic_declarations(&mut parser.module, &mut unique_names);
+        free_intrinsic_names(
+            &mut parser.module,
+            &written_declarations,
+            &variables,
+            &mut unique_names,
+        );
         upgrade_intrinsic_declarations(&mut parser.module);
-    }
-    let legacy_targets: Vec<(FuncId, Symbol)> = legacy_declarations
-        .iter()
-        .map(|id| {
-            let function = &parser.module.functions[*id];
-            let canonical = bit_count_base(parser.module.name(function.name))
-                .and_then(|base| bit_count_canonical_name(&parser.module, base, function.ty));
-            let target = match canonical {
-                Some(canonical) => parser.module.intern(&canonical),
-                None => function.name,
-            };
-            (*id, target)
-        })
-        .collect();
-    if has_intrinsics {
-        remangle_intrinsic_declarations(&mut parser.module);
-        upgrade_intrinsic_declarations(&mut parser.module);
+        check_unmatched_intrinsics(&parser.module, unmatched_intrinsics)?;
     }
     let implicit_functions = std::mem::take(&mut parser.implicit_functions);
-    if !implicit_functions.is_empty() {
+    if !implicit_functions.is_empty() || !written_declarations.is_empty() {
         parser.module.assign_missing_function_order();
-        let mut groups: FastHashMap<Symbol, Vec<FuncId>> = FastHashMap::default();
-        for (id, requested) in implicit_functions {
-            let function = &parser.module.functions[id];
-            if !parser.module.types.is_valid(function.ty)
-                || !(function.is_placeholder || function.is_declaration)
-            {
-                continue;
-            }
-            groups.entry(requested).or_default().push(id);
-        }
-        let mut requested: Vec<Symbol> = groups.keys().copied().collect();
-        requested.sort_by(|a, b| parser.module.name(*a).cmp(parser.module.name(*b)));
-        for symbol in requested {
-            if is_legacy_intrinsic_name(parser.module.name(symbol)) {
-                continue;
-            }
-            let mut ids = groups.remove(&symbol).expect("group exists");
-            ids.sort_by_key(|id| id.index());
-            for id in ids.into_iter().rev() {
-                parser.module.move_function_to_end(id);
-            }
-        }
-    }
-    let legacy_set: FastHashSet<FuncId> = legacy_declarations.iter().copied().collect();
-    let mut legacy_ids: Vec<(u32, FuncId)> = legacy_targets
-        .into_iter()
-        .filter_map(|(old, target)| {
-            let id = parser
-                .module
-                .function_named(target)
-                .or_else(|| (!parser.module.functions[old].is_placeholder).then_some(old))?;
-            // A legacy declaration that collapses onto a pre-existing canonical
-            // declaration must not move that declaration.
-            if original_order.contains_key(&id) && !legacy_set.contains(&id) {
-                return None;
-            }
-            Some((old.index() as u32, id))
-        })
-        .collect();
-    legacy_ids.sort_by_key(|(order, _)| *order);
-    let mut moved: FastHashSet<FuncId> = FastHashSet::default();
-    for (_, id) in legacy_ids {
-        if moved.insert(id) {
-            parser.module.move_function_to_end(id);
-        }
+        order_new_declarations(
+            &mut parser.module,
+            implicit_functions,
+            &written_declarations,
+            &undeclared,
+            first_new,
+        );
     }
     if parser.drop_invalid_debug_info {
         parser.module.drop_invalid_debug_records();
@@ -474,162 +444,245 @@ fn finish_parsed_module(
     Ok(parser.module)
 }
 
-/// Declarations that `UpgradeIntrinsicFunction` rewrites are appended to the
-/// module after parsing. Collect them before the upgrade passes change their
-/// signatures so the writer can preserve that order.
-fn collect_legacy_intrinsic_declarations(module: &Module) -> Vec<FuncId> {
-    let mut ids: Vec<FuncId> = module
+/// An intrinsic declaration as the module has it before the upgrades.
+struct WrittenDeclaration {
+    id: FuncId,
+    name: Symbol,
+    ty: TypeId,
+    /// Its place among the functions.
+    order: u32,
+}
+
+/// The intrinsics the module declares, in module order. Those LLParser
+/// declares for a call are not among them.
+fn written_intrinsic_declarations(
+    module: &Module,
+    implicit: &FastHashMap<FuncId, Symbol>,
+) -> Vec<WrittenDeclaration> {
+    let mut declarations: Vec<WrittenDeclaration> = module
         .functions
         .iter()
-        .filter(|(_, function)| function.is_declaration)
-        .filter(|(_, function)| {
-            let name = module.name(function.name);
-            let params = function.param_count();
-            if bit_count_needs_upgrade(module, function, false) {
-                return true;
-            }
-            if name == "llvm.coro.end" && params == 2 {
-                return true;
-            }
-            if name.starts_with("llvm.experimental.gc.get.pointer.base.")
-                && name.ends_with(".p0.p0")
-            {
-                return true;
-            }
-            if (name.starts_with("llvm.lifetime.start") || name.starts_with("llvm.lifetime.end"))
-                && (params == 2 || name.ends_with(".i64"))
-            {
-                return true;
-            }
-            if name.starts_with("llvm.objectsize.") && matches!(params, 2 | 3) {
-                return true;
-            }
-            if name.starts_with("llvm.masked.") {
-                let last = name.rsplit('.').next().unwrap_or("");
-                let pointer_suffix = last.strip_prefix('p').is_some_and(|digits| {
-                    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-                }) || (last.starts_with('v')
-                    && last.split_once('p').is_some_and(|(_, digits)| {
-                        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-                    }));
-                if params == 4 || !pointer_suffix {
-                    return true;
-                }
-            }
-            if name.starts_with("llvm.ptr.annotation.") && params == 4 {
-                return true;
-            }
-            let last = name.rsplit('.').next().unwrap_or("");
-            let pointer_suffix = last.strip_prefix('p').is_some_and(|digits| {
-                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-            });
-            if (name.starts_with("llvm.invariant.start") || name.starts_with("llvm.invariant.end"))
-                && params >= 2
-                && !pointer_suffix
-            {
-                return true;
-            }
-            if name.starts_with("llvm.experimental.gc.get.pointer.base") && !pointer_suffix {
-                return true;
-            }
-            is_legacy_nvvm_intrinsic(name, params)
+        .filter(|(id, function)| {
+            function.is_declaration
+                && module.types.is_valid(function.ty)
+                && module.name(function.name).starts_with("llvm.")
+                && !implicit.contains_key(id)
         })
-        .map(|(id, _)| id)
+        .map(|(id, function)| WrittenDeclaration {
+            id,
+            name: function.name,
+            ty: function.ty,
+            order: module.function_order_of(id),
+        })
         .collect();
-    ids.sort_by_key(|id| id.index());
-    ids
+    declarations.sort_by_key(|declaration| (declaration.order, declaration.id.index()));
+    declarations
 }
 
-fn is_legacy_intrinsic_name(name: &str) -> bool {
-    name.starts_with("llvm.wasm.laneselect")
-}
-
-fn is_legacy_nvvm_intrinsic(name: &str, params: usize) -> bool {
-    let Some(rest) = name.strip_prefix("llvm.nvvm.") else {
-        return false;
+fn overloads_of_replacement(
+    module: &mut Module,
+    declaration: &WrittenDeclaration,
+) -> Option<Vec<TypeId>> {
+    let Type::Function { ret, params, .. } = module.types.get(declaration.ty).clone() else {
+        return None;
     };
-    if params == 1 && matches!(rest, "brev32" | "brev64" | "clz.i" | "popc.i") {
-        return true;
+    let name = module.interner.resolve(declaration.name);
+    replacement_overloads(&mut module.types, name, ret, &params)
+}
+
+/// Gives what replaced an old declaration the type of the new intrinsic, as
+/// `getOrInsertDeclaration` does, where the old one had other wrong types.
+fn redeclare_upgraded_intrinsics(module: &mut Module, written: &[WrittenDeclaration]) {
+    let mut old: Vec<(&WrittenDeclaration, Vec<TypeId>)> = Vec::new();
+    for declaration in written {
+        if let Some(overloads) = overloads_of_replacement(module, declaration) {
+            old.push((declaration, overloads));
+        }
     }
-    if params == 2
-        && matches!(
-            rest,
-            "max.s"
-                | "max.i"
-                | "max.ll"
-                | "min.s"
-                | "min.i"
-                | "min.ll"
-                | "max.us"
-                | "max.ui"
-                | "max.ull"
-                | "min.us"
-                | "min.ui"
-                | "min.ull"
-        )
-    {
-        return true;
+    if old.is_empty() {
+        return;
     }
-    if let Some(suffix) = rest.strip_prefix("abs.") {
-        return matches!(suffix, "i" | "ll" | "bf16" | "bf16x2");
+    let replaced = module.replaced_declarations();
+    for (declaration, overloads) in old {
+        let id = replaced.get(&declaration.id).copied();
+        let id = id.unwrap_or(declaration.id);
+        let function = &module.functions[id];
+        if let Some(intrinsic) = Intrinsic::lookup(module.name(function.name))
+            && intrinsic
+                .match_signature(&module.types, function.ty)
+                .is_err()
+            && let Some(ty) = intrinsic.function_type(&mut module.types, &overloads)
+        {
+            module.redeclare_function(id, ty);
+        }
     }
-    if let Some(suffix) = rest.strip_prefix("fabs.") {
-        return matches!(suffix, "f" | "ftz.f" | "d");
-    }
-    if let Some(suffix) = rest.strip_prefix("ex2.approx.") {
-        return matches!(suffix, "f" | "ftz.f" | "d" | "f16x2");
-    }
-    if let Some(suffix) = rest.strip_prefix("atomic.load.") {
-        return suffix.starts_with("add.f32.p")
-            || suffix.starts_with("add.f64.p")
-            || suffix.starts_with("inc.32.p")
-            || suffix.starts_with("dec.32.p");
-    }
-    if let Some(suffix) = rest.strip_prefix("atomic.") {
-        return [
-            "add.gen.",
-            "exch.gen.",
-            "max.gen.",
-            "min.gen.",
-            "inc.gen.",
-            "dec.gen.",
-            "and.gen.",
-            "or.gen.",
-            "xor.gen.",
-            "cas.gen.",
-        ]
+}
+
+/// Renames the variables and aliases whose name an upgraded declaration took.
+/// `variables` are not declarations, but what calls of a variable name.
+fn free_intrinsic_names(
+    module: &mut Module,
+    written: &[WrittenDeclaration],
+    variables: &FastHashSet<FuncId>,
+    unique: &mut UniqueNames,
+) {
+    let mut taken: Vec<(GlobalId, FuncId)> = module
+        .functions
         .iter()
-        .any(|prefix| suffix.starts_with(prefix));
+        .filter(|(id, function)| {
+            let name = module.name(function.name);
+            function.is_declaration
+                && module.types.is_valid(function.ty)
+                && name.starts_with("llvm.")
+                && !variables.contains(id)
+        })
+        .filter_map(|(id, function)| Some((module.global_named(function.name)?, id)))
+        // A use of the function before its declaration left a placeholder.
+        .filter(|(global, _)| module.types.is_valid(module.globals[*global].ty))
+        .collect();
+    if taken.is_empty() {
+        return;
     }
-    if let Some(suffix) = rest.strip_prefix("bitcast.") {
-        return matches!(suffix, "f2i" | "i2f" | "ll2d" | "d2ll");
+    taken.sort_by_key(|(_, id)| id.index());
+    // remangleIntrinsicFunction gives a variable another name than
+    // getOrInsertDeclaration, which then fails an assertion (divergence
+    // D-0026).
+    let replaced = module.replaced_declarations();
+    let mut remangled: FastHashSet<FuncId> = FastHashSet::default();
+    for declaration in written {
+        let name = module.name(declaration.name);
+        let id = replaced.get(&declaration.id).copied();
+        let id = id.unwrap_or(declaration.id);
+        let is_same = Intrinsic::lookup(name).is_some_and(|intrinsic| {
+            Intrinsic::lookup(module.name(module.functions[id].name)) == Some(intrinsic)
+        });
+        if is_same && overloads_of_replacement(module, declaration).is_none() {
+            remangled.insert(id);
+        }
     }
-    if let Some(suffix) = rest.strip_prefix("rotate.") {
-        return matches!(suffix, "b32" | "b64" | "right.b64");
+    for (global, id) in taken {
+        let suffix = if remangled.contains(&id) {
+            "renamed"
+        } else {
+            "invalid"
+        };
+        let name = format!("{}.{suffix}", module.name(module.functions[id].name));
+        let name = unique.take(module, &name);
+        module.rename_global(global, name);
     }
-    if rest.starts_with("ptr.gen.to.") || (rest.starts_with("ptr.") && rest.contains(".to.gen")) {
-        return true;
+}
+
+/// The undeclared intrinsics that got a declaration of the right type.
+fn declared_intrinsics(
+    module: &Module,
+    implicit: &FastHashMap<FuncId, Symbol>,
+) -> Vec<WrittenDeclaration> {
+    implicit
+        .keys()
+        .map(|&id| (id, &module.functions[id]))
+        .filter(|(_, function)| {
+            module.types.is_valid(function.ty)
+                && Intrinsic::lookup(module.name(function.name)).is_some_and(|intrinsic| {
+                    let signature = intrinsic.match_signature(&module.types, function.ty);
+                    signature.is_ok()
+                })
+        })
+        .map(|(id, function)| WrittenDeclaration {
+            id,
+            name: function.name,
+            ty: function.ty,
+            order: module.function_order_of(id),
+        })
+        .collect()
+}
+
+/// Puts the declarations that the source does not have where C++ has them,
+/// after the others. LLParser first declares the undeclared intrinsics, by
+/// name. Then it goes over the functions in order and adds what replaces each
+/// at the end, unless the module has a function of that name and type.
+/// `declared` are the undeclared ones that are intrinsics now, as LLParser
+/// declares them, and `first_new` is the first function that the upgrades made.
+fn order_new_declarations(
+    module: &mut Module,
+    implicit: FastHashMap<FuncId, Symbol>,
+    written: &[WrittenDeclaration],
+    declared: &[WrittenDeclaration],
+    first_new: usize,
+) {
+    let mut replacements: FastHashMap<FuncId, Vec<Replacement>> = FastHashMap::default();
+    for replacement in module.take_replaced_functions() {
+        let calls = replacements.entry(replacement.old).or_default();
+        calls.push(replacement);
     }
-    if let Some(suffix) = rest.strip_prefix("ldg.global.") {
-        return suffix.starts_with("i.") || suffix.starts_with("f.") || suffix.starts_with("p.");
+    let places: FastHashMap<FuncId, u32> = written
+        .iter()
+        .map(|declaration| (declaration.id, declaration.order))
+        .collect();
+    let mut implicit: Vec<(FuncId, Symbol)> = implicit.into_iter().collect();
+    implicit.sort_by(|(left, left_name), (right, right_name)| {
+        let names = module.name(*left_name).cmp(module.name(*right_name));
+        names.then(right.index().cmp(&left.index()))
+    });
+    let is_replaced = |declaration: &WrittenDeclaration| {
+        let function = &module.functions[declaration.id];
+        function.name != declaration.name || function.ty != declaration.ty
+    };
+    // The second pass also replaces what the first one declared.
+    let again: FastHashSet<FuncId> = declared
+        .iter()
+        .filter(|declaration| is_replaced(declaration))
+        .map(|declaration| declaration.id)
+        .collect();
+    let (again, mut order): (Vec<FuncId>, Vec<FuncId>) = implicit
+        .into_iter()
+        .map(|(id, _)| id)
+        .partition(|id| again.contains(id));
+    let replaced = written
+        .iter()
+        .filter(|declaration| is_replaced(declaration));
+    order.extend(replaced.map(|declaration| declaration.id));
+    order.extend(again);
+    let to_move: FastHashSet<FuncId> = order.iter().copied().collect();
+    let mut seen: FastHashSet<FuncId> = FastHashSet::default();
+    for id in order {
+        // One upgrade can replace what an earlier one made.
+        let mut pending = vec![id];
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if !module.types.is_valid(module.functions[id].ty) {
+                // C++ walks the uses newest first. Those before the
+                // declaration are the oldest, and their order was reversed
+                // when the declaration took them from a forward reference.
+                let mut calls = replacements.remove(&id).unwrap_or_default();
+                let place = places.get(&id).copied().unwrap_or(0);
+                calls.sort_by_key(|replacement| {
+                    let caller = replacement.caller;
+                    let caller = caller.map_or(u32::MAX, |id| module.function_order_of(id));
+                    if caller < place {
+                        (true, caller, replacement.call)
+                    } else {
+                        (false, u32::MAX - caller, u32::MAX - replacement.call)
+                    }
+                });
+                pending.extend(calls.iter().rev().map(|replacement| replacement.new));
+            } else if to_move.contains(&id) || id.index() >= first_new {
+                module.move_function_to_end(id);
+            }
+        }
     }
-    matches!(
-        rest,
-        "barrier0"
-            | "barrier.n"
-            | "barrier.sync.cnt"
-            | "barrier.sync"
-            | "barrier"
-            | "bar.sync"
-            | "barrier0.popc"
-            | "barrier0.and"
-            | "barrier0.or"
-            | "clz.ll"
-            | "popc.ll"
-            | "h2f"
-            | "swap.lo.hi.b64"
-            | "tanh.approx.f32"
-    )
+}
+
+/// The name of an intrinsic's declaration with the type of `function`, when
+/// that is a valid one.
+fn canonical_intrinsic_name(module: &Module, function: &Function) -> Option<MangledName> {
+    if !module.types.is_valid(function.ty) {
+        return None;
+    }
+    let intrinsic = Intrinsic::lookup(module.name(function.name))?;
+    let overloads = intrinsic.match_signature(&module.types, function.ty).ok()?;
+    Some(intrinsic.mangled_name(&module.types, &overloads))
 }
 
 fn resolve_global_attr_groups(parser: &mut Parser<'_>) -> core::result::Result<(), ParseError> {
@@ -738,32 +791,25 @@ fn llparser_type_string(types: &crate::ty::TypeTable, ty: TypeId) -> String {
     format!("{name} = type {body}")
 }
 
-fn minmax_type_suffix(types: &crate::ty::TypeTable, ty: &Type) -> Option<String> {
-    match ty {
-        Type::Int(bits) | Type::Byte(bits) => Some(format!("i{bits}")),
-        Type::Vector {
-            elem,
-            len,
-            scalable,
-        } => {
-            let bits = types.get(*elem).int_bits()?;
-            Some(if *scalable {
-                format!("nxv{len}i{bits}")
-            } else {
-                format!("v{len}i{bits}")
-            })
-        }
-        _ => None,
-    }
+pub fn mangle_type(types: &crate::ty::TypeTable, ty: TypeId) -> String {
+    let mut out = String::new();
+    push_mangled_type(types, ty, &mut out);
+    out
 }
 
-pub fn mangle_type(types: &crate::ty::TypeTable, ty: TypeId) -> String {
+/// Appends what `mangle_type` returns, and tells whether a struct without a
+/// name is in it. Such a name fits several types: see [`UniqueNames`].
+pub(crate) fn push_mangled_type(
+    types: &crate::ty::TypeTable,
+    ty: TypeId,
+    out: &mut String,
+) -> bool {
     enum Item {
         Type(TypeId),
         Text(&'static str),
         U64(u64),
     }
-    let mut out = String::new();
+    let mut has_unnamed = false;
     let mut stack = Vec::with_capacity(8);
     stack.push(Item::Type(ty));
     while let Some(item) = stack.pop() {
@@ -771,9 +817,13 @@ pub fn mangle_type(types: &crate::ty::TypeTable, ty: TypeId) -> String {
             Item::Type(ty) => match types.get(ty) {
                 Type::Void => out.push_str("isVoid"),
                 Type::Metadata => out.push_str("Metadata"),
-                Type::Int(bits) | Type::Byte(bits) => {
+                Type::Int(bits) => {
                     out.push('i');
-                    write_u64(&mut out, u64::from(*bits));
+                    write_u64(out, u64::from(*bits));
+                }
+                Type::Byte(bits) => {
+                    out.push('b');
+                    write_u64(out, u64::from(*bits));
                 }
                 Type::Float(kind) => out.push_str(match kind {
                     FloatKind::Half => "f16",
@@ -786,11 +836,11 @@ pub fn mangle_type(types: &crate::ty::TypeTable, ty: TypeId) -> String {
                 }),
                 Type::Pointer(addrspace) => {
                     out.push('p');
-                    write_u64(&mut out, u64::from(*addrspace));
+                    write_u64(out, u64::from(*addrspace));
                 }
                 Type::Array { elem, len } => {
                     out.push('a');
-                    write_u64(&mut out, *len);
+                    write_u64(out, *len);
                     stack.push(Item::Type(*elem));
                 }
                 Type::Vector {
@@ -802,14 +852,18 @@ pub fn mangle_type(types: &crate::ty::TypeTable, ty: TypeId) -> String {
                         out.push_str("nx");
                     }
                     out.push('v');
-                    write_u64(&mut out, u64::from(*len));
+                    write_u64(out, u64::from(*len));
                     stack.push(Item::Type(*elem));
                 }
                 Type::Struct {
                     name: Some(name), ..
                 } => {
                     out.push_str("s_");
-                    out.push_str(name);
+                    if is_unnamed_struct(name) {
+                        has_unnamed = true;
+                    } else {
+                        out.push_str(name);
+                    }
                     out.push('s');
                 }
                 Type::Struct { fields, .. } => {
@@ -850,10 +904,17 @@ pub fn mangle_type(types: &crate::ty::TypeTable, ty: TypeId) -> String {
                 Type::Label | Type::Token | Type::X86Mmx | Type::Opaque => {}
             },
             Item::Text(text) => out.push_str(text),
-            Item::U64(value) => write_u64(&mut out, value),
+            Item::U64(value) => write_u64(out, value),
         }
     }
-    out
+    has_unnamed
+}
+
+/// Whether a struct type with this name was written without one. It is
+/// numbered then.
+fn is_unnamed_struct(name: &str) -> bool {
+    name.starts_with(crate::ty::UNNAMED_TYPE_PREFIX)
+        || !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// Returns the number of bytes at the start of `text` that spell the mangled
@@ -893,8 +954,12 @@ pub fn mangle_type_matches(types: &crate::ty::TypeTable, ty: TypeId, text: &str)
             Item::Type(ty) => match types.get(ty) {
                 Type::Void => consume(text, &mut pos, "isVoid")?,
                 Type::Metadata => consume(text, &mut pos, "Metadata")?,
-                Type::Int(bits) | Type::Byte(bits) => {
+                Type::Int(bits) => {
                     consume(text, &mut pos, "i")?;
+                    consume_u64(text, &mut pos, u64::from(*bits))?;
+                }
+                Type::Byte(bits) => {
+                    consume(text, &mut pos, "b")?;
                     consume_u64(text, &mut pos, u64::from(*bits))?;
                 }
                 Type::Float(kind) => consume(
@@ -3027,81 +3092,11 @@ fn bit_count_base(name: &str) -> Option<&'static str> {
     })
 }
 
-/// The name `remangleIntrinsicFunction` gives a declaration of `base`
-/// (llvm.ctlz or llvm.cttz) of type `ty`: `<base>.<T>`, derived from the
-/// overload type. It renames only a valid signature, `T (T, i1)` with T an
-/// integer or integer vector and no varargs, so any other type has none.
-fn bit_count_canonical_name(module: &Module, base: &str, ty: TypeId) -> Option<String> {
-    if !module.types.is_valid(ty) {
-        return None;
-    }
-    let Type::Function {
-        ret,
-        params,
-        varargs: false,
-    } = module.types.get(ty)
-    else {
-        return None;
-    };
-    let [value, flag] = params.as_slice() else {
-        return None;
-    };
-    let integer = match module.types.get(*value) {
-        Type::Int(_) => true,
-        Type::Vector { elem, .. } => matches!(module.types.get(*elem), Type::Int(_)),
-        _ => false,
-    };
-    (value == ret && integer && matches!(module.types.get(*flag), Type::Int(1)))
-        .then(|| format!("{base}.{}", mangle_type(&module.types, *value)))
-}
-
-/// The intrinsic that LLParser declares once per call type when a call names
-/// it, with or without a type suffix, before any declaration.
-fn split_intrinsic_base(name: &str) -> Option<&'static str> {
-    bit_count_base(name).or_else(|| {
-        ["llvm.stepvector", "llvm.vscale"].into_iter().find(|base| {
-            name.strip_prefix(base)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-        })
-    })
-}
-
-/// The name of the declaration LLParser makes for a call of `base` with
-/// function type `ty`, or `None` when the signature is not valid.
-/// `llvm.vscale` is `T ()` with T an integer, and `llvm.stepvector` is
-/// `T ()` with T a vector of integers.
-fn split_intrinsic_name(module: &Module, base: &str, ty: TypeId) -> Option<String> {
-    if bit_count_base(base).is_some() {
-        return bit_count_canonical_name(module, base, ty);
-    }
-    if !module.types.is_valid(ty) {
-        return None;
-    }
-    let Type::Function {
-        ret,
-        params,
-        varargs: false,
-    } = module.types.get(ty)
-    else {
-        return None;
-    };
-    let valid = match module.types.get(*ret) {
-        Type::Int(_) => base == "llvm.vscale",
-        Type::Vector { elem, .. } => {
-            base == "llvm.stepvector" && matches!(module.types.get(*elem), Type::Int(_))
-        }
-        _ => false,
-    };
-    (valid && params.is_empty()).then(|| format!("{base}.{}", mangle_type(&module.types, *ret)))
-}
-
 /// Whether a declaration of llvm.ctlz or llvm.cttz with `function`'s
 /// type is one C++ upgrades: `UpgradeIntrinsicFunction` replaces a
 /// one-argument declaration, and `remangleIntrinsicFunction` a valid
-/// `T (T, i1)` one whose name is not the one derived from T. LLParser
-/// declares an undeclared one for each call, so its one-argument calls are
-/// upgraded too.
-fn bit_count_needs_upgrade(module: &Module, function: &Function, implicit: bool) -> bool {
+/// `T (T, i1)` one whose name is not the one derived from T.
+fn bit_count_needs_upgrade(module: &Module, function: &Function) -> bool {
     let name = module.name(function.name);
     let Some(base) = bit_count_base(name) else {
         return false;
@@ -3119,50 +3114,146 @@ fn bit_count_needs_upgrade(module: &Module, function: &Function, implicit: bool)
         [_] => name != base,
         // remangleIntrinsicFunction needs a valid signature: an integer or
         // integer vector, and no varargs.
-        [_, _] => bit_count_canonical_name(module, base, function.ty)
-            .is_some_and(|canonical| implicit || name != canonical),
+        [_, _] => canonical_intrinsic_name(module, function)
+            .is_some_and(|canonical| name != canonical.text),
         _ => false,
     }
 }
 
-/// LLParser's validateEndOfModule for the intrinsics of
-/// [`split_intrinsic_base`] called before any declaration: each call is
-/// resolved on its own, from its own function type, and gets the declaration
-/// named for its overload type T.
+/// A call of an undeclared intrinsic with a type that is no signature of it.
+/// An upgrade may still replace the call; else `message` is LLParser's error.
+struct UnmatchedIntrinsic {
+    id: FuncId,
+    message: String,
+    span: Span,
+}
+
+/// An undeclared intrinsic and what each of its calls needs.
+struct ImplicitIntrinsic {
+    /// The forward reference that the calls use.
+    id: FuncId,
+    requested: Symbol,
+    calls: Vec<((FuncId, crate::inst::InstId), IntrinsicTarget)>,
+    /// The message for each type that is no signature of the intrinsic.
+    errors: Vec<(TypeId, String)>,
+    /// The forward reference can become the only declaration.
+    keeps_declaration: bool,
+}
+
+/// The names that LLVM ends with a number: those `Value::setName` gives a
+/// function whose wanted name is taken, and those of intrinsics on a struct
+/// without a name (`Module::getUniqueIntrinsicName`).
+#[derive(Default)]
+struct UniqueNames {
+    /// The symbol table counts its attempts over all names.
+    last: u64,
+    /// The number after the last one that a mangled name got.
+    next: FastHashMap<Symbol, u32>,
+    /// The number of each type with a mangled name.
+    numbers: FastHashMap<(Symbol, TypeId), u32>,
+}
+
+impl UniqueNames {
+    /// The name of an intrinsic's declaration of type `ty`. Functions that
+    /// `is_nameless` picks do not count as having their name.
+    fn intrinsic_name(
+        &mut self,
+        module: &mut Module,
+        name: &MangledName,
+        ty: TypeId,
+        is_nameless: impl Fn(FuncId) -> bool,
+    ) -> Symbol {
+        let base = module.intern(&name.text);
+        if !name.has_unnamed {
+            return base;
+        }
+        if let Some(number) = self.numbers.get(&(base, ty)) {
+            return module.intern(&format!("{}.{number}", name.text));
+        }
+        let mut number = self.next.get(&base).copied().unwrap_or(0);
+        let symbol = loop {
+            let symbol = module.intern(&format!("{}.{number}", name.text));
+            let function = module.function_named(symbol).filter(|&id| !is_nameless(id));
+            if let Some(function) = function {
+                let found = module.functions[function].ty;
+                self.numbers.entry((base, found)).or_insert(number);
+                if found == ty {
+                    break symbol;
+                }
+            } else if module.global_named(symbol).is_none() {
+                break symbol;
+            }
+            number += 1;
+        };
+        self.numbers.insert((base, ty), number);
+        self.next.insert(base, number + 1);
+        symbol
+    }
+
+    /// `name`, or `name` and a number when it is taken.
+    fn take(&mut self, module: &mut Module, name: &str) -> Symbol {
+        // PTX has no dot in identifiers.
+        let triple = module.target_triple.as_deref().unwrap_or_default();
+        let is_nvptx = matches!(triple.split('-').next(), Some("nvptx" | "nvptx64"));
+        let dot = if is_nvptx { "" } else { "." };
+        let mut symbol = module.intern(name);
+        while module.global_named(symbol).is_some() || module.function_named(symbol).is_some() {
+            self.last += 1;
+            symbol = module.intern(&format!("{name}{dot}{}", self.last));
+        }
+        symbol
+    }
+}
+
+/// The declaration that a call of an undeclared intrinsic gets.
+#[derive(Clone, Copy)]
+struct IntrinsicTarget {
+    name: Symbol,
+    ty: TypeId,
+    /// The call lacks the `i1` of llvm.ctlz and llvm.cttz.
+    add_flag: bool,
+    /// The type is no signature of the intrinsic: only an upgrade can give
+    /// the call one.
+    is_unmatched: bool,
+}
+
+/// LLParser's validateEndOfModule for the intrinsics called before any
+/// declaration: each call is resolved on its own, from its own function type,
+/// and gets the declaration named for its overload types.
 ///
 /// A one-argument llvm.ctlz or llvm.cttz call is upgraded to that declaration
-/// with `i1 false` (UpgradeIntrinsicFunction and UpgradeIntrinsicCall). Any
-/// other call of these two is an error, with `Intrinsic::isSignatureValid`'s
-/// message, at the first reference to the name. The uses are walked newest
-/// first, and the first invalid one is the one reported.
-///
-/// The other intrinsics are resolved here only when their calls have more
-/// than one type. With one type the forward reference is a declaration of
-/// that type already, and keeping it keeps its place and its use-list orders.
+/// with `i1 false` (UpgradeIntrinsicFunction and UpgradeIntrinsicCall). The
+/// other upgrades run later. Calls that they may still replace get a
+/// declaration of their type, which is returned with
+/// `Intrinsic::isSignatureValid`'s message: an error at the first reference
+/// to the name if nothing replaces them. The uses are walked newest first,
+/// and the first invalid one is reported.
 fn resolve_implicit_intrinsics(
     module: &mut Module,
     implicit: &mut FastHashMap<FuncId, Symbol>,
     spans: &FastHashMap<FuncId, Span>,
-) -> Result<()> {
+    unique: &mut UniqueNames,
+) -> Result<Vec<UnmatchedIntrinsic>> {
     let mut candidates: Vec<(FuncId, Symbol)> = implicit
         .iter()
         .filter(|(id, _)| {
             let function = &module.functions[**id];
             function.is_declaration
                 && module.types.is_valid(function.ty)
-                && split_intrinsic_base(module.name(function.name)).is_some()
+                && Intrinsic::lookup(module.name(function.name)).is_some()
         })
         .map(|(id, symbol)| (*id, *symbol))
         .collect();
     if candidates.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     candidates.sort_by(|a, b| module.name(a.1).cmp(module.name(b.1)));
     let wanted: FastHashSet<FuncId> = candidates.iter().map(|(id, _)| *id).collect();
     // Every call to one of these functions, in source order.
     let mut calls: FastHashMap<FuncId, Vec<(FuncId, crate::inst::InstId)>> = FastHashMap::default();
-    for (owner, function) in module.functions.iter() {
-        for block in function.blocks.values() {
+    for owner in module.ordered_functions() {
+        let function = &module.functions[owner];
+        for (_, block) in function.blocks_in_order() {
             for &inst in &block.insts {
                 let data = match &function.insts[inst].kind {
                     InstKind::Call { data, .. }
@@ -3178,123 +3269,175 @@ fn resolve_implicit_intrinsics(
             }
         }
     }
-    let i1 = module.types.int(1);
     let mut plans = Vec::with_capacity(candidates.len());
-    'candidates: for (id, requested) in candidates {
-        let base = split_intrinsic_base(module.name(module.functions[id].name)).expect("filtered");
-        let uses = calls.remove(&id).unwrap_or_default();
-        let call_type = |&(owner, inst): &(FuncId, crate::inst::InstId)| match &module.functions
-            [owner]
-            .insts[inst]
-            .kind
-        {
-            InstKind::Call { data, .. }
+    // How many of the names above a declaration name comes from.
+    let mut sources: FastHashMap<Symbol, u32> = FastHashMap::default();
+    for (id, requested) in candidates {
+        let written = module.functions[id].name;
+        let intrinsic = Intrinsic::lookup(module.name(written)).expect("filtered");
+        let is_bit_count = bit_count_base(intrinsic.base_name()).is_some();
+        let mut plan = Vec::new();
+        let mut errors = Vec::new();
+        let mut targets: FastHashMap<TypeId, IntrinsicTarget> = FastHashMap::default();
+        for call in calls.remove(&id).unwrap_or_default().into_iter().rev() {
+            let (InstKind::Call { data, .. }
             | InstKind::Invoke { data, .. }
-            | InstKind::CallBr { data, .. } => Some(data.fn_ty),
-            _ => None,
-        };
-        if bit_count_base(base).is_none()
-            && uses
-                .windows(2)
-                .all(|pair| call_type(&pair[0]) == call_type(&pair[1]))
-        {
-            continue;
-        }
-        // (call, declaration name, declaration type, adds the flag)
-        let mut plan: Vec<((FuncId, crate::inst::InstId), String, TypeId, bool)> = Vec::new();
-        for &(owner, inst) in uses.iter().rev() {
-            let Some(fn_ty) = call_type(&(owner, inst)) else {
-                continue;
-            };
-            if let Some(name) = split_intrinsic_name(module, base, fn_ty) {
-                plan.push(((owner, inst), name, fn_ty, false));
-                continue;
-            }
-            if bit_count_base(base).is_none() {
-                continue 'candidates;
-            }
-            let Type::Function {
-                ret,
-                params,
-                varargs,
-            } = module.types.get(fn_ty).clone()
+            | InstKind::CallBr { data, .. }) = &module.functions[call.0].insts[call.1].kind
             else {
                 continue;
             };
-            let written = module.name(module.functions[id].name).to_string();
-            if params.len() == 1 && written != base {
-                // UpgradeIntrinsicFunction declares `T (T, i1)` for the
-                // argument's T; UpgradeIntrinsicCall then needs the call to
-                // return T (divergence D-0016).
-                let value = params[0];
-                if ret != value {
-                    return Err(crate::nvvm::upgrade_error(
-                        &written,
-                        &format!(
-                            "returns '{}' where its upgrade returns '{}'",
-                            module.types.display_bounded(ret, 512),
-                            module.types.display_bounded(value, 512)
-                        ),
-                    ));
-                }
-                let ty = module.types.function(value, vec![value, i1], false);
-                let name = format!("{base}.{}", mangle_type(&module.types, value));
-                plan.push(((owner, inst), name, ty, true));
+            let fn_ty = data.fn_ty;
+            if let Some(target) = targets.get(&fn_ty) {
+                plan.push((call, *target));
                 continue;
             }
-            let message = crate::verify::bit_count_signature_error(module, ret, &params, varargs)
-                .unwrap_or_else(|| "invalid intrinsic signature".to_string());
-            let span = spans.get(&id).copied().unwrap_or_default();
-            return Err(Error::parse_at(message, span));
+            let target = match intrinsic.match_signature(&module.types, fn_ty) {
+                Ok(overloads) => {
+                    let name = intrinsic.mangled_name(&module.types, &overloads);
+                    // A forward reference does not have the name yet.
+                    let name = unique
+                        .intrinsic_name(module, &name, fn_ty, |id| implicit.contains_key(&id));
+                    IntrinsicTarget {
+                        name,
+                        ty: fn_ty,
+                        add_flag: false,
+                        is_unmatched: false,
+                    }
+                }
+                Err(message) => {
+                    let upgraded = if is_bit_count {
+                        upgraded_bit_count_call(module, intrinsic, written, fn_ty)?
+                    } else {
+                        None
+                    };
+                    if let Some(target) = upgraded {
+                        target
+                    } else {
+                        let span = spans.get(&id).copied().unwrap_or_default();
+                        if is_bit_count {
+                            return Err(Error::parse_at(message, span));
+                        }
+                        errors.push((fn_ty, message));
+                        IntrinsicTarget {
+                            name: written,
+                            ty: fn_ty,
+                            add_flag: false,
+                            is_unmatched: true,
+                        }
+                    }
+                }
+            };
+            targets.insert(fn_ty, target);
+            plan.push((call, target));
         }
-        plans.push((id, requested, plan));
+        if plan.is_empty() {
+            continue;
+        }
+        let names: FastHashSet<Symbol> = targets.values().map(|target| target.name).collect();
+        for name in names {
+            *sources.entry(name).or_default() += 1;
+        }
+        plans.push(ImplicitIntrinsic {
+            id,
+            requested,
+            calls: plan,
+            errors,
+            keeps_declaration: false,
+        });
+    }
+    for plan in &mut plans {
+        // A forward reference with one type and the right name is a
+        // declaration of that type already, and keeping it keeps its place.
+        let function = &module.functions[plan.id];
+        plan.keeps_declaration = sources.get(&function.name) == Some(&1)
+            && plan.calls.iter().all(|(_, target)| {
+                target.name == function.name && target.ty == function.ty && !target.add_flag
+            });
     }
     // A forward reference has no name in C++, so all of them go before the
     // first declaration is made: one spelling's declaration can have the name
     // of another spelling.
-    for (id, _, _) in &plans {
-        implicit.remove(id);
-        module.retire_function(*id);
+    for plan in plans.iter().filter(|plan| !plan.keeps_declaration) {
+        implicit.remove(&plan.id);
+        module.retire_function(plan.id);
     }
-    for (_, requested, plan) in plans {
+    let mut unmatched = Vec::new();
+    let i1 = module.types.int(1);
+    // The one declaration that takes the uses of a forward reference.
+    let mut moved: FastHashMap<FuncId, FuncId> = FastHashMap::default();
+    for plan in plans {
+        let ImplicitIntrinsic {
+            id,
+            requested,
+            calls,
+            errors,
+            keeps_declaration,
+        } = plan;
+        let span = spans.get(&id).copied().unwrap_or_default();
+        if keeps_declaration {
+            unmatched.extend(errors.into_iter().map(|(_, message)| UnmatchedIntrinsic {
+                id,
+                message,
+                span,
+            }));
+            continue;
+        }
         // LLParser replaces the forward reference with the declarations it
         // creates, in the order it first needs each one: newest call first.
         // The implicit declarations are moved below in reverse order of
         // creation, so create them in reverse of that order.
-        let mut order: Vec<(String, TypeId)> = Vec::new();
-        let mut seen: FastHashSet<&str> = FastHashSet::default();
-        for (_, name, ty, _) in &plan {
-            if seen.insert(name.as_str()) {
-                order.push((name.clone(), *ty));
+        let mut order: Vec<IntrinsicTarget> = Vec::new();
+        let mut seen: FastHashSet<TypeId> = FastHashSet::default();
+        for (_, target) in &calls {
+            if seen.insert(target.ty) {
+                order.push(*target);
             }
         }
-        let mut targets: FastHashMap<String, FuncId> = FastHashMap::default();
-        for (name, ty) in order.into_iter().rev() {
-            let symbol = module.intern(&name);
-            // getOrInsertDeclaration returns a function that already has the
-            // name, whatever its type; the verifier then checks the call.
-            let target = match module.function_named(symbol) {
-                Some(existing) => existing,
-                None => {
-                    let target = module.function_or_insert(symbol);
-                    let params = match module.types.get(ty) {
-                        Type::Function { params, .. } => params.clone(),
-                        _ => Vec::new(),
-                    };
-                    let signature: Vec<(Option<Symbol>, TypeId)> =
-                        params.iter().map(|&ty| (None, ty)).collect();
-                    let declaration = &mut module.functions[target];
-                    declaration.replace_signature(ty, &signature);
-                    declaration.is_declaration = true;
-                    declaration.is_placeholder = false;
-                    implicit.insert(target, requested);
-                    target
+        let is_only = order.len() == 1;
+        let mut targets: FastHashMap<TypeId, FuncId> = FastHashMap::default();
+        for target in order.into_iter().rev() {
+            let existing = module.function_named(target.name);
+            let declaration = match existing {
+                Some(existing) if module.functions[existing].ty == target.ty => existing,
+                _ => {
+                    let mut name = target.name;
+                    if let Some(existing) = existing {
+                        // getOrInsertDeclaration takes the name from a
+                        // declaration with another type, which an upgrade
+                        // may still replace. An unmatched one has no claim
+                        // to it.
+                        let invalid = format!("{}.invalid", module.name(name));
+                        let invalid = unique.take(module, &invalid);
+                        if target.is_unmatched {
+                            name = invalid;
+                        } else {
+                            module.rename_function(existing, invalid);
+                        }
+                    }
+                    // C++ fails an assertion when a variable has the name
+                    // (divergence D-0026).
+                    if let Some(global) = module.global_named(name) {
+                        let invalid = format!("{}.invalid", module.name(name));
+                        let invalid = unique.take(module, &invalid);
+                        module.rename_global(global, invalid);
+                    }
+                    let declaration = module.function_or_insert(name);
+                    module.redeclare_function(declaration, target.ty);
+                    implicit.insert(declaration, requested);
+                    declaration
                 }
             };
-            targets.insert(name, target);
+            if is_only && implicit.contains_key(&declaration) {
+                moved.insert(id, declaration);
+            }
+            targets.insert(target.ty, declaration);
         }
-        for ((owner, inst), name, ty, add_flag) in plan {
-            let target = targets[&name];
+        for (ty, message) in errors {
+            let id = targets[&ty];
+            unmatched.push(UnmatchedIntrinsic { id, message, span });
+        }
+        for ((owner, inst), IntrinsicTarget { ty, add_flag, .. }) in calls {
+            let target = targets[&ty];
             let flag = add_flag.then(|| Operand::constant(i1, module.const_int(i1, 0)));
             let data = match &mut module.functions[owner].insts[inst].kind {
                 InstKind::Call { data, .. }
@@ -3312,7 +3455,85 @@ fn resolve_implicit_intrinsics(
             }
         }
     }
+    for order in &mut module.use_list_orders {
+        if let UseListTarget::Function(id) = &mut order.target
+            && let Some(target) = moved.get(id)
+        {
+            *id = *target;
+        }
+    }
+    Ok(unmatched)
+}
+
+/// The declaration for a one-argument call of llvm.ctlz or llvm.cttz, or
+/// `None` when C++ does not upgrade it. UpgradeIntrinsicFunction declares
+/// `T (T, i1)` for the argument's T; UpgradeIntrinsicCall then needs the call
+/// to return T (divergence D-0016).
+fn upgraded_bit_count_call(
+    module: &mut Module,
+    intrinsic: Intrinsic,
+    written: Symbol,
+    fn_ty: TypeId,
+) -> Result<Option<IntrinsicTarget>> {
+    let written = module.name(written);
+    let Type::Function { ret, params, .. } = module.types.get(fn_ty) else {
+        return Ok(None);
+    };
+    let ([value], ret) = (params.as_slice(), *ret) else {
+        return Ok(None);
+    };
+    let value = *value;
+    if written == intrinsic.base_name() {
+        return Ok(None);
+    }
+    if ret != value {
+        return Err(crate::nvvm::upgrade_error(
+            written,
+            &format!(
+                "returns '{}' where its upgrade returns '{}'",
+                module.types.display_bounded(ret, 512),
+                module.types.display_bounded(value, 512)
+            ),
+        ));
+    }
+    let name = intrinsic.mangled_name(&module.types, &[value]);
+    let i1 = module.types.int(1);
+    Ok(Some(IntrinsicTarget {
+        name: module.intern(&name.text),
+        ty: module.types.function(value, vec![value, i1], false),
+        add_flag: true,
+        is_unmatched: false,
+    }))
+}
+
+/// Reports the first call of an undeclared intrinsic that no upgrade has
+/// given a valid type.
+fn check_unmatched_intrinsics(module: &Module, unmatched: Vec<UnmatchedIntrinsic>) -> Result<()> {
+    for UnmatchedIntrinsic { id, message, span } in unmatched {
+        let function = &module.functions[id];
+        let name = module.name(function.name);
+        if module.types.is_valid(function.ty)
+            && Intrinsic::lookup(name).is_none_or(|intrinsic| {
+                intrinsic
+                    .match_signature(&module.types, function.ty)
+                    .is_err()
+                    && !is_upgraded_signature(&module.types, intrinsic, name, function.ty)
+            })
+        {
+            return Err(Error::parse_at(message, span));
+        }
+    }
     Ok(())
+}
+
+fn returns_float_vector(module: &Module, function: &Function) -> bool {
+    let Type::Function { ret, .. } = module.types.get(function.ty) else {
+        return false;
+    };
+    matches!(
+        module.types.get(*ret),
+        Type::Vector { elem, .. } if matches!(module.types.get(*elem), Type::Float(_))
+    )
 }
 
 /// Adds the attributes LLVM assigns to intrinsic declarations.
@@ -3320,10 +3541,7 @@ fn resolve_implicit_intrinsics(
 /// `llvm-as` upgrades legacy intrinsic declarations while parsing. The
 /// canonical attribute sets live in `Intrinsics.td`, so the Rust reader applies
 /// the same table after the module has been parsed.
-fn upgrade_ctlz_signatures(
-    module: &mut Module,
-    implicit: &FastHashMap<FuncId, Symbol>,
-) -> Result<()> {
+fn upgrade_ctlz_signatures(module: &mut Module) -> Result<()> {
     // UpgradeIntrinsicFunction upgrades a declaration that takes one
     // argument, or whose name it remangles (one that is not derived from T,
     // when the declaration already has a valid `T (T, i1)` signature);
@@ -3334,9 +3552,7 @@ fn upgrade_ctlz_signatures(
     let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
     for id in ids {
         let function = &module.functions[id];
-        if !function.is_declaration
-            || !bit_count_needs_upgrade(module, function, implicit.contains_key(&id))
-        {
+        if !function.is_declaration || !bit_count_needs_upgrade(module, function) {
             continue;
         }
         let Type::Function { params, .. } = module.types.get(function.ty) else {
@@ -3466,10 +3682,15 @@ pub fn upgrade_legacy_intrinsic_names(module: &mut Module) {
             if name == "llvm.flt.rounds" {
                 return Some((id, "llvm.get.rounding".to_string()));
             }
-            if let Some(rest) = name.strip_prefix("llvm.aarch64.neon.addp.") {
+            if let Some(rest) = name.strip_prefix("llvm.aarch64.neon.addp.")
+                && returns_float_vector(module, function)
+            {
                 return Some((id, format!("llvm.aarch64.neon.faddp.{rest}")));
             }
-            if let Some(rest) = name.strip_prefix("llvm.aarch64.sve.rev.") {
+            // Not rev.b16, rev.b32 and rev.b64, which reverse larger elements.
+            if let Some(rest) = name.strip_prefix("llvm.aarch64.sve.rev.")
+                && rest.starts_with("nxv")
+            {
                 return Some((id, format!("llvm.vector.reverse.{rest}")));
             }
             if let Some(rest) = name.strip_prefix("llvm.aarch64.sme.ftmopa.")
@@ -3515,18 +3736,15 @@ pub fn upgrade_legacy_intrinsic_names(module: &mut Module) {
             (renamed != name && name.starts_with(prefix)).then_some((id, renamed))
         })
         .collect();
-    for (id, name) in renames {
-        let symbol = module.intern(&name);
-        if module.function_named(symbol).is_none() {
-            module.rename_function(id, symbol);
-        }
-    }
+    rename_declarations(module, renames);
 }
 
 fn mem_intrinsic_name(name: &str) -> Option<(String, bool)> {
     let (kind, rest) = ["llvm.memcpy", "llvm.memmove", "llvm.memset"]
         .into_iter()
         .find_map(|kind| name.strip_prefix(kind).map(|rest| (kind, rest)))?;
+    // The name was taken from an old declaration (`.invalid`, `.invalid.N`).
+    let rest = rest.split(".invalid").next()?;
     let bits = rest.rsplit('.').next()?;
     if !matches!(bits, "i8" | "i16" | "i32" | "i64") {
         return None;
@@ -3579,6 +3797,7 @@ pub fn upgrade_mem_intrinsics(module: &mut Module) {
                 && existing != id
             {
                 module.retire_function(id);
+                module.record_replacement(id, existing, None);
                 merged.push((id, existing));
                 upgraded.push((existing, old_ty, is_memset));
                 continue;
@@ -3597,6 +3816,7 @@ pub fn upgrade_mem_intrinsics(module: &mut Module) {
             && existing != id
         {
             module.retire_function(id);
+            module.record_replacement(id, existing, None);
             merged.push((id, existing));
             upgraded.push((existing, new_ty, is_memset));
             continue;
@@ -3776,6 +3996,7 @@ pub fn upgrade_bf16_intrinsics(module: &mut Module) {
             && existing != id
         {
             module.retire_function(id);
+            module.record_replacement(id, existing, None);
             merged.push((id, existing));
             upgraded.push((existing, new_ty, new_params));
             continue;
@@ -4089,7 +4310,9 @@ pub fn upgrade_annotation_intrinsics(module: &mut Module) -> bool {
             (format!("{name}.p{arg_as}"), None)
         } else if let Some(rest) = name.strip_prefix("llvm.experimental.vector.insert.") {
             (format!("llvm.vector.insert.{rest}"), None)
-        } else if let Some(rest) = name.strip_prefix("llvm.experimental.vector.extract.") {
+        } else if let Some(rest) = name.strip_prefix("llvm.experimental.vector.extract.")
+            && !rest.starts_with("last.active.")
+        {
             (format!("llvm.vector.extract.{rest}"), None)
         } else if let Some(rest) = name.strip_prefix("llvm.experimental.vector.interleave2.") {
             (format!("llvm.vector.interleave2.{rest}"), None)
@@ -4126,19 +4349,17 @@ pub fn upgrade_annotation_intrinsics(module: &mut Module) -> bool {
             };
             (
                 format!("llvm.var.annotation.p{first}.p{second}"),
-                Some((old[0], None)),
+                Some((old[1], None)),
             )
-        } else if name.starts_with("llvm.ptr.annotation.") {
-            let Type::Function { ret, .. } = module.types.get(function.ty) else {
-                continue;
-            };
-            let (Some(ret_as), Some(arg_as)) = (addrspace(module, *ret), addrspace(module, old[0]))
+        } else if name.starts_with("llvm.ptr.annotation.") && function.param_count() == 4 {
+            let (Some(first), Some(second)) =
+                (addrspace(module, old[0]), addrspace(module, old[1]))
             else {
                 continue;
             };
             (
-                format!("llvm.ptr.annotation.p{ret_as}.p{arg_as}"),
-                Some((old[0], None)),
+                format!("llvm.ptr.annotation.p{first}.p{second}"),
+                Some((old[1], None)),
             )
         } else if name.starts_with("llvm.annotation.") {
             if name.rsplit('.').next().is_some_and(|last| {
@@ -4151,7 +4372,7 @@ pub fn upgrade_annotation_intrinsics(module: &mut Module) -> bool {
             let Type::Function { ret, .. } = module.types.get(function.ty) else {
                 continue;
             };
-            let Some(arg_as) = addrspace(module, old[1]) else {
+            let Some(arg_as) = old.get(1).and_then(|&ty| addrspace(module, ty)) else {
                 continue;
             };
             (
@@ -4442,10 +4663,11 @@ fn upgrade_objectsize_intrinsics(module: &mut Module) {
                 }
             }
             module.retire_function(id);
+            module.record_replacement(id, existing, None);
             continue;
         }
         let symbol = module.intern(&renamed);
-        module.functions[id].name = symbol;
+        module.rename_function(id, symbol);
         let mut new_params = params.clone();
         while new_params.len() < 4 {
             new_params.push(i1_ty);
@@ -4511,7 +4733,7 @@ fn upgrade_vector_splice(module: &mut Module) {
             continue;
         };
         let suffix = match rest.strip_prefix('.') {
-            Some(suffix) if suffix.starts_with("left.") || suffix.starts_with("right.") => continue,
+            Some(suffix) if suffix.starts_with("left") || suffix.starts_with("right") => continue,
             Some("") => None,
             Some(suffix) => Some(suffix.to_string()),
             None if rest.is_empty() => None,
@@ -4546,6 +4768,7 @@ fn upgrade_vector_splice(module: &mut Module) {
         .collect();
 
     let mut handled = FastHashSet::default();
+    let mut called = FastHashSet::default();
     let function_ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
     for fid in function_ids {
         if module.functions[fid].is_declaration {
@@ -4572,6 +4795,7 @@ fn upgrade_vector_splice(module: &mut Module) {
                     continue;
                 };
                 let old = &olds[old_index];
+                called.insert(old.id);
                 let (negative, offset) = {
                     let function = &module.functions[fid];
                     let InstKind::Call { data, .. } = &function.insts[inst].kind else {
@@ -4627,11 +4851,12 @@ fn upgrade_vector_splice(module: &mut Module) {
                 data.callee = Operand::function(old.ty, target_id);
                 data.fn_ty = old.ty;
                 handled.insert(old.id);
+                module.record_replacement(old.id, target_id, Some(fid));
             }
         }
     }
     for old in olds {
-        if handled.contains(&old.id) {
+        if handled.contains(&old.id) || !called.contains(&old.id) {
             module.retire_function(old.id);
         }
     }
@@ -4776,13 +5001,23 @@ fn upgrade_x86_mask3_intrinsics(module: &mut Module) {
         function.set_inst_result(item.inst, None);
         module.retire_function(item.callee);
     }
-    for function in module.functions.values_mut() {
-        function.flush_inst_replacements();
-    }
+    module.flush_inst_replacements();
 }
-fn rename_function(module: &mut Module, id: FuncId, name: &str) {
-    let symbol = module.intern(name);
-    module.functions[id].name = symbol;
+/// Renames old declarations. One whose new name the module declares already
+/// gives its calls to that declaration.
+fn rename_declarations(module: &mut Module, renames: Vec<(FuncId, String)>) {
+    let mut merges = Vec::new();
+    for (id, name) in renames {
+        let symbol = module.intern(&name);
+        match module.function_named(symbol) {
+            None => module.rename_function(id, symbol),
+            Some(existing) if module.functions[existing].ty == module.functions[id].ty => {
+                merges.push((id, existing));
+            }
+            Some(_) => {}
+        }
+    }
+    module.merge_functions(&merges);
 }
 
 fn upgrade_experimental_names(module: &mut Module) {
@@ -4798,9 +5033,9 @@ fn upgrade_experimental_names(module: &mut Module) {
             "llvm.launder.invariant.group.p0",
         ),
     ];
-    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
-    for id in ids {
-        let name = module.name(module.functions[id].name).to_string();
+    let mut renames = Vec::new();
+    for (id, function) in module.functions.iter() {
+        let name = module.name(function.name);
         for (old, new) in RENAMES {
             if let Some(suffix) = name.strip_prefix(old) {
                 let renamed = if *old == "llvm.invariant.group.barrier" {
@@ -4808,11 +5043,12 @@ fn upgrade_experimental_names(module: &mut Module) {
                 } else {
                     format!("{new}{suffix}")
                 };
-                rename_function(module, id, &renamed);
+                renames.push((id, renamed));
                 break;
             }
         }
     }
+    rename_declarations(module, renames);
 }
 
 /// The intrinsic `name` belongs to when it is `base` or `base` with overload
@@ -4923,6 +5159,9 @@ fn upgrade_amdgpu_atomics(module: &mut Module) -> Result<()> {
             || name.starts_with("flat.atomic.fadd")
         {
             Some(AtomicRmwOp::FAdd)
+        } else if name.contains(".fmin.num") || name.contains(".fmax.num") {
+            // C++ still has these.
+            None
         } else if name.starts_with("ds.fmin")
             || name.starts_with("global.atomic.fmin")
             || name.starts_with("flat.atomic.fmin")
@@ -5180,9 +5419,7 @@ fn upgrade_amdgpu_atomics(module: &mut Module) -> Result<()> {
         function.inst_metadata.clear(item.inst);
     }
 
-    for function in module.functions.values_mut() {
-        function.flush_inst_replacements();
-    }
+    module.flush_inst_replacements();
     let mut still_used: FastHashSet<FuncId> = FastHashSet::default();
     for function in module.functions.values() {
         for block in function.blocks.values() {
@@ -5310,9 +5547,7 @@ fn upgrade_ptest_intrinsics(module: &mut Module) {
         replacement.push(item.inst);
         function.defer_inst_replacement(item.block, original_len, item.inst, &replacement);
     }
-    for function in module.functions.values_mut() {
-        function.flush_inst_replacements();
-    }
+    module.flush_inst_replacements();
 }
 
 /// `llvm.convert.to.fp16` becomes `fptrunc` to `half` and a bitcast to the
@@ -5544,6 +5779,15 @@ fn upgrade_target_names(module: &mut Module) {
             (format!("llvm.wasm.relaxed.madd.{suffix}"), false)
         } else if let Some(suffix) = name.strip_prefix("llvm.wasm.fms.") {
             (format!("llvm.wasm.relaxed.nmadd.{suffix}"), false)
+        } else if matches!(
+            name.as_str(),
+            "llvm.aarch64.thread.pointer" | "llvm.arm.thread.pointer"
+        ) && let Type::Function { ret, .. } = module.types.get(module.functions[id].ty)
+        {
+            (
+                format!("llvm.thread.pointer.{}", mangle_type(&module.types, *ret)),
+                false,
+            )
         } else {
             continue;
         };
@@ -5635,6 +5879,7 @@ fn upgrade_target_names(module: &mut Module) {
     for rename in renames {
         if rename.new != rename.old {
             module.retire_function(rename.old);
+            module.record_replacement(rename.old, rename.new, None);
         }
     }
 }
@@ -6256,7 +6501,21 @@ fn upgrade_lifetime_intrinsics(module: &mut Module) {
         addrspace: u32,
     }
 
-    reconcile_lifetime_declarations(module);
+    // An older upgrade made these by mistake. C++ deletes them and what
+    // calls them.
+    let invalid: FastHashSet<FuncId> = module
+        .functions
+        .iter()
+        .filter(|(_, function)| {
+            matches!(
+                module.name(function.name),
+                "llvm.lifetime.start.i64" | "llvm.lifetime.end.i64"
+            ) && function.is_declaration
+                && function.param_count() == 1
+        })
+        .map(|(id, _)| id)
+        .collect();
+    reconcile_lifetime_declarations(module, &invalid);
 
     let mut calls = Vec::new();
     let mut removed = Vec::new();
@@ -6276,6 +6535,10 @@ fn upgrade_lifetime_intrinsics(module: &mut Module) {
                 let OperandKind::Function(callee) = data.callee.kind() else {
                     continue;
                 };
+                if invalid.contains(&callee) {
+                    removed.push((function_id, block, inst));
+                    continue;
+                }
                 let name = module.name(module.functions[callee].name);
                 let base = if name.starts_with("llvm.lifetime.start") {
                     "llvm.lifetime.start"
@@ -6324,6 +6587,10 @@ fn upgrade_lifetime_intrinsics(module: &mut Module) {
         for inst in insts {
             if removed.contains(&inst) {
                 pending.extend_from_slice(function.inst_metadata.debug_records(inst));
+                if let Some(result) = function.inst_result(inst) {
+                    function.set_local_name(result, None);
+                    function.set_inst_result(inst, None);
+                }
             } else {
                 if !pending.is_empty() {
                     let mut merged = std::mem::take(&mut pending);
@@ -6334,6 +6601,9 @@ fn upgrade_lifetime_intrinsics(module: &mut Module) {
             }
         }
         function.blocks[block].insts = kept;
+    }
+    for id in invalid {
+        module.retire_function(id);
     }
 
     for call in calls {
@@ -6361,11 +6631,11 @@ fn upgrade_lifetime_intrinsics(module: &mut Module) {
     }
 }
 
-fn reconcile_lifetime_declarations(module: &mut Module) {
+fn reconcile_lifetime_declarations(module: &mut Module, invalid: &FastHashSet<FuncId>) {
     let declarations: Vec<(FuncId, String)> = module
         .functions
         .iter()
-        .filter(|(_, function)| function.is_declaration)
+        .filter(|(id, function)| function.is_declaration && !invalid.contains(id))
         .filter_map(|(id, function)| {
             let name = module.name(function.name);
             (name.starts_with("llvm.lifetime.start") || name.starts_with("llvm.lifetime.end"))
@@ -6510,16 +6780,20 @@ pub fn upgrade_intrinsic_declarations(module: &mut Module) {
     };
     for id in ids {
         let function = &module.functions[id];
-        let name = module.name(function.name);
-        if !name.starts_with("llvm.") {
+        // A placeholder has no type yet.
+        if !module.types.is_valid(function.ty) {
             continue;
         }
-        let Some(info) = crate::intrinsics::attributes_for(name) else {
+        let Some(intrinsic) = Intrinsic::lookup(module.name(function.name)) else {
             continue;
         };
-        if !crate::verify::intrinsic_signature_is_valid(module, function) {
+        if intrinsic
+            .match_signature(&module.types, function.ty)
+            .is_err()
+        {
             continue;
         }
+        let info = crate::intrinsics::attributes_of(intrinsic);
         // A range has the width of the type it is on (IntrinsicEmitter's
         // `ArgType->getScalarSizeInBits()`); the table has it for i32.
         let slot_type = |arg_no: u32| {
@@ -6578,192 +6852,32 @@ pub fn upgrade_intrinsic_declarations(module: &mut Module) {
     }
 }
 
-/// Rewrites intrinsic names whose overload suffix was omitted or spelled with
-/// a non-canonical type, matching `Intrinsic::getName`'s mangling.
-fn remangle_intrinsic_declarations(module: &mut Module) {
-    fn canonical(module: &Module, name: &str, ty: TypeId) -> Option<String> {
-        let (ret, params) = match module.types.get(ty) {
-            Type::Function { ret, params, .. } => (*ret, params.as_slice()),
-            _ => return None,
-        };
-        if name.starts_with("llvm.experimental.memset.pattern.") && params.len() >= 3 {
-            return Some(format!(
-                "llvm.experimental.memset.pattern.{}.{}.{}",
-                mangle_type(&module.types, params[0]),
-                mangle_type(&module.types, params[1]),
-                mangle_type(&module.types, params[2])
-            ));
-        }
-        if name.starts_with("llvm.experimental.deoptimize.")
-            && matches!(module.types.get(ret), Type::Void)
-        {
-            return Some("llvm.experimental.deoptimize.isVoid".to_string());
-        }
-        if name.starts_with("llvm.vector.extract.") && !params.is_empty() {
-            return Some(format!(
-                "llvm.vector.extract.{}.{}",
-                mangle_type(&module.types, ret),
-                mangle_type(&module.types, params[0])
-            ));
-        }
-        if name.starts_with("llvm.vector.insert.") && params.len() >= 2 {
-            return Some(format!(
-                "llvm.vector.insert.{}.{}",
-                mangle_type(&module.types, params[0]),
-                mangle_type(&module.types, params[1])
-            ));
-        }
-        if (name == "llvm.fptrunc.round" || name.starts_with("llvm.fptrunc.round."))
-            && !params.is_empty()
-        {
-            return Some(format!(
-                "llvm.fptrunc.round.{}.{}",
-                mangle_type(&module.types, ret),
-                mangle_type(&module.types, params[0])
-            ));
-        }
-        if name.starts_with("llvm.experimental.gc.relocate.") {
-            return Some(format!(
-                "llvm.experimental.gc.relocate.{}",
-                mangle_type(&module.types, ret)
-            ));
-        }
-        if name.starts_with("llvm.fshr.") && !params.is_empty() {
-            return Some(format!(
-                "llvm.fshr.{}",
-                mangle_type(&module.types, params[0])
-            ));
-        }
-        if name == "llvm.threadlocal.address" {
-            return Some("llvm.threadlocal.address.p0".to_string());
-        }
-        if name.starts_with("llvm.ssa.copy.") {
-            return Some(format!("llvm.ssa.copy.{}", mangle_type(&module.types, ret)));
-        }
-        if name == "llvm.structured.alloca" || name.starts_with("llvm.structured.alloca.") {
-            return Some(format!(
-                "llvm.structured.alloca.{}",
-                mangle_type(&module.types, ret)
-            ));
-        }
-        if name.starts_with("llvm.ptr.annotation.") && !params.is_empty() {
-            return Some(format!(
-                "llvm.ptr.annotation.{}.{}",
-                mangle_type(&module.types, ret),
-                mangle_type(&module.types, params[0])
-            ));
-        }
-        if matches!(
-            name,
-            "llvm.aarch64.thread.pointer"
-                | "llvm.arm.thread.pointer"
-                | "llvm.ppc.thread.pointer"
-                | "llvm.thread.pointer"
-        ) {
-            return Some("llvm.thread.pointer.p0".to_string());
-        }
-        if let Some(base) = bit_count_base(name) {
-            return bit_count_canonical_name(module, base, ty);
-        }
-        if name.starts_with("llvm.experimental.gc.get.pointer.base.")
-            && let Some(stripped) = name.strip_suffix(".p0")
-        {
-            return Some(stripped.to_string());
-        }
-        if name.starts_with("llvm.prefetch") && !name.ends_with(".p0") {
-            let pointer = params.first()?;
-            return Some(format!(
-                "llvm.prefetch.{}",
-                mangle_type(&module.types, *pointer)
-            ));
-        }
-        if name.starts_with("llvm.invariant.start") || name.starts_with("llvm.invariant.end") {
-            let base = if name.starts_with("llvm.invariant.start") {
-                "llvm.invariant.start"
-            } else {
-                "llvm.invariant.end"
-            };
-            let pointer = params
-                .iter()
-                .rev()
-                .find(|param| matches!(module.types.get(**param), Type::Pointer(_)))?;
-            let canonical = format!("{base}.{}", mangle_type(&module.types, *pointer));
-            if canonical != name {
-                return Some(canonical);
-            }
-            return None;
-        }
-        if (name.starts_with("llvm.masked.gather") || name.starts_with("llvm.masked.scatter"))
-            && !name
-                .rsplit('.')
-                .next()
-                .is_some_and(|last| last.starts_with('v') && last.contains('p'))
-        {
-            let pointer = if name.starts_with("llvm.masked.gather") {
-                params.first()?
-            } else {
-                params.get(1)?
-            };
-            return Some(format!(
-                "{}.{}",
-                name.rsplit_once('.').map_or(name, |(base, _)| base),
-                mangle_type(&module.types, *pointer)
-            ));
-        }
-        if name.starts_with("llvm.amdgcn.wmma.bf16f32.") && !name.ends_with(".v8f32") {
-            return Some(format!("{name}.v8f32"));
-        }
-        if name.starts_with("llvm.amdgcn.image.") {
-            let resource = params.iter().copied().find(|param| {
-                matches!(
-                    module.types.get(*param),
-                    Type::Vector { elem, len, .. }
-                        if matches!(module.types.get(*elem), Type::Int(32))
-                            && matches!(*len, 4 | 8)
-                )
-            });
-            if let Some(resource) = resource {
-                let suffix = mangle_type(&module.types, resource);
-                if !name.ends_with(&format!(".{suffix}")) {
-                    return Some(format!("{name}.{suffix}"));
-                }
-            }
-        }
-        None
-    }
-
-    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
-    let mut renames = Vec::new();
-    for id in ids {
-        let name = module.name(module.functions[id].name);
-        if !name.starts_with("llvm.") {
-            continue;
-        }
-        let name = name.to_string();
-        let ty = module.functions[id].ty;
-        if module.types.is_valid(ty)
-            && let Some(canonical) = canonical(module, &name, ty)
-            && canonical != name
-        {
-            renames.push((id, canonical));
-        }
-    }
-    if renames.is_empty() {
-        return;
-    }
-    renames.sort_by_key(|(id, _)| (module.function_order_of(*id), id.index()));
-    let moves_to_end: Vec<bool> = renames
+/// Rewrites intrinsic names whose types are missing or not the ones of the
+/// signature (`Intrinsic::remangleIntrinsicFunction`).
+fn remangle_intrinsic_declarations(module: &mut Module, unique: &mut UniqueNames) {
+    let mut names: Vec<(FuncId, MangledName)> = module
+        .functions
         .iter()
-        .map(|(id, _)| {
-            let name = module.name(module.functions[*id].name);
-            // Target image intrinsics keep their declaration position; ctlz
-            // and cttz were already re-inserted at their call sites.
-            !name.starts_with("llvm.amdgcn.image.")
-                && !name.starts_with("llvm.ctlz.")
-                && !name.starts_with("llvm.cttz.")
-                && !name.starts_with("llvm.ptr.annotation.")
+        .filter_map(|(id, function)| {
+            // An invalid signature is left to the verifier.
+            let canonical = canonical_intrinsic_name(module, function)?;
+            // The name with a number is not known yet.
+            let is_wrong = canonical.has_unnamed || canonical.text != module.name(function.name);
+            is_wrong.then_some((id, canonical))
         })
         .collect();
+    if names.is_empty() {
+        return;
+    }
+    names.sort_by_key(|(id, _)| (module.function_order_of(*id), id.index()));
+    let mut renames: Vec<(FuncId, Symbol)> = Vec::new();
+    for (id, name) in names {
+        let ty = module.functions[id].ty;
+        let name = unique.intrinsic_name(module, &name, ty, |_| false);
+        if name != module.functions[id].name {
+            renames.push((id, name));
+        }
+    }
     for (id, _) in &renames {
         let temporary = module.intern(&format!(".remangle.{}", id.index()));
         module.rename_function(*id, temporary);
@@ -6772,64 +6886,39 @@ fn remangle_intrinsic_declarations(module: &mut Module) {
     // references retargeted in one pass afterwards, so N merges cost one walk
     // over the module rather than N.
     let mut retired: Vec<(FuncId, FuncId)> = Vec::new();
-    for ((id, canonical), move_to_end) in renames.into_iter().zip(moves_to_end) {
-        let wanted = module.intern(&canonical);
+    for (id, wanted) in renames {
         // remangleIntrinsicFunction looks the wanted name up among all
         // global values. It reuses a function of the same type; any other
         // occupant is renamed `<name>.renamed` (made unique) with its uses
         // left in place, and a new declaration takes the name.
         if let Some(global) = module.global_named(wanted) {
-            let free = renamed_symbol(module, &canonical);
+            let renamed = format!("{}.renamed", module.name(wanted));
+            let free = unique.take(module, &renamed);
             module.rename_global(global, free);
         }
         match module.function_named(wanted) {
             Some(existing) if module.functions[existing].ty == module.functions[id].ty => {
-                // An existing declaration with the wanted name and type keeps
-                // its position for ctlz and cttz; the declaration it replaces
-                // is erased.
-                let keeps_existing = bit_count_base(&canonical).is_some();
-                let (survivor, victim) = if keeps_existing || existing.index() < id.index() {
-                    (existing, id)
-                } else {
-                    (id, existing)
-                };
-                if module.functions[survivor].calling_conv == 0 {
-                    module.functions[survivor].calling_conv = module.functions[victim].calling_conv;
-                }
-                module.retire_function(victim);
-                retired.push((victim, survivor));
-                module.rename_function(survivor, wanted);
+                module.functions[existing].calling_conv = module.functions[id].calling_conv;
+                module.retire_function(id);
+                module.record_replacement(id, existing, None);
+                retired.push((id, existing));
             }
             existing => {
                 if let Some(existing) = existing {
-                    let free = renamed_symbol(module, &canonical);
+                    let renamed = format!("{}.renamed", module.name(wanted));
+                    let free = unique.take(module, &renamed);
                     module.rename_function(existing, free);
                 }
+                // The new declaration has nothing of the old one except the
+                // calling convention.
                 module.rename_function(id, wanted);
-                if move_to_end {
-                    module.move_function_to_end(id);
-                }
+                let (ty, calling_conv) =
+                    (module.functions[id].ty, module.functions[id].calling_conv);
+                module.redeclare_function(id, ty).calling_conv = calling_conv;
             }
         }
     }
     module.redirect_functions(&retired);
-}
-
-/// The name `Value::setName` gives an occupant renamed to `<name>.renamed`:
-/// that name, or with `.N` appended when it is taken.
-fn renamed_symbol(module: &mut Module, name: &str) -> Symbol {
-    let base = format!("{name}.renamed");
-    let unused = |module: &mut Module, text: &str| {
-        let symbol = module.intern(text);
-        (module.global_named(symbol).is_none() && module.function_named(symbol).is_none())
-            .then_some(symbol)
-    };
-    if let Some(symbol) = unused(module, &base) {
-        return symbol;
-    }
-    (1u64..)
-        .find_map(|n| unused(module, &format!("{base}.{n}")))
-        .expect("an unused name")
 }
 
 fn token_text(kind: &TokenKind<'_>) -> String {
@@ -11118,9 +11207,14 @@ impl<'a> Parser<'a> {
             attr_group,
             metadata: (!metadata.is_empty()).then(|| Box::new(metadata)),
         };
-        if let Some(id) = self.module.global_named(symbol)
-            && self.module.globals[id].ty != INVALID_TYPE
-        {
+        let is_variable = self
+            .module
+            .global_named(symbol)
+            .is_some_and(|id| self.module.globals[id].ty != INVALID_TYPE);
+        let is_function = self.module.function_named(symbol).is_some_and(|id| {
+            !self.module.functions[id].is_placeholder && !self.implicit_functions.contains_key(&id)
+        });
+        if is_variable || is_function {
             return Err(Error::parse_at(
                 format!("redefinition of global '@{name}'"),
                 span,
@@ -11440,7 +11534,18 @@ impl<'a> Parser<'a> {
         let function_id = self.module.reserve_function(symbol);
         self.implicit_functions.remove(&function_id);
         if !self.module.functions[function_id].is_placeholder {
-            return Err(self.error(format!("invalid redefinition of function '{name}'")));
+            return Err(Error::parse_at(
+                format!("invalid redefinition of function '{name}'"),
+                span,
+            ));
+        }
+        if let Some(global) = self.module.global_named(symbol)
+            && self.module.types.is_valid(self.module.globals[global].ty)
+        {
+            return Err(Error::parse_at(
+                format!("redefinition of function '@{name}'"),
+                span,
+            ));
         }
         if !is_declaration {
             self.expect_punct('{')?;
@@ -15036,6 +15141,16 @@ impl<'a> Parser<'a> {
                     .function_named(pending.symbol)
                     .map(|function| self.module.functions[function].addrspace)
             };
+            // An undeclared intrinsic is declared after this, and the call
+            // takes its address space.
+            if self
+                .module
+                .function_named(pending.symbol)
+                .is_some_and(|function| self.implicit_functions.contains_key(&function))
+                && self.module.name(pending.symbol).starts_with("llvm.")
+            {
+                continue;
+            }
             let expected = pending
                 .addrspace
                 .unwrap_or_else(|| self.program_address_space());
@@ -16614,7 +16729,7 @@ impl<'a> Parser<'a> {
             _ => ty,
         };
         let callee_span = self.peek().span;
-        let mut callee = self.parse_callee(function, callee_addrspace)?;
+        let callee = self.parse_callee(function, callee_addrspace)?;
         self.queue_callee_addrspace(callee, callee_addrspace, self.peek().span)?;
         self.expect_punct('(')?;
         let mut args = Vec::new();
@@ -16686,24 +16801,6 @@ impl<'a> Parser<'a> {
         // A call reports a bad argument once it is parsed; an invoke or a
         // callbr hands it on, to report after its labels.
         let report_arg_error_now = mnemonic == "call";
-        if let OperandKind::Function(id) = callee.kind() {
-            let name = self.module.name(self.module.functions[id].name).to_string();
-            if matches!(
-                name.as_str(),
-                "llvm.umax" | "llvm.umin" | "llvm.smax" | "llvm.smin"
-            ) && let Some(arg) = args.first()
-                && let Some(suffix) =
-                    minmax_type_suffix(&self.module.types, self.module.types.get(arg.ty))
-            {
-                let mangled = self.module.intern(&format!("{name}.{suffix}"));
-                if self.module.function_named(mangled).is_none() {
-                    self.module.rename_function(id, mangled);
-                } else {
-                    let existing = self.module.function_named(mangled).unwrap();
-                    callee = Operand::function(self.module.functions[existing].ty, existing);
-                }
-            }
-        }
         self.parse_call_attrs(&mut attrs)?;
         crate::attrs::upgrade_memory_keywords(&mut attrs);
         crate::attrs::sort_attributes(&mut attrs);

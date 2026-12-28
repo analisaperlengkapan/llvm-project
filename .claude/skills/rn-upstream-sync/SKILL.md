@@ -34,6 +34,8 @@ the job included, pushes to `rust-native` directly. Work by hand only in two cas
    a project: decide prune or keep, edit `prune-list.txt` or
    `oracle-paths.txt`, and add a note to ADR-0001.
 3. Rebuild the oracle in the background: `cd llvm-rs && cargo xtask oracle`.
+   Then regenerate the intrinsic table:
+   `python3 utils/rust-native/gen_intrinsics.py`.
 4. Check rustc compatibility: `python3 utils/rust-native/check_rustc_wrapper.py`.
 5. Run `cargo xtask lit --check` and `cargo xtask diff`. For each new
    failure, use `rn-lit-triage`: is it a new upstream feature (backlog) or a

@@ -962,7 +962,7 @@ $"quoted name" = comdat any
 @samesize = global i32 4, comdat($samesize)
 @"quoted global" = global i32 5, comdat($"quoted name")
 
-define void @any() comdat {
+define void @f() comdat($any) {
   ret void
 }
 "#;
@@ -991,7 +991,7 @@ define void @any() comdat {
     let printed = print_module(&read);
     assert!(printed.contains("$largest = comdat largest"));
     assert!(printed.contains("@\"quoted global\" = global i32 5, comdat($\"quoted name\")"));
-    assert!(printed.contains("define void @any() comdat {"));
+    assert!(printed.contains("define void @f() comdat($any) {"));
 }
 
 #[test]
@@ -3799,7 +3799,7 @@ next:
 #[test]
 fn named_struct_return_intrinsic_upgrades_to_literal_struct() {
     let source = r#"
-%struct.S = type { i32, i32 }
+%struct.S = type { <8 x i8>, <8 x i8> }
 
 declare %struct.S @llvm.aarch64.neon.ld2.v8i8.p0(ptr)
 
@@ -3814,11 +3814,11 @@ define %struct.S @f(ptr %A) {
     verify_module(&read).expect("verify upgraded named struct return");
     let text = print_module(&read);
     assert!(
-        text.contains("call { i32, i32 } @llvm.aarch64.neon.ld2.v8i8.p0(ptr %A)"),
+        text.contains("call { <8 x i8>, <8 x i8> } @llvm.aarch64.neon.ld2.v8i8.p0(ptr %A)"),
         "call return type was not upgraded:\n{text}"
     );
     assert!(
-        text.contains("extractvalue { i32, i32 }"),
+        text.contains("extractvalue { <8 x i8>, <8 x i8> }"),
         "struct field extraction missing:\n{text}"
     );
     assert!(

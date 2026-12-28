@@ -1092,6 +1092,34 @@ def implicit_intrinsic_types(n):
     return s + "  ret void\n}\n"
 
 
+@shape(500)
+def named_struct_intrinsic_returns(n):
+    # Every declaration returns a named struct of its own, and all have the
+    # same name once the struct is a literal one. Each call becomes a call
+    # and four moves of fields in the one block.
+    width = 4  # 8N is 4000
+    names = [f"{k:0{width}d}" for k in range(n)]
+    s = "".join(f"%s{name} = type {{ i32, i1 }}\n" for name in names)
+    for name in names:
+        s += f"declare %s{name} @llvm.uadd.with.overflow.x{name}(i32, i32)\n"
+    s += "define void @f() {\n"
+    for name in names:
+        s += f"  %a{name} = call %s{name} @llvm.uadd.with.overflow.x{name}(i32 1, i32 2)\n"
+        s += f"  %b{name} = call %s{name} @llvm.uadd.with.overflow(i32 1, i32 2)\n"
+    return s + "  ret void\n}\n"
+
+
+@shape(500)
+def unnamed_struct_intrinsics(n):
+    # The structs have no names, so each declaration needs a number that no
+    # other one of the same spelling has.
+    s = "".join(f"%{k} = type {{ i32, [{10000 + k} x i8] }}\n" for k in range(n))
+    s += "define void @f() {\n"
+    for k in range(n):
+        s += f"  %a{k:04d} = call %{k} @llvm.ssa.copy(%{k} zeroinitializer)\n"
+    return s + "  ret void\n}\n"
+
+
 @shape(2000)
 def bit_count_spellings(n):
     # Many differently spelled declarations of one ctlz overload, each with
