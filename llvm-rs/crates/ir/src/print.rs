@@ -3177,7 +3177,7 @@ fn group_body_and_comment(text: &str) -> (String, Option<String>) {
         }
     }
     enums.sort_by_key(attribute_rank_key);
-    strings.sort();
+    strings.sort_by(|a, b| crate::attrs::compare_string_attributes(a, b));
     enums.extend(strings);
     body_and_comment_from_attrs(&enums)
 }
@@ -3350,7 +3350,7 @@ fn sorted_attribute_text_and_comment(attrs: &[crate::Attribute]) -> (String, Opt
         }
     }
     enums.sort_by_key(attribute_rank_key);
-    strings.sort();
+    strings.sort_by(|a, b| crate::attrs::compare_string_attributes(a, b));
     enums.extend(strings);
     body_and_comment_from_attrs(&enums)
 }

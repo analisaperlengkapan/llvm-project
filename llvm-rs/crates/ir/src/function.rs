@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use llvm_rust_support::{Arena, FastHashMap, Idx, Symbol};
+use llvm_rust_support::{Arena, FastHashMap, FastHashSet, Idx, Symbol};
 
 use crate::inst::{Attribute, InstId, InstKind, InstMetadata, Instruction, MetadataAttachment};
 use crate::linkage::{Linkage, Visibility};
@@ -1239,6 +1239,35 @@ impl Function {
         self.blocks[block].insts.retain(|&id| id != inst);
         self.set_inst_result(inst, None);
         self.inst_metadata.clear(inst);
+    }
+
+    /// Removes instructions of a block. The debug records in front of each
+    /// are in front of the next one then.
+    pub(crate) fn remove_insts(&mut self, block: BlockId, removed: &FastHashSet<InstId>) {
+        if removed.is_empty() {
+            return;
+        }
+        let insts = std::mem::take(&mut self.blocks[block].insts);
+        let mut kept = Vec::with_capacity(insts.len() - removed.len());
+        let mut pending = Vec::new();
+        for inst in insts {
+            if removed.contains(&inst) {
+                pending.extend_from_slice(self.inst_metadata.debug_records(inst));
+                self.inst_metadata.clear(inst);
+                if let Some(result) = self.inst_result(inst) {
+                    self.set_local_name(result, None);
+                    self.set_inst_result(inst, None);
+                }
+            } else {
+                if !pending.is_empty() {
+                    let mut merged = std::mem::take(&mut pending);
+                    merged.extend_from_slice(self.inst_metadata.debug_records(inst));
+                    self.inst_metadata.set_debug_records(inst, merged);
+                }
+                kept.push(inst);
+            }
+        }
+        self.blocks[block].insts = kept;
     }
 
     /// Replaces `old` with `new` when the block is next rebuilt.

@@ -8397,7 +8397,12 @@ impl Reader {
                 if code == CST_CSTRING {
                     bytes.push(0);
                 }
-                ConstKind::String(bytes)
+                // ConstantDataArray::get: all zero is `zeroinitializer`.
+                if bytes.iter().all(|byte| *byte == 0) {
+                    ConstKind::ZeroInitializer
+                } else {
+                    ConstKind::String(bytes)
+                }
             }
             CST_AGGREGATE => {
                 let mut elements = Vec::new();

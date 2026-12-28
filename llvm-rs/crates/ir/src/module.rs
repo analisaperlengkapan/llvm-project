@@ -372,14 +372,15 @@ fn same_debug_content(a: &Metadata, b: &Metadata) -> bool {
 
 /// Key for the scalar constant cache.
 ///
-/// Aggregates, strings, constant expressions, inline asm, and unresolved
-/// block addresses are left
-/// un-uniqued; their payloads are large enough that a second copy in the key
-/// would cost more than the duplicate they replace.
+/// Aggregates and strings have caches of their own. Constant expressions,
+/// inline asm, and unresolved block addresses are left un-uniqued; their
+/// payloads are large enough that a second copy in the key would cost more
+/// than the duplicate they replace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ConstantKey {
     Int(TypeId, u128),
     Float(TypeId, u64),
+    Float128(TypeId, u128),
     Null(TypeId),
     Undef(TypeId),
     Poison(TypeId),
@@ -616,6 +617,7 @@ impl ConstantKey {
         Some(match constant.kind {
             ConstKind::Int(value) => Self::Int(ty, value),
             ConstKind::Float(bits) => Self::Float(ty, bits),
+            ConstKind::Float128(bits) => Self::Float128(ty, bits),
             ConstKind::Null => Self::Null(ty),
             ConstKind::Undef => Self::Undef(ty),
             ConstKind::Poison => Self::Poison(ty),
@@ -964,6 +966,8 @@ pub struct Module {
     pub interner: Interner,
     constant_keys: FastHashMap<ConstantKey, ConstId>,
     aggregate_keys: FastHashMap<AggregateKey, ConstId>,
+    /// Strings by the hash of their type and bytes.
+    string_keys: FastHashMap<u64, ConstId>,
     /// Folded element-wise bitcasts of vectors, by source and target type.
     vector_bitcasts: FastHashMap<(ConstId, TypeId), ConstId>,
     last_constant: Option<(ConstantKey, ConstId)>,
@@ -8781,6 +8785,20 @@ impl Module {
             self.aggregate_keys.insert(key, id);
             return id;
         }
+        if let ConstKind::String(bytes) = &constant.kind {
+            // By their hash, because a string can be long.
+            let mut hasher = llvm_rust_support::FastHasher::default();
+            (constant.ty, bytes).hash(&mut hasher);
+            let hash = hasher.finish();
+            if let Some(&id) = self.string_keys.get(&hash)
+                && self.constants[id] == constant
+            {
+                return id;
+            }
+            let id = self.constants.alloc(constant);
+            self.string_keys.insert(hash, id);
+            return id;
+        }
         let Some(key) = ConstantKey::new(&constant) else {
             return self.constants.alloc(constant);
         };
@@ -9542,8 +9560,30 @@ impl Module {
         self.const_aggregate_created(ty, elems).0
     }
 
+    /// The bytes of an array of `i8` with elements that are all integers.
+    fn bytes_of_array(&self, ty: TypeId, elements: &[ConstId]) -> Option<Vec<u8>> {
+        let Type::Array { elem, .. } = self.types.get(ty) else {
+            return None;
+        };
+        if self.types.get(*elem).int_bits() != Some(8) {
+            return None;
+        }
+        let byte = |id: &ConstId| match self.constants.get(*id).kind {
+            ConstKind::Int(value) => Some(value as u8),
+            _ => None,
+        };
+        elements.iter().map(byte).collect()
+    }
+
     /// Creates or reuses an aggregate constant, reporting whether it was new.
     pub fn const_aggregate_created(&mut self, ty: TypeId, elems: Vec<ConstId>) -> (ConstId, bool) {
+        // One ConstantDataArray, whichever way it is written.
+        if !elems.is_empty()
+            && let Some(bytes) = self.bytes_of_array(ty, &elems)
+        {
+            let string = Constant::new(ty, ConstKind::String(bytes));
+            return (self.add_constant(string), false);
+        }
         let key = AggregateKey {
             ty,
             elements: elems.clone(),

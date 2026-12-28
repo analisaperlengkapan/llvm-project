@@ -233,8 +233,14 @@ fn finish_parsed_module(
 ) -> core::result::Result<Module, ParseError> {
     parser.resolve_block_addresses()?;
     parser.finish_metadata()?;
-    parser.check_undefined_globals()?;
-    parser.finalize_summary()?;
+    parser.check_forward_dso_local_equivalents()?;
+    // C++ reports it after the errors in debug locations and in the calls of
+    // intrinsics that nothing declares.
+    let undefined = parser.undefined_global();
+    let summary = parser.finalize_summary();
+    if undefined.is_none() {
+        summary?;
+    }
     if uniquify {
         parser.module.uniquify_metadata();
     }
@@ -249,7 +255,7 @@ fn finish_parsed_module(
             function.addrspace = program_addrspace;
         }
     }
-    normalize_function_aligns(&mut parser.module);
+    normalize_function_aligns(&mut parser);
     resolve_attr_groups(&mut parser)?;
     parser.module.upgrade_clang_arc_use();
     parser.module.retire_unused_clang_arc_use();
@@ -429,6 +435,9 @@ fn finish_parsed_module(
         );
         upgrade_intrinsic_declarations(&mut parser.module);
         check_unmatched_intrinsics(&parser.module, unmatched_intrinsics)?;
+    }
+    if let Some(error) = undefined {
+        return Err(error);
     }
     let implicit_functions = std::mem::take(&mut parser.implicit_functions);
     if !implicit_functions.is_empty() || !written_declarations.is_empty() {
@@ -698,6 +707,10 @@ struct AttributeCombiner {
     cursor: u64,
     wrapped: bool,
     combined: FastHashMap<(Vec<u32>, String), Option<u32>>,
+    /// The new groups by the hash of their text: equal ones are one group.
+    by_text: FastHashMap<u64, u32>,
+    /// The keys of the attributes of a group that attributes in place meet.
+    keys: FastHashMap<u32, FastHashSet<String>>,
 }
 
 impl AttributeCombiner {
@@ -714,7 +727,26 @@ impl AttributeCombiner {
             wrapped: false,
             used,
             combined: FastHashMap::default(),
+            by_text: FastHashMap::default(),
+            keys: FastHashMap::default(),
         }
+    }
+
+    /// Whether `group` overrides every attribute in place, so that the two
+    /// together are `group`.
+    fn overrides(&mut self, module: &Module, group: u32, inline: &[Attribute]) -> bool {
+        let keys = self.keys.entry(group).or_insert_with(|| {
+            let text = module.attr_group_text(group).unwrap_or_default();
+            let keys = split_attribute_body(text).into_iter().map(attribute_key);
+            keys.map(str::to_string).collect()
+        });
+        inline.iter().all(|attr| {
+            let text = attr.0.trim();
+            // These meet in one `memory` attribute, or say nothing.
+            !is_memory_attribute(text)
+                && !crate::attrs::is_absent_vscale_range(text)
+                && keys.contains(attribute_key(text))
+        })
     }
 
     fn next_group(&mut self) -> Option<u32> {
@@ -751,9 +783,18 @@ impl AttributeCombiner {
         {
             return Ok(groups.first().copied());
         }
+        // Many functions can each have an attribute of their own that the one
+        // group overrides: merging them would cost functions x group size.
+        if !inline.is_empty() && !groups.is_empty() {
+            let group = self.combine(module, groups.clone(), &[])?;
+            if let Some(group) = group.filter(|&group| self.overrides(module, group, inline)) {
+                return Ok(Some(group));
+            }
+        }
+        // `align 8` is one attribute: the spelling of a group has no space.
         let inline_text = inline
             .iter()
-            .map(|attr| attr.0.trim())
+            .map(|attr| normalize_group_attribute(Attribute(attr.0.trim().to_string())).0)
             .collect::<Vec<_>>()
             .join(" ");
         let key = (groups, inline_text);
@@ -769,7 +810,7 @@ impl AttributeCombiner {
         let mut strings = Vec::new();
         for attr in split_attribute_body(&text)
             .into_iter()
-            .map(|part| normalize_group_attribute(Attribute(part.to_string())))
+            .map(|part| Attribute(part.to_string()))
         {
             if attr.0.trim_start().starts_with('"') {
                 strings.push(attr);
@@ -778,16 +819,25 @@ impl AttributeCombiner {
             }
         }
         // A stable sort: of two strings with one key, the later one wins.
-        strings.sort_by(|left, right| attribute_key(&left.0).cmp(attribute_key(&right.0)));
+        strings.sort_by(|a, b| crate::attrs::compare_string_attributes(&a.0, &b.0));
         keywords.extend(strings);
         let body = canonicalize_attribute_group(&keywords).text;
+        let hash = {
+            let mut hasher = FastHasher::default();
+            body.hash(&mut hasher);
+            hasher.finish()
+        };
+        let known = self.by_text.get(&hash).copied();
         let group = if body.is_empty() {
             None
+        } else if known.is_some_and(|id| module.attr_group_text(id) == Some(&body)) {
+            known
         } else {
             let id = self
                 .next_group()
                 .ok_or_else(|| "too many attribute groups".to_string())?;
             module.push_attr_group(id, body);
+            self.by_text.insert(hash, id);
             Some(id)
         };
         self.combined.insert(key, group);
@@ -1259,7 +1309,11 @@ fn take_align(text: &mut String) -> Option<u64> {
     None
 }
 
-fn normalize_function_aligns(module: &mut crate::module::Module) {
+/// Moves the `align` of attribute groups to the alignment of the functions
+/// that use them. What else uses such a group has the attribute in place then,
+/// for [`resolve_attr_groups`] to make a group of.
+fn normalize_function_aligns(parser: &mut Parser<'_>) {
+    let module = &mut parser.module;
     if !module
         .attr_groups()
         .iter()
@@ -1283,7 +1337,31 @@ fn normalize_function_aligns(module: &mut crate::module::Module) {
             groups.retain(|(id, _)| !empty_groups.contains(id));
         }
     });
-    for function in module.functions.values_mut() {
+    if group_aligns.is_empty() {
+        return;
+    }
+    let last_align = |groups: &[u32]| {
+        let aligns = groups.iter().filter_map(|group| group_aligns.get(group));
+        aligns.copied().next_back().map(alignment_attribute)
+    };
+    let pending = &mut parser.pending_global_attr_groups;
+    let mut combined: FastHashSet<GlobalId> = FastHashSet::default();
+    for (global, groups, inline) in pending.iter_mut() {
+        combined.insert(*global);
+        inline.extend(last_align(groups));
+    }
+    for (id, global) in module.globals.iter() {
+        if let Some(group) = global.attr_group
+            && !combined.contains(&id)
+            && let Some(align) = last_align(&[group])
+        {
+            pending.push((id, vec![group], vec![align]));
+        }
+    }
+    let pending: FastHashSet<FuncId> = parser.pending_attr_lists.iter().copied().collect();
+    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    for id in ids {
+        let function = &mut module.functions[id];
         let attr_group = function.attr_group();
         let mut align = None;
         {
@@ -1336,8 +1414,8 @@ fn normalize_function_aligns(module: &mut crate::module::Module) {
         if align.is_some() {
             function.set_align(align);
         }
-        // Only a function has an alignment to move the attribute to. A call
-        // keeps it, and the verifier rejects it there.
+        // A call keeps the attribute, and the verifier rejects it there.
+        let mut moved = false;
         for inst in function.insts.values_mut() {
             let (InstKind::Call { data, .. }
             | InstKind::Invoke { data, .. }
@@ -1345,15 +1423,15 @@ fn normalize_function_aligns(module: &mut crate::module::Module) {
             else {
                 continue;
             };
-            let align = data
-                .attrs
-                .iter()
-                .filter_map(|attr| attr.0.strip_prefix('#')?.parse().ok())
-                .filter_map(|group: u32| group_aligns.get(&group))
-                .next_back();
-            if let Some(&align) = align {
-                Arc::make_mut(&mut data.attrs).push(alignment_attribute(align));
+            let groups = data.attrs.iter();
+            let groups = groups.filter_map(|attr| attr.0.strip_prefix('#')?.parse().ok());
+            if let Some(align) = last_align(&groups.collect::<Vec<_>>()) {
+                Arc::make_mut(&mut data.attrs).push(align);
+                moved = true;
             }
+        }
+        if moved && !pending.contains(&id) {
+            parser.pending_attr_lists.push(id);
         }
     }
 }
@@ -3872,6 +3950,35 @@ fn mem_intrinsic_name(name: &str) -> Option<(String, bool)> {
     Some((format!("{kind}{pointers}.{bits}"), kind == "llvm.memset"))
 }
 
+/// The name for a declaration `name` of type `ty`. C++ upgrades every one
+/// with five parameters, whatever their types, and names it after them.
+fn old_mem_intrinsic_name(module: &Module, name: &str, ty: TypeId) -> Option<(String, bool)> {
+    let kind = ["llvm.memcpy", "llvm.memmove", "llvm.memset"]
+        .into_iter()
+        .find(|kind| {
+            name.strip_prefix(kind)
+                .is_some_and(|rest| rest.starts_with('.'))
+        })?;
+    let is_memset = kind == "llvm.memset";
+    if module.types.is_valid(ty)
+        && let Type::Function { params, .. } = module.types.get(ty)
+        && let &[to, from, len, _, _] = params.as_slice()
+    {
+        let overloads: &[TypeId] = if is_memset {
+            &[to, len]
+        } else {
+            &[to, from, len]
+        };
+        let mut name = kind.to_string();
+        for &ty in overloads {
+            name.push('.');
+            push_mangled_type(&module.types, ty, &mut name);
+        }
+        return Some((name, is_memset));
+    }
+    mem_intrinsic_name(name)
+}
+
 /// Upgrades the pre-opaque-pointer mem intrinsics: the pointer mangling is
 /// dropped and the alignment operand becomes an `align` attribute.
 ///
@@ -3889,10 +3996,10 @@ pub fn upgrade_mem_intrinsics(module: &mut Module) -> Result<()> {
             continue;
         }
         let name = module.name(module.functions[id].name).to_string();
-        let Some((new_name, is_memset)) = mem_intrinsic_name(&name) else {
+        let old_ty = module.functions[id].ty;
+        let Some((new_name, is_memset)) = old_mem_intrinsic_name(module, &name, old_ty) else {
             continue;
         };
-        let old_ty = module.functions[id].ty;
         let Type::Function {
             ret,
             params,
@@ -4865,25 +4972,32 @@ fn upgrade_objectsize_intrinsics(module: &mut Module) {
     }
 }
 fn remove_stackprotectorcheck(module: &mut Module) {
-    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
-    for id in ids {
-        if module.name(module.functions[id].name) != "llvm.stackprotectorcheck" {
-            continue;
-        }
-        for function in module.functions.values_mut() {
-            for block in function.blocks.values_mut() {
-                block.insts.retain(|inst_id| {
-                    !matches!(
-                        &function.insts[*inst_id].kind,
+    let symbol = module.intern("llvm.stackprotectorcheck");
+    let Some(id) = module.function_named(symbol) else {
+        return;
+    };
+    for function in module.functions.values_mut() {
+        let blocks: Vec<BlockId> = function.blocks.iter().map(|(id, _)| id).collect();
+        for block in blocks {
+            let insts = &function.insts;
+            let removed: FastHashSet<crate::inst::InstId> = function.blocks[block]
+                .insts
+                .iter()
+                .copied()
+                .filter(|inst| {
+                    matches!(
+                        &insts[*inst].kind,
                         InstKind::Call { data, .. }
                             if data.callee.kind() == OperandKind::Function(id)
                     )
-                });
-            }
+                })
+                .collect();
+            function.remove_insts(block, &removed);
         }
-        module.retire_function(id);
     }
+    module.retire_function(id);
 }
+
 fn upgrade_vector_splice(module: &mut Module) {
     struct Old {
         id: FuncId,
@@ -5637,7 +5751,8 @@ fn upgrade_ptest_intrinsics(module: &mut Module) {
         let function = &module.functions[id];
         if !module
             .name(function.name)
-            .starts_with("llvm.x86.sse41.ptest")
+            .strip_prefix("llvm.x86.sse41.ptest")
+            .is_some_and(|test| matches!(test, "c" | "z" | "nzc"))
             || !module.types.is_valid(function.ty)
         {
             continue;
@@ -5696,6 +5811,11 @@ fn upgrade_ptest_intrinsics(module: &mut Module) {
         let mut symbols = Vec::with_capacity(item.args.len());
         let mut values = Vec::with_capacity(item.args.len());
         for arg in item.args {
+            if arg.ty == ptest_ty {
+                values.push(arg);
+                symbols.push(None);
+                continue;
+            }
             if let OperandKind::Const(value) = arg.kind() {
                 let value = module.add_constant(Constant::new(
                     ptest_ty,
@@ -5883,28 +6003,13 @@ fn upgrade_convert_fp16_intrinsics(module: &mut Module) -> Result<()> {
         }
     }
 
-    // Each call becomes its casts in its place. The casts are appended to
-    // the block first; each touched block is then rebuilt in one pass, so
-    // the pass stays linear in the number of calls in a block. Keyed by
-    // function too: instruction ids are per function.
-    let mut expansions: FastHashMap<(FuncId, crate::inst::InstId), Vec<crate::inst::InstId>> =
-        FastHashMap::default();
-    // Each touched block once, in first-touch order, with its length before
-    // the casts were appended.
-    let mut touched: Vec<(FuncId, BlockId, usize)> = Vec::new();
-    let mut seen: FastHashSet<(FuncId, BlockId)> = FastHashSet::default();
+    // Each call becomes its casts, in its place.
     for item in work {
         let Some(old_result) = item.result else {
             continue;
         };
         let function = &mut module.functions[item.function];
-        if seen.insert((item.function, item.block)) {
-            touched.push((
-                item.function,
-                item.block,
-                function.blocks[item.block].insts.len(),
-            ));
-        }
+        let original_len = function.blocks[item.block].insts.len();
         let mut value = item.value;
         let mut new_insts = Vec::with_capacity(item.casts.len());
         for (index, &(op, to)) in item.casts.iter().enumerate() {
@@ -5930,19 +6035,9 @@ fn upgrade_convert_fp16_intrinsics(module: &mut Module) -> Result<()> {
         }
         function.set_local_name(old_result, None);
         function.set_inst_result(item.inst, None);
-        expansions.insert((item.function, item.inst), new_insts);
+        function.defer_inst_replacement(item.block, original_len, item.inst, &new_insts);
     }
-    for (function, block, original_len) in touched {
-        let insts = &mut module.functions[function].blocks[block].insts;
-        let mut rebuilt = Vec::with_capacity(insts.len());
-        for &inst in &insts[..original_len] {
-            match expansions.get(&(function, inst)) {
-                Some(casts) => rebuilt.extend_from_slice(casts),
-                None => rebuilt.push(inst),
-            }
-        }
-        *insts = rebuilt;
-    }
+    module.flush_inst_replacements();
 
     let ids: Vec<FuncId> = module
         .functions
@@ -6802,28 +6897,7 @@ fn upgrade_lifetime_intrinsics(module: &mut Module) {
             .insert(inst);
     }
     for ((function_id, block), removed) in removed_by_block {
-        let function = &mut module.functions[function_id];
-        let insts = std::mem::take(&mut function.blocks[block].insts);
-        let mut kept = Vec::with_capacity(insts.len() - removed.len());
-        let mut pending = Vec::new();
-        for inst in insts {
-            if removed.contains(&inst) {
-                pending.extend_from_slice(function.inst_metadata.debug_records(inst));
-                function.inst_metadata.clear(inst);
-                if let Some(result) = function.inst_result(inst) {
-                    function.set_local_name(result, None);
-                    function.set_inst_result(inst, None);
-                }
-            } else {
-                if !pending.is_empty() {
-                    let mut merged = std::mem::take(&mut pending);
-                    merged.extend_from_slice(function.inst_metadata.debug_records(inst));
-                    function.inst_metadata.set_debug_records(inst, merged);
-                }
-                kept.push(inst);
-            }
-        }
-        function.blocks[block].insts = kept;
+        module.functions[function_id].remove_insts(block, &removed);
     }
     for id in invalid {
         module.retire_function(id);
@@ -12035,7 +12109,6 @@ impl<'a> Parser<'a> {
                                 let value = self.expect_int()?;
                                 self.expect_punct(')')?;
                                 function.addrspace = self.parse_addrspace(value)?;
-                                if function.addrspace != 0 {}
                                 self.explicit_function_addrspaces.insert(function.name);
                             }
                             "unnamed_addr" | "local_unnamed_addr" => {
@@ -13664,7 +13737,7 @@ impl<'a> Parser<'a> {
                 let ty = self.parse_type()?;
                 if base && !self.is_pointer_or_vector(ty) {
                     return Err(Error::parse_at(
-                        "getelementptr constant expression base must be a pointer",
+                        "base of getelementptr must be a pointer",
                         span,
                     ));
                 }
@@ -13933,6 +14006,10 @@ impl<'a> Parser<'a> {
             }
             TokenKind::CStr(bytes) => {
                 self.check_string_constant_type(ty, bytes.len(), span)?;
+                // ConstantDataArray::get: all zero is `zeroinitializer`.
+                if bytes.iter().all(|byte| *byte == 0) {
+                    return Ok(Some(self.module.const_zero(ty)));
+                }
                 self.module
                     .add_constant(Constant::new(ty, ConstKind::String(bytes.into_owned())))
             }
@@ -14026,7 +14103,9 @@ impl<'a> Parser<'a> {
                         self.expect_punct('(')?;
                     }
                     if let OpenConstantKind::Gep { source_ty, .. } = &mut kind {
+                        let ty_span = self.peek().span;
                         *source_ty = self.parse_type()?;
+                        self.reject_void(*source_ty, ty_span)?;
                         self.expect_punct(',')?;
                     }
                     self.open_constant(kind, ty, span);
@@ -14133,23 +14212,39 @@ impl<'a> Parser<'a> {
         ))
     }
 
+    /// The lanes of a vector type, and whether they are scalable.
+    fn vector_width(&self, ty: TypeId) -> Option<(u32, bool)> {
+        match self.module.types.get(ty) {
+            Type::Vector { len, scalable, .. } => Some((*len, *scalable)),
+            _ => None,
+        }
+    }
+
     fn finish_const_splat(&mut self, ty: TypeId, operands: usize) -> Result<ConstId> {
         self.expect_punct(')')?;
         let [(elem_ty, value)] = self.take_open_operands(operands);
-        let Type::Vector { len, scalable, .. } = *self.module.types.get(ty) else {
+        if self.vector_width(ty).is_none() {
             return Err(self.error("splat constant used with a non-vector type"));
+        }
+        Ok(self.const_splat(ty, elem_ty, value))
+    }
+
+    /// `ConstantVector::getSplat`: the vector `ty` with `value` in each lane.
+    fn const_splat(&mut self, ty: TypeId, elem_ty: TypeId, value: ConstId) -> ConstId {
+        let Some((len, scalable)) = self.vector_width(ty) else {
+            return value;
         };
         if self.is_zero_constant(value) {
             if matches!(self.module.types.get(elem_ty), Type::Pointer(_)) {
-                return Ok(self.module.const_null(ty));
+                return self.module.const_null(ty);
             }
-            return Ok(self.module.const_zero(ty));
+            return self.module.const_zero(ty);
         }
         if matches!(self.module.constant(value).kind, ConstKind::Poison) {
-            return Ok(self.module.const_poison(ty));
+            return self.module.const_poison(ty);
         }
         if matches!(self.module.constant(value).kind, ConstKind::Undef) {
-            return Ok(self.module.const_undef(ty));
+            return self.module.const_undef(ty);
         }
         if scalable {
             let poison = self.module.const_poison(ty);
@@ -14174,11 +14269,10 @@ impl<'a> Parser<'a> {
                     mask: Operand::constant(mask_ty, mask),
                 }),
             ));
-            return Ok(shuffle);
+            return shuffle;
         }
         let elems = vec![value; len as usize];
-        let id = self.const_aggregate(ty, elems);
-        Ok(id)
+        self.const_aggregate(ty, elems)
     }
 
     fn finish_const_ptrauth(&mut self, ty: TypeId, operands: usize) -> Result<ConstId> {
@@ -14705,6 +14799,84 @@ impl<'a> Parser<'a> {
         ))
     }
 
+    /// Checks one more index of a getelementptr with `width` lanes so far, or
+    /// `None` for a scalar, and returns the lanes it has then.
+    fn check_gep_index(
+        &self,
+        ty: TypeId,
+        width: Option<(u32, bool)>,
+        span: Span,
+    ) -> Result<Option<(u32, bool)>> {
+        let (elem, lanes) = match self.module.types.get(ty) {
+            Type::Vector {
+                elem,
+                len,
+                scalable,
+            } => (*elem, Some((*len, *scalable))),
+            _ => (ty, None),
+        };
+        if !matches!(self.module.types.get(elem), Type::Int(_)) {
+            let message = "getelementptr index must be an integer";
+            return Err(Error::parse_at(message, span));
+        }
+        if lanes.is_some() && width.is_some() && lanes != width {
+            let message = "getelementptr vector index has a wrong number of elements";
+            return Err(Error::parse_at(message, span));
+        }
+        Ok(lanes.or(width))
+    }
+
+    /// `LLParser::checkGEPIndices`: the indices step through the type, and
+    /// not into a vector whose elements are not whole bytes.
+    fn check_gep_indices(
+        &self,
+        source_ty: TypeId,
+        ptr_ty: TypeId,
+        indices: &[GepIndex],
+        span: Span,
+    ) -> Result<()> {
+        let types = &self.module.types;
+        // One index steps over the whole type.
+        let [_, steps @ ..] = indices else {
+            return Ok(());
+        };
+        if steps.is_empty() {
+            return Ok(());
+        }
+        if !crate::verify::gep_indices_are_valid(&self.module, source_ty, ptr_ty, indices) {
+            return Err(Error::parse_at("invalid getelementptr indices", span));
+        }
+        let mut current = source_ty;
+        for step in steps {
+            current = match types.get(current) {
+                Type::Array { elem, .. } => *elem,
+                Type::Vector { elem, .. } => {
+                    if types
+                        .get(*elem)
+                        .int_bits()
+                        .is_some_and(|bits| bits % 8 != 0)
+                    {
+                        return Err(Error::parse_at(
+                            "getelementptr into vector with non-byte-addressable element type",
+                            span,
+                        ));
+                    }
+                    *elem
+                }
+                Type::Struct { fields, .. } => {
+                    let field = crate::verify::gep_struct_index(&self.module, &step.value)
+                        .and_then(|index| fields.get(usize::try_from(index).ok()?));
+                    match field {
+                        Some(field) => *field,
+                        None => return Ok(()),
+                    }
+                }
+                _ => return Ok(()),
+            };
+        }
+        Ok(())
+    }
+
     fn finish_const_gep(
         &mut self,
         result_ty: TypeId,
@@ -14715,9 +14887,6 @@ impl<'a> Parser<'a> {
         operands: usize,
     ) -> Result<ConstId> {
         self.expect_punct(')')?;
-        if self.open_operands.len() > operands + 1 {
-            self.check_gep_base(source_ty, span)?;
-        }
         let ptr = self.open_operands[operands];
         let mut indices: Vec<GepIndex> = self
             .open_operands
@@ -14728,34 +14897,50 @@ impl<'a> Parser<'a> {
                 value,
             })
             .collect();
-        let ptr_const = operand_const_id(ptr).expect("a constant's operands are constants");
-        let zero_offset = inrange.is_none()
-            && indices.iter().all(|index| match index.value.kind() {
-                OperandKind::Const(id) => {
-                    matches!(self.module.constant(id).kind, ConstKind::Int(0))
-                }
-                _ => false,
-            });
-        if inrange.is_none() && (indices.is_empty() || zero_offset) {
-            return Ok(ptr_const);
+        let base_width = self.vector_width(ptr.ty);
+        let mut width = base_width;
+        for index in &indices {
+            width = self.check_gep_index(index.ty, width, span)?;
         }
-        let result_ty = if self.module.types.is_valid(result_ty) {
-            result_ty
-        } else {
-            let mut ty = ptr.ty;
-            if !matches!(self.module.types.get(ty), Type::Vector { .. })
-                && let Some((len, scalable)) =
-                    indices
-                        .iter()
-                        .find_map(|index| match self.module.types.get(index.ty) {
-                            Type::Vector { len, scalable, .. } => Some((*len, *scalable)),
-                            _ => None,
-                        })
-            {
-                ty = self.module.types.vector(ty, len, scalable);
+        if !indices.is_empty() {
+            self.check_gep_base(source_ty, span)?;
+        }
+        if self.module.is_scalable_type(source_ty) {
+            return Err(Error::parse_at(
+                "invalid base element for constant getelementptr",
+                span,
+            ));
+        }
+        self.check_gep_indices(source_ty, ptr.ty, &indices, span)?;
+        let ty = match width {
+            Some((len, scalable)) if base_width.is_none() => {
+                self.module.types.vector(ptr.ty, len, scalable)
             }
-            ty
+            _ => ptr.ty,
         };
+        if self.module.types.is_valid(result_ty) && result_ty != ty {
+            return Err(self.constant_type_mismatch(ty, result_ty, span));
+        }
+        let result_ty = ty;
+        let ptr_const = operand_const_id(ptr).expect("a constant's operands are constants");
+        // ConstantFoldGetElementPtr, which keeps an `inrange`.
+        let no_offset = |index: &GepIndex| match index.value.kind() {
+            OperandKind::Const(id) => matches!(
+                self.module.constant(id).kind,
+                ConstKind::Int(0)
+                    | ConstKind::ZeroInitializer
+                    | ConstKind::Undef
+                    | ConstKind::Poison
+            ),
+            _ => false,
+        };
+        if inrange.is_none() && indices.iter().all(no_offset) {
+            return Ok(if base_width.is_none() && width.is_some() {
+                self.const_splat(result_ty, ptr.ty, ptr_const)
+            } else {
+                ptr_const
+            });
+        }
         self.module
             .normalize_gep_indices(source_ty, result_ty, &mut indices);
         Ok(self.module.add_constant(Constant::new(
@@ -15275,15 +15460,9 @@ impl<'a> Parser<'a> {
                     });
             }
             OperandKind::Const(id) => {
-                let dso_value = match &self.module.constant(id).kind {
-                    ConstKind::Expr(ConstExpr::DsoLocalEquivalent { value }) => Some(*value),
-                    ConstKind::InlineAsm { .. } => return Ok(()),
-                    _ => None,
-                };
-                if let Some(value) = dso_value {
-                    return self.queue_callee_addrspace(value, addrspace, span);
+                if !matches!(self.module.constant(id).kind, ConstKind::InlineAsm { .. }) {
+                    self.check_operand_callee_addrspace(callee, addrspace, span)?;
                 }
-                self.check_operand_callee_addrspace(callee, addrspace, span)?;
             }
             _ => self.check_operand_callee_addrspace(callee, addrspace, span)?,
         }
@@ -15342,7 +15521,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(text) if matches!(&*text, "undef" | "poison" | "null") => {
                 self.advance();
-                let ty = self.module.types.pointer();
+                let ty = self.callee_type(addrspace);
                 let constant = match &*text {
                     "undef" => self.module.const_undef(ty),
                     "poison" => self.module.const_poison(ty),
@@ -15462,32 +15641,19 @@ impl<'a> Parser<'a> {
         } else {
             self.check_global_reference(symbol, ty, span)?;
         }
-        if let Some(id) = self.module.function_named(symbol) {
-            let ty = self
-                .module
-                .types
-                .pointer_in(self.module.functions[id].addrspace);
-            let operand = Operand::function(ty, id);
-            self.record_operand_use(operand)?;
-            Ok((ty, operand))
+        // The value has this type: the checks above compared the two.
+        let operand = if let Some(id) = self.module.function_named(symbol) {
+            Operand::function(ty, id)
         } else if let Some(id) = self.module.global_named(symbol) {
-            let ty = self
-                .module
-                .types
-                .pointer_in(self.module.globals[id].addrspace);
-            let operand = Operand::global(ty, id);
-            self.record_operand_use(operand)?;
-            Ok((ty, operand))
+            Operand::global(ty, id)
         } else {
             let id = self.module.function_or_insert(symbol);
             self.implicit_functions.insert(id, symbol);
             self.implicit_spans.entry(id).or_insert(span);
-            let addrspace = expected_addrspace.unwrap_or_else(|| self.program_address_space());
-            let ty = self.module.types.pointer_in(addrspace);
-            let operand = Operand::function(ty, id);
-            self.record_operand_use(operand)?;
-            Ok((ty, operand))
-        }
+            Operand::function(ty, id)
+        };
+        self.record_operand_use(operand)?;
+        Ok((ty, operand))
     }
 
     fn parse_inline_asm(&mut self, fn_ty: TypeId) -> Result<ConstId> {
@@ -15926,32 +16092,38 @@ impl<'a> Parser<'a> {
             "getelementptr" => {
                 self.advance();
                 let flags = self.parse_gep_flags();
+                let ty_span = self.peek().span;
                 let source_ty = self.parse_type()?;
+                self.reject_void(source_ty, ty_span)?;
                 if !self.eat_punct(',') {
                     return Err(self.error("expected comma after getelementptr's type"));
                 }
                 let ptr_span = self.peek().span;
                 let ptr_ty = self.parse_type()?;
                 let ptr = self.parse_value_forward(function, ptr_ty)?;
+                if !self.is_pointer_or_vector(ptr_ty) {
+                    let message = "base of getelementptr must be a pointer";
+                    return Err(Error::parse_at(message, ptr_span));
+                }
+                let base_width = self.vector_width(ptr_ty);
+                let mut width = base_width;
                 let mut indices = Vec::new();
                 while self.eat_punct(',') {
+                    let span = self.peek().span;
                     let idx_ty = self.parse_type()?;
                     let value = self.parse_value_forward(function, idx_ty)?;
+                    width = self.check_gep_index(idx_ty, width, span)?;
                     indices.push(GepIndex { ty: idx_ty, value });
                 }
                 if !indices.is_empty() {
                     self.check_gep_base(source_ty, ptr_span)?;
+                    self.check_gep_indices(source_ty, ptr_ty, &indices, ptr_span)?;
                 }
-                let result_ty = match self.module.types.get(ptr_ty) {
-                    Type::Vector { .. } => ptr_ty,
-                    _ => indices
-                        .iter()
-                        .find_map(|index| match self.module.types.get(index.ty) {
-                            Type::Vector { len, scalable, .. } => Some((*len, *scalable)),
-                            _ => None,
-                        })
-                        .map(|(len, scalable)| self.module.types.vector(ptr_ty, len, scalable))
-                        .unwrap_or(ptr_ty),
+                let result_ty = match width {
+                    Some((len, scalable)) if base_width.is_none() => {
+                        self.module.types.vector(ptr_ty, len, scalable)
+                    }
+                    _ => ptr_ty,
                 };
                 Ok((
                     InstKind::Gep {
@@ -16982,7 +17154,13 @@ impl<'a> Parser<'a> {
         crate::attrs::upgrade_memory_keywords(&mut attrs);
         crate::attrs::sort_attributes(&mut attrs);
         let operand_bundles = self.parse_operand_bundles(function)?;
-        self.queue_callee_addrspace(callee, callee_addrspace, callee_span)?;
+        // The callee is checked before the arguments, where those are.
+        if let Err(error) = self.queue_callee_addrspace(callee, callee_addrspace, callee_span) {
+            if report_arg_error_now {
+                return Err(error);
+            }
+            arg_error = Some(error);
+        }
         let fn_ty = if matches!(self.module.types.get(ty), Type::Function { .. }) {
             ty
         } else if let OperandKind::Function(id) = callee.kind() {
@@ -17411,7 +17589,6 @@ impl<'a> Parser<'a> {
         Ok(self.unnamed_slot_symbol(slot))
     }
 
-    /// Resolves a forward reference without consuming a definition slot.
     /// `LLParser::getGlobalVal`: a use of `@symbol` has the type of the value,
     /// or that of its first use while nothing defines it.
     fn check_global_reference(&mut self, symbol: Symbol, ty: TypeId, span: Span) -> Result<()> {
@@ -17502,20 +17679,22 @@ impl<'a> Parser<'a> {
         )
     }
 
-    /// Reports what is used and never defined, as `validateEndOfModule` does:
-    /// the smallest name, or the smallest number when all have names. The
-    /// intrinsics are declared later.
-    fn check_undefined_globals(&self) -> Result<()> {
-        let order = |symbol: &Symbol| {
-            let name = self.module.name(*symbol);
-            match name.strip_prefix("\0unnamed") {
-                Some(slot) => (true, slot.parse::<u32>().unwrap_or(u32::MAX), name),
-                None => (false, 0, name),
-            }
-        };
+    /// The order of the forward references in LLParser's maps: the names,
+    /// then the numbers.
+    fn forward_reference_order(&self, symbol: Symbol) -> (bool, u32, &str) {
+        let name = self.module.name(symbol);
+        match name.strip_prefix("\0unnamed") {
+            Some(slot) => (true, slot.parse::<u32>().unwrap_or(u32::MAX), name),
+            None => (false, 0, name),
+        }
+    }
+
+    /// The `dso_local_equivalent`s written before what they name, as
+    /// `validateEndOfModule` resolves them: the numbers first.
+    fn check_forward_dso_local_equivalents(&self) -> Result<()> {
         let mut dso_local: Vec<(&Symbol, &Span)> = self.dso_local_equivalents.iter().collect();
         dso_local.sort_by_key(|(symbol, _)| {
-            let (is_number, slot, name) = order(symbol);
+            let (is_number, slot, name) = self.forward_reference_order(**symbol);
             (!is_number, slot, name)
         });
         for (&symbol, &span) in dso_local {
@@ -17546,21 +17725,23 @@ impl<'a> Parser<'a> {
                 ));
             }
         }
-        let undefined = self
+        Ok(())
+    }
+
+    /// The error for what is used and never defined, as
+    /// `validateEndOfModule` reports it: the smallest name, or the smallest
+    /// number when all have names. The intrinsics are declared later.
+    fn undefined_global(&self) -> Option<Error> {
+        let (&symbol, &(_, span)) = self
             .forward_global_types
             .iter()
             .filter(|(symbol, _)| !self.module.name(**symbol).starts_with("llvm."))
-            .min_by_key(|(symbol, _)| order(symbol));
-        match undefined {
-            Some((&symbol, &(_, span))) => Err(Error::parse_at(
-                format!(
-                    "use of undefined value '@{}'",
-                    self.global_display_name(symbol)
-                ),
-                span,
-            )),
-            None => Ok(()),
-        }
+            .min_by_key(|(symbol, _)| self.forward_reference_order(**symbol))?;
+        let name = self.global_display_name(symbol);
+        Some(Error::parse_at(
+            format!("use of undefined value '@{name}'"),
+            span,
+        ))
     }
 
     /// The name of a global value as written: a number when it has none.
@@ -17569,6 +17750,7 @@ impl<'a> Parser<'a> {
         name.strip_prefix("\0unnamed").unwrap_or(name)
     }
 
+    /// Resolves a forward reference without consuming a definition slot.
     fn reference_symbol(&mut self, name: &str, quoted: bool, span: Span) -> Result<Symbol> {
         if !is_unnamed_symbol(name, quoted) {
             return Ok(self.module.intern(name));

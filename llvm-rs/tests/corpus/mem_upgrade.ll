@@ -9,6 +9,22 @@ define void @f(ptr %a, ptr %b, i64 %n) !dbg !5 {
   ret void, !dbg !8
 }
 
+; The new name comes from the types alone.
+define void @types(ptr addrspace(1) %a, ptr %b, i64 %n) {
+  call void @llvm.memset.p1i8.i64(ptr addrspace(1) %a, i8 0, i64 %n, i32 8, i1 false)
+  call void @llvm.memcpy.p1i8.p0i8.i64(ptr addrspace(1) %a, ptr %b, i64 %n, i32 8, i1 false)
+  call void @llvm.memset.p0.i24(ptr %b, i8 0, i24 7, i32 8, i1 false)
+  call void @llvm.memcpy.p0.p0.i128(ptr %b, ptr %b, i128 7, i32 8, i1 false)
+  call void @llvm.memmove.old(ptr %b, ptr %b, i64 7, i32 8, i1 false)
+  call void @llvm.memset.p3.i32(ptr addrspace(3) null, i8 0, i32 7, i32 8, i1 false)
+  ret void
+}
+
+declare void @llvm.memset.p1i8.i64(ptr addrspace(1), i8, i64, i32, i1)
+declare void @llvm.memcpy.p1i8.p0i8.i64(ptr addrspace(1), ptr, i64, i32, i1)
+declare void @llvm.memset.p0.i24(ptr, i8, i24, i32, i1)
+declare void @llvm.memcpy.p0.p0.i128(ptr, ptr, i128, i32, i1)
+declare void @llvm.memmove.old(ptr, ptr, i64, i32, i1)
 declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i32, i1)
 declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i32, i1)
 declare void @llvm.memset.p0.i64(ptr, i8, i64, i32, i1)

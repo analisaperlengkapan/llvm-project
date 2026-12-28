@@ -267,6 +267,141 @@ const REJECTED: &[(&str, &str, &str)] = &[
         "define i1 @f(i8 %a, i8 %b) {\n  %r = call i1 @llvm.scmp.i1.i8(i8 %a, i8 %b)\n  ret i1 %r\n}\ndeclare i1 @llvm.scmp.i1.i8(i8, i8)\n",
         "llvm-as: assembly parsed, but does not verify as correct!\nresult type must be at least 2 bits wide\n  %r = call i1 @llvm.scmp.i1.i8(i8 %a, i8 %b)\n",
     ),
+    (
+        "an intrinsic with a wrong type comes before an undefined value",
+        "define void @f() {\n  call void @aa()\n  %x = call i32 @llvm.ctpop()\n  ret void\n}\n",
+        "llvm-as: <stdin>:3:17: error: intrinsic has incorrect number of args. Expected 1, but got 0\n  %x = call i32 @llvm.ctpop()\n                ^\n",
+    ),
+    (
+        "a wrong debug location comes before an undefined value",
+        "define void @f() {\n  call void @aa(), !dbg !0\n  ret void\n}\n!0 = !{}\n",
+        "llvm-as: <stdin>:2:20: error: invalid !dbg metadata\n  call void @aa(), !dbg !0\n                   ^\n",
+    ),
+    (
+        "an undefined value after a good intrinsic",
+        "define void @f(i32 %a) {\n  call void @aa()\n  %x = call i32 @llvm.ctpop(i32 %a)\n  ret void\n}\n",
+        "llvm-as: <stdin>:2:13: error: use of undefined value '@aa'\n  call void @aa()\n            ^\n",
+    ),
+    (
+        "the labels of an invoke come before its callee",
+        "@g = addrspace(1) global i32 0\ndefine void @f() personality ptr null {\n  invoke void @g() to label %a unwind label\na:\n  ret void\n}\n",
+        "llvm-as: <stdin>:4:1: error: expected value token\na:\n^\n",
+    ),
+    (
+        "the callee of an invoke comes before its arguments",
+        "@g = addrspace(1) global i32 0\ndefine void @f() personality ptr null {\n  invoke void (i32) @g() to label %a unwind label %a\na:\n  ret void\n}\n",
+        "llvm-as: <stdin>:3:21: error: '@g' defined with type 'ptr addrspace(1)' but expected 'ptr'\n  invoke void (i32) @g() to label %a unwind label %a\n                    ^\n",
+    ),
+    (
+        "a dso_local_equivalent is no first use of the name",
+        "define void @f() {\n  call void dso_local_equivalent @g()\n  store ptr addrspace(1) @g, ptr null\n  ret void\n}\ndeclare void @g()\n",
+        "llvm-as: <stdin>:3:26: error: invalid forward reference to function 'g' with wrong type: expected 'ptr' but was 'ptr addrspace(1)'\n  store ptr addrspace(1) @g, ptr null\n                         ^\n",
+    ),
+    (
+        "a getelementptr of another address space",
+        "@a = external global i8\n@s = external global { i32, <4 x i1> }\n@g = global ptr addrspace(1) getelementptr (i8, ptr @a, i64 1)\n",
+        "llvm-as: <stdin>:3:30: error: constant expression type mismatch: got type 'ptr' but expected 'ptr addrspace(1)'\n@g = global ptr addrspace(1) getelementptr (i8, ptr @a, i64 1)\n                             ^\n",
+    ),
+    (
+        "one without an offset",
+        "@a = external global i8\n@s = external global { i32, <4 x i1> }\n@g = global ptr addrspace(1) getelementptr (i8, ptr @a, i64 0)\n",
+        "llvm-as: <stdin>:3:30: error: constant expression type mismatch: got type 'ptr' but expected 'ptr addrspace(1)'\n@g = global ptr addrspace(1) getelementptr (i8, ptr @a, i64 0)\n                             ^\n",
+    ),
+    (
+        "a getelementptr that is no vector",
+        "@a = external global i8\n@s = external global { i32, <4 x i1> }\n@g = global <2 x ptr> getelementptr (i8, ptr @a, i64 1)\n",
+        "llvm-as: <stdin>:3:23: error: constant expression type mismatch: got type 'ptr' but expected '<2 x ptr>'\n@g = global <2 x ptr> getelementptr (i8, ptr @a, i64 1)\n                      ^\n",
+    ),
+    (
+        "one that is a vector",
+        "@a = external global i8\n@s = external global { i32, <4 x i1> }\n@g = global ptr getelementptr (i8, ptr @a, <2 x i64> zeroinitializer)\n",
+        "llvm-as: <stdin>:3:17: error: constant expression type mismatch: got type '<2 x ptr>' but expected 'ptr'\n@g = global ptr getelementptr (i8, ptr @a, <2 x i64> zeroinitializer)\n                ^\n",
+    ),
+    (
+        "indices into a scalar, all zero",
+        "@a = external global i8\n@s = external global { i32, <4 x i1> }\n@g = global ptr getelementptr (i32, ptr @s, i64 0, i32 0)\n",
+        "llvm-as: <stdin>:3:17: error: invalid getelementptr indices\n@g = global ptr getelementptr (i32, ptr @s, i64 0, i32 0)\n                ^\n",
+    ),
+    (
+        "a field that is not there",
+        "@a = external global i8\n@s = external global { i32, <4 x i1> }\n@g = global ptr getelementptr ({ i32, <4 x i1> }, ptr @s, i64 0, i32 2)\n",
+        "llvm-as: <stdin>:3:17: error: invalid getelementptr indices\n@g = global ptr getelementptr ({ i32, <4 x i1> }, ptr @s, i64 0, i32 2)\n                ^\n",
+    ),
+    (
+        "a lane of one bit",
+        "@a = external global i8\n@s = external global { i32, <4 x i1> }\n@g = global ptr getelementptr ({ i32, <4 x i1> }, ptr @s, i64 0, i32 1, i32 1)\n",
+        "llvm-as: <stdin>:3:17: error: getelementptr into vector with non-byte-addressable element type\n@g = global ptr getelementptr ({ i32, <4 x i1> }, ptr @s, i64 0, i32 1, i32 1)\n                ^\n",
+    ),
+    (
+        "an index that is a float",
+        "@a = external global i8\n@s = external global { i32, <4 x i1> }\n@g = global ptr getelementptr (i8, ptr @a, float 1.0)\n",
+        "llvm-as: <stdin>:3:17: error: getelementptr index must be an integer\n@g = global ptr getelementptr (i8, ptr @a, float 1.0)\n                ^\n",
+    ),
+    (
+        "a base that is an integer",
+        "@a = external global i8\n@s = external global { i32, <4 x i1> }\n@g = global ptr getelementptr (i8, i64 0, i64 1)\n",
+        "llvm-as: <stdin>:3:17: error: base of getelementptr must be a pointer\n@g = global ptr getelementptr (i8, i64 0, i64 1)\n                ^\n",
+    ),
+    (
+        "another number of lanes",
+        "@a = external global i8\n@s = external global { i32, <4 x i1> }\n@g = global <2 x ptr> getelementptr (i8, <2 x ptr> <ptr @a, ptr @a>, <3 x i64> <i64 1, i64 2, i64 3>)\n",
+        "llvm-as: <stdin>:3:23: error: getelementptr vector index has a wrong number of elements\n@g = global <2 x ptr> getelementptr (i8, <2 x ptr> <ptr @a, ptr @a>, <3 x i64> <i64 1, i64 2, i64 3>)\n                      ^\n",
+    ),
+    (
+        "a getelementptr over void",
+        "@a = external global i8\n@s = external global { i32, <4 x i1> }\n@g = global ptr getelementptr (void, ptr @a, i64 1)\n",
+        "llvm-as: <stdin>:3:32: error: void type only allowed for function results\n@g = global ptr getelementptr (void, ptr @a, i64 1)\n                               ^\n",
+    ),
+    (
+        "a constant getelementptr over a scalable vector",
+        "@a = external global i8\n@s = external global { i32, <4 x i1> }\n@g = global ptr getelementptr (<vscale x 1 x i8>, ptr @a, i64 1)\n",
+        "llvm-as: <stdin>:3:17: error: invalid base element for constant getelementptr\n@g = global ptr getelementptr (<vscale x 1 x i8>, ptr @a, i64 1)\n                ^\n",
+    ),
+    (
+        "an instruction with indices into a scalar",
+        "define void @f(ptr %p) {\n  %q = getelementptr i32, ptr %p, i64 0, i32 0\n  ret void\n}\n",
+        "llvm-as: <stdin>:2:27: error: invalid getelementptr indices\n  %q = getelementptr i32, ptr %p, i64 0, i32 0\n                          ^\n",
+    ),
+    (
+        "an instruction with a lane of one bit",
+        "define void @f(ptr %p) {\n  %q = getelementptr <4 x i1>, ptr %p, i64 0, i32 1\n  ret void\n}\n",
+        "llvm-as: <stdin>:2:32: error: getelementptr into vector with non-byte-addressable element type\n  %q = getelementptr <4 x i1>, ptr %p, i64 0, i32 1\n                               ^\n",
+    ),
+    (
+        "an instruction with an index that is a float",
+        "define void @f(ptr %p) {\n  %q = getelementptr i32, ptr %p, float 1.0\n  ret void\n}\n",
+        "llvm-as: <stdin>:2:35: error: getelementptr index must be an integer\n  %q = getelementptr i32, ptr %p, float 1.0\n                                  ^\n",
+    ),
+    (
+        "an instruction with another number of lanes",
+        "define void @f(ptr %p, <2 x i64> %a, <3 x i64> %b) {\n  %q = getelementptr [4 x i8], ptr %p, <2 x i64> %a, <3 x i64> %b\n  ret void\n}\n",
+        "llvm-as: <stdin>:2:54: error: getelementptr vector index has a wrong number of elements\n  %q = getelementptr [4 x i8], ptr %p, <2 x i64> %a, <3 x i64> %b\n                                                     ^\n",
+    ),
+    (
+        "an instruction over void",
+        "define void @f(ptr %p) {\n  %q = getelementptr void, ptr %p, i64 1\n  ret void\n}\n",
+        "llvm-as: <stdin>:2:22: error: void type only allowed for function results\n  %q = getelementptr void, ptr %p, i64 1\n                     ^\n",
+    ),
+    (
+        "an instruction with a base that is an integer",
+        "define void @f(i64 %p) {\n  %q = getelementptr i8, i64 %p, i64 1\n  ret void\n}\n",
+        "llvm-as: <stdin>:2:26: error: base of getelementptr must be a pointer\n  %q = getelementptr i8, i64 %p, i64 1\n                         ^\n",
+    ),
+    (
+        "an alignment at a call",
+        "declare void @f()\ndefine void @g() {\n  call void @f() align 8\n  ret void\n}\n",
+        "llvm-as: assembly parsed, but does not verify as correct!\nAttribute 'align 8' does not apply to functions!\n  call void @f() #0\n",
+    ),
+    (
+        "an alignment and a group at a call",
+        "declare void @f()\ndefine void @g() {\n  call void @f() align 8 nounwind #0\n  ret void\n}\nattributes #0 = { \"k\"=\"a b\" }\n",
+        "llvm-as: assembly parsed, but does not verify as correct!\nAttribute 'align 8' does not apply to functions!\n  call void @f() #0\n",
+    ),
+    (
+        "an alignment in a group at a call",
+        "declare void @f()\ndefine void @g() {\n  call void @f() #0\n  ret void\n}\nattributes #0 = { align=8 nounwind }\n",
+        "llvm-as: assembly parsed, but does not verify as correct!\nAttribute 'align 8' does not apply to functions!\n  call void @f() #0\n",
+    ),
 ];
 
 #[test]

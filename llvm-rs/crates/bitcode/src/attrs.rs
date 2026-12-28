@@ -359,10 +359,14 @@ pub(crate) fn encode_attribute_into(attr: &Attribute, operands: &mut Vec<u64>) -
         }
         return Ok(());
     }
-    if let Some(value) = text.strip_prefix("align ").or_else(|| {
-        text.strip_prefix("align(")
-            .and_then(|value| value.strip_suffix(')'))
-    }) {
+    if let Some(value) = text
+        .strip_prefix("align ")
+        .or_else(|| {
+            text.strip_prefix("align(")
+                .and_then(|value| value.strip_suffix(')'))
+        })
+        .or_else(|| text.strip_prefix("align="))
+    {
         operands.extend_from_slice(&[1, 1, parse_u64(value.trim(), "align")?]);
         return Ok(());
     }
@@ -684,19 +688,16 @@ fn canonical_range_bound(bitwidth: u32, value: i128, text: &str) -> Result<i128>
     if bitwidth >= 128 {
         return Ok(value);
     }
-    let modulus = 1i128 << bitwidth;
-    let signed_min = -(1i128 << (bitwidth - 1));
-    if value < signed_min || value >= modulus {
+    let unused = 128 - bitwidth;
+    // The value as a signed or as an unsigned number of `bitwidth` bits.
+    let signed = value << unused >> unused;
+    let unsigned = ((value as u128) << unused >> unused) as i128;
+    if value != signed && value != unsigned {
         return Err(Error::bitcode(format!(
             "integer is too large for the bit width of specified type in `{text}`"
         )));
     }
-    let masked = (value as u128) & (modulus as u128 - 1);
-    Ok(if masked & (1u128 << (bitwidth - 1)) != 0 {
-        masked as i128 - modulus
-    } else {
-        masked as i128
-    })
+    Ok(signed)
 }
 
 /// The high word of a negative number of `bitwidth` bits.

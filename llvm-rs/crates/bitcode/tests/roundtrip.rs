@@ -3931,9 +3931,9 @@ fn a_repeated_phi_predecessor_takes_its_first_value() {
     // reader gives every edge the first value, whether or not the module
     // holds a constant expression to expand (the expansion used to be the
     // only place that did it). The second module expands a GEP over a
-    // scalable vector in `@h`, as Bitcode/constexpr-scalable-vector-gep.ll.
-    let scalable_gep =
-        "define ptr @h() {\n  ret ptr getelementptr (<vscale x 1 x i8>, ptr @g, i64 1)\n}\n";
+    // scalable vector in `@h`, as Bitcode/constexpr-scalable-vector-gep.ll:
+    // text cannot have one, so the test makes it of another.
+    let scalable_gep = "define ptr @h() {\n  ret ptr getelementptr (i16, ptr @g, i64 1)\n}\n";
     for extra in ["", scalable_gep] {
         let source = format!(
             r#"
@@ -3958,6 +3958,13 @@ cont:
 {extra}"#
         );
         let mut module = parse_module(&source).expect("parse conflicting phi");
+        let i8 = module.types.int(8);
+        let scalable = module.types.vector(i8, 1, true);
+        for constant in module.constants.values_mut() {
+            if let ConstKind::Expr(ConstExpr::Gep(gep)) = &mut constant.kind {
+                gep.source_ty = scalable;
+            }
+        }
         assert!(verify_module(&module).is_err(), "the source is invalid");
         let bytes = write_bitcode(&mut module).expect("write conflicting phi");
         let read = read_bitcode(&bytes).expect("read conflicting phi");

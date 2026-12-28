@@ -13,6 +13,10 @@ define range(i200 0, 170141183460469231731687303715884105727) i200 @i200(i200 ra
   ret i200 %a
 }
 
+; The last width whose unsigned numbers do not all fit in 127 bits, and the
+; one before it.
+declare range(i127 0, 5) i127 @i127(i127 range(i127 -85070591730234615865843651857942052864, 85070591730234615865843651857942052863), i126 range(i126 -3, 7), i64 range(i64 0, 18446744073709551615))
+
 define void @three_way(i8 %a, i8 %b, <2 x i8> %c) {
   %s2 = call i2 @llvm.scmp.i2.i8(i8 %a, i8 %b)
   %u2 = call i2 @llvm.ucmp.i2.i8(i8 %a, i8 %b)

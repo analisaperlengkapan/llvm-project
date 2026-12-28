@@ -45,7 +45,7 @@ pub fn disassemble(data: &[u8]) {
 ///
 /// A difference is a printer, parser, writer or reader bug. What the two
 /// formats themselves lose is not: see [`comparable_text`] and
-/// [`prints_two_nodes_alike`].
+/// [`prints_two_types_alike`].
 pub fn roundtrip(data: &[u8]) {
     let Some(mut module) = parse(data) else {
         return;
@@ -55,8 +55,13 @@ pub fn roundtrip(data: &[u8]) {
     }
     let mut text = print_module(&module);
     let mut again = print_again(&text);
-    if prints_two_nodes_alike(&mut module, &text) {
-        // They are one node now, so the next text is the first to compare.
+    if prints_two_types_alike(&text) {
+        // They are one node now, which changes the numbers of the others: the
+        // next text is the first to compare in full.
+        assert!(
+            without_nodes(&comparable_text(&again)) == without_nodes(&comparable_text(&text)),
+            "printing the parsed output changes more than its nodes\n--- first ---\n{text}\n--- second ---\n{again}"
+        );
         text = again;
         again = print_again(&text);
     }
@@ -133,23 +138,46 @@ fn predecessors(line: &str) -> Option<(&str, &str)> {
     Some((head, names.trim_end_matches('\n')))
 }
 
-/// Whether `text`, which is that of `module`, has two metadata nodes that
-/// differ in nothing the text shows, in C++ LLVM either: `!DIBasicType()` and
-/// `!DIBasicType(size: 0)`. Two equal nodes that are not uniqued are a bug,
-/// not this.
-fn prints_two_nodes_alike(module: &mut Module, text: &str) -> bool {
+/// Whether `text` has two debug-info types that differ in nothing it shows, in
+/// C++ LLVM either: `!DIBasicType()` and `!DIBasicType(size: 0)`, or one with
+/// such a base type and one with the other. Other nodes that look alike and
+/// are not one are a bug.
+fn prints_two_types_alike(text: &str) -> bool {
     let mut seen = HashSet::new();
-    let repeats = text
-        .lines()
-        .filter_map(|line| line.strip_prefix('!')?.split_once(" = "))
-        .filter(|(name, _)| name.bytes().all(|byte| byte.is_ascii_digit()))
-        .map(|(_, node)| node)
-        .filter(|node| !node.starts_with("distinct "))
-        .any(|node| !seen.insert(node));
-    repeats && {
-        module.uniquify_metadata();
-        print_module(module) == text
+    nodes(text)
+        .filter(|node| {
+            let kind = node
+                .strip_prefix("!DI")
+                .and_then(|node| node.split_once('('));
+            kind.is_some_and(|(kind, _)| kind.ends_with("Type"))
+        })
+        .any(|node| !seen.insert(node))
+}
+
+/// The numbered metadata nodes of a module, without their numbers.
+fn nodes(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().filter_map(node)
+}
+
+fn node(line: &str) -> Option<&str> {
+    let (number, node) = line.strip_prefix('!')?.split_once(" = ")?;
+    let is_number = number.bytes().all(|byte| byte.is_ascii_digit());
+    is_number.then_some(node)
+}
+
+/// `text` without the numbered metadata nodes and the numbers of the uses.
+fn without_nodes(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    for line in text.lines().filter(|line| node(line).is_none()) {
+        let mut parts = line.split('!');
+        result.push_str(parts.next().unwrap_or_default());
+        for part in parts {
+            result.push('!');
+            result.push_str(part.trim_start_matches(|digit: char| digit.is_ascii_digit()));
+        }
+        result.push('\n');
     }
+    result
 }
 
 fn read_back(bytes: llvm_rust_support::Result<Vec<u8>>, what: &str) -> Module {
@@ -184,21 +212,31 @@ mod tests {
     }
 
     #[test]
-    fn equal_nodes_that_are_not_uniqued_are_no_loss_of_the_text() {
+    fn only_types_can_look_alike() {
         let alike = "!n = !{!0, !1}\n!0 = !DIBasicType(size: 0)\n!1 = !DIBasicType()\n";
-        let mut module = parse(alike.as_bytes()).expect("parses");
-        let text = print_module(&module);
-        assert!(prints_two_nodes_alike(&mut module, &text));
-        // Two names of one node, and two nodes that are distinct.
-        let named = "!n = !{!0}\n!m = !{!0}\n!0 = distinct !{}\n!1 = distinct !{}\n";
-        let mut module = parse(named.as_bytes()).expect("parses");
-        let text = print_module(&module);
-        assert!(!prints_two_nodes_alike(&mut module, &text));
-        // A parser that forgets to unique its nodes.
-        let twice = "!n = !{!0, !1}\n!0 = !{i32 1}\n!1 = !{i32 1}\n";
-        let mut module = parse(twice.as_bytes()).expect("parses");
-        let text = twice.replace("\n!0", "\n\n!0");
-        assert!(!prints_two_nodes_alike(&mut module, &text));
+        let module = parse(alike.as_bytes()).expect("parses");
+        assert!(prints_two_types_alike(&print_module(&module)));
+        roundtrip(alike.as_bytes());
+        for text in [
+            // Two names of one node, and two nodes that are distinct.
+            "!n = !{!0}\n!m = !{!0}\n!0 = distinct !{}\n!1 = distinct !{}\n",
+            // A parser that forgets to unique its nodes.
+            "!n = !{!0, !1}\n!0 = !{i32 1}\n!1 = !{i32 1}\n",
+            "!0 = distinct !DICompositeType(size: 1)\n!1 = distinct !DICompositeType(size: 1)\n",
+        ] {
+            assert!(!prints_two_types_alike(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_change_outside_the_nodes_is_seen() {
+        let first = "define void @f() !dbg !7 {\n!n = !{!0, !1}\n!0 = !{}\n!1 = !{}\n";
+        let second = "define void @f() !dbg !6 {\n!n = !{!0, !0}\n!0 = !{}\n";
+        assert_eq!(without_nodes(first), without_nodes(second));
+        let other = "define void @g() !dbg !7 {\n!n = !{!0, !1}\n!0 = !{}\n";
+        assert_ne!(without_nodes(first), without_nodes(other));
+        let other = "define void @f() {\n!n = !{!0, !1}\n!0 = !{}\n";
+        assert_ne!(without_nodes(first), without_nodes(other));
     }
 
     #[test]

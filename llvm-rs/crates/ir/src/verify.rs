@@ -1544,6 +1544,18 @@ pub fn gep_struct_index(module: &Module, operand: &Operand) -> Option<u128> {
     }
 }
 
+/// `GetElementPtrInst::getIndexedType`: the indices step through the type.
+pub(crate) fn gep_indices_are_valid(
+    module: &Module,
+    source_ty: TypeId,
+    ptr_ty: TypeId,
+    indices: &[GepIndex],
+) -> bool {
+    let mut errors = Vec::new();
+    verify_gep(module, None, source_ty, ptr_ty, indices, &mut errors);
+    errors.is_empty()
+}
+
 fn verify_gep(
     module: &Module,
     result_ty: Option<TypeId>,

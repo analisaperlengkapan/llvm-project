@@ -679,7 +679,8 @@ needs no test.
   in the value.
 - **C++** (oracle at upstream b2a02fa0943d): writes the bytes and a NUL that
   ends them, so the record ends at the first NUL. `llvm-dis` cannot read the
-  file: `Invalid attribute group entry`.
+  file: `Invalid attribute group entry`, or an assertion when the NUL is the
+  last character.
 - **Rust:** writes no file: `a string attribute with a NUL character has no
   bitcode form: "a\00b"="c"`. The textual form works.
 - **Reason:** ADR-0010 exception 2.
