@@ -163,11 +163,13 @@ Every crash becomes a test (rule R7):
    says where). The replay alone only proves the absence of a panic.
 
 `roundtrip` compares text with text, so it excuses only what C++ text loses
-as well (`comparable_text` and `prints_two_types_alike` in
-`crates/tools/src/fuzz.rs`): the order of predecessors in a comment, x87
+as well (`comparable_text`, `prints_two_types_alike` and `declares_an_old_name`
+in `crates/tools/src/fuzz.rs`): the order of predecessors in a comment, x87
 pseudo-infinities, and debug-info types such as `!DIBasicType(size: 0)` that
 print like another one. A module with such types is still compared outside its
-numbered metadata nodes; other nodes that print alike are findings.
+numbered metadata nodes; other nodes that print alike are findings. A wrong
+name of `llvm.*.neon.bfdot` can become an old one, which the next parser
+upgrades, in C++ too: the comparison starts from the upgraded text then.
 
 The M1 exit gate asks for 24 hours without a finding.
 

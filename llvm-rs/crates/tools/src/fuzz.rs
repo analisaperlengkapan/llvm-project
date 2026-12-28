@@ -44,8 +44,8 @@ pub fn disassemble(data: &[u8]) {
 ///   data layout), another cycle changes nothing, and the result verifies.
 ///
 /// A difference is a printer, parser, writer or reader bug. What the two
-/// formats themselves lose is not: see [`comparable_text`] and
-/// [`prints_two_types_alike`].
+/// formats themselves lose is not: see [`comparable_text`],
+/// [`prints_two_types_alike`] and [`declares_an_old_name`].
 pub fn roundtrip(data: &[u8]) {
     let Some(mut module) = parse(data) else {
         return;
@@ -55,6 +55,10 @@ pub fn roundtrip(data: &[u8]) {
     }
     let mut text = print_module(&module);
     let mut again = print_again(&text);
+    if declares_an_old_name(&text) {
+        text = again;
+        again = print_again(&text);
+    }
     if prints_two_types_alike(&text) {
         // They are one node now, which changes the numbers of the others: the
         // next text is the first to compare in full.
@@ -138,6 +142,24 @@ fn predecessors(line: &str) -> Option<(&str, &str)> {
     Some((head, names.trim_end_matches('\n')))
 }
 
+/// Whether `text`, a printed module, declares a function with a name that the
+/// parser upgrades. The parser upgrades a name first and derives it from the
+/// types then, in C++ LLVM too, so a wrong name of `bfdot` can become an old
+/// one, which the next parser upgrades. No other old name is derived from
+/// types that an intrinsic has today.
+fn declares_an_old_name(text: &str) -> bool {
+    text.lines()
+        .filter(|line| line.starts_with("declare "))
+        .filter_map(|line| line.split_once(" @llvm.")?.1.split_once('('))
+        .filter_map(|(name, _)| {
+            let name = name
+                .strip_prefix("arm.")
+                .or(name.strip_prefix("aarch64."))?;
+            name.strip_prefix("neon.bfdot.")
+        })
+        .any(|types| matches!(types, "v2f32.v8i8" | "v4f32.v16i8"))
+}
+
 /// Whether `text` has two debug-info types that differ in nothing it shows, in
 /// C++ LLVM either: `!DIBasicType()` and `!DIBasicType(size: 0)`, or one with
 /// such a base type and one with the other. Other nodes that look alike and
@@ -209,6 +231,23 @@ mod tests {
         ] {
             assert_ne!(comparable_text(first), comparable_text(other), "{other}");
         }
+    }
+
+    #[test]
+    fn a_name_can_become_an_old_one() {
+        let source =
+            "declare <2 x float> @llvm.arm.neon.bfdot.x(<2 x float>, <8 x i8>, <8 x i8>)\n";
+        let text = print_module(&parse(source.as_bytes()).expect("parses"));
+        assert!(text.contains("@llvm.arm.neon.bfdot.v2f32.v8i8("), "{text}");
+        assert!(declares_an_old_name(&text));
+        // The next parser upgrades it, and that is the end of it.
+        let again = print_again(&text);
+        assert!(again.contains("@llvm.arm.neon.bfdot.v2f32.v4bf16("));
+        assert!(!declares_an_old_name(&again));
+        roundtrip(source.as_bytes());
+        assert!(!declares_an_old_name(
+            "declare void @f()\ndeclare void @llvm.arm.neon.bfmmla(<4 x float>)\n"
+        ));
     }
 
     #[test]
