@@ -1718,13 +1718,20 @@ entry:
 
 #[test]
 fn verifier_rejects_missing_terminator() {
+    // LLParser does not accept such text, so drop the terminator afterwards.
     let source = r#"
 define i32 @bad() {
 entry:
   %x = add i32 1, 2
+  ret i32 %x
 }
 "#;
-    let module = parse_module(source).expect("parse should succeed");
+    let mut module = parse_module(source).expect("parse should succeed");
+    for function in module.functions.values_mut() {
+        for block in function.blocks.values_mut() {
+            block.insts.pop();
+        }
+    }
     let errors = verify_module(&module).expect_err("verifier should reject the block");
     assert!(
         errors
@@ -5979,6 +5986,26 @@ uselistorder ptr @g, { 1, 0, 2 }"#,
             rejects_or_fails_verification(source),
             "expected rejection for:\n{source}"
         );
+    }
+}
+
+#[test]
+fn a_function_body_ends_after_a_terminator() {
+    // LLParser reads whole blocks until `}` or `uselistorder`.
+    for (body, expected) in [
+        ("", "2:1: function body requires at least one basic block"),
+        (
+            "  uselistorder i32 1, { 1, 0 }\n",
+            "2:3: function body requires at least one basic block",
+        ),
+        ("  %x = add i32 1, 2\n", "3:1: expected instruction opcode"),
+        (
+            "  %x = add i32 1, 2\n  uselistorder i32 1, { 1, 0 }\n  ret void\n",
+            "3:3: expected instruction opcode",
+        ),
+    ] {
+        let source = format!("define void @f() {{\n{body}}}\n");
+        assert_rejected_like_llparser(&source, expected);
     }
 }
 

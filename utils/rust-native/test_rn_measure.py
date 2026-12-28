@@ -9,6 +9,8 @@ import contextlib
 import io
 import json
 import os
+import platform
+import struct
 import sys
 import tempfile
 import unittest
@@ -62,25 +64,51 @@ class Measure(unittest.TestCase):
                 m.materialize(["no-such-input"], Path(out))
 
 
-def touch(pages: int, then: str = "") -> list[str]:
-    """A program whose resident set grows by exactly `pages` pages."""
-    return [sys.executable, "-I", "-S", "-c",
-            f"import mmap\nm = mmap.mmap(-1, {pages} * 4096)\n"
-            f"for i in range({pages}): m[i * 4096] = 1\n{then}"]
+def touch(pages: int, unmap: bool = False) -> bytes:
+    """A program whose resident set grows by exactly `pages` pages: it maps
+    them, writes to each, and unmaps them again if `unmap`.
+
+    An x86-64 ELF file of one segment. An interpreter would do the same, but
+    how many pages of its own file and libraries are resident depends on the
+    page cache: under load that moved this test's numbers by up to 64 KiB.
+    """
+    size = struct.pack("<I", pages * 4096)
+    code = b"".join([
+        b"\xb8\x09\0\0\0\x31\xff\xbe", size,  # mmap(0, size,
+        b"\xba\x03\0\0\0\x41\xba\x22\0\0\0",  # READ | WRITE, PRIVATE | ANONYMOUS,
+        b"\x49\x83\xc8\xff\x45\x31\xc9\x0f\x05",  # -1, 0)
+        b"\x48\x89\xc7\x48\x8d\x90", size,  # rdi = rax, rdx = rax + size
+        b"\xc6\x00\x01\x48\x05\0\x10\0\0",  # do *rax = 1, rax += 4096
+        b"\x48\x39\xd0\x72\xf2",  # while rax < rdx
+        b"\xb8\x0b\0\0\0\xbe" + size + b"\x0f\x05" if unmap else b"",  # munmap(rdi, size)
+        b"\xb8\xe7\0\0\0\x31\xff\x0f\x05",  # exit_group(0)
+    ])
+    base, headers = 0x400000, 64 + 56
+    return (
+        struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01", 2, 62, 1, base + headers, 64, 0,
+                    0, 64, 56, 1, 0, 0, 0)
+        + struct.pack("<IIQQQQQQ", 1, 5, 0, base, base, headers + len(code), headers + len(code), 4096)
+        + code
+    )
 
 
 class PeakRss(unittest.TestCase):
+    def peak(self, program: bytes) -> int:
+        with m.tool_directory("rn-test-") as directory:
+            path = Path(directory) / "touch"
+            path.write_bytes(program)
+            path.chmod(0o755)
+            return m.peak_rss_kib([str(path)])
+
+    @unittest.skipUnless(platform.machine() == "x86_64", "runs x86-64 code")
     def test_a_few_pages_more_are_seen(self):
         # `ru_maxrss` moves in steps of 128 KiB or more; 12 pages are 48 KiB.
-        # The interpreter's own pages may differ by a few between two runs.
-        peaks = [m.peak_rss_kib(touch(pages)) for pages in (2000, 2012, 2024, 2036)]
-        for before, after in zip(peaks, peaks[1:]):
-            self.assertAlmostEqual(after - before, 48, delta=32, msg=str(peaks))
-        self.assertAlmostEqual(peaks[-1] - peaks[0], 144, delta=32, msg=str(peaks))
+        peaks = [self.peak(touch(pages)) for pages in (2000, 2012, 2024, 2036)]
+        self.assertEqual([peak - peaks[0] for peak in peaks], [0, 48, 96, 144], msg=str(peaks))
 
+    @unittest.skipUnless(platform.machine() == "x86_64", "runs x86-64 code")
     def test_memory_freed_before_the_exit_is_counted(self):
-        kept, freed = m.peak_rss_kib(touch(4000)), m.peak_rss_kib(touch(4000, "m.close()"))
-        self.assertAlmostEqual(kept, freed, delta=64)
+        self.assertEqual(self.peak(touch(4000)), self.peak(touch(4000, unmap=True)))
 
     def test_the_programs_that_start_the_tool_are_not_counted(self):
         # taskset and setarch run first, in the same process; the interpreter
