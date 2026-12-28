@@ -90,7 +90,9 @@ def main() -> int:
     print_table(report)
     for case in invalid:
         print(f"INVALID {case['input']} {case['tool']} {case['metric']}: repeats spread "
-              f"{100 * max(case['base_spread'], case['head_spread']):.2f}% (> {100 * args.max_spread:.2f}%)")
+              f"{100 * max(case['base_spread'], case['head_spread']):.2f}% (> {100 * args.max_spread:.2f}%): "
+              + "; ".join(f"{side} " + ", ".join(f"{value:,.0f}" for value in case[f"{side}_samples"])
+                          for side in ("base", "head")))
     for case in regressions:
         print(f"PERF-REGRESSION {case['input']} {case['tool']}: {case['metric']} "
               f"{case['base']:,.0f} -> {case['head']:,.0f} ({100 * case['change']:+.2f}%)")

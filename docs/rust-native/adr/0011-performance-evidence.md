@@ -156,7 +156,10 @@ in the same job, interleaved (base, head, base, head, ...).
 - **Invalid measurement:** the repeats of a gated value spread by more than
   0.5% ((max − min) / min). Then the guard exits 2 instead of judging
   noise. A deterministic metric that does not repeat means the environment
-  is wrong.
+  is wrong, or the tool is not deterministic. There is no second try: the log
+  has every value, and the cause is to be found. On 2026-12-28 peak RSS
+  alternated between two values 1.5% apart, because llvm-as-rust parsed
+  metadata on a second thread even on one CPU.
 - **Exit status:** 0 pass, 1 regression, 2 invalid or not measurable. That
   includes a manifest in which no input gates one of the three metrics.
 - **What is reported but not gated:** peak RSS of the inputs without

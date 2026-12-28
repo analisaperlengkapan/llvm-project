@@ -47,6 +47,18 @@ pub fn parse_module_parallel_without_debug_info_upgrade(source: &str) -> Result<
 }
 
 fn parse_parallel(source: &str, drop_invalid_debug_info: bool) -> Result<Module> {
+    let workers = std::thread::available_parallelism()
+        .map(|value| value.get())
+        .unwrap_or(1)
+        .min(3);
+    parse_with_workers(source, drop_invalid_debug_info, workers)
+}
+
+fn parse_with_workers(
+    source: &str,
+    drop_invalid_debug_info: bool,
+    workers: usize,
+) -> Result<Module> {
     let parse_module = |source: &str| {
         if drop_invalid_debug_info {
             parse_module(source)
@@ -58,33 +70,43 @@ fn parse_parallel(source: &str, drop_invalid_debug_info: bool) -> Result<Module>
         return parse_module(source);
     };
     let suffix = &source[split..];
-    let workers = std::thread::available_parallelism()
-        .map(|value| value.get())
-        .unwrap_or(1)
-        .min(3);
     let ranges = chunk_ranges(suffix, workers);
     if ranges.is_empty() {
         return parse_module(source);
     }
-    let result = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(ranges.len());
-        for (start, end) in ranges {
-            let chunk = &suffix[start..end];
-            handles.push(scope.spawn(move || parse_metadata_chunk(chunk)));
-        }
-        let mut prefix = parse_prefix(&source[..split]);
-        if !drop_invalid_debug_info && let Ok(prefix) = &mut prefix {
+    let parse_prefix = || {
+        let mut prefix = parse_prefix(&source[..split])?;
+        if !drop_invalid_debug_info {
             prefix.keep_debug_info();
         }
-        let mut chunks = Vec::with_capacity(handles.len());
-        for handle in handles {
-            let chunk = handle
-                .join()
-                .map_err(|_| Error::parse("metadata parser thread panicked"))?;
-            chunks.push(chunk?);
-        }
-        prefix?.merge_chunks_and_finish(chunks)
-    });
+        Ok(prefix)
+    };
+    let result = if workers <= 1 {
+        // A second thread cannot run at the same time on one CPU. It would
+        // take turns with this one, and the peak of the heap would depend on
+        // the order of their allocations: by 1.5% on 10 MB of rustc output.
+        parse_prefix().and_then(|prefix| {
+            let chunk = parse_metadata_chunk(suffix)?;
+            prefix.merge_chunks_and_finish(vec![chunk])
+        })
+    } else {
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(ranges.len());
+            for (start, end) in ranges {
+                let chunk = &suffix[start..end];
+                handles.push(scope.spawn(move || parse_metadata_chunk(chunk)));
+            }
+            let prefix = parse_prefix();
+            let mut chunks = Vec::with_capacity(handles.len());
+            for handle in handles {
+                let chunk = handle
+                    .join()
+                    .map_err(|_| Error::parse("metadata parser thread panicked"))?;
+                chunks.push(chunk?);
+            }
+            prefix?.merge_chunks_and_finish(chunks)
+        })
+    };
     match result {
         Ok(module) => Ok(module),
         Err(_) => Ok(parse_module(source)?),
@@ -117,15 +139,18 @@ entry:
 !7 = !DILocation(line: 4, column: 2, scope: !2)
 !llvm.module.flags = !{!0}
 "#;
-        let serial = parse_module(source).expect("serial parse");
-        let parallel = parse_module_parallel(source).expect("parallel parse");
-        assert_eq!(print_module(&parallel), print_module(&serial));
-        let mut serial = serial;
-        let mut parallel = parallel;
-        assert_eq!(
-            write_bitcode(&mut parallel).expect("parallel bitcode"),
-            write_bitcode(&mut serial).expect("serial bitcode")
-        );
+        let mut serial = parse_module(source).expect("serial parse");
+        let text = print_module(&serial);
+        let bitcode = write_bitcode(&mut serial).expect("serial bitcode");
+        for workers in 1..=3 {
+            let mut parallel = parse_with_workers(source, true, workers).expect("parallel parse");
+            assert_eq!(print_module(&parallel), text, "{workers} workers");
+            assert_eq!(
+                write_bitcode(&mut parallel).expect("parallel bitcode"),
+                bitcode,
+                "{workers} workers"
+            );
+        }
     }
 
     /// The block starts at its first metadata line, after the last line that

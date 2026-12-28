@@ -107,7 +107,8 @@ manifest (`mixed-1000`, `rustc-debug`, `metadata-4000`) and both tools.
   small inputs a code layout change alone moves peak RSS, so there it is
   reported only (ADR-0011). A failure exits with status 1.
 - **Invalid measurement:** a gated value whose repeats spread by more than
-  0.5% is not a measurement. The guard exits 2 rather than judge noise.
+  0.5% is not a measurement. The guard exits 2 rather than judge noise, and
+  prints every value.
 - **Reported, not gated:** `.text` bytes, every sample, and whether base
   and head wrote the same output.
 - **Report:** `--report DIR` writes `perf-guard.json` (every sample) and

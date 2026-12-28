@@ -255,7 +255,9 @@ class Guard(unittest.TestCase):
     def test_values_that_do_not_repeat_are_invalid(self):
         code, output = self.run_guard(noise=0.01)
         self.assertEqual(code, 2, output)
-        self.assertIn("INVALID", output)
+        # With every value: two that alternate have another cause than drift.
+        self.assertRegex(output, r"INVALID a llvm-as-rust peak RSS KiB: repeats spread 1\.00% \(> 0\.50%\): "
+                                 r"base 1,0[01]0,000, .*; head 1,0[01]0,000, ")
 
     def test_a_guard_with_nothing_to_gate_is_an_error(self):
         code, output = self.run_guard(inputs={})
