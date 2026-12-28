@@ -44,18 +44,26 @@ measured again with three times the runs before it counts: a linear tool
 grows 5 to 10 times, a quadratic one about 64, and the second measurement
 keeps a noisy machine from failing the first kind. The limit of 8 is the
 ideal ratio for an 8x input; n log n (10.4 at N=1,000) and n^1.5 (22.6) both
-fail, and the worst measured shape is about 7.9x.
+fail.
 
 A tool still over the limit after the second measurement fails at once when
-it is over --time-ceiling times the limit. In the narrow band below that,
-instructions decide: valgrind's cachegrind (--valgrind) counts what the tool
-executes at N and at 8N, on one CPU, and the same limit is applied to that
-count. The count is the same on every run, so a linear tool that takes
-somewhat more than 8 times as long because more of the larger module misses
-the cache passes. The count leaves out the kernel's work for the tool (page
-faults, zeroing fresh pages, reading files), which a tool can make quadratic
-with a linear count of its own instructions: that is what the ceiling is
-for. When valgrind cannot run, the time verdict stands.
+it is over --time-ceiling times the limit. Below that, instructions decide:
+valgrind's cachegrind (--valgrind) counts what the tool executes at N and at
+8N, on one CPU, and the same limit is applied to that count. The count is the
+same on every run, so a linear tool that takes somewhat more than 8 times as
+long because more of the larger module misses the cache passes.
+
+Instructions do not show everything. The kernel's work for the tool (page
+faults, zeroing fresh pages, reading files) is not in the count, and copying
+memory or following pointers takes few instructions for its time. A tool over
+the time limit with a linear count is therefore also run at 64N, where
+whatever is quadratic is eight times as large a part. It fails when its time
+grows from 8N to 64N by more than --larger-ceiling times the limit: a linear
+tool reached 1.9 times there, because its data leave the cache, and one with a
+quadratic part of a quarter of the time at 8N is at 2.75. And it fails when
+its time in the kernel, which no cache excuses, grows by more than the input
+does by over a tenth of the tool's time. When valgrind cannot run, the time
+verdict stands.
 
 A tool that takes less than --min-ms at 8N is not timed: process start-up is
 too large a part of so short a run. About half of the measurements are like
@@ -77,6 +85,7 @@ import concurrent.futures
 import os
 import queue
 import re
+import resource
 import subprocess
 import sys
 import tempfile
@@ -586,7 +595,8 @@ def debug_subprograms_with_many_flags(n):
     # flags must answer that once, not scan all flags per subprogram.
     # Fixed-width names and ids keep the 8N source exactly 8x the N source.
     width = 5  # the shape base is 2000, so 8N is 16000
-    flags = ", ".join(f"!{10000 + k}" for k in range(n))
+    flag, subprogram = 200_000, 400_000  # apart at 64N, too
+    flags = ", ".join(f"!{flag + k}" for k in range(n))
     s = "!llvm.dbg.cu = !{!0}\n"
     s += f"!llvm.module.flags = !{{!2, !3, {flags}}}\n"
     s += '!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, producer: "x", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)\n'
@@ -596,14 +606,14 @@ def debug_subprograms_with_many_flags(n):
     s += "!5 = !DISubroutineType(types: !{})\n"
     for k in range(n):
         name = f"{k:0{width}d}"
-        s += f"define void @f{name}() !dbg !{100000 + k} {{\n  ret void\n}}\n"
+        s += f"define void @f{name}() !dbg !{subprogram + k} {{\n  ret void\n}}\n"
         s += (
-            f'!{100000 + k} = distinct !DISubprogram(name: "f{name}", scope: !1, '
+            f'!{subprogram + k} = distinct !DISubprogram(name: "f{name}", scope: !1, '
             "file: !1, line: 1, type: !5, unit: !0, "
             "spFlags: DISPFlagDefinition)\n"
         )
     s += "".join(
-        f'!{10000 + k} = !{{i32 7, !"F{k:0{width}d}", i32 {k:<{width}d}}}\n'
+        f'!{flag + k} = !{{i32 7, !"F{k:0{width}d}", i32 {k:<{width}d}}}\n'
         for k in range(n)
     )
     return s
@@ -700,7 +710,7 @@ def debug_merge_chain(n):
     # parent per pass becomes equal. Re-scanning every node per pass is
     # quadratic; following only the merged node's parents is linear.
     a = 10
-    b = 100_000
+    b = 500_000  # above the other chain at 64N, too
     s = f"define void @f() !dbg !4 {{\n  ret void, !dbg !{a}\n}}\n" + DEBUG_HEAD
     for base in (a, b):
         for k in range(n):
@@ -715,7 +725,7 @@ def generic_debug_merge_chain(n):
     # Re-scanning every node per pass is quadratic; only the merged node's
     # parents can become equal, so the work is linear.
     a = 10
-    b = 100_000
+    b = 500_000  # above the other chain at 64N, too
     s = ""
     for base in (a, b):
         for k in range(n):
@@ -1801,20 +1811,28 @@ for generator, base, *reader_only in rn_bitcode_shapes.SHAPES:
     shape(base, reader_only=any(reader_only))(generator)
 
 
-def pin_to_one_cpu() -> None:
+# A linear tool takes under 1 GB on every shape at 64N. One that keeps a
+# quadratic amount must not take the machine down before it is judged.
+MEMORY_LIMIT = 9 << 30
+
+
+def limit_child() -> None:
+    """One CPU, and no more memory than MEMORY_LIMIT."""
     os.sched_setaffinity(0, {CPU})
+    resource.setrlimit(resource.RLIMIT_AS, (MEMORY_LIMIT, MEMORY_LIMIT))
 
 
 def cpu_seconds(
     command: list[str], timeout: float, reject: bool = False
-) -> tuple[float | None, str]:
-    """CPU time of one run, or None and the reason it failed. With `reject`,
-    the run must fail with exit status 1, as a tool does on invalid input."""
+) -> tuple[tuple[float, float] | None, str]:
+    """CPU time of one run, in the tool and in the kernel, or None and the
+    reason it failed. With `reject`, the run must fail with exit status 1, as
+    a tool does on invalid input."""
     # stderr goes to a file, not a pipe: a tool that reports one error per
     # construct would fill a pipe nobody reads until it exits, and block.
     with tempfile.TemporaryFile() as stderr:
         process = subprocess.Popen(
-            command, stdout=subprocess.DEVNULL, stderr=stderr, preexec_fn=pin_to_one_cpu
+            command, stdout=subprocess.DEVNULL, stderr=stderr, preexec_fn=limit_child
         )
         deadline = time.monotonic() + timeout
         while True:
@@ -1828,13 +1846,15 @@ def cpu_seconds(
             time.sleep(0.002)
         stderr.seek(0)
         error = stderr.read().decode(errors="replace").strip()
-    code = os.waitstatus_to_exitcode(status)
+    code = process.returncode = os.waitstatus_to_exitcode(status)
     if reject and code == 0:
         return None, "accepted an input it must reject"
     if code != (1 if reject else 0):
-        last = error.splitlines()[-1] if error else ""
-        return None, f"exit {code}: {last[:160]}"
-    return usage.ru_utime + usage.ru_stime, ""
+        lines = error.splitlines()
+        # The last lines of a source error quote the source.
+        what = next((line for line in lines if "error" in line), lines[-1] if lines else "")
+        return None, f"exit {code}: {what[:160]}"
+    return (usage.ru_utime, usage.ru_stime), ""
 
 
 def best_of(
@@ -1845,8 +1865,32 @@ def best_of(
         seconds, error = cpu_seconds(command, timeout, reject)
         if seconds is None:
             return None, error
-        best = seconds if best is None else min(best, seconds)
+        best = sum(seconds) if best is None else min(best, sum(seconds))
     return best, ""
+
+
+class CpuTime(NamedTuple):
+    """The time of several runs of one command."""
+
+    # The best, in the tool and the kernel together.
+    total: float
+    # The mean, in the kernel. Not the best: the kernel samples where a run
+    # spends its time at each tick of a clock of some milliseconds, so a short
+    # run can seem to spend none there.
+    kernel: float
+
+
+def cpu_time(
+    command: list[str], runs: int, timeout: float, reject: bool = False
+) -> tuple[CpuTime | None, str]:
+    samples = []
+    for _ in range(runs):
+        seconds, error = cpu_seconds(command, timeout, reject)
+        if seconds is None:
+            return None, error
+        samples.append(seconds)
+    kernel = sum(in_kernel for _, in_kernel in samples) / runs
+    return CpuTime(min(map(sum, samples)), kernel), ""
 
 
 # Cachegrind without its cache simulation runs a tool about 20 to 50 times
@@ -1923,17 +1967,65 @@ def added_bytes_cost_more(
     return over_limit(added_costs, added_sizes, max_growth, COUNT_NOISE)
 
 
-class FastRun(NamedTuple):
-    """A tool that is too fast on a shape to be judged by its time."""
+# How much of a tool's time the kernel's work may grow by beyond the input,
+# from 8N to 64N. Work that is quadratic and 2% of the time at 8N is over it.
+KERNEL_EXCESS = 0.1
+
+
+def kernel_grows(times: tuple[CpuTime, CpuTime], growth: float) -> bool:
+    """Whether the time in the kernel grew by more than `growth` from 8N to
+    64N, and by a notable part of what a linear tool takes at 64N."""
+    small, large = times
+    return large.kernel - growth * small.kernel > KERNEL_EXCESS * growth * small.total
+
+
+class ToolRun(NamedTuple):
+    """A tool on a shape, at N and at 8N."""
 
     shape: str
     key: str
-    # The command at N and at 8N, each with whether it must reject its input.
+    # The commands, each with whether it must reject its input.
     commands: tuple[tuple[list[str], bool], tuple[list[str], bool]]
     sizes: tuple[int, int]
 
 
-def check_fast_runs(args, runs: list[FastRun]) -> list[str]:
+def time_at_64n(
+    args, run: ToolRun, measured: tuple[dict, dict, dict, dict]
+) -> tuple[str | None, str]:
+    """What is wrong with the time of `run` from 8N to 64N, and that time.
+    `measured` is what `measure` gave for the shape at 64N."""
+    _, errors, sizes, commands = measured
+    if run.key in errors or run.key not in sizes:
+        error = f"not confirmed at 64N ({errors.get(run.key, 'its input was not written')})"
+        return error, error
+    times = []
+    for (command, reject), runs in (
+        (run.commands[1], args.runs * 3),
+        (commands[run.key], args.runs),
+    ):
+        time_taken, error = cpu_time(command, runs, args.timeout, reject)
+        if not time_taken:
+            error = f"not confirmed at 64N ({error})"
+            return error, error
+        times.append(time_taken)
+    small, large = times
+    bytes_growth = sizes[run.key] / run.sizes[1]
+    described = (
+        f"at 64N {large.total * 1000:.0f} ms ({large.total / small.total:.1f}x for"
+        f" {bytes_growth:.2f}x input), kernel {small.kernel * 1000:.1f}->{large.kernel * 1000:.1f} ms"
+    )
+    ends = run.sizes[1], sizes[run.key]
+    if over_limit((small.total, large.total), ends, args.max_growth, args.larger_ceiling):
+        problem = f"grows {large.total / small.total:.0f}x from 8N to 64N"
+    elif kernel_grows((small, large), bytes_growth * args.max_growth / 8.0):
+        ratio = large.kernel / max(small.kernel, 1e-9)
+        problem = f"takes {ratio:.0f}x the time in the kernel from 8N to 64N"
+    else:
+        return None, described
+    return f"{problem} for {bytes_growth:.2f}x input", described
+
+
+def check_fast_runs(args, runs: list[ToolRun]) -> list[str]:
     """The problems of `runs`, judged by the instructions they execute."""
     cpus: queue.SimpleQueue[int] = queue.SimpleQueue()
     for cpu in sorted(os.sched_getaffinity(0)):
@@ -1946,7 +2038,7 @@ def check_fast_runs(args, runs: list[FastRun]) -> list[str]:
         finally:
             cpus.put(cpu)
 
-    def judge(run: FastRun) -> tuple[str | None, tuple[int, int] | None]:
+    def judge(run: ToolRun) -> tuple[str | None, tuple[int, int] | None]:
         """What is wrong with `run`, with its counts if that is its growth."""
         (small, small_error), (large, large_error) = (count(*command) for command in run.commands)
         what = f"{run.shape}: {run.key}"
@@ -1961,7 +2053,7 @@ def check_fast_runs(args, runs: list[FastRun]) -> list[str]:
             f" ({small / 1e6:.2f}M->{large / 1e6:.2f}M)"
         ), (small, large)
 
-    def confirm(run: FastRun, counts: tuple[int, int]) -> str | None:
+    def confirm(run: ToolRun, counts: tuple[int, int]) -> str | None:
         """What a third count, at 64N, says about a tool that seems to grow."""
         base, generate, rust_only, reader_only = SHAPES[run.shape]
         _, errors, sizes, commands = measure(
@@ -2084,8 +2176,14 @@ def main() -> int:
     parser.add_argument(
         "--time-ceiling",
         type=float,
-        default=1.25,
-        help="over this many times the limit, time fails a tool whatever its instructions (default 1.25)",
+        default=1.5,
+        help="over this many times the limit, time fails a tool whatever its instructions (default 1.5)",
+    )
+    parser.add_argument(
+        "--larger-ceiling",
+        type=float,
+        default=2.5,
+        help="the same from 8N to 64N, for a tool over the limit at 8N (default 2.5)",
     )
     parser.add_argument(
         "--min-ms",
@@ -2119,7 +2217,7 @@ def main() -> int:
     args.out.mkdir(parents=True, exist_ok=True)
 
     problems = []
-    fast: list[FastRun] = []
+    fast: list[ToolRun] = []
     for name, (base, generate, rust_only, reader_only) in SHAPES.items():
         if args.shape and name not in args.shape:
             continue
@@ -2157,7 +2255,8 @@ def main() -> int:
                     flagged.append(key)
             return flagged
 
-        if too_fast_growing() and not small_errors and not large_errors:
+        rust_failed = any(key.startswith("rust") for key in (*small_errors, *large_errors))
+        if too_fast_growing() and not rust_failed:
             # Confirm on a second, longer measurement, which replaces the
             # first pair by pair: mixing the rounds (the best small time of
             # one, the best large time of the other) can make a linear tool
@@ -2171,11 +2270,19 @@ def main() -> int:
             for key in small:
                 if again_small.get(key) is not None and again_large.get(key) is not None:
                     small[key], large[key] = again_small[key], again_large[key]
+
+        def tool_run(key: str) -> ToolRun:
+            commands = small_commands[key], large_commands[key]
+            return ToolRun(name, key, commands, (small_bytes[key], large_bytes[key]))
+
         # Tools still over the time limit, but not far: their instruction
         # counts decide.
         counts: dict[str, tuple[int, int]] = {}
         uncounted: dict[str, str] = {}
-        if not small_errors and not large_errors:
+        # What is wrong with those at 64N, and what was measured there.
+        larger: dict[str, tuple[str | None, str]] = {}
+        at_64n = None
+        if not rust_failed:
             for key in too_fast_growing():
                 if grows(key, small[key], large[key], args.time_ceiling):
                     continue
@@ -2185,10 +2292,15 @@ def main() -> int:
                 large_count, large_error = instruction_count(
                     args.valgrind, *large_commands[key], timeout=args.timeout
                 )
-                if small_count and large_count:
-                    counts[key] = (small_count, large_count)
-                else:
+                if not small_count or not large_count:
                     uncounted[key] = small_error or large_error or "no instructions counted"
+                    continue
+                counts[key] = (small_count, large_count)
+                if not grows(key, small_count, large_count):
+                    at_64n = at_64n or measure(
+                        args, name, base * 64, generate, rust_only, reader_only, 1
+                    )
+                    larger[key] = time_at_64n(args, tool_run(key), at_64n)
         cells = []
         flagged = []
         for key in small:
@@ -2212,6 +2324,11 @@ def main() -> int:
                         f"{key} executes {cb / ca:.2f}x the instructions from N to 8N"
                         f" for {input_growth(key):.2f}x input"
                     )
+                if key in larger:
+                    problem, measured = larger[key]
+                    cell += f"; {measured}"
+                    if problem:
+                        flagged.append(f"{key} {problem}")
             elif key in too_fast_growing():
                 if key in uncounted:
                     cell += f"; instructions not counted ({uncounted[key]}): the time verdict stands"
@@ -2224,16 +2341,11 @@ def main() -> int:
             print(f"    {cell}")
         sys.stdout.flush()
         problems.extend(f"{name}: {flag}" for flag in flagged)
-        if not small_errors and not large_errors:
+        if not rust_failed:
             fast.extend(
-                FastRun(
-                    name,
-                    key,
-                    (small_commands[key], large_commands[key]),
-                    (small_bytes[key], large_bytes[key]),
-                )
+                tool_run(key)
                 for key in small
-                if key.startswith("rust") and large[key] * 1000 < args.min_ms
+                if key.startswith("rust") and key in large and large[key] * 1000 < args.min_ms
             )
 
     if fast:

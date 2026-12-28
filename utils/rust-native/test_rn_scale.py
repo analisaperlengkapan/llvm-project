@@ -9,16 +9,20 @@ Run by `cargo xtask ci`, or directly:
 """
 
 import contextlib
+import inspect
 import io
 import math
+import os
 import re
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import rn_scale
+from rn_scale import CpuTime
 
 
 # N, 8N and 64N of the shape that the tests use.
@@ -35,14 +39,45 @@ def no_valgrind(valgrind, command, reject=False, *, timeout, cpu=0):
     return None, "valgrind not found"
 
 
+def linear_time(command, runs, timeout, reject=False):
+    size = source_size(command)
+    return CpuTime(size * 1e-7, size * 1e-8), ""
+
+
+def linear_count(valgrind, command, reject=False, *, timeout, cpu=0):
+    return source_size(command) * 100 + 1000, ""
+
+
+def times_over_the_limit(factor):
+    """A `best_of` for a tool that takes `factor` times the limit at 8N."""
+    small = source_size_at(FUNCTIONS_SIZES[0])
+
+    def best_of(command, count, timeout, reject=False):
+        size = source_size(command)
+        return size * 1e-7 * (factor if size > small else 1.0), ""
+
+    return best_of
+
+
+def source_size_at(n: int) -> int:
+    return len(rn_scale.SHAPES["functions"][1](n))
+
+
 class ScalingProbe(unittest.TestCase):
-    def probe(self, best_of, shape="functions", instruction_count=no_valgrind) -> tuple[int, str]:
+    def probe(
+        self,
+        best_of,
+        shape="functions",
+        instruction_count=no_valgrind,
+        cpu_time=linear_time,
+    ) -> tuple[int, str]:
         with tempfile.TemporaryDirectory() as out:
             argv = ["rn_scale.py", "--rust-bin", out, "--out", out, "--shape", shape, "--check"]
             stdout = io.StringIO()
             with (
                 mock.patch.object(rn_scale, "best_of", best_of),
                 mock.patch.object(rn_scale, "instruction_count", instruction_count),
+                mock.patch.object(rn_scale, "cpu_time", cpu_time),
                 mock.patch.object(sys, "argv", argv),
                 contextlib.redirect_stdout(stdout),
             ):
@@ -57,6 +92,22 @@ class ScalingProbe(unittest.TestCase):
             else:
                 self.assertTrue(small.endswith("\n"), name)
             self.assertGreater(len(large), len(small), name)
+
+    def test_fixed_ids_do_not_meet_at_64n(self):
+        # Ids that start at a fixed number for each kind of node are defined
+        # twice when one kind has more nodes than fit before the next.
+        fixed_start = re.compile(r"(?<![\w#])[1-9][\d_]{3,}(?=\s*(\+|#|\n))")
+        checked = []
+        for name, (base, generate, _, _) in rn_scale.SHAPES.items():
+            if not fixed_start.search(inspect.getsource(generate)):
+                continue
+            source = generate(base * 64)
+            if isinstance(source, bytes):
+                continue
+            ids = re.findall(r"^!\d+(?= =)", source, re.MULTILINE)
+            self.assertEqual(len(set(ids)), len(ids), name)
+            checked.append(name)
+        self.assertIn("debug_merge_chain", checked)
 
     def test_bit_count_shapes_grow_exactly_eight_times(self):
         # Fixed-width names keep these at the gate's ideal ratio; growing names
@@ -218,6 +269,130 @@ class ScalingProbe(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn("functions: rust as grows", output)
 
+    def test_the_time_ceiling_is_one_and_a_half_times_the_limit(self):
+        code, output = self.probe(times_over_the_limit(1.45), instruction_count=linear_count)
+        self.assertEqual(code, 0, output)
+        self.assertRegex(output, r"at 64N \d+ ms \([\d.]+x for [\d.]+x input\), kernel [\d.]+->")
+        code, output = self.probe(times_over_the_limit(1.55), instruction_count=linear_count)
+        self.assertEqual(code, 1, output)
+        self.assertIn("functions: rust as grows", output)
+
+    def test_a_slow_tool_with_linear_instructions_must_be_linear_at_64n(self):
+        # A walk over a list at each line: few instructions, but a cache miss
+        # for each. A quarter of the time at 8N is 2.75 times the limit at 64N.
+        large = source_size_at(FUNCTIONS_SIZES[1])
+        for part, expected in [(0.20, 0), (0.25, 1)]:
+
+            def quadratic(command, runs, timeout, reject=False):
+                size = source_size(command)
+                walk = part * size / large
+                return CpuTime(size * 1e-7 * (1 - part + walk), size * 1e-8), ""
+
+            code, output = self.probe(
+                times_over_the_limit(1.2), instruction_count=linear_count, cpu_time=quadratic
+            )
+            self.assertEqual(code, expected, output)
+        self.assertRegex(output, r"functions: rust as grows \d+x from 8N to 64N for [\d.]+x input")
+
+    def test_a_kernel_that_works_more_for_each_byte_fails_the_tool(self):
+        large = source_size_at(FUNCTIONS_SIZES[1])
+        # The part of the time at 8N that is quadratic work of the kernel.
+        for part, expected in [(0.01, 0), (0.02, 1)]:
+
+            def quadratic(command, runs, timeout, reject=False):
+                size = source_size(command)
+                kernel = size * 1e-8 + size * 1e-7 * part * size / large
+                return CpuTime(size * 1e-7, kernel), ""
+
+            code, output = self.probe(
+                times_over_the_limit(1.05), instruction_count=linear_count, cpu_time=quadratic
+            )
+            self.assertEqual(code, expected, output)
+        self.assertRegex(output, r"functions: rust as takes \d+x the time in the kernel")
+
+    def test_the_kernel_may_grow_by_a_tenth_of_the_time_beyond_the_input(self):
+        def grows(small, large, growth=8.0):
+            return rn_scale.kernel_grows((CpuTime(*small), CpuTime(*large)), growth)
+
+        # 800 ms for a linear tool at 64N, 160 ms of it in the kernel.
+        self.assertFalse(grows((0.1, 0.02), (0.8, 0.16)))
+        self.assertFalse(grows((0.1, 0.02), (0.8, 0.23)))
+        self.assertTrue(grows((0.1, 0.02), (0.8, 0.25)))
+        # The same for a larger input.
+        self.assertFalse(grows((0.1, 0.02), (0.8, 0.26), 9.0))
+        # A kernel that did nothing at 8N.
+        self.assertFalse(grows((0.1, 0.0), (0.8, 0.07)))
+
+    def test_the_tool_is_timed_at_8n_and_at_64n(self):
+        timed = []
+
+        def cpu_time(command, runs, timeout, reject=False):
+            timed.append((source_size(command), runs, reject))
+            return linear_time(command, runs, timeout, reject)
+
+        code, output = self.probe(
+            times_over_the_limit(1.05), instruction_count=linear_count, cpu_time=cpu_time
+        )
+        self.assertEqual(code, 0, output)
+        sizes = [source_size_at(n) for n in FUNCTIONS_SIZES[1:]]
+        self.assertEqual(timed, [(sizes[0], 9, False), (sizes[1], 3, False)] * 4)
+
+    def test_a_tool_that_cannot_be_timed_at_64n_fails(self):
+        larger = source_size_at(FUNCTIONS_SIZES[2])
+
+        def best_of(command, count, timeout, reject=False):
+            if source_size(command) >= larger:
+                return None, "exit 1: error: no"
+            return times_over_the_limit(1.05)(command, count, timeout, reject)
+
+        def cpu_time(command, runs, timeout, reject=False):
+            return None, "timed out after 120 s"
+
+        code, output = self.probe(best_of, instruction_count=linear_count)
+        self.assertEqual(code, 1, output)
+        self.assertIn("functions: rust as not confirmed at 64N (exit 1: error: no)", output)
+        code, output = self.probe(
+            times_over_the_limit(1.05), instruction_count=linear_count, cpu_time=cpu_time
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("functions: rust as not confirmed at 64N (timed out after 120 s)", output)
+
+    def test_the_time_of_several_runs(self):
+        samples = [(0.2, 0.004), (0.19, 0.0), (0.2, 0.002)]
+        for judge, expected in [
+            (rn_scale.cpu_time, CpuTime(0.19, 0.002)),
+            (rn_scale.best_of, 0.19),
+        ]:
+            seconds = iter(samples)
+            with mock.patch.object(rn_scale, "cpu_seconds", lambda *_: (next(seconds), "")):
+                result, error = judge(["tool"], 3, 1.0)
+            self.assertEqual(error, "")
+            for value, wanted in zip(*(x if isinstance(x, tuple) else (x,) for x in (result, expected))):
+                self.assertAlmostEqual(value, wanted)
+        # The time in the kernel is part of a run's time.
+        with mock.patch.object(rn_scale, "cpu_seconds", lambda *_: ((0.1, 0.3), "")):
+            self.assertAlmostEqual(rn_scale.best_of(["tool"], 1, 1.0)[0], 0.4)
+            self.assertAlmostEqual(rn_scale.cpu_time(["tool"], 1, 1.0)[0].total, 0.4)
+
+    def test_one_run_is_limited_and_its_time_split(self):
+        python = [sys.executable, "-c"]
+        check = f"import resource; assert resource.getrlimit(resource.RLIMIT_AS)[0] == {rn_scale.MEMORY_LIMIT}"
+        self.assertEqual(rn_scale.cpu_seconds([*python, check], 60.0)[1], "")
+        wait4 = os.wait4
+
+        def fixed_usage(pid, options):
+            pid, status, _ = wait4(pid, options)
+            return pid, status, SimpleNamespace(ru_utime=2.0, ru_stime=1.0)
+
+        with mock.patch.object(rn_scale.os, "wait4", fixed_usage):
+            self.assertEqual(rn_scale.cpu_seconds([*python, ""], 60.0), ((2.0, 1.0), ""))
+
+    def test_a_failed_run_gives_the_line_with_the_error(self):
+        script = "import sys; sys.exit('tool: x.ll:1:1: error: no such thing\\n!0 = !{}\\n^')"
+        seconds, error = rn_scale.cpu_seconds([sys.executable, "-c", script], 60.0)
+        self.assertIsNone(seconds)
+        self.assertEqual(error, "exit 1: tool: x.ll:1:1: error: no such thing")
+
     def test_without_valgrind_the_time_verdict_stands(self):
         def best_of(command, count, timeout, reject=False):
             size = source_size(command)
@@ -347,9 +522,15 @@ class ScalingProbe(unittest.TestCase):
             rejects.append(reject)
             return source_size(command) * 100, ""
 
-        code, output = self.probe(best_of, shape=shape, instruction_count=instruction_count)
+        def cpu_time(command, runs, timeout, reject=False):
+            rejects.append(reject)
+            return linear_time(command, runs, timeout, reject)
+
+        code, output = self.probe(
+            best_of, shape=shape, instruction_count=instruction_count, cpu_time=cpu_time
+        )
         self.assertEqual(code, 0, output)
-        self.assertEqual(set(rejects), {True})
+        self.assertEqual(rejects, [True] * 4)
 
     def test_runs_must_be_at_least_one(self):
         for runs in ["0", "-1"]:
