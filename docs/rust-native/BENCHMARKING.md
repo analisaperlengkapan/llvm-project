@@ -133,14 +133,33 @@ long on the larger module and a quadratic one about 64 times. More than 8
 times fails (`--max-growth`: the ideal ratio; n log n reaches 10.4 at N=1,000
 and n^1.5 22.6, so both fail), but only if a second measurement with 9 runs
 agrees: on a loaded machine one measurement of a linear shape reached 17
-times. A tool still over the limit then fails at once when it is over 1.25
-times the limit (`--time-ceiling`). Between the two, instructions decide:
+times. A tool still over the limit then fails at once when it is over 1.5
+times the limit (`--time-ceiling`). Below that, instructions decide:
 valgrind's cachegrind counts what the tool executes at N and 8N, on one CPU,
 and the same limit applies to that count. The count does not change from run
-to run, so a linear tool whose time grows a little past 8x because more of
-the larger module misses the cache passes. The count leaves out what the
-kernel does for the tool, such as zeroing fresh pages; the ceiling is there
-for that. Without valgrind the time verdict stands.
+to run, so a linear tool whose time grows past 8x because more of the larger
+module misses the cache passes. Without valgrind the time verdict stands.
+
+Instructions do not show everything: the kernel's work is not in the count,
+and copying memory or following pointers takes few of them for its time. Such
+a tool is therefore also run at 64N, where whatever is quadratic is eight
+times as large a part. It fails in two cases:
+
+- Its time grows from 8N to 64N by more than 2.5 times the limit
+  (`--larger-ceiling`). A linear tool reached 1.9 times, because its data leave
+  the cache; one with a quadratic part of a quarter of the time at 8N is at
+  2.75.
+- Its time in the kernel, for work such as zeroing fresh pages, grows faster
+  than the input by over a tenth of the tool's time.
+
+Three tools made to be quadratic out of sight were at 8.0 to 8.3 times the
+instructions at 8N, as a linear one is, and are caught by this: one that copies
+memory, one that walks a list, and one for which the kernel maps pages.
+
+Until 2026-12 a tool over 1.25 times the limit failed whatever its
+instructions, and nothing below that was looked at again. A linear shape of
+48,000 attribute lists failed that way in CI (10.4x the time for 8.29x input;
+its instructions grow 7.96x), and the tool with the busy kernel passed.
 
 A tool that takes less than 25 ms on the larger module (`--min-ms`) is not
 judged by its time, most of which is process start-up. Its instructions
