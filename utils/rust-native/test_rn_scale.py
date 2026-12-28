@@ -10,6 +10,7 @@ Run by `cargo xtask ci`, or directly:
 
 import contextlib
 import io
+import math
 import re
 import sys
 import tempfile
@@ -20,13 +21,17 @@ from unittest import mock
 import rn_scale
 
 
+# N, 8N and 64N of the shape that the tests use.
+FUNCTIONS_SIZES = [rn_scale.SHAPES["functions"][0] * times for times in (1, 8, 64)]
+
+
 def source_size(command: list[str]) -> int:
     """Size of the text a tool's input came from, or of a bitcode shape."""
     source = re.sub(r"\.[rc]\.bc$", ".ll", command[-1])
     return Path(source).stat().st_size
 
 
-def no_valgrind(valgrind, command, reject=False, *, timeout):
+def no_valgrind(valgrind, command, reject=False, *, timeout, cpu=0):
     return None, "valgrind not found"
 
 
@@ -154,17 +159,17 @@ class ScalingProbe(unittest.TestCase):
         self.assertEqual(code, 0, output)
 
     def test_a_linear_tool_does_not_fail_on_rounds_mixed_together(self):
-        # Round one: 1 ms and 50 ms (50x); round two: 2 ms and 15 ms (7.5x).
-        # The best of each size across rounds, 1 ms and 15 ms, is 15x.
+        # Round one: 10 ms and 500 ms (50x); round two: 20 ms and 150 ms
+        # (7.5x). The best of each size across rounds, 10 ms and 150 ms, is 15x.
         def best_of(command, count, timeout, reject=False):
             large = source_size(command) > 500_000
             if count == 3:
-                return (0.050 if large else 0.001), ""
-            return (0.015 if large else 0.002), ""
+                return (0.500 if large else 0.010), ""
+            return (0.150 if large else 0.020), ""
 
         code, output = self.probe(best_of)
         self.assertEqual(code, 0, output)
-        self.assertIn("2.0->15.0 ms", output)
+        self.assertIn("20.0->150.0 ms", output)
 
     def test_instructions_clear_a_tool_that_is_slow_but_linear(self):
         # Time grows 8.4x for an 8x input, as cache misses can make it; the
@@ -175,7 +180,7 @@ class ScalingProbe(unittest.TestCase):
             size = source_size(command)
             return size * 1e-7 * (1.05 if size > 500_000 else 1.0), ""
 
-        def instruction_count(valgrind, command, reject=False, *, timeout):
+        def instruction_count(valgrind, command, reject=False, *, timeout, cpu=0):
             counted.append(Path(command[0]).name)
             return int(source_size(command) * 100 * 0.99), ""
 
@@ -192,7 +197,7 @@ class ScalingProbe(unittest.TestCase):
             size = source_size(command)
             return size * 1e-7 * (1.05 if size > 500_000 else 1.0), ""
 
-        def instruction_count(valgrind, command, reject=False, *, timeout):
+        def instruction_count(valgrind, command, reject=False, *, timeout, cpu=0):
             size = source_size(command)
             return int(size * 100 * (1.01 if size > 500_000 else 1.0)), ""
 
@@ -206,7 +211,7 @@ class ScalingProbe(unittest.TestCase):
         def best_of(command, count, timeout, reject=False):
             return source_size(command) ** 1.3 * 1e-7, ""
 
-        def instruction_count(valgrind, command, reject=False, *, timeout):
+        def instruction_count(valgrind, command, reject=False, *, timeout, cpu=0):
             self.fail(f"counted a tool over the time ceiling: {command}")
 
         code, output = self.probe(best_of, instruction_count=instruction_count)
@@ -227,11 +232,106 @@ class ScalingProbe(unittest.TestCase):
         def best_of(command, count, timeout, reject=False):
             return source_size(command) * 1e-7, ""
 
-        def instruction_count(valgrind, command, reject=False, *, timeout):
+        def instruction_count(valgrind, command, reject=False, *, timeout, cpu=0):
             self.fail(f"counted a tool under the time limit: {command}")
 
         code, output = self.probe(best_of, instruction_count=instruction_count)
         self.assertEqual(code, 0, output)
+
+    def test_a_tool_too_fast_to_time_is_judged_by_its_instructions(self):
+        # 1.4 ms and 12 ms at N and 8N: start-up hides any growth from a timer.
+        def best_of(command, count, timeout, reject=False):
+            return source_size(command) * 1e-8, ""
+
+        def linear(valgrind, command, reject=False, *, timeout, cpu=0):
+            return 1_000_000 + source_size(command) * 100, ""
+
+        def quadratic(valgrind, command, reject=False, *, timeout, cpu=0):
+            size = source_size(command)
+            return 1_000_000 + size * 100 + size * size // 1000, ""
+
+        code, output = self.probe(best_of, instruction_count=linear)
+        self.assertEqual(code, 0, output)
+        self.assertIn("4 runs under 25 ms judged by their instructions, 0 problem(s)", output)
+        code, output = self.probe(best_of, instruction_count=quadratic)
+        self.assertEqual(code, 1, output)
+        self.assertRegex(output, r"functions: rust dis executes [\d.]+x the instructions")
+
+    def test_a_fast_tool_that_could_not_be_counted_fails(self):
+        def best_of(command, count, timeout, reject=False):
+            return source_size(command) * 1e-8, ""
+
+        code, output = self.probe(best_of)
+        self.assertEqual(code, 1, output)
+        self.assertIn("rust as is too fast to time, and was not counted (valgrind not found)", output)
+
+    def test_a_few_instructions_more_are_noise(self):
+        def best_of(command, count, timeout, reject=False):
+            return source_size(command) * 1e-8, ""
+
+        # The cost per byte grows by this factor each time the input is 8x.
+        for factor, expected in [(1.004, 0), (1.006, 1)]:
+
+            def instruction_count(valgrind, command, reject=False, *, timeout, cpu=0):
+                size = source_size(command)
+                return int(size * 100 * factor ** math.log(size, 8)), ""
+
+            code, output = self.probe(best_of, instruction_count=instruction_count)
+            self.assertEqual(code, expected, output)
+
+    def test_a_fast_tool_over_the_limit_is_counted_again_at_a_larger_size(self):
+        def best_of(command, count, timeout, reject=False):
+            return source_size(command) * 1e-8, ""
+
+        sizes = [len(rn_scale.SHAPES["functions"][1](n)) for n in FUNCTIONS_SIZES]
+
+        def cheap_start(valgrind, command, reject=False, *, timeout, cpu=0):
+            # Linear: 100 per byte, but for the first bytes, which are free.
+            # So many that 64N is over 8 times the cost of 8N, too.
+            return (source_size(command) - sizes[0] // 3) * 100, ""
+
+        def slowly_quadratic(valgrind, command, reject=False, *, timeout, cpu=0):
+            # 1% over linear from N to 8N, as above, and 8% from 8N to 64N.
+            size = source_size(command)
+            return size * 100 + size * size * 100 // (sizes[0] * 700), ""
+
+        code, output = self.probe(best_of, instruction_count=cheap_start)
+        self.assertIn("counting again at 64N", output)
+        self.assertEqual(code, 0, output)
+        code, output = self.probe(best_of, instruction_count=slowly_quadratic)
+        self.assertIn("counting again at 64N", output)
+        self.assertEqual(code, 1, output)
+        self.assertRegex(output, r"functions: rust dis executes .*; [\d.]+x from 8N to 64N")
+
+    def test_added_bytes_are_compared_without_what_every_size_has(self):
+        def grows(cost, size=lambda n: 600 + 5 * n):
+            ns = (1000, 8000, 64000)
+            return rn_scale.added_bytes_cost_more(
+                tuple(int(cost(n)) for n in ns), tuple(size(n) for n in ns), 8.0
+            )
+
+        self.assertFalse(grows(lambda n: 8500 * n))
+        self.assertFalse(grows(lambda n: 1_000_000 + 8500 * n))
+        self.assertTrue(grows(lambda n: 1_000_000 + 8500 * n + n * n / 100))
+        self.assertTrue(grows(lambda n: 1_000_000 + 8500 * n + 100 * n * math.log(n)))
+        # An input that is the same at every size.
+        self.assertFalse(grows(lambda n: 1_000_000, lambda n: 600))
+        self.assertTrue(grows(lambda n: 1_000_000 + n, lambda n: 600))
+
+    def test_a_fast_tool_that_fails_at_the_larger_size_fails(self):
+        larger = len(rn_scale.SHAPES["functions"][1](FUNCTIONS_SIZES[2]))
+
+        def best_of(command, count, timeout, reject=False):
+            if source_size(command) >= larger:
+                return None, "exit 1"
+            return source_size(command) * 1e-8, ""
+
+        def quadratic(valgrind, command, reject=False, *, timeout, cpu=0):
+            return source_size(command) ** 2, ""
+
+        code, output = self.probe(best_of, instruction_count=quadratic)
+        self.assertEqual(code, 1, output)
+        self.assertIn("not confirmed at 64N (exit 1)", output)
 
     def test_a_rejected_shape_is_counted_as_a_rejection(self):
         rejects = []
@@ -243,7 +343,7 @@ class ScalingProbe(unittest.TestCase):
             self.assertTrue(reject, command)
             return source_size(command) * 1e-7 * (1.05 if large in command[-1] else 1.0), ""
 
-        def instruction_count(valgrind, command, reject=False, *, timeout):
+        def instruction_count(valgrind, command, reject=False, *, timeout, cpu=0):
             rejects.append(reject)
             return source_size(command) * 100, ""
 
@@ -279,7 +379,7 @@ class ScalingProbe(unittest.TestCase):
         def best_of(command, count, timeout, reject=False):
             tools.add(Path(command[0]).name)
             self.assertTrue(command[-1].endswith(".bc"), command)
-            return source_size(command) * 1e-7, ""
+            return source_size(command) * 1e-5, ""
 
         code, output = self.probe(best_of, shape="shared_vector_index")
         self.assertEqual(code, 0, output)

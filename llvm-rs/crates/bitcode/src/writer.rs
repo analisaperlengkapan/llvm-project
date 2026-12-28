@@ -3280,11 +3280,6 @@ impl<'a> Writer<'a> {
                     let words = self.float128_words(constant.ty, bits)?;
                     self.stream.emit_record(CST_FLOAT, &words);
                 }
-                ConstKind::MetadataString(_) => {
-                    return Err(Error::bitcode(
-                        "metadata strings are not supported in bitcode yet",
-                    ));
-                }
                 ConstKind::Expr(expr) => match expr {
                     ConstExpr::Gep(gep) => {
                         let GepExpr {
@@ -5344,12 +5339,7 @@ fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
 
     let mut state = vec![0u8; module.types.len()];
     let mut order = Vec::with_capacity(module.types.len());
-    let mut used_types = None;
-    let mut name_refs = None;
-    for (id, ty) in module.types.iter() {
-        if unused_opaque_type(module, id, ty, &mut used_types, &mut name_refs) {
-            continue;
-        }
+    for (id, _) in module.types.iter() {
         if !reachable.contains(&id) {
             continue;
         }
@@ -5857,178 +5847,6 @@ fn collect_inst_type_roots(
         }
         IndirectBr { address, .. } => push_operand_type(module, roots, address),
         Br { .. } | Fence { .. } | Unreachable => {}
-    }
-}
-
-fn collect_used_types(module: &Module) -> FastHashSet<TypeId> {
-    let mut used = FastHashSet::default();
-    for (_, ty) in module.types.iter() {
-        match ty {
-            Type::Array { elem, .. } | Type::Vector { elem, .. } => {
-                used.insert(*elem);
-            }
-            Type::Struct { fields, .. } => used.extend(fields.iter().copied()),
-            Type::Target { types, .. } => used.extend(types.iter().copied()),
-            Type::Function { ret, params, .. } => {
-                used.insert(*ret);
-                used.extend(params.iter().copied());
-            }
-            _ => {}
-        }
-    }
-    let mut roots = Vec::new();
-    let mut type_texts = None;
-    for function in module.functions.values() {
-        used.insert(function.ty);
-        for inst in function.insts.values() {
-            roots.clear();
-            collect_inst_type_roots(module, inst, &mut roots, &mut type_texts);
-            used.extend(roots.iter().copied());
-        }
-    }
-    for global in module.globals.values() {
-        used.insert(global.ty);
-        if let Some(init) = global.init {
-            used.insert(module.constant(init).ty);
-        }
-    }
-    for constant in module.constants.values() {
-        used.insert(constant.ty);
-    }
-    used
-}
-
-#[derive(Default)]
-struct NameTrie {
-    nodes: Vec<FastHashMap<u8, usize>>,
-}
-
-impl NameTrie {
-    fn insert(&mut self, bytes: &[u8]) {
-        if self.nodes.is_empty() {
-            self.nodes.push(FastHashMap::default());
-        }
-        let mut node = 0;
-        for &byte in bytes {
-            let next = match self.nodes[node].get(&byte) {
-                Some(&next) => next,
-                None => {
-                    let next = self.nodes.len();
-                    self.nodes.push(FastHashMap::default());
-                    self.nodes[node].insert(byte, next);
-                    next
-                }
-            };
-            node = next;
-        }
-    }
-
-    fn contains_prefix(&self, bytes: &[u8]) -> bool {
-        let mut node = 0;
-        for &byte in bytes {
-            let Some(&next) = self.nodes.get(node).and_then(|edges| edges.get(&byte)) else {
-                return false;
-            };
-            node = next;
-        }
-        true
-    }
-}
-
-#[derive(Default)]
-struct NameReferences {
-    tokens: NameTrie,
-    /// Types that attributes hold a key for, not a name.
-    types: FastHashSet<TypeId>,
-    summary: FastHashSet<String>,
-}
-
-impl NameReferences {
-    fn add_attributes(&mut self, module: &Module, text: &str) {
-        add_percent_tokens(text, &mut self.tokens);
-        self.types.extend(module.attribute_key_types(text));
-    }
-}
-
-fn add_percent_tokens(text: &str, tokens: &mut NameTrie) {
-    let mut rest = text;
-    while let Some(offset) = rest.find('%') {
-        let tail = &rest[offset..];
-        let end = tail[1..].find('%').map_or(tail.len(), |next| next + 1);
-        tokens.insert(&tail.as_bytes()[..end]);
-        rest = &tail[end..];
-    }
-}
-
-fn collect_name_references(module: &Module) -> NameReferences {
-    let mut references = NameReferences::default();
-    for (_, text) in module.attr_groups() {
-        references.add_attributes(module, text);
-    }
-    for function in module.functions.values() {
-        for attr in function.ret_attrs.iter().chain(function.attrs.iter()) {
-            references.add_attributes(module, &attr.0);
-        }
-        for index in 0..function.param_count() {
-            for attr in function.param_attrs(index) {
-                references.add_attributes(module, &attr.0);
-            }
-        }
-        for inst in function.insts.values() {
-            let data = match &inst.kind {
-                InstKind::Call { data, .. }
-                | InstKind::Invoke { data, .. }
-                | InstKind::CallBr { data, .. } => data,
-                _ => continue,
-            };
-            for attr in data.ret_attrs.iter().chain(data.attrs.iter()) {
-                references.add_attributes(module, &attr.0);
-            }
-            for attrs in &data.arg_attrs {
-                for attr in attrs.iter() {
-                    references.add_attributes(module, &attr.0);
-                }
-            }
-        }
-    }
-    if let Some(summary) = &module.summary {
-        for id in &summary.type_ids {
-            references.summary.insert(id.name.to_string());
-        }
-        for table in &summary.type_id_vtables {
-            references.summary.insert(table.name.to_string());
-        }
-    }
-    references
-}
-
-fn unused_opaque_type(
-    module: &Module,
-    id: TypeId,
-    ty: &Type,
-    used: &mut Option<FastHashSet<TypeId>>,
-    names: &mut Option<NameReferences>,
-) -> bool {
-    match ty {
-        Type::Opaque => !used
-            .get_or_insert_with(|| collect_used_types(module))
-            .contains(&id),
-        Type::Struct { name, fields, .. } if name.is_some() && fields.is_empty() => {
-            if used
-                .get_or_insert_with(|| collect_used_types(module))
-                .contains(&id)
-            {
-                return false;
-            }
-            let name = name.as_deref().expect("named struct");
-            let references = names.get_or_insert_with(|| collect_name_references(module));
-            let needle = format!("%{name}");
-            !(references.types.contains(&id)
-                || references.tokens.contains_prefix(needle.as_bytes())
-                || references.summary.contains(&needle)
-                || references.summary.contains(name))
-        }
-        _ => false,
     }
 }
 

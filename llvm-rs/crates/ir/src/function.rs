@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use llvm_rust_support::{Arena, FastHashMap, Idx, Symbol};
+use llvm_rust_support::{Arena, FastHashMap, FastHashSet, Idx, Symbol};
 
 use crate::inst::{Attribute, InstId, InstKind, InstMetadata, Instruction, MetadataAttachment};
 use crate::linkage::{Linkage, Visibility};
@@ -1241,12 +1241,44 @@ impl Function {
         self.inst_metadata.clear(inst);
     }
 
+    /// Removes instructions of a block. The debug records in front of each
+    /// are in front of the next one then.
+    pub(crate) fn remove_insts(&mut self, block: BlockId, removed: &FastHashSet<InstId>) {
+        if removed.is_empty() {
+            return;
+        }
+        let insts = std::mem::take(&mut self.blocks[block].insts);
+        let mut kept = Vec::with_capacity(insts.len() - removed.len());
+        let mut pending = Vec::new();
+        for inst in insts {
+            if removed.contains(&inst) {
+                pending.extend_from_slice(self.inst_metadata.debug_records(inst));
+                self.inst_metadata.clear(inst);
+                if let Some(result) = self.inst_result(inst) {
+                    self.set_local_name(result, None);
+                    self.set_inst_result(inst, None);
+                }
+            } else {
+                if !pending.is_empty() {
+                    let mut merged = std::mem::take(&mut pending);
+                    merged.extend_from_slice(self.inst_metadata.debug_records(inst));
+                    self.inst_metadata.set_debug_records(inst, merged);
+                }
+                kept.push(inst);
+            }
+        }
+        self.blocks[block].insts = kept;
+    }
+
     /// Replaces `old` with `new` when the block is next rebuilt.
     ///
     /// `original_len` is the block's length before the `new` instructions
     /// were appended. Deferring lets an upgrade pass replace many calls in
     /// one block without scanning the block once per call; call
     /// [`Function::flush_inst_replacements`] before anyone reads the block.
+    ///
+    /// The new instructions take the place in the source from the old one, as
+    /// those of an `IRBuilder` do; other metadata is up to the caller.
     pub(crate) fn defer_inst_replacement(
         &mut self,
         block: BlockId,
@@ -1254,6 +1286,26 @@ impl Function {
         old: InstId,
         new: &[InstId],
     ) {
+        if let Some(location) = self.inst_metadata.debug_loc(old) {
+            for &inst in new {
+                if self.inst_metadata.debug_loc(inst).is_none() {
+                    self.inst_metadata.set_debug_loc(inst, Some(location));
+                }
+            }
+        }
+        if let Some(&first) = new.first()
+            && first != old
+        {
+            let records = self.inst_metadata.debug_records(old).to_vec();
+            if !records.is_empty() {
+                self.inst_metadata.set_debug_records(old, Vec::new());
+                self.inst_metadata.set_debug_records(first, records);
+            }
+        }
+        // The old one may be among the new ones, changed in place.
+        if !new.contains(&old) {
+            self.inst_metadata.clear(old);
+        }
         let extras = self
             .extras
             .get_or_insert_with(|| Box::new(FunctionExtras::default()));

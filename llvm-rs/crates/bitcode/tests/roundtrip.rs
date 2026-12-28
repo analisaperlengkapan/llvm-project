@@ -3765,7 +3765,7 @@ define void @caller() {
 #[test]
 fn roundtrips_function_partition_prefalign_and_phi_fastmath() {
     let source = r#"
-declare cc124 void @f()
+declare cc124 void @f(i1)
 
 define void @g() partition "part" prefalign(8) {
 entry:
@@ -3783,7 +3783,7 @@ next:
     verify_module(&read).expect("verify partition and phi fastmath after bitcode");
     let text = print_module(&read);
     assert!(
-        text.contains("declare amdgpu_gfx_whole_wave void @f()"),
+        text.contains("declare amdgpu_gfx_whole_wave void @f(i1)"),
         "calling convention 124 did not print by name:\n{text}"
     );
     assert!(
@@ -3931,9 +3931,9 @@ fn a_repeated_phi_predecessor_takes_its_first_value() {
     // reader gives every edge the first value, whether or not the module
     // holds a constant expression to expand (the expansion used to be the
     // only place that did it). The second module expands a GEP over a
-    // scalable vector in `@h`, as Bitcode/constexpr-scalable-vector-gep.ll.
-    let scalable_gep =
-        "define ptr @h() {\n  ret ptr getelementptr (<vscale x 1 x i8>, ptr @g, i64 1)\n}\n";
+    // scalable vector in `@h`, as Bitcode/constexpr-scalable-vector-gep.ll:
+    // text cannot have one, so the test makes it of another.
+    let scalable_gep = "define ptr @h() {\n  ret ptr getelementptr (i16, ptr @g, i64 1)\n}\n";
     for extra in ["", scalable_gep] {
         let source = format!(
             r#"
@@ -3958,6 +3958,13 @@ cont:
 {extra}"#
         );
         let mut module = parse_module(&source).expect("parse conflicting phi");
+        let i8 = module.types.int(8);
+        let scalable = module.types.vector(i8, 1, true);
+        for constant in module.constants.values_mut() {
+            if let ConstKind::Expr(ConstExpr::Gep(gep)) = &mut constant.kind {
+                gep.source_ty = scalable;
+            }
+        }
         assert!(verify_module(&module).is_err(), "the source is invalid");
         let bytes = write_bitcode(&mut module).expect("write conflicting phi");
         let read = read_bitcode(&bytes).expect("read conflicting phi");
@@ -6360,5 +6367,22 @@ define void @h(ptr %p) {
         "call i32 @f(i32 1, float inreg 0.0",
     ] {
         assert!(printed.contains(expected), "{expected}\n{printed}");
+    }
+}
+
+#[test]
+fn a_string_attribute_with_a_nul_is_not_written() {
+    // C++ writes a record that its own reader rejects ("Invalid attribute
+    // group entry"): divergence D-0030.
+    for attribute in [r#""a\00b""#, r#""a\00b"="c""#, r#""a"="b\00c""#] {
+        let source = format!("define void @f() {attribute} {{\n  ret void\n}}\n");
+        let mut module = parse_module(&source).expect("parses");
+        verify_module(&module).expect("verifies");
+        assert!(print_module(&module).contains(attribute));
+        let error = write_bitcode(&mut module).expect_err("has no bitcode form");
+        assert_eq!(
+            error.message,
+            format!("a string attribute with a NUL character has no bitcode form: {attribute}")
+        );
     }
 }

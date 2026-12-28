@@ -22,6 +22,8 @@ const CHECKED: &[&str] = &[
     "llvm.vector.shuffle",
     "llvm.vector.repeat",
     "llvm.experimental.memset.pattern",
+    "llvm.scmp.",
+    "llvm.ucmp.",
     "llvm.amdgcn.mfma.scale.",
     "llvm.amdgcn.wmma.",
 ];
@@ -75,6 +77,7 @@ pub(crate) fn verify_intrinsic_call(
         "llvm.vector.shuffle" => call.vector_shuffle(),
         "llvm.vector.repeat" => call.vector_repeat(),
         "llvm.experimental.memset.pattern" => call.memset_pattern(),
+        "llvm.scmp" | "llvm.ucmp" => call.three_way_compare(),
         "llvm.amdgcn.mfma.scale.f32.16x16x128.f8f6f4"
         | "llvm.amdgcn.mfma.scale.f32.32x32x64.f8f6f4" => call.scaled_matrices(&MFMA_SCALE),
         "llvm.amdgcn.wmma.f32.16x16x128.f8f6f4"
@@ -178,6 +181,11 @@ impl Call<'_> {
     fn mask_beforefirst(&self) -> Option<VerifyError> {
         (self.scalar_bits(self.result()) != Some(1))
             .then(|| Error::verify("mask.beforefirst element type must be i1"))
+    }
+
+    fn three_way_compare(&self) -> Option<VerifyError> {
+        (self.scalar_bits(self.result())? < 2)
+            .then(|| Error::verify("result type must be at least 2 bits wide"))
     }
 
     fn vector_shuffle(&self) -> Option<VerifyError> {

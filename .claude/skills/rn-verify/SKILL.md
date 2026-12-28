@@ -16,24 +16,28 @@ cargo xtask lit --check                     # no regression in status/lit-ledger
 cargo xtask sweep --check                   # no IR file in llvm/test got worse (status/ir-sweep.txt)
 cargo xtask perf-guard rust-native         # ADR-0011: instructions, heap (>1%) and rustc-input peak RSS (>3%) vs the base branch
 cargo xtask scale --check                   # every tool linear in its input (N vs 8N per construct)
+cargo xtask fuzz all --seconds 120 --jobs 4 --keep-going   # no finding in any target (R7)
 ```
 
 Prerequisites: `build/oracle-assert` exists (`cargo xtask oracle assert`, run
-in the background), and valgrind is installed for `perf-guard`. CI runs the
-same gates (`rn-ci`, `rn-oracle-gates`). For wall-time numbers against C++
+in the background), and valgrind is installed for `perf-guard` and `scale`.
+CI runs the same gates (`rn-ci`, `rn-oracle-gates`, `rn-fuzz`), and all three
+are required for a merge. For wall-time numbers against C++
 LLVM, use the `rn-bench` skill on a quiet machine.
 
 Interpretation:
-- `lit --check` reporting newly passing tests is good: run `cargo xtask lit --update`
-  and commit the ledger with the change. The same goes for `sweep`.
+- `lit --check` failing on newly passing tests is good news: run
+  `cargo xtask lit --update` and commit the ledger with the change. The same
+  goes for `sweep`.
 - A `perf-guard` REGRESSION in instructions on a change meant to be faster
   can be a proxy artefact (cache or branch effects): confirm with
   `cargo xtask bench` wall-time numbers before arguing it in the PR.
 - A `scale` failure names the shape and tool that grew more than 8x from N
-  to 8N, in instructions or, past 1.25 times that, in time: profile that shape (`--shape NAME`, inputs in build/scale) and
+  to 8N, in instructions (always for a run under 25 ms) or, past 1.25 times that, in time: profile that shape (`--shape NAME`, inputs in build/scale) and
   replace the scan, do not raise the threshold.
-- `diff` failures in M1 are expected until the backlog is done; compare the
-  PASS count with the last recorded run, not with zero.
+- `diff` must have zero failures.
+- A `fuzz` finding is a bug even when the change did not add it: fix it, and
+  add it to `llvm-rs/fuzz/regressions/`.
 
 Never "fix" a gate by editing a ledger by hand, loosening a lint, or skipping a
 test. If a gate is wrong, propose an ADR.

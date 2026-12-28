@@ -22,9 +22,11 @@ usage: cargo xtask <command> [args]
                   build/oracle-perf; both by default). RN_ORACLE_LINK_JOBS
                   sets parallel links (default 12; use 2 on a 16 GB machine)
   diff            differential corpus against build/oracle-assert
-  lit [args]      unmodified llvm/test with Rust tools swapped in (rn_lit.py; --check/--update)
+  lit [args]      unmodified llvm/test with Rust tools swapped in (rn_lit.py;
+                  --check [--synced]/--update)
   sweep [args]    every IR file in llvm/test through llvm-as | llvm-dis, against
-                  build/oracle-assert (rn_sweep.py; --check/--update, --show STATE)
+                  build/oracle-assert (rn_sweep.py; --check [--synced]/--update,
+                  --show STATE)
   dist            the tools as they ship, in <target>/dist: the `dist` profile,
                   linked again with the functions a run enters next to each
                   other (rn_layout.py, ADR-0011)
@@ -39,9 +41,10 @@ usage: cargo xtask <command> [args]
                   working tree, both built as `dist` builds them (rn_perf_guard.py;
                   needs valgrind and build/oracle-assert); DIR gets the JSON
                   and Markdown reports
-  scale [--cxx] [args]  every tool linear in its input: each of ~60 shapes at N and
-                  8N (rn_scale.py; --check fails on more than 8x growth, needs
-                  valgrind to tell slow memory from more work;
+  scale [--cxx] [args]  every tool linear in its input: each of ~170 shapes at N
+                  and 8N (rn_scale.py; --check fails on more than 8x growth, needs
+                  valgrind to count what is too fast to time and to tell slow
+                  memory from more work;
                   --cxx adds C++ columns from build/oracle-perf)
   determinism     same output twice and with 1 vs N threads
   fuzz [target|all] [--seconds N] [--jobs N] [--keep-going] [--minimize FILE]

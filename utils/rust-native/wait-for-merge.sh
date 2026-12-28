@@ -8,8 +8,8 @@
 # not need the repository's "Allow auto-merge" setting.
 #
 # Usage: wait-for-merge.sh [--merge] <pull request> [timeout in minutes, default 90]
-# Required checks: $RN_REQUIRED_CHECKS (default "gate oracle-gates"), the
-# job names of rn-ci and rn-oracle-gates that the rust-native ruleset
+# Required checks: $RN_REQUIRED_CHECKS (default "gate oracle-gates fuzz"), the
+# job names of rn-ci, rn-oracle-gates and rn-fuzz that the rust-native ruleset
 # requires (utils/rust-native/rulesets/rust-native.json).
 #
 # It polls every $RN_POLL_SECONDS seconds (default 30).
@@ -26,7 +26,7 @@ if [ "${1:-}" = --merge ]; then
 fi
 pr=$1
 timeout_minutes=${2:-90}
-read -r -a checks <<<"${RN_REQUIRED_CHECKS:-gate oracle-gates}"
+read -r -a checks <<<"${RN_REQUIRED_CHECKS:-gate oracle-gates fuzz}"
 deadline=$((SECONDS + timeout_minutes * 60))
 
 while :; do

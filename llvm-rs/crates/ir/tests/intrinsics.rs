@@ -362,7 +362,7 @@ define i32 @f(i32 %a) !dbg !5 {
         r"%s = type { i32, i1 }
 declare void @use(%s)
 define i32 @f(i32 %a) !dbg !3 {
-  %1 = call { i32, i1 } @llvm.uadd.with.overflow.i32(i32 %a, i32 noundef 1) nounwind, !dbg !6
+  %1 = call { i32, i1 } @llvm.uadd.with.overflow.i32(i32 %a, i32 noundef 1) #1, !dbg !6
   %2 = extractvalue { i32, i1 } %1, 0, !dbg !6
   %3 = insertvalue %s poison, i32 %2, 0, !dbg !6
   %4 = extractvalue { i32, i1 } %1, 1, !dbg !6

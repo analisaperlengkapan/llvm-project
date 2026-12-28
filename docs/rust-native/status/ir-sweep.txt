@@ -2,28 +2,21 @@
 # Every IR file in llvm/test that llvm-rs and C++ LLVM treat differently.
 # upstream b2a02fa0943d
 # 49437 files, and 193 on which C++ gives no answer
-# same: 45930 (92.9%)
-# text: 1939 (3.9%)
-# message: 782 (1.6%)
-# accepts: 192 (0.4%)
-# rejects: 594 (1.2%)
+# same: 46079 (93.2%)
+# text: 1842 (3.7%)
+# message: 753 (1.5%)
+# accepts: 178 (0.4%)
+# rejects: 585 (1.2%)
 # crash: 0 (0.0%)
-text Analysis/BasicAA/intrinsics.ll
-text Analysis/BasicAA/scalable-dse-aa.ll
 rejects Analysis/BasicAA/size-overflow.ll
 rejects Analysis/BasicAA/smaller-index-size-overflow.ll
 rejects Analysis/CostModel/AArch64/bitextract.ll
 rejects Analysis/CostModel/AArch64/bitinsert.ll
 rejects Analysis/CostModel/AArch64/insert-extract.ll
-text Analysis/CostModel/AArch64/masked-gather-scatter.ll
-text Analysis/CostModel/AArch64/mem-op-cost-model.ll
 text Analysis/CostModel/AArch64/splice.ll
 rejects Analysis/CostModel/AArch64/sve-bitextract.ll
 rejects Analysis/CostModel/AArch64/sve-bitinsert.ll
-text Analysis/CostModel/AArch64/sve-gather.ll
-text Analysis/CostModel/AArch64/sve-illegal-types.ll
 text Analysis/CostModel/AArch64/sve-intrinsics.ll
-text Analysis/CostModel/AArch64/sve-scatter.ll
 message Analysis/CostModel/AMDGPU/buffer-fat-pointer-oob-mode.ll
 rejects Analysis/CostModel/AMDGPU/maximum.ll
 rejects Analysis/CostModel/AMDGPU/maximumnum.ll
@@ -85,7 +78,6 @@ rejects Analysis/ScalarEvolution/pr76234.ll
 text Analysis/ScalarEvolution/ptrtoint-constantexpr-loop.ll
 rejects Analysis/ScalarEvolution/trip-count-scalable-stride.ll
 text Analysis/TypeBasedAliasAnalysis/aggregates.ll
-text Analysis/TypeBasedAliasAnalysis/intrinsics.ll
 text Analysis/TypeBasedAliasAnalysis/merge-immutable.ll
 text Analysis/TypeBasedAliasAnalysis/tbaa-path-new.ll
 rejects Analysis/UniformityAnalysis/AMDGPU/addrspacecast.ll
@@ -95,22 +87,18 @@ rejects Analysis/ValueTracking/known-power-of-two-urem.ll
 rejects Analysis/ValueTracking/knownbits-clmul.ll
 rejects Analysis/ValueTracking/knownbits-x86-hadd-hsub.ll
 rejects Analysis/ValueTracking/knownzero-shift.ll
-text Analysis/ValueTracking/pr152700.ll
 message Assembler/2004-11-28-InvalidTypeCrash.ll
 message Assembler/2005-05-05-OpaqueUndefValues.ll
 rejects Assembler/atomic.ll
 text Assembler/auto_upgrade_coro_end_result.ll
 rejects Assembler/auto_upgrade_nvvm_intrinsics.ll
 text Assembler/auto_upgrade_vp.ll
-accepts Assembler/autoupgrade-invalid-masked-align.ll
 message Assembler/autoupgrade-invalid-name-mangling.ll
 rejects Assembler/avr-calling-conventions.ll
 message Assembler/bitinsert-bitextract-invalid.ll
 rejects Assembler/bitinsert-bitextract.ll
-message Assembler/call-invalid-1.ll
 message Assembler/call-nonzero-program-addrspace-2.ll
 message Assembler/call-nonzero-program-addrspace.ll
-message Assembler/constant-getelementptr-scalable_pointee.ll
 message Assembler/constant-splat-diagnostics.ll
 rejects Assembler/diproperty.ll
 accepts Assembler/dllimport-dsolocal-diag.ll
@@ -119,16 +107,8 @@ message Assembler/flmd-context-errors.ll
 rejects Assembler/flmd-context-singleline.ll
 rejects Assembler/flmd-context.ll
 text Assembler/float-literals.ll
-message Assembler/getelementptr_invalid_ptr.ll
-message Assembler/getelementptr_struct.ll
-message Assembler/getelementptr_vec_ce2.ll
-message Assembler/getelementptr_vec_idx2.ll
-message Assembler/getelementptr_vec_idx4.ll
-message Assembler/getelementptr_vec_struct.ll
-message Assembler/getelementptr_vscale_struct.ll
 message Assembler/gv-invalid-type.ll
 message Assembler/hex-float-overflow.ll
-message Assembler/incomplete-ir-declarations.ll
 message Assembler/incomplete-ir-metadata-unsupported.ll
 message Assembler/incomplete-ir-metadata.ll
 text Assembler/index-value-order.ll
@@ -151,7 +131,6 @@ message Assembler/invalid-landingpad.ll
 message Assembler/invalid-load-store-atomic-elementwise.ll
 message Assembler/invalid-mdnode-badref.ll
 message Assembler/invalid-mdnode-vector2.ll
-message Assembler/invalid-metadata-attachment-has-type.ll
 message Assembler/invalid-opaque-ptr-double-addrspace.ll
 accepts Assembler/invalid-phi-fast-math-flags.ll
 message Assembler/invalid-ptrauth-const1.ll
@@ -177,16 +156,11 @@ message Assembler/musttail-invalid-1.ll
 message Assembler/musttail-invalid-2.ll
 text Assembler/nvvm-bf16-valid-autoupgrade.ll
 message Assembler/opaque-ptr-cmpxchg.ll
-message Assembler/opaque-ptr-invalid-forward-ref-2.ll
-message Assembler/opaque-ptr-invalid-forward-ref.ll
 message Assembler/phi-first-class-type.ll
 text Assembler/pisa-intrinsics-attributes.ll
 text Assembler/pisa-intrinsics.ll
 rejects Assembler/pisa-kernel-calling-conv.ll
-message Assembler/prefalign-error1.ll
 message Assembler/prefalign-error2.ll
-accepts Assembler/prefalign-error3.ll
-message Assembler/prefalign-error4.ll
 message Assembler/summary-parsing-error.ll
 message Assembler/symbolic-addrspace.ll
 message Assembler/target-type-properties.ll
@@ -219,7 +193,6 @@ message Bitcode/cmpxchg-upgrade.ll
 message Bitcode/compatibility-3.6.ll
 message Bitcode/compatibility-3.7.ll
 rejects Bitcode/compatibility.ll
-accepts Bitcode/constexpr-scalable-vector-gep.ll
 message Bitcode/constexpr-to-instr-dups.ll
 message Bitcode/dicompileunit-gnu-pubnames.ll
 rejects Bitcode/flags.ll
@@ -313,7 +286,6 @@ text CodeGen/AArch64/build-attributes-bti.ll
 text CodeGen/AArch64/build-attributes-gcs.ll
 text CodeGen/AArch64/build-attributes-pac.ll
 rejects CodeGen/AArch64/constant-pool-partition.ll
-text CodeGen/AArch64/dag-combine-concat-vectors.ll
 text CodeGen/AArch64/dbg-assign-tag-offset-mix-loc.ll
 text CodeGen/AArch64/dbg-assign-tag-offset.ll
 text CodeGen/AArch64/dbg-value-tag-offset.ll
@@ -330,8 +302,6 @@ rejects CodeGen/AArch64/i128-math.ll
 rejects CodeGen/AArch64/icmp-shift-opt.ll
 rejects CodeGen/AArch64/implicit-null-check.ll
 text CodeGen/AArch64/implicitly-set-zero-high-64-bits.ll
-text CodeGen/AArch64/llvm-masked-gather-legal-for-sve.ll
-text CodeGen/AArch64/llvm-masked-scatter-legal-for-sve.ll
 accepts CodeGen/AArch64/lower-ptrmask-arm64_32.ll
 text CodeGen/AArch64/lr-reserved-for-ra-live-in.ll
 rejects CodeGen/AArch64/ls64-inline-asm.ll
@@ -370,15 +340,8 @@ rejects CodeGen/AArch64/stackmap.ll
 accepts CodeGen/AArch64/sve-bad-select.ll
 rejects CodeGen/AArch64/sve-bitextract.ll
 rejects CodeGen/AArch64/sve-bitinsert.ll
-text CodeGen/AArch64/sve-fixed-length-extract-subvector.ll
 message CodeGen/AArch64/sve-fixed-vector-lrint.ll
 text CodeGen/AArch64/sve-intrinsics-bfloat.ll
-text CodeGen/AArch64/sve-masked-gather-legalize.ll
-text CodeGen/AArch64/sve-masked-scatter-32b-scaled.ll
-text CodeGen/AArch64/sve-masked-scatter-32b-unscaled.ll
-text CodeGen/AArch64/sve-masked-scatter-64b-unscaled.ll
-text CodeGen/AArch64/sve-masked-scatter-legalize.ll
-text CodeGen/AArch64/sve-masked-scatter.ll
 text CodeGen/AArch64/sve2-intrinsics-combine-rshrnb.ll
 text CodeGen/AArch64/sve2p1-intrinsics-fp-reduce.ll
 rejects CodeGen/AArch64/trampoline.ll
@@ -392,10 +355,8 @@ rejects CodeGen/AMDGPU/AddressSpaceVGPR/as-vgpr-addrspacecast.ll
 rejects CodeGen/AMDGPU/AddressSpaceVGPR/as-vgpr-split.ll
 text CodeGen/AMDGPU/GlobalISel/flat-atomic-fadd.f32.ll
 message CodeGen/AMDGPU/GlobalISel/implicit-kernarg-backend-usage-global-isel.ll
-accepts CodeGen/AMDGPU/GlobalISel/irtranslator-amdgpu_kernel.ll
 text CodeGen/AMDGPU/GlobalISel/irtranslator-constantexpr.ll
 accepts CodeGen/AMDGPU/GlobalISel/irtranslator-ptrmask.ll
-rejects CodeGen/AMDGPU/GlobalISel/is-safe-to-sink-bug.ll
 rejects CodeGen/AMDGPU/GlobalISel/llvm.amdgcn.fract.ll
 message CodeGen/AMDGPU/GlobalISel/llvm.amdgcn.workitem.id.ll
 rejects CodeGen/AMDGPU/GlobalISel/mul-known-bits.i64.ll
@@ -438,7 +399,6 @@ message CodeGen/AMDGPU/enable-scratch-only-dynamic-stack.ll
 text CodeGen/AMDGPU/expand-variadic-call.ll
 rejects CodeGen/AMDGPU/extract-subvector-16bit.ll
 text CodeGen/AMDGPU/flat-atomic-fadd.f32.ll
-text CodeGen/AMDGPU/flat-atomic-fadd.f64.ll
 text CodeGen/AMDGPU/frame-index-elimination.ll
 text CodeGen/AMDGPU/global-atomic-fadd.f32-rtn.ll
 text CodeGen/AMDGPU/global-atomicrmw-fadd.ll
@@ -454,7 +414,6 @@ rejects CodeGen/AMDGPU/integer-canonicalizing-src-modifiers.ll
 rejects CodeGen/AMDGPU/integer-select-src-modifiers.ll
 text CodeGen/AMDGPU/ipra-return-address-save-restore.ll
 message CodeGen/AMDGPU/kernarg-size.ll
-accepts CodeGen/AMDGPU/kernel-argument-dag-lowering.ll
 accepts CodeGen/AMDGPU/lds-mixed-absolute-addresses-unused.ll
 accepts CodeGen/AMDGPU/lds-mixed-absolute-dynlds.ll
 accepts CodeGen/AMDGPU/lds-no-realign-allocated-variables.ll
@@ -483,13 +442,11 @@ rejects CodeGen/AMDGPU/lower-buffer-fat-pointers-constants.ll
 message CodeGen/AMDGPU/lower-buffer-fat-pointers-contents-legalization-alignment.ll
 text CodeGen/AMDGPU/lower-buffer-fat-pointers-contents-legalization.ll
 rejects CodeGen/AMDGPU/lower-buffer-fat-pointers-control-flow.ll
-text CodeGen/AMDGPU/lower-buffer-fat-pointers-dead-intrinsics.ll
 text CodeGen/AMDGPU/lower-buffer-fat-pointers-mem-transfer.ll
 text CodeGen/AMDGPU/lower-buffer-fat-pointers-memops.ll
 text CodeGen/AMDGPU/lower-buffer-fat-pointers-p7-in-memory.ll
 accepts CodeGen/AMDGPU/lower-buffer-fat-pointers-pointer-ops.ll
 text CodeGen/AMDGPU/lower-buffer-fat-pointers-unoptimized-debug-data.ll
-accepts CodeGen/AMDGPU/lower-kernargs.ll
 text CodeGen/AMDGPU/lower-noalias-kernargs.ll
 text CodeGen/AMDGPU/machine-sink-temporal-divergence-swdev407790.ll
 rejects CodeGen/AMDGPU/mad_64_32.ll
@@ -519,7 +476,6 @@ rejects CodeGen/AMDGPU/setcc-i64-to-i32.ll
 rejects CodeGen/AMDGPU/setcc-select.ll
 text CodeGen/AMDGPU/shl_add_ptr_csub.ll
 rejects CodeGen/AMDGPU/sint_to_fp.f64.ll
-rejects CodeGen/AMDGPU/stack-size-overflow.ll
 text CodeGen/AMDGPU/swdev373493.ll
 text CodeGen/AMDGPU/tail-call-inreg-arguments.ll
 text CodeGen/AMDGPU/tail-call-inreg-arguments.waterfall.ll
@@ -625,16 +581,9 @@ message CodeGen/AVR/call.ll
 rejects CodeGen/AVR/cmp-sgt-i128.ll
 text CodeGen/AVR/ctlz.ll
 text CodeGen/AVR/cttz.ll
-message CodeGen/AVR/exception-model.ll
 text CodeGen/AVR/features/avr-tiny.ll
-accepts CodeGen/AVR/icall-func-pointer-correct-addr-space.ll
 message CodeGen/AVR/interrupts.ll
-message CodeGen/AVR/issue-104032.ll
 text CodeGen/AVR/issue-163015.ll
-accepts CodeGen/AVR/issue-176830.ll
-message CodeGen/AVR/issue-58856-eicall.ll
-message CodeGen/AVR/load.ll
-message CodeGen/AVR/pr43443-ctor-alias.ll
 message CodeGen/AVR/progmem-extended.ll
 text CodeGen/AVR/return.ll
 message CodeGen/AVR/rust-avr-bug-37.ll
@@ -705,15 +654,10 @@ accepts CodeGen/Generic/fast-math-flags.ll
 rejects CodeGen/Generic/icmp-illegal.ll
 rejects CodeGen/Generic/pr12507.ll
 text CodeGen/Hexagon/addrmode-offset.ll
-text CodeGen/Hexagon/autohvx/addi-offset-opt-addr-mode.ll
 text CodeGen/Hexagon/autohvx/bitwise-pred-128b.ll
-text CodeGen/Hexagon/autohvx/isel-split-masked.ll
-text CodeGen/Hexagon/autohvx/isel-widen-memop.ll
-text CodeGen/Hexagon/autohvx/isel-widen-truncate-op.ll
 message CodeGen/Hexagon/autohvx/xqf-warnings.ll
 text CodeGen/Hexagon/bit-bitsplit-src.ll
 text CodeGen/Hexagon/bit-visit-flowq.ll
-text CodeGen/Hexagon/bitcast-i128-to-v128i1.ll
 text CodeGen/Hexagon/coalesce_tfri.ll
 text CodeGen/Hexagon/default-align.ll
 text CodeGen/Hexagon/fixed-spill-mutable.ll
@@ -721,7 +665,6 @@ text CodeGen/Hexagon/fp_latency.ll
 text CodeGen/Hexagon/fpelim-basic.ll
 rejects CodeGen/Hexagon/global64bitbug.ll
 text CodeGen/Hexagon/hexagon-tfr-add.ll
-text CodeGen/Hexagon/hvx-bitcast-v64i1.ll
 text CodeGen/Hexagon/hvx-reuse-fi-base.ll
 message CodeGen/Hexagon/intrinsics/atomic_load.ll
 message CodeGen/Hexagon/intrinsics/atomic_store.ll
@@ -747,7 +690,6 @@ text CodeGen/Hexagon/save-kill-csr.ll
 rejects CodeGen/Hexagon/simple-types-mem.ll
 text CodeGen/Hexagon/stack-align-reset.ll
 text CodeGen/Hexagon/store-imm-large-stack.ll
-text CodeGen/Hexagon/store-vector-pred.ll
 text CodeGen/Hexagon/sub-add.ll
 text CodeGen/Hexagon/swp-memrefs-epilog.ll
 text CodeGen/Hexagon/swp-order.ll
@@ -770,7 +712,6 @@ text CodeGen/LoongArch/thread-pointer.ll
 rejects CodeGen/LoongArch/vararg.ll
 text CodeGen/Mips/dbg-call-site-info-reg-d-split.ll
 rejects CodeGen/Mips/llvm-ir/call.ll
-text CodeGen/Mips/mips1-load-in-delay-slot.ll
 text CodeGen/Mips/msa/bitwise.ll
 rejects CodeGen/Mips/nan_lowering.ll
 text CodeGen/Mips/thread-pointer.ll
@@ -851,13 +792,9 @@ text CodeGen/NVPTX/fp-mul-f32x2.ll
 text CodeGen/NVPTX/fp-mul-invalid.ll
 text CodeGen/NVPTX/fp-mul.ll
 text CodeGen/NVPTX/global-addrspace.ll
-rejects CodeGen/NVPTX/global-ordering.ll
 text CodeGen/NVPTX/global-variable-big.ll
 rejects CodeGen/NVPTX/globals_init.ll
-text CodeGen/NVPTX/intr-range.ll
 message CodeGen/NVPTX/intrinsic-immarg-print-mismatched-signature.ll
-text CodeGen/NVPTX/intrinsic-old.ll
-text CodeGen/NVPTX/intrinsics-sm90.ll
 text CodeGen/NVPTX/ldu-ldg.ll
 text CodeGen/NVPTX/loop-vectorize.ll
 text CodeGen/NVPTX/lower-args-gridconstant.ll
@@ -892,7 +829,6 @@ message CodeGen/NVPTX/nvvm-reflect.ll
 rejects CodeGen/NVPTX/pm-event.ll
 rejects CodeGen/NVPTX/prmt-const-folding.ll
 text CodeGen/NVPTX/reg-copy.ll
-text CodeGen/NVPTX/reqnctapercluster-const-fold.ll
 text CodeGen/NVPTX/rotate.ll
 text CodeGen/NVPTX/rotate_64.ll
 accepts CodeGen/NVPTX/spcompress-invalid.ll
@@ -2011,27 +1947,15 @@ text CodeGen/Thumb/PR17309.ll
 text CodeGen/Thumb/stack-coloring-without-frame-ptr.ll
 text CodeGen/Thumb2/2009-08-02-CoalescerBug.ll
 text CodeGen/Thumb2/2012-01-13-CBNZBug.ll
-text CodeGen/Thumb2/LowOverheadLoops/arm_cmplx_dot_prod_f32.ll
-text CodeGen/Thumb2/LowOverheadLoops/reductions.ll
-text CodeGen/Thumb2/LowOverheadLoops/tail-pred-basic.ll
 text CodeGen/Thumb2/call-site-info-update.ll
 text CodeGen/Thumb2/ifcvt-rescan-bug-2016-08-22.ll
 message CodeGen/Thumb2/jump-table-bti.ll
-text CodeGen/Thumb2/mve-gather-ind16-scaled.ll
-text CodeGen/Thumb2/mve-gather-ind32-scaled.ll
-text CodeGen/Thumb2/mve-gather-ind32-unscaled.ll
 text CodeGen/Thumb2/mve-intrinsics/strict-intrinsics.ll
 text CodeGen/Thumb2/mve-intrinsics/v2i1-upgrade.ll
 text CodeGen/Thumb2/mve-intrinsics/vrintn.ll
-text CodeGen/Thumb2/mve-memtp-loop.ll
-text CodeGen/Thumb2/mve-pipelineloops.ll
-text CodeGen/Thumb2/mve-scatter-increment.ll
-text CodeGen/Thumb2/mve-scatter-ind32-scaled.ll
-text CodeGen/Thumb2/mve-scatter-ind32-unscaled.ll
 rejects CodeGen/Thumb2/mve-store-constant.ll
 accepts CodeGen/Thumb2/mve-tailpred-loopinvariant.ll
 rejects CodeGen/Thumb2/mve-vmovimm.ll
-text CodeGen/Thumb2/mve-vmovlloop.ll
 text CodeGen/Thumb2/pacbti-m-basic.ll
 text CodeGen/Thumb2/pacbti-m-bxaut.ll
 text CodeGen/Thumb2/pacbti-m-indirect-tail-call.ll
@@ -2059,7 +1983,6 @@ text CodeGen/VE/Packed/vp_srl.ll
 text CodeGen/VE/Packed/vp_sub.ll
 text CodeGen/VE/Packed/vp_xor.ll
 text CodeGen/VE/Scalar/va_caller.ll
-text CodeGen/VE/Vector/vec_load.ll
 text CodeGen/VE/Vector/vp_add.ll
 text CodeGen/VE/Vector/vp_and.ll
 text CodeGen/VE/Vector/vp_ashr.ll
@@ -2083,8 +2006,6 @@ text CodeGen/VE/Vector/vp_srl.ll
 text CodeGen/VE/Vector/vp_sub.ll
 text CodeGen/VE/Vector/vp_xor.ll
 message CodeGen/WebAssembly/GlobalISel/instructions/ptrmask.ll
-text CodeGen/WebAssembly/GlobalISel/instructions/scmp.ll
-text CodeGen/WebAssembly/GlobalISel/instructions/ucmp.ll
 text CodeGen/WebAssembly/add-prototypes-conflict.ll
 text CodeGen/WebAssembly/add-prototypes.ll
 rejects CodeGen/WebAssembly/aliases.ll
@@ -2201,12 +2122,9 @@ rejects CodeGen/X86/amx-fp8-internal.ll
 rejects CodeGen/X86/amx-tile-avx512-internals.ll
 rejects CodeGen/X86/amx_movrs_intrinsics.ll
 text CodeGen/X86/apx/long-instruction-fixup-x32.ll
-text CodeGen/X86/apx/reloc-opt.ll
 text CodeGen/X86/apx/sub.ll
-message CodeGen/X86/asm-modifier-P.ll
 rejects CodeGen/X86/atomicrmw-int-vector.ll
 rejects CodeGen/X86/attr-dontcall.ll
-text CodeGen/X86/avoid-sfb.ll
 text CodeGen/X86/avx-arith.ll
 text CodeGen/X86/avx-intrinsics-fast-isel.ll
 text CodeGen/X86/avx-intrinsics-x86-upgrade.ll
@@ -2222,7 +2140,6 @@ text CodeGen/X86/avx10_2ni-intrinsics.ll
 text CodeGen/X86/avx2-intrinsics-fast-isel.ll
 text CodeGen/X86/avx2-intrinsics-x86-upgrade.ll
 text CodeGen/X86/avx2-intrinsics-x86.ll
-text CodeGen/X86/avx2-masked-gather.ll
 text CodeGen/X86/avx512-cmp-mask.ll
 text CodeGen/X86/avx512-fma-commute.ll
 text CodeGen/X86/avx512-fma-intrinsics-upgrade.ll
@@ -2274,7 +2191,6 @@ rejects CodeGen/X86/bitinsert-vector.ll
 rejects CodeGen/X86/bittest-big-integer.ll
 text CodeGen/X86/bmi2-x86_64.ll
 text CodeGen/X86/bmi2.ll
-text CodeGen/X86/brcond.ll
 rejects CodeGen/X86/byte-constants.ll
 rejects CodeGen/X86/call-imm.ll
 text CodeGen/X86/catchpad-weight.ll
@@ -2289,7 +2205,6 @@ text CodeGen/X86/commute-blend-avx2.ll
 text CodeGen/X86/commute-blend-sse41.ll
 text CodeGen/X86/commute-xop.ll
 text CodeGen/X86/compact-unwind.ll
-text CodeGen/X86/compress-undef-float-passthrough.ll
 rejects CodeGen/X86/constant-hoisting-shift-immediate.ll
 rejects CodeGen/X86/constant-pool-partition.ll
 rejects CodeGen/X86/copy-propagation.ll
@@ -2302,7 +2217,6 @@ text CodeGen/X86/dbg-changes-codegen-branch-folding.ll
 text CodeGen/X86/dbg-list-dependencies.ll
 text CodeGen/X86/debug-loclists-lto.ll
 rejects CodeGen/X86/div_i129_v_pow2k.ll
-message CodeGen/X86/dso_local_equivalent_errors.ll
 text CodeGen/X86/dynamic-alloca-lifetime.ll
 rejects CodeGen/X86/elementwise-store-of-scalar-splat.ll
 text CodeGen/X86/emutls.ll
@@ -2332,8 +2246,6 @@ rejects CodeGen/X86/fold-vector-shl-crash.ll
 rejects CodeGen/X86/fpenv-combine.ll
 text CodeGen/X86/freeze-vector.ll
 text CodeGen/X86/ga-offset2.ll
-text CodeGen/X86/gather-scatter-opaque-ptr-2.ll
-text CodeGen/X86/gather-scatter-opaque-ptr.ll
 rejects CodeGen/X86/getelementptr.ll
 text CodeGen/X86/hidden-vis-3.ll
 text CodeGen/X86/hidden-vis.ll
@@ -2351,19 +2263,11 @@ rejects CodeGen/X86/load-combine-masked.ll
 rejects CodeGen/X86/load-local-v3i129.ll
 text CodeGen/X86/lsr-redundant-addressing.ll
 text CodeGen/X86/lsr-reuse-trunc.ll
-message CodeGen/X86/lsr-reuse.ll
-text CodeGen/X86/masked_gather.ll
-text CodeGen/X86/masked_gather_scatter.ll
-text CodeGen/X86/masked_load.ll
-text CodeGen/X86/masked_store.ll
-text CodeGen/X86/memcmp-constant.ll
-text CodeGen/X86/metadata_section_kind.ll
 text CodeGen/X86/misched-aa-colored.ll
 text CodeGen/X86/mmx-cvt.ll
 text CodeGen/X86/mulvi32.ll
 text CodeGen/X86/mxcsr-reg-usage.ll
 text CodeGen/X86/objc-gc-module-flags.ll
-text CodeGen/X86/offload_sections.ll
 text CodeGen/X86/peephole-multiple-folds.ll
 text CodeGen/X86/perm.avx512-false-deps.ll
 text CodeGen/X86/pmovext.ll
@@ -2374,8 +2278,6 @@ rejects CodeGen/X86/pr166744.ll
 rejects CodeGen/X86/pr173924.ll
 text CodeGen/X86/pr18846.ll
 text CodeGen/X86/pr24139.ll
-text CodeGen/X86/pr32610.ll
-text CodeGen/X86/pr46532.ll
 rejects CodeGen/X86/pr49162.ll
 accepts CodeGen/X86/preserve_nonecc_musttail.ll
 text CodeGen/X86/pseudo-probe-tail-call.ll
@@ -2385,7 +2287,6 @@ text CodeGen/X86/relptr-rodata.ll
 rejects CodeGen/X86/rrlist-livereg-corrutpion.ll
 rejects CodeGen/X86/sar_fold.ll
 rejects CodeGen/X86/scheduler-backtracking.ll
-rejects CodeGen/X86/scmp.ll
 rejects CodeGen/X86/seh-filter-no-personality.ll
 rejects CodeGen/X86/select-big-integer.ll
 text CodeGen/X86/select-neg.ll
@@ -2434,7 +2335,6 @@ text CodeGen/X86/thread_pointer-error.ll
 text CodeGen/X86/thread_pointer.ll
 text CodeGen/X86/tls-desc.ll
 text CodeGen/X86/tls.ll
-rejects CodeGen/X86/ucmp.ll
 text CodeGen/X86/unused_stackslots.ll
 text CodeGen/X86/unwindraise.ll
 rejects CodeGen/X86/urem-seteq.ll
@@ -2453,13 +2353,11 @@ text CodeGen/X86/vector-shuffle-combining-avx512vbmi.ll
 text CodeGen/X86/vector-shuffle-combining.ll
 text CodeGen/X86/visibility.ll
 text CodeGen/X86/visibility2.ll
-text CodeGen/X86/vmaskmov-offset.ll
 text CodeGen/X86/vpdpwssd.ll
 text CodeGen/X86/vpshufbitqbm-intrinsics-upgrade.ll
 text CodeGen/X86/weak-undef.ll
 rejects CodeGen/X86/wide-integer-fold.ll
 rejects CodeGen/X86/wide-scalar-shift-by-byte-multiple-legalization.ll
-text CodeGen/X86/x86-prefer-no-gather-no-scatter.ll
 text CodeGen/X86/x86-shrink-wrapping.ll
 text CodeGen/X86/x86-upgrade-avx-vbroadcast.ll
 text CodeGen/X86/x86-upgrade-avx2-vbroadcast.ll
@@ -2525,7 +2423,6 @@ text DebugInfo/NVPTX/debug-addr-class-lit-xderef-size.ll
 text DebugInfo/NVPTX/debug-addr-class.ll
 text DebugInfo/NVPTX/inlinedAt_4.ll
 text DebugInfo/NVPTX/inlinedAt_5.ll
-text DebugInfo/NVPTX/inlinedAt_6.ll
 rejects DebugInfo/NVPTX/intermediate-checksum-secondary-file.ll
 rejects DebugInfo/NVPTX/intermediate-loc-after-line-zero.ll
 rejects DebugInfo/NVPTX/intermediate-loc-crossmodule-shadow.ll
@@ -2631,7 +2528,6 @@ text Examples/OrcV2Examples/Inputs/bar-mod.ll
 text Examples/OrcV2Examples/Inputs/foo-mod.ll
 text Examples/OrcV2Examples/Inputs/main-mod.ll
 text ExecutionEngine/JITLink/ppc64/XCOFF_ppc64.ll
-text Feature/const_pv.ll
 rejects Feature/constexpr.ll
 rejects Feature/constpointer.ll
 text Feature/vector-cast-constant-exprs.ll
@@ -2689,11 +2585,8 @@ text Instrumentation/MemorySanitizer/i386/avx2-intrinsics-i386.ll
 text Instrumentation/MemorySanitizer/i386/msan_i386intrinsics.ll
 text Instrumentation/MemorySanitizer/i386/sse2-intrinsics-i386.ll
 rejects Instrumentation/MemorySanitizer/partial-poison.ll
-rejects Instrumentation/MemorySanitizer/scmp.ll
-rejects Instrumentation/MemorySanitizer/ucmp.ll
 text Instrumentation/MemorySanitizer/vector_cvt.ll
 text Instrumentation/SanitizerCoverage/wineh.ll
-text Instrumentation/TypeSanitizer/memintrinsics.ll
 rejects Integer/constexpr_bt.ll
 rejects Integer/constpointer_bt.ll
 text LTO/AArch64/Inputs/fiz.ll
@@ -2701,7 +2594,6 @@ text LTO/AArch64/Inputs/foo.ll
 text LTO/AArch64/Inputs/old.ll
 text LTO/AArch64/link-branch-target-enforcement.ll
 text LTO/ARM/inline-asm.ll
-text LTO/Resolution/X86/Inputs/intrinsic.ll
 accepts LTO/Resolution/X86/protected-def-dllimport.ll
 text LTO/Resolution/X86/setting-dso-local.ll
 text LTO/X86/objc-detection-i386.ll
@@ -2752,7 +2644,6 @@ rejects Transforms/AggressiveInstCombine/X86/lower-table-based-log2-basics.ll
 rejects Transforms/AggressiveInstCombine/fold-split-ctlz.ll
 rejects Transforms/AggressiveInstCombine/fold-split-cttz.ll
 rejects Transforms/AggressiveInstCombine/popcount.ll
-text Transforms/AggressiveInstCombine/strncmp-2.ll
 rejects Transforms/AggressiveInstCombine/umulh_carry.ll
 rejects Transforms/AggressiveInstCombine/umulh_carry4.ll
 rejects Transforms/AggressiveInstCombine/umulh_ladder.ll
@@ -2775,11 +2666,9 @@ rejects Transforms/Attributor/nofpclass-bitcast-int-to-fp.ll
 text Transforms/Attributor/reduced/openmp_opt_constant_type_crash.ll
 text Transforms/Attributor/reduced/register_benchmark_test.ll
 text Transforms/Attributor/value-simplify-gpu.ll
-text Transforms/Attributor/value-simplify.ll
 text Transforms/BDCE/basic.ll
 text Transforms/CodeExtractor/PartialInlineORECrash.ll
 text Transforms/CodeGenPrepare/ARM/bitreverse-recognize.ll
-text Transforms/CodeGenPrepare/X86/masked-gather-struct-gep.ll
 text Transforms/CodeGenPrepare/dead-allocation.ll
 text Transforms/CodeGenPrepare/dom-tree.ll
 rejects Transforms/ConstantHoisting/AArch64/large-immediate.ll
@@ -2807,7 +2696,6 @@ rejects Transforms/ExpandIRInsts/X86/srem129.ll
 rejects Transforms/ExpandIRInsts/X86/udiv129.ll
 rejects Transforms/ExpandIRInsts/X86/urem129.ll
 message Transforms/ExpandMemCmp/RISCV/memcmp-strict-align.ll
-text Transforms/FunctionAttrs/vector-of-pointers-getunderlyingobject-crash.ll
 message Transforms/GCOVProfiling/exit-block.ll
 message Transforms/GCOVProfiling/function-numbering.ll
 message Transforms/GCOVProfiling/linkagename.ll
@@ -2816,7 +2704,6 @@ message Transforms/GCOVProfiling/version.ll
 text Transforms/GVN/AMDGPU/tensor-descriptor.ll
 text Transforms/GVN/big-endian.ll
 rejects Transforms/GVN/bitextract-bitinsert.ll
-text Transforms/GVN/masked-load-store-vn-crash.ll
 text Transforms/GVN/no-sink-dxgetbasepointer.ll
 text Transforms/GVN/no-sink-dxgetpointer.ll
 text Transforms/GVN/no-sink-spvcounterhandle.ll
@@ -2827,7 +2714,6 @@ text Transforms/GVNHoist/pr29034.ll
 text Transforms/GVNHoist/pr35222-hoist-load.ll
 text Transforms/GVNHoist/pr36787.ll
 text Transforms/GlobalOpt/cleanup-pointer-root-users-gep-constexpr.ll
-text Transforms/GlobalOpt/long-compilation-global-sra.ll
 text Transforms/HipStdPar/global-var-indirection-wrong-table-member-0.ll
 text Transforms/HipStdPar/global-var-indirection-wrong-table-member-1.ll
 text Transforms/HipStdPar/global-var-indirection-wrong-table-member-2.ll
@@ -2915,8 +2801,6 @@ text Transforms/InstCombine/cttz-abs.ll
 text Transforms/InstCombine/cttz-negative.ll
 rejects Transforms/InstCombine/dce-iterate.ll
 rejects Transforms/InstCombine/demorgan.ll
-text Transforms/InstCombine/disable-builtin.ll
-text Transforms/InstCombine/disable-simplify-libcalls.ll
 rejects Transforms/InstCombine/eq-of-parts.ll
 text Transforms/InstCombine/fabs.ll
 rejects Transforms/InstCombine/gep-canonicalize-constant-indices.ll
@@ -2929,37 +2813,26 @@ text Transforms/InstCombine/invoke.ll
 rejects Transforms/InstCombine/known-bits-bitcast-from-fp.ll
 rejects Transforms/InstCombine/load-cmp.ll
 rejects Transforms/InstCombine/load-gep-overalign.ll
-text Transforms/InstCombine/load-store-masked-constant-array.ll
 rejects Transforms/InstCombine/load.ll
 rejects Transforms/InstCombine/logical-select-inseltpoison.ll
 rejects Transforms/InstCombine/logical-select.ll
 text Transforms/InstCombine/mem-gep-zidx.ll
-text Transforms/InstCombine/modular-format.ll
 rejects Transforms/InstCombine/mul_fold.ll
 rejects Transforms/InstCombine/multi-use-or.ll
 text Transforms/InstCombine/objsize-64.ll
 rejects Transforms/InstCombine/overflow-mul.ll
 text Transforms/InstCombine/pr83947.ll
-text Transforms/InstCombine/printf-1.ll
-text Transforms/InstCombine/printf-2.ll
 rejects Transforms/InstCombine/ptrauth-call.ll
-text Transforms/InstCombine/puts-i16.ll
 rejects Transforms/InstCombine/recurrence.ll
 rejects Transforms/InstCombine/redundant-left-shift-input-masking-no-widen.ll
 rejects Transforms/InstCombine/repack-ints-thru-zext.ll
 text Transforms/InstCombine/scalable-trunc.ll
-text Transforms/InstCombine/scmp.ll
 rejects Transforms/InstCombine/select-cmp-cttz-ctlz.ll
 rejects Transforms/InstCombine/select-icmp-and.ll
 rejects Transforms/InstCombine/select-masked_load.ll
 rejects Transforms/InstCombine/shift-shift.ll
 rejects Transforms/InstCombine/shift.ll
 text Transforms/InstCombine/shl-twice-constant.ll
-text Transforms/InstCombine/strcat-2.ll
-text Transforms/InstCombine/strcat-3.ll
-text Transforms/InstCombine/strchr-3.ll
-text Transforms/InstCombine/strncat-2.ll
-text Transforms/InstCombine/strncat-3.ll
 text Transforms/InstCombine/struct-assign-tbaa-2.ll
 text Transforms/InstCombine/struct-assign-tbaa-new.ll
 text Transforms/InstCombine/sub-of-negatible.ll
@@ -2992,12 +2865,10 @@ text Transforms/InstSimplify/gv-alloca-cmp.ll
 text Transforms/InstSimplify/ldexp.ll
 text Transforms/InstSimplify/nvvm-ftz-boundary-folding.ll
 text Transforms/InstSimplify/nvvm-intrinsic-exception-folding.ll
-text Transforms/InstSimplify/opaque-ptr.ll
 rejects Transforms/InstSimplify/or.ll
 text Transforms/InstSimplify/shift-128-kb.ll
 rejects Transforms/InstSimplify/shift-knownbits.ll
 rejects Transforms/InstSimplify/shr-nop.ll
-text Transforms/InstSimplify/uscmp.ll
 text Transforms/InterleavedAccess/ARM/interleaved-accesses-extract-user-inseltpoison.ll
 text Transforms/InterleavedAccess/ARM/interleaved-accesses-extract-user.ll
 text Transforms/InterleavedAccess/ARM/interleaved-accesses-inseltpoison.ll
@@ -3038,9 +2909,6 @@ text Transforms/LoopUnroll/PowerPC/p8-unrolling-legalize-vectors-inseltpoison.ll
 text Transforms/LoopUnroll/PowerPC/p8-unrolling-legalize-vectors.ll
 text Transforms/LoopUnroll/RISCV/invalid-cost.ll
 message Transforms/LoopUnroll/branch-weights-freq/peel-last-iteration-no-guard.ll
-message Transforms/LoopUnroll/branch-weights-freq/unroll-complete.ll
-message Transforms/LoopUnroll/branch-weights-freq/unroll-partial-unconditional-latch.ll
-message Transforms/LoopUnroll/loop-probability-one.ll
 rejects Transforms/LoopVectorize/AArch64/nontemporal-load-store.ll
 text Transforms/LoopVectorize/ARM/vector_cast.ll
 text Transforms/LoopVectorize/LoongArch/defaults.ll
@@ -3074,7 +2942,6 @@ text Transforms/LoopVectorize/WebAssembly/induction-branch-cost.ll
 text Transforms/LoopVectorize/X86/uniform_mem_op.ll
 text Transforms/LoopVectorize/debugloc.ll
 rejects Transforms/LoopVectorize/tail-folding-optimize-vector-induction-width.ll
-text Transforms/LoopVersioning/incorrect-phi.ll
 rejects Transforms/LowerAtomic/atomic-load-store-elementwise.ll
 rejects Transforms/LowerConstantIntrinsics/constant-intrinsics.ll
 text Transforms/LowerConstantIntrinsics/objectsize_basic.ll
@@ -3090,14 +2957,12 @@ message Transforms/LowerTypeTests/function-arm-thumb.ll
 message Transforms/LowerTypeTests/function-thumb-bti.ll
 rejects Transforms/LowerTypeTests/pr37625.ll
 rejects Transforms/LowerTypeTests/promoted-internal.ll
-text Transforms/MemCpyOpt/memcpy-to-memset.ll
 rejects Transforms/MemCpyOpt/nonlocal-memcpy-memcpy.ll
 text Transforms/MemCpyOpt/preserve-tbaa.ll
 rejects Transforms/MergeFunc/atomic-elementwise.ll
 text Transforms/NewGVN/big-endian.ll
 text Transforms/NewGVN/memory-handling.ll
 text Transforms/NewGVN/pr31483.ll
-text Transforms/NewGVN/pr33204.ll
 rejects Transforms/ObjCARC/basic.ll
 text Transforms/ObjCARC/ensure-that-exception-unwind-path-is-visited.ll
 text Transforms/ObjCARC/move-and-form-retain-autorelease.ll
@@ -3112,7 +2977,6 @@ text Transforms/OpenMP/indirect_call_specialization_cap.ll
 text Transforms/OpenMP/no-change-preserve-analyses.ll
 text Transforms/OpenMP/parallel_deletion_remarks.ll
 text Transforms/OpenMP/preserve-function-analyses.ll
-text Transforms/OpenMP/single_threaded_execution.ll
 text Transforms/OpenMP/spmdization_constant_prop.ll
 text Transforms/OpenMP/spmdization_kernel_env_dep.ll
 text Transforms/OpenMP/value-simplify-openmp-opt.ll
@@ -3140,7 +3004,6 @@ text Transforms/PhaseOrdering/SystemZ/sub-xor.ll
 rejects Transforms/PhaseOrdering/X86/hadd.ll
 rejects Transforms/PhaseOrdering/X86/hsub.ll
 text Transforms/PhaseOrdering/always-inline-alloca-promotion.ll
-text Transforms/PhaseOrdering/nvptx-assume-special-register.ll
 text Transforms/PhaseOrdering/nvptx-tcgen05-mma-memory.ll
 text Transforms/PhaseOrdering/openmp-opt-module.ll
 text Transforms/PhaseOrdering/reassociate-after-unroll.ll
@@ -3175,7 +3038,7 @@ text Transforms/SLPVectorizer/X86/crash_bullet.ll
 rejects Transforms/SLPVectorizer/X86/long-pointer-distance.ll
 text Transforms/SLPVectorizer/X86/negated-lane-wrap-flags.ll
 text Transforms/SROA/addrspacecast.ll
-rejects Transforms/SROA/basictest.ll
+text Transforms/SROA/basictest.ll
 text Transforms/SROA/dead-inst.ll
 text Transforms/SROA/phi-catchswitch.ll
 text Transforms/SROA/ppcf128-no-fold.ll
@@ -3201,7 +3064,6 @@ text Transforms/SimplifyCFG/SPIRV/no-sink-spvgetpointer.ll
 rejects Transforms/SimplifyCFG/X86/empty-cleanuppad.ll
 rejects Transforms/SimplifyCFG/X86/switch_to_lookup_table.ll
 text Transforms/SimplifyCFG/branch-fold-dbg.ll
-rejects Transforms/SimplifyCFG/call-null.ll
 text Transforms/SimplifyCFG/cleanup-phis.ll
 text Transforms/SimplifyCFG/constantexprs.ll
 text Transforms/SimplifyCFG/merge-cond-stores-2.ll
@@ -3218,13 +3080,11 @@ message Transforms/Util/DeclareRuntimeLibcalls/float-abi-module-flag.ll
 message Transforms/Util/DeclareRuntimeLibcalls/long-double-module-flag.ll
 rejects Transforms/Util/strip-nonlinetable-debuginfo-irlayers.ll
 text Transforms/VectorCombine/binop-scalarize.ll
-text Transforms/VectorCombine/intrinsic-scalarize.ll
 text Transforms/VectorCombine/pr88796.ll
 text Transforms/WholeProgramDevirt/Inputs/devirt-bad-index.ll
 rejects Transforms/WholeProgramDevirt/Inputs/devirt-single-impl2-index.ll
 text Transforms/WholeProgramDevirt/devirt-single-impl2.ll
 message Verifier/2002-04-13-RetTypes.ll
-message Verifier/2002-11-05-GetelementptrPointers.ll
 message Verifier/2007-12-21-InvokeParamAttrs.ll
 message Verifier/2008-11-15-RetVoid.ll
 accepts Verifier/2009-05-29-InvokeResult1.ll
@@ -3233,7 +3093,7 @@ accepts Verifier/2009-05-29-InvokeResult3.ll
 accepts Verifier/AArch64/intrinsic-immarg.ll
 accepts Verifier/AMDGPU/alloca.ll
 accepts Verifier/AMDGPU/global-variable.ll
-accepts Verifier/AMDGPU/intrinsic-amdgcn-call-whole-wave.ll
+message Verifier/AMDGPU/intrinsic-amdgcn-call-whole-wave.ll
 message Verifier/AMDGPU/intrinsic-amdgpu-cs-chain.ll
 accepts Verifier/AMDGPU/intrinsic-amdgpu-init-exec-from-input.ll
 accepts Verifier/AMDGPU/intrinsic-load-to-lds.ll
@@ -3261,7 +3121,7 @@ message Verifier/alias-scope-metadata.ll
 message Verifier/alias.ll
 accepts Verifier/align-loops-attr.ll
 accepts Verifier/align-md.ll
-accepts Verifier/amdgpu-cc.ll
+message Verifier/amdgpu-cc.ll
 accepts Verifier/amdgpu-cfs.ll
 accepts Verifier/amdgpu-expected-active-lanes.ll
 accepts Verifier/annotation-metadata.ll
@@ -3290,7 +3150,6 @@ accepts Verifier/commandline-meta4.ll
 accepts Verifier/convergencectrl-invalid.ll
 message Verifier/dbg-orphaned-compileunit.ll
 message Verifier/dbg-typerefs.ll
-message Verifier/denormal_fpenv.ll
 message Verifier/deoptimize-intrinsic.ll
 accepts Verifier/dereferenceable-md.ll
 message Verifier/dicompositetype-elements-null.ll
@@ -3331,7 +3190,6 @@ accepts Verifier/gc_relocate_type.ll
 accepts Verifier/gcread-ptrptr.ll
 accepts Verifier/gcroot.ll
 accepts Verifier/gcwrite-ptrptr.ll
-accepts Verifier/gep-vector-non-byte-element.ll
 accepts Verifier/get-active-lane-mask.ll
 accepts Verifier/get_dynamic_area_offset.ll
 accepts Verifier/get_vector_length.ll
@@ -3348,7 +3206,6 @@ accepts Verifier/inline-history-metadata.ll
 message Verifier/insert-extract-intrinsics-invalid.ll
 rejects Verifier/intermediate-layerloc.ll
 message Verifier/intrinsic-addr-taken.ll
-message Verifier/intrinsic-cmp.ll
 accepts Verifier/invalid-cleanuppad-chain.ll
 message Verifier/invalid-disubrange-lowerBound.ll
 message Verifier/invalid-disubrange-stride.ll
@@ -3402,7 +3259,6 @@ accepts Verifier/nofree_metadata.ll
 accepts Verifier/nonnull-metadata.ll
 message Verifier/nonnull.ll
 accepts Verifier/noundef-metadata.ll
-message Verifier/nvvm-preserve-reg-abi.ll
 accepts Verifier/operand-bundles-wineh.ll
 message Verifier/operand-bundles.ll
 accepts Verifier/param-align.ll
@@ -3455,7 +3311,6 @@ message Verifier/x86_amx5.ll
 message Verifier/x86_amx6.ll
 message Verifier/x86_amx7.ll
 message Verifier/x86_amx9.ll
-message Verifier/x86_intr.ll
 text tools/UpdateTestChecks/update_llc_test_checks/Inputs/amdgpu_no_merge_comments.ll
 message tools/UpdateTestChecks/update_llc_test_checks/Inputs/conflicting-prefixes.ll
 message tools/dsymutil/AArch64/inlined-function-static-cross-cu.ll
@@ -3482,10 +3337,6 @@ message tools/llubi/divrem_ub2.ll
 message tools/llubi/divrem_ub3.ll
 message tools/llubi/divrem_ub4.ll
 text tools/llubi/global_constexpr_initializer.ll
-text tools/llubi/intr_int_arith.ll
-accepts tools/llubi/intr_memory_align_ub.ll
-accepts tools/llubi/intr_memory_len_ub.ll
-accepts tools/llubi/intr_memory_ub.ll
 text tools/llubi/inttoptr_ptrtoint_constantexpr.ll
 rejects tools/llubi/loadstore_be.ll
 rejects tools/llubi/loadstore_le.ll

@@ -35,8 +35,7 @@ It is measured with llvm-dis only:
   C++ dis          the oracle, for comparison                      (--cxx-bin)
 
 --check fails when a Rust tool fails on a shape, or grows faster than its
-input while taking at least --min-ms at 8N (below that, process start-up
-dominates). The growth is normalized to an 8x input: shapes with numbered
+input. The growth is normalized to an 8x input: shapes with numbered
 names make the larger source more than 8 times larger (8.9x for some), and a
 linear tool grows with those bytes, not with the count. With G the input
 growth, the gate fails when T(8N)/T(N) > G * --max-growth / 8, so the default
@@ -57,18 +56,33 @@ the cache passes. The count leaves out the kernel's work for the tool (page
 faults, zeroing fresh pages, reading files), which a tool can make quadratic
 with a linear count of its own instructions: that is what the ceiling is
 for. When valgrind cannot run, the time verdict stands.
+
+A tool that takes less than --min-ms at 8N is not timed: process start-up is
+too large a part of so short a run. About half of the measurements are like
+that, and there the instruction count alone decides, against the same limit.
+Those counts do not depend on the load, so --jobs of them run at once after
+the timed part. A tool over the limit is counted once more at 64N, and fails
+when the bytes from 8N to 64N cost more each than those from N to 8N. Small
+bitcode is in part headers and the path of its source, which cost less to read
+than the rest, so a linear tool can seem to grow by some percent; what is the
+same at every size does not count in the added bytes, while growth that is not
+linear is larger there. A tool that could not be counted fails the check,
+because nothing shows that it is linear.
 """
 
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import os
+import queue
 import re
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 import rn_bitcode_shapes
 import rn_typed_bitcode
@@ -1672,6 +1686,117 @@ def nested_constants(n):
     return s
 
 
+@shape(2000)
+def attributes_in_place_and_groups(n):
+    # The list of each function, call and variable is merged with its groups.
+    s = "".join(f'@v{k} = global i32 0 "v"="{k}" #0 #1\n' for k in range(n))
+    for k in range(n):
+        s += f'define void @f{k}() nounwind "k"="{k}" #0 #1 {{\n'
+        s += f'  call void @f{k}() cold "c"="{k}" #1 #0\n  ret void\n}}\n'
+    return s + 'attributes #0 = { "k"="zero" "z" }\nattributes #1 = { noinline "o" }\n'
+
+
+@shape(1000)
+def attributes_that_one_wide_group_overrides(n):
+    # Each function and call has an attribute of its own that the group has.
+    s = "attributes #0 = { " + " ".join(f'"a{k}"' for k in range(n)) + " }\n"
+    for k in range(n):
+        s += f'define void @f{k}() "a{k}" #0 {{\n  call void @f{k}() "a{n - 1 - k}" #0\n  ret void\n}}\n'
+    return s
+
+
+@shape(1000)
+def attributes_that_one_wide_group_overrides_in_part(n):
+    # The function has one more, and they all end with the same attributes.
+    s = "attributes #0 = { " + " ".join(f'"a{k}"' for k in range(n)) + " }\n"
+    for k in range(n):
+        s += f'define void @f{k}() "a{k}"="{k}" "z" #0 {{\n  call void @f{k}() "a{n - 1 - k}" cold #0\n  ret void\n}}\n'
+    return s
+
+
+@shape(2000)
+def groups_of_one_function(n):
+    groups = " ".join(f"#{k}" for k in range(n))
+    s = f"define void @f() {groups} {{\n  call void @f() {groups}\n  ret void\n}}\n"
+    return s + "".join(f'attributes #{k} = {{ "k{k}" }}\n' for k in range(n))
+
+
+@shape(4000)
+def undefined_groups(n):
+    s = "".join(f"@v{k} = global i32 0 #{3 * k}\n" for k in range(n))
+    return s + "".join(
+        f"define void @f{k}() cold #{3 * k + 1} {{\n  call void @f{k}() #{3 * k + 2}\n  ret void\n}}\n"
+        for k in range(n)
+    )
+
+
+@shape(4000)
+def forward_references_in_address_spaces(n):
+    s = "@t = global i32 0\ndefine void @user() {\n"
+    for k in range(n):
+        s += f"  call addrspace(1) void @f{k}()\n"
+        s += f"  store ptr addrspace(2) @v{k}, ptr dso_local_equivalent @e{k}, align 8\n"
+    s += "  ret void\n}\n"
+    for k in range(n):
+        s += f"declare void @f{k}() addrspace(1)\ndeclare void @e{k}()\n"
+        s += f"@v{k} = addrspace(2) global i32 {k}\n"
+    return s
+
+
+@rejected
+@shape(8000)
+def undefined_globals(n):
+    # One error, for the smallest name of all that nothing defines.
+    s = "".join(f"  call void @f{n - k}()\n  store ptr @{k}, ptr @v{k}, align 8\n" for k in range(n))
+    return "define void @user() {\n" + s + "  ret void\n}\n"
+
+
+@shape(4000)
+def old_masked_calls(n):
+    s = "define <4 x float> @f(ptr %p, <4 x i1> %m, <4 x float> %q) {\n"
+    for k in range(n):
+        s += f"  %a{k} = call fast <4 x float> @llvm.masked.load.v4f32.p0(ptr %p, i32 4, <4 x i1> %m, <4 x float> %q)\n"
+        s += f"  call void @llvm.masked.store.v4f32.p0(<4 x float> %a{k}, ptr %p, i32 4, <4 x i1> %m)\n"
+    s += "  ret <4 x float> %q\n}\n"
+    s += "declare <4 x float> @llvm.masked.load.v4f32.p0(ptr, i32, <4 x i1>, <4 x float>)\n"
+    return s + "declare void @llvm.masked.store.v4f32.p0(<4 x float>, ptr, i32, <4 x i1>)\n"
+
+
+@shape(4000)
+def old_memory_calls(n):
+    s = "define void @f(ptr %p, ptr %q) {\n"
+    for k in range(n):
+        s += f"  call void @llvm.memcpy.p0.p0.i64(ptr %p, ptr align 2 %q, i64 {k}, i32 8, i1 false)\n"
+        s += f"  call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 {k}, i32 4, i1 false), !foo !{{i32 {k}}}\n"
+    s += "  ret void\n}\n"
+    s += "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i32, i1)\n"
+    return s + "declare void @llvm.memset.p0.i64(ptr, i8, i64, i32, i1)\n"
+
+
+@shape(2000)
+def old_ptest_calls(n):
+    # Two casts per call, each with a name of its own in its function.
+    s = "define void @f(<4 x float> %v) {\n"
+    s += "".join(
+        f"  %a{k} = call i32 @llvm.x86.sse41.ptestc(<4 x float> %v, <4 x float> %v)\n" for k in range(n)
+    )
+    s += "  ret void\n}\n"
+    for k in range(n):
+        s += f"define i32 @g{k}(<4 x float> %v) {{\n"
+        s += "  %a = call i32 @llvm.x86.sse41.ptestc(<4 x float> %v, <4 x float> %v)\n  ret i32 %a\n}\n"
+    return s + "declare i32 @llvm.x86.sse41.ptestc(<4 x float>, <4 x float>)\n"
+
+
+@shape(4000)
+def constant_extracts(n):
+    s = "@g = global i8 0\n"
+    for k in range(n):
+        lanes = f"i64 ptrtoint (ptr @g to i64), i64 {k}, i64 poison, i64 {k + 1}"
+        s += f"@e{k} = global i64 extractelement (<4 x i64> <{lanes}>, i32 {k % 4})\n"
+    lanes = ", ".join(f"i64 {k}" for k in range(n))
+    return s + f"@w = global i64 extractelement (<{n} x i64> <{lanes}>, i64 {n - 1})\n"
+
+
 for generator, base, *reader_only in rn_bitcode_shapes.SHAPES:
     shape(base, reader_only=any(reader_only))(generator)
 
@@ -1730,7 +1855,7 @@ VALGRIND_SLOWDOWN = 50
 
 
 def instruction_count(
-    valgrind: str, command: list[str], reject: bool = False, *, timeout: float
+    valgrind: str, command: list[str], reject: bool = False, *, timeout: float, cpu: int = CPU
 ) -> tuple[int | None, str]:
     """Instructions one run executes (cachegrind's `I refs`), or None and the
     reason it could not be counted. Pinned to one CPU like `cpu_seconds`, so
@@ -1749,7 +1874,7 @@ def instruction_count(
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 timeout=timeout * VALGRIND_SLOWDOWN,
-                preexec_fn=pin_to_one_cpu,
+                preexec_fn=lambda: os.sched_setaffinity(0, {cpu}),
             )
         except FileNotFoundError:
             return None, f"{valgrind} not found"
@@ -1763,6 +1888,109 @@ def instruction_count(
     if not match:
         return None, "no instruction count in valgrind's output"
     return int(match.group(1).replace(",", "")), ""
+
+
+def over_limit(
+    costs: tuple[float, float], sizes: tuple[int, int], max_growth: float, times: float = 1.0
+) -> bool:
+    """Whether a cost grew faster than the input from N to 8N, over `times`
+    the limit. Compared by cross multiplication: a linear tool has
+    large_cost/small_cost <= large_bytes/small_bytes, and --max-growth 8 means
+    no growth per byte."""
+    small_cost, large_cost = costs
+    small_bytes, large_bytes = sizes
+    limit = small_cost * large_bytes * max_growth / 8.0
+    return large_cost * small_bytes > times * limit * (1.0 + 1e-9)
+
+
+# Counts of one command differ by a few instructions in a million: the length
+# of the path and where the kernel puts the stack are part of them. It shows
+# where the input of a tool does not grow at all, as for the digits of a
+# literal that is one double in bitcode.
+COUNT_NOISE = 1.005
+
+
+def added_bytes_cost_more(
+    costs: tuple[int, int, int], sizes: tuple[int, int, int], max_growth: float
+) -> bool:
+    """Whether a byte added from 8N to 64N costs more than one added from N to
+    8N, given the counts and the input sizes at N, 8N and 64N."""
+    added_costs = costs[1] - costs[0], costs[2] - costs[1]
+    added_sizes = sizes[1] - sizes[0], sizes[2] - sizes[1]
+    if min(added_sizes) <= 0:
+        # The input does not grow with N, so a linear tool costs the same.
+        return over_limit(costs[1:], sizes[1:], max_growth, COUNT_NOISE)
+    return over_limit(added_costs, added_sizes, max_growth, COUNT_NOISE)
+
+
+class FastRun(NamedTuple):
+    """A tool that is too fast on a shape to be judged by its time."""
+
+    shape: str
+    key: str
+    # The command at N and at 8N, each with whether it must reject its input.
+    commands: tuple[tuple[list[str], bool], tuple[list[str], bool]]
+    sizes: tuple[int, int]
+
+
+def check_fast_runs(args, runs: list[FastRun]) -> list[str]:
+    """The problems of `runs`, judged by the instructions they execute."""
+    cpus: queue.SimpleQueue[int] = queue.SimpleQueue()
+    for cpu in sorted(os.sched_getaffinity(0)):
+        cpus.put(cpu)
+
+    def count(command: list[str], reject: bool) -> tuple[int | None, str]:
+        cpu = cpus.get()
+        try:
+            return instruction_count(args.valgrind, command, reject, timeout=args.timeout, cpu=cpu)
+        finally:
+            cpus.put(cpu)
+
+    def judge(run: FastRun) -> tuple[str | None, tuple[int, int] | None]:
+        """What is wrong with `run`, with its counts if that is its growth."""
+        (small, small_error), (large, large_error) = (count(*command) for command in run.commands)
+        what = f"{run.shape}: {run.key}"
+        if not small or not large:
+            why = small_error or large_error or "no instructions counted"
+            return f"{what} is too fast to time, and was not counted ({why})", None
+        if not over_limit((small, large), run.sizes, args.max_growth, COUNT_NOISE):
+            return None, None
+        return (
+            f"{what} executes {large / small:.2f}x the instructions from N to 8N"
+            f" for {run.sizes[1] / run.sizes[0]:.2f}x input"
+            f" ({small / 1e6:.2f}M->{large / 1e6:.2f}M)"
+        ), (small, large)
+
+    def confirm(run: FastRun, counts: tuple[int, int]) -> str | None:
+        """What a third count, at 64N, says about a tool that seems to grow."""
+        base, generate, rust_only, reader_only = SHAPES[run.shape]
+        _, errors, sizes, commands = measure(
+            args, run.shape, base * 64, generate, rust_only, reader_only, 1
+        )
+        if run.key in errors or run.key not in sizes:
+            return f"not confirmed at 64N ({errors.get(run.key, 'its input was not written')})"
+        third, error = count(*commands[run.key])
+        if not third:
+            return f"not confirmed at 64N ({error or 'no instructions counted'})"
+        if not added_bytes_cost_more((*counts, third), (*run.sizes, sizes[run.key]), args.max_growth):
+            return None
+        return (
+            f"{third / counts[1]:.2f}x from 8N to 64N for {sizes[run.key] / run.sizes[1]:.2f}x input"
+            f" (->{third / 1e6:.2f}M)"
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(min(args.jobs, cpus.qsize())) as pool:
+        first = list(pool.map(judge, runs))
+    problems = []
+    # One by one: the tools of one shape write and read the same files.
+    for run, (problem, counts) in zip(runs, first):
+        if counts:
+            print(f"\n{problem}: counting again at 64N")
+            confirmed = confirm(run, counts)
+            problem = f"{problem}; {confirmed}" if confirmed else None
+        if problem:
+            problems.append(problem)
+    return problems
 
 
 def measure(
@@ -1860,7 +2088,17 @@ def main() -> int:
         help="over this many times the limit, time fails a tool whatever its instructions (default 1.25)",
     )
     parser.add_argument(
-        "--min-ms", type=float, default=25.0, help="skip shapes faster than this at 8N"
+        "--min-ms",
+        type=float,
+        default=25.0,
+        help="judge a tool faster than this at 8N by its instructions, not its time",
+    )
+    parser.add_argument(
+        "-j",
+        "--jobs",
+        type=positive_int,
+        default=len(os.sched_getaffinity(0)),
+        help="instruction counts at once (default: every CPU); times are taken one by one",
     )
     parser.add_argument("--check", action="store_true", help="exit 1 on a failure or super-linear growth")
     parser.add_argument(
@@ -1881,6 +2119,7 @@ def main() -> int:
     args.out.mkdir(parents=True, exist_ok=True)
 
     problems = []
+    fast: list[FastRun] = []
     for name, (base, generate, rust_only, reader_only) in SHAPES.items():
         if args.shape and name not in args.shape:
             continue
@@ -1896,13 +2135,9 @@ def main() -> int:
             large_size = large_bytes.get(key, 0)
             return large_size / small_size if small_size and large_size else 1.0
 
-        def over_limit(key: str, small_cost: float, large_cost: float, times: float = 1.0) -> bool:
-            # Compare cost and bytes by cross multiplication: a linear tool
-            # has large_cost/small_cost <= large_bytes/small_bytes, and
-            # --max-growth 8 means no growth per byte.
-            return large_cost * small_bytes[key] > times * small_cost * large_bytes[key] * args.max_growth / 8.0 * (
-                1.0 + 1e-9
-            )
+        def grows(key: str, small_cost: float, large_cost: float, times: float = 1.0) -> bool:
+            sizes = small_bytes[key], large_bytes[key]
+            return over_limit((small_cost, large_cost), sizes, args.max_growth, times)
 
         def too_fast_growing() -> list[str]:
             flagged = []
@@ -1918,7 +2153,7 @@ def main() -> int:
                     or not large_size
                 ):
                     continue
-                if over_limit(key, small_time, large_time):
+                if grows(key, small_time, large_time):
                     flagged.append(key)
             return flagged
 
@@ -1942,7 +2177,7 @@ def main() -> int:
         uncounted: dict[str, str] = {}
         if not small_errors and not large_errors:
             for key in too_fast_growing():
-                if over_limit(key, small[key], large[key], args.time_ceiling):
+                if grows(key, small[key], large[key], args.time_ceiling):
                     continue
                 small_count, small_error = instruction_count(
                     args.valgrind, *small_commands[key], timeout=args.timeout
@@ -1972,7 +2207,7 @@ def main() -> int:
             if key in counts:
                 ca, cb = counts[key]
                 cell += f"; instructions {ca / 1e6:.1f}M->{cb / 1e6:.1f}M ({cb / ca:.2f}x)"
-                if over_limit(key, ca, cb):
+                if grows(key, ca, cb):
                     flagged.append(
                         f"{key} executes {cb / ca:.2f}x the instructions from N to 8N"
                         f" for {input_growth(key):.2f}x input"
@@ -1989,6 +2224,25 @@ def main() -> int:
             print(f"    {cell}")
         sys.stdout.flush()
         problems.extend(f"{name}: {flag}" for flag in flagged)
+        if not small_errors and not large_errors:
+            fast.extend(
+                FastRun(
+                    name,
+                    key,
+                    (small_commands[key], large_commands[key]),
+                    (small_bytes[key], large_bytes[key]),
+                )
+                for key in small
+                if key.startswith("rust") and large[key] * 1000 < args.min_ms
+            )
+
+    if fast:
+        found = check_fast_runs(args, fast)
+        print(
+            f"\nrn_scale: {len(fast)} runs under {args.min_ms:g} ms judged by"
+            f" their instructions, {len(found)} problem(s)"
+        )
+        problems.extend(found)
 
     if problems:
         print(f"\nrn_scale: {len(problems)} problem(s):")

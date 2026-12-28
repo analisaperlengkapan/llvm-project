@@ -233,7 +233,14 @@ fn finish_parsed_module(
 ) -> core::result::Result<Module, ParseError> {
     parser.resolve_block_addresses()?;
     parser.finish_metadata()?;
-    parser.finalize_summary()?;
+    parser.check_forward_dso_local_equivalents()?;
+    // C++ reports it after the errors in debug locations and in the calls of
+    // intrinsics that nothing declares.
+    let undefined = parser.undefined_global();
+    let summary = parser.finalize_summary();
+    if undefined.is_none() {
+        summary?;
+    }
     if uniquify {
         parser.module.uniquify_metadata();
     }
@@ -248,9 +255,8 @@ fn finish_parsed_module(
             function.addrspace = program_addrspace;
         }
     }
-    parser.check_pending_callee_addrspaces()?;
-    normalize_function_aligns(&mut parser.module);
-    resolve_global_attr_groups(&mut parser)?;
+    normalize_function_aligns(&mut parser);
+    resolve_attr_groups(&mut parser)?;
     parser.module.upgrade_clang_arc_use();
     parser.module.retire_unused_clang_arc_use();
     let has_intrinsics = parser
@@ -259,7 +265,10 @@ fn finish_parsed_module(
         .iter()
         .any(|(_, function)| parser.module.name(function.name).starts_with("llvm."));
     if has_intrinsics {
-        upgrade_convert_fp16_intrinsics(&mut parser.module)?;
+        let upgraded = upgrade_convert_fp16_intrinsics(&mut parser.module);
+        if undefined.is_none() {
+            upgraded?;
+        }
     }
     if parser.drop_invalid_debug_info {
         parser.module.drop_invalid_debug_info(false);
@@ -268,6 +277,7 @@ fn finish_parsed_module(
     parser.module.renumber_unnamed_locals();
     parser.module.assign_unnamed_slots();
     parser.module.use_list_orders = parser.finalize_uselistorder();
+    let parsed_metadata = parser.module.metadata.len();
     let mut written_declarations = Vec::new();
     // A call can name a variable, which has the use then.
     let mut variables: FastHashSet<FuncId> = FastHashSet::default();
@@ -321,91 +331,15 @@ fn finish_parsed_module(
             }
         }
     }
-    let declares = |spelling: &str| intrinsic_names.contains(spelling);
-    if has_intrinsics {
-        upgrade_ctlz_signatures(&mut parser.module)?;
-        if declares("llvm.flt.rounds")
-            || declares("llvm.aarch64.neon.addp")
-            || declares("llvm.aarch64.sve.rev")
-            || declares("llvm.aarch64.sme.ftmopa")
-            || declares("llvm.experimental.vector.reduce")
-            || declares("llvm.wasm.laneselect")
-            || declares("llvm.experimental.vp.strided")
-        {
-            upgrade_legacy_intrinsic_names(&mut parser.module);
-        }
-        if declares("bfdot") || declares("bfmmla") || declares("bfmlal") {
-            upgrade_bf16_intrinsics(&mut parser.module);
-        }
-        if declares("llvm.masked.") {
-            upgrade_masked_intrinsics(&mut parser.module);
-        }
-        if declares("llvm.va_")
-            || declares("llvm.eh.typeid")
-            || declares("llvm.experimental.vector.")
-            || declares("llvm.powi")
-            || declares("llvm.objectsize")
-            || declares("llvm.var.annotation")
-            || declares("llvm.ptr.annotation")
-            || declares("llvm.annotation.")
-        {
-            upgrade_annotation_intrinsics(&mut parser.module);
-        }
-        if declares("llvm.lifetime") {
-            upgrade_lifetime_intrinsics(&mut parser.module);
-        }
-        if declares("llvm.coro.end") {
-            upgrade_coro_end_intrinsic(&mut parser.module);
-        }
-        if declares("llvm.objectsize") {
-            upgrade_objectsize_intrinsics(&mut parser.module);
-        }
-        if declares("llvm.stackprotectorcheck") {
-            remove_stackprotectorcheck(&mut parser.module);
-        }
-        if declares("llvm.vector.splice") || declares("llvm.experimental.vector.splice") {
-            upgrade_vector_splice(&mut parser.module);
-        }
-        if declares("llvm.x86.avx512.mask3") {
-            upgrade_x86_mask3_intrinsics(&mut parser.module);
-        }
-        if declares("llvm.experimental.stepvector")
-            || declares("llvm.experimental.vector.partial.reduce.add")
-            || declares("llvm.experimental.vector.reverse")
-            || declares("llvm.invariant.group.barrier")
-        {
-            upgrade_experimental_names(&mut parser.module);
-        }
-        if declares("llvm.amdgcn.alignbit")
-            || declares("llvm.amdgcn.ldexp")
-            || declares("llvm.arm.neon.vclz")
-            || declares("llvm.arm.neon.vcnt")
-            || declares("llvm.aarch64.neon.ld")
-            || declares("llvm.aarch64.neon.st")
-            || declares("llvm.wasm.laneselect")
-            || declares("llvm.wasm.dot")
-            || declares("llvm.wasm.fma")
-            || declares("llvm.wasm.fms")
-            || declares(".thread.pointer")
-        {
-            upgrade_target_names(&mut parser.module);
-        }
-        if declares("llvm.amdgcn.") {
-            upgrade_amdgpu_wmma(&mut parser.module);
-            upgrade_amdgpu_atomics(&mut parser.module)?;
-        }
-        if declares("llvm.aarch64.sve") {
-            crate::sve::upgrade_aarch64_intrinsics(&mut parser.module);
-        }
-        if declares("llvm.nvvm") {
-            crate::nvvm::upgrade_nvvm_intrinsics(&mut parser.module)?;
-        }
-        if declares("llvm.x86.sse41.ptest") {
-            upgrade_ptest_intrinsics(&mut parser.module);
-        }
-        if declares("llvm.mem") {
-            upgrade_mem_intrinsics(&mut parser.module);
-        }
+    if has_intrinsics
+        && let Err(error) = upgrade_intrinsic_calls(&mut parser.module, &intrinsic_names)
+    {
+        // C++ upgrades last.
+        let Some(undefined) = undefined else {
+            return Err(error);
+        };
+        check_unmatched_intrinsics(&parser.module, unmatched_intrinsics)?;
+        return Err(undefined);
     }
     // Both passes return at once when the module has nothing to upgrade; a
     // search of the source for that would cost more than the passes.
@@ -413,6 +347,10 @@ fn finish_parsed_module(
     upgrade_tbaa_metadata(&mut parser.module);
     strip_invalid_tbaa(&mut parser.module);
     parser.module.upgrade_alias_scope_domains();
+    if parser.module.metadata.len() > parsed_metadata {
+        // An upgrade adds nodes the module may have already.
+        parser.module.uniquify_metadata();
+    }
     if has_intrinsics {
         redeclare_upgraded_intrinsics(&mut parser.module, &written_declarations);
         remangle_intrinsic_declarations(&mut parser.module, &mut unique_names);
@@ -423,7 +361,11 @@ fn finish_parsed_module(
             &mut unique_names,
         );
         upgrade_intrinsic_declarations(&mut parser.module);
+        check_intrinsic_names(&parser.module)?;
         check_unmatched_intrinsics(&parser.module, unmatched_intrinsics)?;
+    }
+    if let Some(error) = undefined {
+        return Err(error);
     }
     let implicit_functions = std::mem::take(&mut parser.implicit_functions);
     if !implicit_functions.is_empty() || !written_declarations.is_empty() {
@@ -442,6 +384,99 @@ fn finish_parsed_module(
     parser.module.renumber_unnamed_locals();
     parser.module.assign_unnamed_slots();
     Ok(parser.module)
+}
+
+/// Upgrades the calls of the old intrinsics in `names`, the names of the
+/// intrinsics of the module, one per line.
+fn upgrade_intrinsic_calls(
+    module: &mut Module,
+    names: &str,
+) -> core::result::Result<(), ParseError> {
+    let declares = |spelling: &str| names.contains(spelling);
+    upgrade_ctlz_signatures(module)?;
+    if declares("llvm.flt.rounds")
+        || declares("llvm.aarch64.neon.addp")
+        || declares("llvm.aarch64.sve.rev")
+        || declares("llvm.aarch64.sme.ftmopa")
+        || declares("llvm.experimental.vector.reduce")
+        || declares("llvm.wasm.laneselect")
+        || declares("llvm.experimental.vp.strided")
+    {
+        upgrade_legacy_intrinsic_names(module);
+    }
+    if declares("bfdot") || declares("bfmmla") || declares("bfmlal") {
+        upgrade_bf16_intrinsics(module);
+    }
+    if declares("llvm.masked.") {
+        upgrade_masked_intrinsics(module)?;
+    }
+    if declares("llvm.va_")
+        || declares("llvm.eh.typeid")
+        || declares("llvm.experimental.vector.")
+        || declares("llvm.powi")
+        || declares("llvm.objectsize")
+        || declares("llvm.var.annotation")
+        || declares("llvm.ptr.annotation")
+        || declares("llvm.annotation.")
+    {
+        upgrade_annotation_intrinsics(module);
+    }
+    if declares("llvm.lifetime") {
+        upgrade_lifetime_intrinsics(module);
+    }
+    if declares("llvm.coro.end") {
+        upgrade_coro_end_intrinsic(module);
+    }
+    if declares("llvm.objectsize") {
+        upgrade_objectsize_intrinsics(module);
+    }
+    if declares("llvm.stackprotectorcheck") {
+        remove_stackprotectorcheck(module);
+    }
+    if declares("llvm.vector.splice") || declares("llvm.experimental.vector.splice") {
+        upgrade_vector_splice(module);
+    }
+    if declares("llvm.x86.avx512.mask3") {
+        upgrade_x86_mask3_intrinsics(module);
+    }
+    if declares("llvm.experimental.stepvector")
+        || declares("llvm.experimental.vector.partial.reduce.add")
+        || declares("llvm.experimental.vector.reverse")
+        || declares("llvm.invariant.group.barrier")
+    {
+        upgrade_experimental_names(module);
+    }
+    if declares("llvm.amdgcn.alignbit")
+        || declares("llvm.amdgcn.ldexp")
+        || declares("llvm.arm.neon.vclz")
+        || declares("llvm.arm.neon.vcnt")
+        || declares("llvm.aarch64.neon.ld")
+        || declares("llvm.aarch64.neon.st")
+        || declares("llvm.wasm.laneselect")
+        || declares("llvm.wasm.dot")
+        || declares("llvm.wasm.fma")
+        || declares("llvm.wasm.fms")
+        || declares(".thread.pointer")
+    {
+        upgrade_target_names(module);
+    }
+    if declares("llvm.amdgcn.") {
+        upgrade_amdgpu_wmma(module);
+        upgrade_amdgpu_atomics(module)?;
+    }
+    if declares("llvm.aarch64.sve") {
+        crate::sve::upgrade_aarch64_intrinsics(module);
+    }
+    if declares("llvm.nvvm") {
+        crate::nvvm::upgrade_nvvm_intrinsics(module)?;
+    }
+    if declares("llvm.x86.sse41.ptest") {
+        upgrade_ptest_intrinsics(module);
+    }
+    if declares("llvm.mem") {
+        upgrade_mem_intrinsics(module)?;
+    }
+    Ok(())
 }
 
 /// An intrinsic declaration as the module has it before the upgrades.
@@ -685,69 +720,128 @@ fn canonical_intrinsic_name(module: &Module, function: &Function) -> Option<Mang
     Some(intrinsic.mangled_name(&module.types, &overloads))
 }
 
-fn resolve_global_attr_groups(parser: &mut Parser<'_>) -> core::result::Result<(), ParseError> {
-    let pending = std::mem::take(&mut parser.pending_global_attr_groups);
-    // Combined groups take ids above the largest written one; when that is
-    // u32::MAX (`#4294967295` is valid), they take the lowest free ids. Ids
-    // are renumbered when printed, so only their uniqueness matters.
-    let mut used: FastHashSet<u32> = FastHashSet::default();
-    let mut largest = None;
-    if !pending.is_empty() {
-        for (id, _) in parser.module.attr_groups().iter() {
-            used.insert(*id);
-            largest = largest.max(Some(*id));
+/// Makes one attribute group of the attributes written at a global, function
+/// or call, as LLParser's `validateEndOfModule` does: the groups, in their
+/// order, override what is written in place.
+struct AttributeCombiner {
+    used: FastHashSet<u32>,
+    cursor: u64,
+    wrapped: bool,
+    combined: FastHashMap<(Vec<u32>, String), Option<u32>>,
+    /// The new groups by the hash of their text: equal ones are one group.
+    by_text: FastHashMap<u64, u32>,
+    /// The keys of the attributes of a group that attributes in place meet.
+    keys: FastHashMap<u32, FastHashSet<String>>,
+}
+
+impl AttributeCombiner {
+    fn new(module: &Module, referenced: &FastHashSet<u32>) -> Self {
+        // Combined groups take ids above the largest written one; when that
+        // is u32::MAX (`#4294967295` is valid), they take the lowest free
+        // ids. Ids are renumbered when printed, so only their uniqueness
+        // matters: a use of a group that is not defined must not find one.
+        let defined = module.attr_groups().iter().map(|(id, _)| *id);
+        let used: FastHashSet<u32> = defined.chain(referenced.iter().copied()).collect();
+        let largest = used.iter().max();
+        Self {
+            cursor: largest.map_or(0, |id| u64::from(*id) + 1),
+            wrapped: false,
+            used,
+            combined: FastHashMap::default(),
+            by_text: FastHashMap::default(),
+            keys: FastHashMap::default(),
         }
     }
-    let mut cursor = largest.map_or(0, |id| u64::from(id) + 1);
-    let mut wrapped = false;
-    let mut next_group = move || -> Option<u32> {
+
+    /// The attributes in place that `group` does not override.
+    fn not_overridden<'a>(
+        &mut self,
+        module: &Module,
+        group: u32,
+        inline: &[&'a Attribute],
+    ) -> Vec<&'a Attribute> {
+        let keys = self.keys.entry(group).or_insert_with(|| {
+            let text = module.attr_group_text(group).unwrap_or_default();
+            let keys = split_attribute_body(text).into_iter().map(attribute_key);
+            keys.map(str::to_string).collect()
+        });
+        let overridden = |attr: &Attribute| {
+            let text = attr.0.trim();
+            // These meet in one `memory` attribute, or say nothing.
+            !is_memory_attribute(text)
+                && !crate::attrs::is_absent_vscale_range(text)
+                && keys.contains(attribute_key(text))
+        };
+        let inline = inline.iter().copied();
+        inline.filter(|attr| !overridden(attr)).collect()
+    }
+
+    fn next_group(&mut self) -> Option<u32> {
         loop {
-            if cursor > u64::from(u32::MAX) {
-                if wrapped {
+            if self.cursor > u64::from(u32::MAX) {
+                if self.wrapped {
                     return None;
                 }
-                wrapped = true;
-                cursor = 0;
+                self.wrapped = true;
+                self.cursor = 0;
             }
-            let id = cursor as u32;
-            cursor += 1;
-            if used.insert(id) {
+            let id = self.cursor as u32;
+            self.cursor += 1;
+            if self.used.insert(id) {
                 return Some(id);
             }
         }
-    };
-    let mut combined: FastHashMap<(Option<u32>, String), u32> = FastHashMap::default();
-    for (global, base, inline) in pending {
+    }
+
+    /// The group with the attributes of `inline` and then of `groups`, or
+    /// `None` when that is no attribute at all.
+    fn combine(
+        &mut self,
+        module: &mut Module,
+        mut groups: Vec<u32>,
+        inline: &[Attribute],
+    ) -> core::result::Result<Option<u32>, String> {
+        // LLParser ignores a group that is not defined.
+        groups.retain(|id| module.attr_group_position(*id).is_some());
         // A group reference alone keeps the group: it is already canonical,
-        // and copying it per global would cost globals x group size.
-        if inline.is_empty() {
-            if let Some(base) = base {
-                parser.module.globals[global].attr_group = Some(base);
-            }
-            continue;
+        // and copying it per use would cost uses x group size.
+        if inline.is_empty()
+            && let [] | [_] = groups.as_slice()
+        {
+            return Ok(groups.first().copied());
         }
+        // Many functions can each have an attribute of their own that the one
+        // group overrides: merging them would cost functions x group size.
+        let mut inline: Vec<&Attribute> = inline.iter().collect();
+        if !inline.is_empty()
+            && !groups.is_empty()
+            && let Some(group) = self.combine(module, groups.clone(), &[])?
+        {
+            inline = self.not_overridden(module, group, &inline);
+            if inline.is_empty() {
+                return Ok(Some(group));
+            }
+        }
+        // `align 8` is one attribute: the spelling of a group has no space.
         let inline_text = inline
             .iter()
-            .map(|attr| attr.0.trim())
+            .map(|attr| normalize_group_attribute(Attribute(attr.0.trim().to_string())).0)
             .collect::<Vec<_>>()
             .join(" ");
-        if let Some(&id) = combined.get(&(base, inline_text.clone())) {
-            parser.module.globals[global].attr_group = Some(id);
-            continue;
+        let key = (groups, inline_text);
+        if let Some(&group) = self.combined.get(&key) {
+            return Ok(group);
         }
-        let mut text = base
-            .and_then(|id| parser.module.attr_group_text(id))
-            .unwrap_or_default()
-            .to_string();
-        if !text.trim().is_empty() {
+        let mut text = key.1.clone();
+        for id in &key.0 {
             text.push(' ');
+            text.push_str(module.attr_group_text(*id).unwrap_or_default());
         }
-        text.push_str(&inline_text);
         let mut keywords = Vec::new();
         let mut strings = Vec::new();
         for attr in split_attribute_body(&text)
             .into_iter()
-            .map(|part| normalize_group_attribute(Attribute(part.to_string())))
+            .map(|part| Attribute(part.to_string()))
         {
             if attr.0.trim_start().starts_with('"') {
                 strings.push(attr);
@@ -755,16 +849,110 @@ fn resolve_global_attr_groups(parser: &mut Parser<'_>) -> core::result::Result<(
                 keywords.push(attr);
             }
         }
-        strings.sort_by(|left, right| attribute_key(&left.0).cmp(attribute_key(&right.0)));
+        // A stable sort: of two strings with one key, the later one wins.
+        strings.sort_by(|a, b| crate::attrs::compare_string_attributes(&a.0, &b.0));
         keywords.extend(strings);
         let body = canonicalize_attribute_group(&keywords).text;
-        let Some(id) = next_group() else {
-            return Err(parser.error("too many attribute groups".to_string()));
+        let hash = {
+            let mut hasher = FastHasher::default();
+            body.hash(&mut hasher);
+            hasher.finish()
         };
-        parser.module.push_attr_group(id, body);
-        parser.module.globals[global].attr_group = Some(id);
-        combined.insert((base, inline_text), id);
+        let known = self.by_text.get(&hash).copied();
+        let group = if body.is_empty() {
+            None
+        } else if known.is_some_and(|id| module.attr_group_text(id) == Some(&body)) {
+            known
+        } else {
+            let id = self
+                .next_group()
+                .ok_or_else(|| "too many attribute groups".to_string())?;
+            module.push_attr_group(id, body);
+            self.by_text.insert(hash, id);
+            Some(id)
+        };
+        self.combined.insert(key, group);
+        Ok(group)
     }
+}
+
+/// Gives every global, function and call at most one attribute group.
+fn resolve_attr_groups(parser: &mut Parser<'_>) -> core::result::Result<(), ParseError> {
+    let globals = std::mem::take(&mut parser.pending_global_attr_groups);
+    let functions = std::mem::take(&mut parser.pending_attr_lists);
+    let undefined = parser
+        .referenced_attr_groups
+        .iter()
+        .any(|id| parser.module.attr_group_position(*id).is_none());
+    if globals.is_empty() && functions.is_empty() && !undefined {
+        return Ok(());
+    }
+    let mut combiner = AttributeCombiner::new(&parser.module, &parser.referenced_attr_groups);
+    if undefined {
+        // A group that nothing defines adds nothing.
+        let ids: Vec<GlobalId> = parser.module.globals.iter().map(|(id, _)| id).collect();
+        for id in ids {
+            let group = parser.module.globals[id].attr_group;
+            if group.is_some_and(|group| parser.module.attr_group_position(group).is_none()) {
+                parser.module.globals[id].attr_group = None;
+            }
+        }
+    }
+    for (global, groups, inline) in globals {
+        let group = combiner
+            .combine(&mut parser.module, groups, &inline)
+            .map_err(|message| parser.error(message))?;
+        parser.module.globals[global].attr_group = group;
+    }
+    let functions: Vec<FuncId> = if undefined {
+        parser.module.functions.iter().map(|(id, _)| id).collect()
+    } else {
+        functions
+    };
+    for id in functions {
+        // Taken out, because a combined group is added to the module.
+        let mut attrs = std::mem::take(&mut parser.module.functions[id].attrs);
+        combine_attribute_list(&mut combiner, &mut parser.module, &mut attrs)
+            .map_err(|message| parser.error(message))?;
+        parser.module.functions[id].attrs = attrs;
+        let mut insts = std::mem::take(&mut parser.module.functions[id].insts);
+        let mut result = Ok(());
+        for inst in insts.values_mut() {
+            if let InstKind::Call { data, .. }
+            | InstKind::Invoke { data, .. }
+            | InstKind::CallBr { data, .. } = &mut inst.kind
+                && !data.attrs.is_empty()
+            {
+                result = combine_attribute_list(&mut combiner, &mut parser.module, &mut data.attrs);
+                if result.is_err() {
+                    break;
+                }
+            }
+        }
+        parser.module.functions[id].insts = insts;
+        result.map_err(|message| parser.error(message))?;
+    }
+    Ok(())
+}
+
+fn combine_attribute_list(
+    combiner: &mut AttributeCombiner,
+    module: &mut Module,
+    attrs: &mut Arc<Vec<Attribute>>,
+) -> core::result::Result<(), String> {
+    let mut groups = Vec::new();
+    let mut inline = Vec::new();
+    for attr in attrs.iter() {
+        match attr.0.strip_prefix('#').map(str::parse) {
+            Some(Ok(id)) => groups.push(id),
+            _ => inline.push(attr.clone()),
+        }
+    }
+    let group = combiner.combine(module, groups, &inline)?;
+    *attrs = match group {
+        Some(id) => into_attributes(vec![group_reference_attribute(id)]),
+        None => empty_attributes(),
+    };
     Ok(())
 }
 
@@ -1152,7 +1340,11 @@ fn take_align(text: &mut String) -> Option<u64> {
     None
 }
 
-fn normalize_function_aligns(module: &mut crate::module::Module) {
+/// Moves the `align` of attribute groups to the alignment of the functions
+/// that use them. What else uses such a group has the attribute in place then,
+/// for [`resolve_attr_groups`] to make a group of.
+fn normalize_function_aligns(parser: &mut Parser<'_>) {
+    let module = &mut parser.module;
     if !module
         .attr_groups()
         .iter()
@@ -1176,61 +1368,59 @@ fn normalize_function_aligns(module: &mut crate::module::Module) {
             groups.retain(|(id, _)| !empty_groups.contains(id));
         }
     });
-    for function in module.functions.values_mut() {
-        let attr_group = function.attr_group();
+    if group_aligns.is_empty() {
+        return;
+    }
+    let last_align = |groups: &[u32]| {
+        let aligns = groups.iter().filter_map(|group| group_aligns.get(group));
+        aligns.copied().next_back().map(alignment_attribute)
+    };
+    let pending = &mut parser.pending_global_attr_groups;
+    let mut combined: FastHashSet<GlobalId> = FastHashSet::default();
+    for (global, groups, inline) in pending.iter_mut() {
+        combined.insert(*global);
+        inline.extend(last_align(groups));
+    }
+    for (id, global) in module.globals.iter() {
+        if let Some(group) = global.attr_group
+            && !combined.contains(&id)
+            && let Some(align) = last_align(&[group])
+        {
+            pending.push((id, vec![group], vec![align]));
+        }
+    }
+    let pending: FastHashSet<FuncId> = parser.pending_attr_lists.iter().copied().collect();
+    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    for id in ids {
+        let function = &mut module.functions[id];
+        // The attributes of groups come after those in place.
         let mut align = None;
-        {
-            let attrs = Arc::make_mut(&mut function.attrs);
-            attrs.retain(|attr| {
-                let text = attr.0.trim();
-                if let Some(group) = text.strip_prefix('#').and_then(|id| id.parse().ok())
-                    && empty_groups.contains(&group)
-                {
-                    if let Some(&value) = group_aligns.get(&group) {
-                        align = Some(value);
-                    }
-                    return false;
-                }
-                if let Some(value) = text.strip_prefix("align ")
-                    && let Ok(value) = value.trim().parse()
-                {
-                    align = Some(value);
-                    return false;
-                }
-                true
-            });
-        }
-        if let Some(group) = attr_group
-            && empty_groups.contains(&group)
-        {
-            if let Some(&value) = group_aligns.get(&group) {
-                align = Some(value);
+        let mut group_align = None;
+        let attrs = Arc::make_mut(&mut function.attrs);
+        attrs.retain(|attr| {
+            let text = attr.0.trim();
+            if let Some(group) = text.strip_prefix('#').and_then(|id| id.parse().ok()) {
+                group_align = group_aligns.get(&group).copied().or(group_align);
+                return !empty_groups.contains(&group);
             }
-            function.set_attr_group(None);
-        }
-        for attr in function.attrs.iter() {
-            let Some(group) = attr
-                .0
-                .trim()
-                .strip_prefix('#')
-                .and_then(|id| id.parse().ok())
-            else {
-                continue;
+            let Some(value) = text.strip_prefix("align ") else {
+                return true;
             };
-            if let Some(&value) = group_aligns.get(&group) {
-                align = Some(value);
+            align = value.trim().parse().ok();
+            align.is_none()
+        });
+        if let Some(group) = function.attr_group() {
+            group_align = group_aligns.get(&group).copied().or(group_align);
+            if empty_groups.contains(&group) {
+                function.set_attr_group(None);
             }
         }
-        if let Some(group) = function.attr_group()
-            && let Some(&value) = group_aligns.get(&group)
-        {
-            align = Some(value);
-        }
+        let align = group_align.or(align);
         if align.is_some() {
             function.set_align(align);
         }
-        // Only a function has an alignment to move the attribute to. A call
-        // keeps it, and the verifier rejects it there.
+        // A call keeps the attribute, and the verifier rejects it there.
+        let mut moved = false;
         for inst in function.insts.values_mut() {
             let (InstKind::Call { data, .. }
             | InstKind::Invoke { data, .. }
@@ -1238,15 +1428,15 @@ fn normalize_function_aligns(module: &mut crate::module::Module) {
             else {
                 continue;
             };
-            let align = data
-                .attrs
-                .iter()
-                .filter_map(|attr| attr.0.strip_prefix('#')?.parse().ok())
-                .filter_map(|group: u32| group_aligns.get(&group))
-                .next_back();
-            if let Some(&align) = align {
-                Arc::make_mut(&mut data.attrs).push(alignment_attribute(align));
+            let groups = data.attrs.iter();
+            let groups = groups.filter_map(|attr| attr.0.strip_prefix('#')?.parse().ok());
+            if let Some(align) = last_align(&groups.collect::<Vec<_>>()) {
+                Arc::make_mut(&mut data.attrs).push(align);
+                moved = true;
             }
+        }
+        if moved && !pending.contains(&id) {
+            parser.pending_attr_lists.push(id);
         }
     }
 }
@@ -2742,7 +2932,7 @@ fn is_type_attribute(name: &str) -> bool {
     )
 }
 
-fn normalize_group_attribute(attr: Attribute) -> Attribute {
+pub(crate) fn normalize_group_attribute(attr: Attribute) -> Attribute {
     let text = attr.0;
     if let Some(value) = text
         .strip_prefix("alignstack(")
@@ -3508,6 +3698,21 @@ fn upgraded_bit_count_call(
 
 /// Reports the first call of an undeclared intrinsic that no upgrade has
 /// given a valid type.
+/// A name has no NUL character, but the name of a target type can have one,
+/// and the name of an intrinsic is made of its types (divergence D-0033).
+fn check_intrinsic_names(module: &Module) -> Result<()> {
+    for (_, function) in module.functions.iter() {
+        let name = module.name(function.name);
+        if name.starts_with("llvm.") && name.contains('\0') {
+            return Err(Error::parse(format!(
+                "a target type gives the intrinsic '{}' a name with a NUL character",
+                name.escape_default()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn check_unmatched_intrinsics(module: &Module, unmatched: Vec<UnmatchedIntrinsic>) -> Result<()> {
     for UnmatchedIntrinsic { id, message, span } in unmatched {
         let function = &module.functions[id];
@@ -3765,9 +3970,41 @@ fn mem_intrinsic_name(name: &str) -> Option<(String, bool)> {
     Some((format!("{kind}{pointers}.{bits}"), kind == "llvm.memset"))
 }
 
+/// The name for a declaration `name` of type `ty`. C++ upgrades every one
+/// with five parameters, whatever their types, and names it after them.
+fn old_mem_intrinsic_name(module: &Module, name: &str, ty: TypeId) -> Option<(String, bool)> {
+    let kind = ["llvm.memcpy", "llvm.memmove", "llvm.memset"]
+        .into_iter()
+        .find(|kind| {
+            name.strip_prefix(kind)
+                .is_some_and(|rest| rest.starts_with('.'))
+        })?;
+    let is_memset = kind == "llvm.memset";
+    if module.types.is_valid(ty)
+        && let Type::Function { params, .. } = module.types.get(ty)
+        && let &[to, from, len, _, _] = params.as_slice()
+    {
+        let overloads: &[TypeId] = if is_memset {
+            &[to, len]
+        } else {
+            &[to, from, len]
+        };
+        let mut name = kind.to_string();
+        for &ty in overloads {
+            name.push('.');
+            push_mangled_type(&module.types, ty, &mut name);
+        }
+        return Some((name, is_memset));
+    }
+    mem_intrinsic_name(name)
+}
+
 /// Upgrades the pre-opaque-pointer mem intrinsics: the pointer mangling is
 /// dropped and the alignment operand becomes an `align` attribute.
-pub fn upgrade_mem_intrinsics(module: &mut Module) {
+///
+/// C++ asserts on an alignment that is not a power of two or not a constant
+/// (divergence D-0032).
+pub fn upgrade_mem_intrinsics(module: &mut Module) -> Result<()> {
     let function_ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
     let mut upgraded = Vec::new();
     // The declarations that `existing` ones replace. Their uses change in one
@@ -3779,10 +4016,10 @@ pub fn upgrade_mem_intrinsics(module: &mut Module) {
             continue;
         }
         let name = module.name(module.functions[id].name).to_string();
-        let Some((new_name, is_memset)) = mem_intrinsic_name(&name) else {
+        let old_ty = module.functions[id].ty;
+        let Some((new_name, is_memset)) = old_mem_intrinsic_name(module, &name, old_ty) else {
             continue;
         };
-        let old_ty = module.functions[id].ty;
         let Type::Function {
             ret,
             params,
@@ -3844,7 +4081,7 @@ pub fn upgrade_mem_intrinsics(module: &mut Module) {
         upgraded.push((id, new_ty, is_memset));
     }
     if upgraded.is_empty() {
-        return;
+        return Ok(());
     }
     module.redirect_functions(&merged);
     let upgraded: FastHashMap<FuncId, (TypeId, bool)> = upgraded
@@ -3884,39 +4121,57 @@ pub fn upgrade_mem_intrinsics(module: &mut Module) {
                 }
                 let align = match args[3].kind() {
                     OperandKind::Const(id) => match module.constant(id).kind {
-                        crate::constant::ConstKind::Int(value) => Some(value as u64),
+                        crate::constant::ConstKind::Int(value) => {
+                            let align = u64::try_from(value).ok();
+                            align.filter(|align| *align <= MAX_ALIGNMENT)
+                        }
                         _ => None,
                     },
                     _ => None,
                 };
-                let mut first = attrs[0].as_ref().clone();
-                let mut second = attrs[1].as_ref().clone();
-                if let Some(align) = align.filter(|align| *align != 0) {
-                    first.push(Attribute(format!("align {align}")));
-                    if !is_memset {
-                        second.push(Attribute(format!("align {align}")));
+                let align = align
+                    .filter(|align| *align == 0 || align.is_power_of_two())
+                    .ok_or_else(|| {
+                        Error::parse("memory intrinsic call has no alignment to upgrade")
+                    })?;
+                // `setDestAlignment` and `setSourceAlignment` replace the
+                // alignment, or remove it.
+                let aligned = |attrs: &Arc<Vec<Attribute>>| {
+                    let mut attrs = attrs.as_ref().clone();
+                    attrs.retain(|attr| attribute_key(&attr.0) != "align");
+                    if align != 0 {
+                        attrs.push(alignment_attribute(align));
                     }
-                }
+                    crate::attrs::sort_attributes(&mut attrs);
+                    into_attributes(attrs)
+                };
+                let first = aligned(&attrs[0]);
+                let second = if is_memset {
+                    Arc::clone(&attrs[1])
+                } else {
+                    aligned(&attrs[1])
+                };
                 let new_args = vec![args[0], args[1], args[2], args[4]];
-                let new_attrs = vec![
-                    Arc::new(first),
-                    Arc::new(second),
-                    Arc::clone(&attrs[2]),
-                    Arc::clone(&attrs[4]),
-                ];
-                match &mut module.functions[fid].insts[inst].kind {
-                    InstKind::Call { data, .. }
-                    | InstKind::CallBr { data, .. }
-                    | InstKind::Invoke { data, .. } => {
-                        data.args = new_args;
-                        data.arg_attrs = new_attrs;
-                        data.fn_ty = new_ty;
-                    }
-                    _ => {}
+                let new_attrs = vec![first, second, Arc::clone(&attrs[2]), Arc::clone(&attrs[4])];
+                // C++ makes a new call, which keeps the attributes and the
+                // place in the source.
+                let function = &mut module.functions[fid];
+                if let InstKind::Call { tail, data } = &mut function.insts[inst].kind {
+                    *tail = TailKind::None;
+                    data.args = new_args;
+                    data.arg_attrs = new_attrs;
+                    data.fn_ty = new_ty;
+                    data.fastmath = Default::default();
+                    data.calling_conv = 0;
+                    data.operand_bundles.clear();
+                    function
+                        .inst_metadata
+                        .set_metadata_other_than_dbg(inst, Vec::new());
                 }
             }
         }
     }
+    Ok(())
 }
 
 fn bf16_intrinsic_name(name: &str) -> Option<String> {
@@ -4104,7 +4359,7 @@ pub fn upgrade_bf16_intrinsics(module: &mut Module) {
 
 /// Upgrades the pre-pointer-overload masked intrinsics: the alignment operand
 /// becomes a parameter attribute and the pointer address space joins the name.
-fn upgrade_masked_intrinsics(module: &mut Module) {
+fn upgrade_masked_intrinsics(module: &mut Module) -> core::result::Result<(), ParseError> {
     fn base(name: &str) -> Option<(&'static str, usize, Option<usize>)> {
         const KINDS: &[(&str, usize, Option<usize>)] = &[
             ("llvm.masked.load", 0, Some(1)),
@@ -4168,7 +4423,7 @@ fn upgrade_masked_intrinsics(module: &mut Module) {
         inst: crate::inst::InstId,
         remove: usize,
         pointer: usize,
-        align: Option<u64>,
+        align: u64,
         ret_ty: TypeId,
         arg_tys: Vec<TypeId>,
         varargs: bool,
@@ -4188,7 +4443,7 @@ fn upgrade_masked_intrinsics(module: &mut Module) {
                     continue;
                 };
                 let name = module.name(module.functions[callee].name);
-                let Some((_, pointer, align_index)) = base(name) else {
+                let Some((kind, pointer, align_index)) = base(name) else {
                     continue;
                 };
                 let Some(remove) = align_index.filter(|index| {
@@ -4201,10 +4456,30 @@ fn upgrade_masked_intrinsics(module: &mut Module) {
                 };
                 let align = match data.args[remove].kind() {
                     OperandKind::Const(id) => match module.constant(id).kind {
-                        crate::constant::ConstKind::Int(value) => Some(value as u64),
+                        crate::constant::ConstKind::Int(value) => u64::try_from(value).ok(),
                         _ => None,
                     },
                     _ => None,
+                };
+                // UpgradeIntrinsicCall stops at an alignment it cannot use;
+                // without one, a vector of pointers has that of the element.
+                let align = match (align, kind) {
+                    (Some(0), "llvm.masked.gather" | "llvm.masked.scatter") => {
+                        let value = if pointer == 0 {
+                            data.ret_ty
+                        } else {
+                            data.args[0].ty
+                        };
+                        match module.types.get(value) {
+                            Type::Vector { elem, .. } => module.abi_alignment(*elem),
+                            _ => module.abi_alignment(value),
+                        }
+                    }
+                    (Some(0), _) => {
+                        return Err(Error::fatal_usage("Invalid zero alignment argument"));
+                    }
+                    (Some(align), _) if align.is_power_of_two() => align,
+                    _ => return Err(Error::fatal_usage("Invalid alignment argument")),
                 };
                 let arg_tys = data
                     .args
@@ -4242,17 +4517,20 @@ fn upgrade_masked_intrinsics(module: &mut Module) {
         if upgrade.remove < data.arg_attrs.len() {
             data.arg_attrs.remove(upgrade.remove);
         }
-        if let Some(align) = upgrade.align {
-            let text = Attribute(format!("align {align}"));
-            if upgrade.pointer < data.arg_attrs.len()
-                && !data.arg_attrs[upgrade.pointer]
-                    .iter()
-                    .any(|attr| attr.0 == text.0)
-            {
-                let mut attrs = data.arg_attrs[upgrade.pointer].as_ref().clone();
-                attrs.push(text);
-                data.arg_attrs[upgrade.pointer] = std::sync::Arc::new(attrs);
-            }
+        // CreateMaskedLoad and the others make a call with this attribute
+        // alone; the upgrade keeps the metadata, `tail` and the fast-math
+        // flags.
+        data.attrs = empty_attributes();
+        data.attr_group = None;
+        data.ret_attrs = empty_attributes();
+        data.calling_conv = 0;
+        data.operand_bundles.clear();
+        for (index, attrs) in data.arg_attrs.iter_mut().enumerate() {
+            *attrs = if index == upgrade.pointer {
+                into_attributes(vec![alignment_attribute(upgrade.align)])
+            } else {
+                empty_attributes()
+            };
         }
         data.fn_ty = fn_ty;
         if let OperandKind::Function(id) = data.callee.kind() {
@@ -4271,6 +4549,30 @@ fn upgrade_masked_intrinsics(module: &mut Module) {
             declaration.replace_signature(fn_ty, &params);
         }
     }
+
+    // C++ upgrades the declaration, so one that nothing calls changes too.
+    let unused: Vec<(FuncId, usize)> = module
+        .functions
+        .iter()
+        .filter(|(_, function)| function.is_declaration && function.param_count() == 4)
+        .filter_map(|(id, function)| {
+            let remove = base(module.name(function.name))?.2?;
+            let align = module.types.get(function.local_type(remove as u32));
+            matches!(align, Type::Int(32)).then_some((id, remove))
+        })
+        .collect();
+    for (id, remove) in unused {
+        let function = &module.functions[id];
+        let Type::Function { ret, varargs, .. } = *module.types.get(function.ty) else {
+            continue;
+        };
+        let mut params: Vec<TypeId> = (0..4).map(|index| function.local_type(index)).collect();
+        params.remove(remove);
+        let fn_ty = module.types.function(ret, params.clone(), varargs);
+        let params: Vec<(Option<Symbol>, TypeId)> = params.iter().map(|ty| (None, *ty)).collect();
+        module.functions[id].replace_signature(fn_ty, &params);
+    }
+    Ok(())
 }
 
 pub fn upgrade_annotation_intrinsics(module: &mut Module) -> bool {
@@ -4693,25 +4995,32 @@ fn upgrade_objectsize_intrinsics(module: &mut Module) {
     }
 }
 fn remove_stackprotectorcheck(module: &mut Module) {
-    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
-    for id in ids {
-        if module.name(module.functions[id].name) != "llvm.stackprotectorcheck" {
-            continue;
-        }
-        for function in module.functions.values_mut() {
-            for block in function.blocks.values_mut() {
-                block.insts.retain(|inst_id| {
-                    !matches!(
-                        &function.insts[*inst_id].kind,
+    let symbol = module.intern("llvm.stackprotectorcheck");
+    let Some(id) = module.function_named(symbol) else {
+        return;
+    };
+    for function in module.functions.values_mut() {
+        let blocks: Vec<BlockId> = function.blocks.iter().map(|(id, _)| id).collect();
+        for block in blocks {
+            let insts = &function.insts;
+            let removed: FastHashSet<crate::inst::InstId> = function.blocks[block]
+                .insts
+                .iter()
+                .copied()
+                .filter(|inst| {
+                    matches!(
+                        &insts[*inst].kind,
                         InstKind::Call { data, .. }
                             if data.callee.kind() == OperandKind::Function(id)
                     )
-                });
-            }
+                })
+                .collect();
+            function.remove_insts(block, &removed);
         }
-        module.retire_function(id);
     }
+    module.retire_function(id);
 }
+
 fn upgrade_vector_splice(module: &mut Module) {
     struct Old {
         id: FuncId,
@@ -5443,6 +5752,9 @@ fn upgrade_amdgpu_atomics(module: &mut Module) -> Result<()> {
     Ok(())
 }
 
+/// The arguments of `llvm.x86.sse41.ptest*` were `<4 x float>` and are
+/// `<2 x i64>` now: `upgradePTESTIntrinsic`, and a bitcast per argument of each
+/// call whose first argument has the old type.
 fn upgrade_ptest_intrinsics(module: &mut Module) {
     struct Work {
         function: FuncId,
@@ -5452,8 +5764,36 @@ fn upgrade_ptest_intrinsics(module: &mut Module) {
         callee: FuncId,
     }
 
+    let float_ty = module.types.float(FloatKind::Float);
+    let old_ty = module.types.vector(float_ty, 4, false);
     let i64_ty = module.types.int(64);
     let ptest_ty = module.types.vector(i64_ty, 2, false);
+    let mut upgraded: FastHashSet<FuncId> = FastHashSet::default();
+    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    for id in ids {
+        let function = &module.functions[id];
+        if !module
+            .name(function.name)
+            .strip_prefix("llvm.x86.sse41.ptest")
+            .is_some_and(|test| matches!(test, "c" | "z" | "nzc"))
+            || !module.types.is_valid(function.ty)
+        {
+            continue;
+        }
+        let Type::Function { ret, params, .. } = module.types.get(function.ty) else {
+            continue;
+        };
+        if params.len() != 2 || params[0] != old_ty {
+            continue;
+        }
+        let new_ty = module.types.function(*ret, vec![ptest_ty, ptest_ty], false);
+        module.functions[id].replace_signature(new_ty, &[(None, ptest_ty), (None, ptest_ty)]);
+        upgraded.insert(id);
+    }
+    if upgraded.is_empty() {
+        return;
+    }
+
     let mut work = Vec::new();
     for (function_id, function) in module.functions.iter() {
         for (block_id, block) in function.blocks.iter() {
@@ -5464,8 +5804,9 @@ fn upgrade_ptest_intrinsics(module: &mut Module) {
                 let OperandKind::Function(callee) = data.callee.kind() else {
                     continue;
                 };
-                let name = module.name(module.functions[callee].name);
-                if !name.starts_with("llvm.x86.sse41.ptest") || data.args.len() != 2 {
+                if !upgraded.contains(&callee)
+                    || !matches!(&data.args[..], [first, _] if first.ty == old_ty)
+                {
                     continue;
                 }
                 work.push(Work {
@@ -5479,47 +5820,55 @@ fn upgrade_ptest_intrinsics(module: &mut Module) {
         }
     }
 
-    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
-    for id in ids {
-        let name = module.name(module.functions[id].name).to_string();
-        if !name.starts_with("llvm.x86.sse41.ptest") {
-            continue;
-        }
-        let ty = module.functions[id].ty;
-        let Type::Function { ret, params, .. } = module.types.get(ty).clone() else {
-            continue;
-        };
-        if params.len() != 2 || params[0] == ptest_ty {
-            continue;
-        }
-        let new_ty = module.types.function(ret, vec![ptest_ty, ptest_ty], false);
-        let signature: Vec<(Option<Symbol>, TypeId)> = vec![(None, ptest_ty), (None, ptest_ty)];
-        module.functions[id].replace_signature(new_ty, &signature);
-    }
-
-    let mut cast_index = 0u32;
+    // Names are unique per function, as ValueSymbolTable makes them.
+    let mut names: Option<(FuncId, FastHashSet<Symbol>, u32)> = None;
     for item in work {
+        if names.as_ref().is_none_or(|(id, ..)| *id != item.function) {
+            let function = &module.functions[item.function];
+            let taken = (0..function.locals.len())
+                .filter_map(|local| function.local_name(local as LocalId))
+                .chain(function.blocks.iter().filter_map(|(_, block)| block.name()))
+                .collect();
+            names = Some((item.function, taken, 0));
+        }
         let mut symbols = Vec::with_capacity(item.args.len());
-        for arg in &item.args {
+        let mut values = Vec::with_capacity(item.args.len());
+        for arg in item.args {
             if arg.ty == ptest_ty {
+                values.push(arg);
                 symbols.push(None);
                 continue;
             }
-            let name = if cast_index == 0 {
-                "cast".to_string()
-            } else {
-                format!("cast{cast_index}")
+            if let OperandKind::Const(value) = arg.kind() {
+                let value = module.add_constant(Constant::new(
+                    ptest_ty,
+                    ConstKind::Expr(ConstExpr::Cast {
+                        op: CastOp::BitCast,
+                        value: Operand::constant(arg.ty, value),
+                    }),
+                ));
+                values.push(Operand::constant(ptest_ty, value));
+                symbols.push(None);
+                continue;
+            }
+            values.push(arg);
+            let Some((_, taken, last)) = &mut names else {
+                continue;
             };
-            cast_index += 1;
-            symbols.push(Some(module.intern(&name)));
+            let mut name = module.intern("cast");
+            while !taken.insert(name) {
+                *last += 1;
+                name = module.intern(&format!("cast{last}"));
+            }
+            symbols.push(Some(name));
         }
         let new_fn_ty = module.functions[item.callee].ty;
         let function = &mut module.functions[item.function];
         let original_len = function.blocks[item.block].insts.len();
         let mut casts = Vec::new();
         let mut args = Vec::with_capacity(2);
-        for (arg, symbol) in item.args.into_iter().zip(symbols) {
-            if arg.ty == ptest_ty {
+        for (arg, symbol) in values.into_iter().zip(symbols) {
+            if symbol.is_none() {
                 args.push(arg);
                 continue;
             }
@@ -5538,9 +5887,25 @@ fn upgrade_ptest_intrinsics(module: &mut Module) {
             args.push(Operand::local(ptest_ty, local));
         }
         let function = &mut module.functions[item.function];
-        if let InstKind::Call { data, .. } = &mut function.insts[item.inst].kind {
-            data.args = args;
-            data.fn_ty = new_fn_ty;
+        if let InstKind::Call { data, tail } = &mut function.insts[item.inst].kind {
+            // C++ makes a new call, which has the place in the source alone.
+            *tail = TailKind::None;
+            **data = CallData {
+                ret_ty: data.ret_ty,
+                fn_ty: new_fn_ty,
+                callee: data.callee,
+                arg_attrs: vec![empty_attributes(); args.len()],
+                args,
+                fastmath: Default::default(),
+                calling_conv: 0,
+                operand_bundles: Vec::new(),
+                ret_attrs: empty_attributes(),
+                attrs: empty_attributes(),
+                attr_group: None,
+            };
+            function
+                .inst_metadata
+                .set_metadata_other_than_dbg(item.inst, Vec::new());
         }
         let mut replacement = Vec::with_capacity(casts.len() + 1);
         replacement.extend_from_slice(&casts);
@@ -5661,28 +6026,13 @@ fn upgrade_convert_fp16_intrinsics(module: &mut Module) -> Result<()> {
         }
     }
 
-    // Each call becomes its casts in its place. The casts are appended to
-    // the block first; each touched block is then rebuilt in one pass, so
-    // the pass stays linear in the number of calls in a block. Keyed by
-    // function too: instruction ids are per function.
-    let mut expansions: FastHashMap<(FuncId, crate::inst::InstId), Vec<crate::inst::InstId>> =
-        FastHashMap::default();
-    // Each touched block once, in first-touch order, with its length before
-    // the casts were appended.
-    let mut touched: Vec<(FuncId, BlockId, usize)> = Vec::new();
-    let mut seen: FastHashSet<(FuncId, BlockId)> = FastHashSet::default();
+    // Each call becomes its casts, in its place.
     for item in work {
         let Some(old_result) = item.result else {
             continue;
         };
         let function = &mut module.functions[item.function];
-        if seen.insert((item.function, item.block)) {
-            touched.push((
-                item.function,
-                item.block,
-                function.blocks[item.block].insts.len(),
-            ));
-        }
+        let original_len = function.blocks[item.block].insts.len();
         let mut value = item.value;
         let mut new_insts = Vec::with_capacity(item.casts.len());
         for (index, &(op, to)) in item.casts.iter().enumerate() {
@@ -5708,19 +6058,9 @@ fn upgrade_convert_fp16_intrinsics(module: &mut Module) -> Result<()> {
         }
         function.set_local_name(old_result, None);
         function.set_inst_result(item.inst, None);
-        expansions.insert((item.function, item.inst), new_insts);
+        function.defer_inst_replacement(item.block, original_len, item.inst, &new_insts);
     }
-    for (function, block, original_len) in touched {
-        let insts = &mut module.functions[function].blocks[block].insts;
-        let mut rebuilt = Vec::with_capacity(insts.len());
-        for &inst in &insts[..original_len] {
-            match expansions.get(&(function, inst)) {
-                Some(casts) => rebuilt.extend_from_slice(casts),
-                None => rebuilt.push(inst),
-            }
-        }
-        *insts = rebuilt;
-    }
+    module.flush_inst_replacements();
 
     let ids: Vec<FuncId> = module
         .functions
@@ -6580,27 +6920,7 @@ fn upgrade_lifetime_intrinsics(module: &mut Module) {
             .insert(inst);
     }
     for ((function_id, block), removed) in removed_by_block {
-        let function = &mut module.functions[function_id];
-        let insts = std::mem::take(&mut function.blocks[block].insts);
-        let mut kept = Vec::with_capacity(insts.len() - removed.len());
-        let mut pending = Vec::new();
-        for inst in insts {
-            if removed.contains(&inst) {
-                pending.extend_from_slice(function.inst_metadata.debug_records(inst));
-                if let Some(result) = function.inst_result(inst) {
-                    function.set_local_name(result, None);
-                    function.set_inst_result(inst, None);
-                }
-            } else {
-                if !pending.is_empty() {
-                    let mut merged = std::mem::take(&mut pending);
-                    merged.extend_from_slice(function.inst_metadata.debug_records(inst));
-                    function.inst_metadata.set_debug_records(inst, merged);
-                }
-                kept.push(inst);
-            }
-        }
-        function.blocks[block].insts = kept;
+        module.functions[function_id].remove_insts(block, &removed);
     }
     for id in invalid {
         module.retire_function(id);
@@ -6818,8 +7138,10 @@ pub fn upgrade_intrinsic_declarations(module: &mut Module) {
                     _ => ty,
                 };
                 let bits = module.types.get(scalar).int_bits()?;
-                let text = text.replace("range(i32 ", &format!("range(i{bits} "));
-                Some((arg_no, into_attributes(intrinsic_attributes(&text, false))))
+                Some((
+                    arg_no,
+                    into_attributes(intrinsic_attributes(&resize_ranges(text, bits), false)),
+                ))
             })
             .collect();
         let function = &mut module.functions[id];
@@ -7016,6 +7338,50 @@ fn apsint(token: &Token<'_>) -> Option<(u128, bool, u32)> {
     }
 }
 
+/// The text of `range(iN lower, upper)`.
+fn range_text(width: u32, lower: i128, upper: i128) -> String {
+    let mut text = String::with_capacity(32);
+    text.push_str("range(i");
+    write_u64(&mut text, u64::from(width));
+    text.push(' ');
+    write_i128(&mut text, lower);
+    text.push_str(", ");
+    write_i128(&mut text, upper);
+    text.push(')');
+    text
+}
+
+/// The signed number of `width` bits, all of 128 or more, that `value` has
+/// the low bits of. C++ prints the bounds of a range this way.
+fn signed_in(width: u32, value: i128) -> i128 {
+    let unused = 128u32.saturating_sub(width);
+    value << unused >> unused
+}
+
+/// The attributes `text` with each `range(i32 lower, upper)` made one of
+/// `bits` bits.
+fn resize_ranges(text: &str, bits: u32) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("range(i32 ") {
+        let (before, range) = rest.split_at(start);
+        out.push_str(before);
+        let end = range.find(')').map_or(range.len(), |end| end + 1);
+        let (range, after) = range.split_at(end);
+        match crate::verify_attrs::range_bounds(range) {
+            Some((lower, upper)) => out.push_str(&range_text(
+                bits,
+                signed_in(bits, lower),
+                signed_in(bits, upper),
+            )),
+            None => out.push_str(range),
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 fn alignment_attribute(value: u64) -> Attribute {
     let mut text = String::with_capacity(24);
     text.push_str("align ");
@@ -7138,12 +7504,6 @@ fn slot_index(name: &str) -> Option<usize> {
             .checked_add(usize::from(byte - b'0'))?;
     }
     (value < SLOT_LOCAL_LIMIT).then_some(value)
-}
-
-struct PendingCalleeAddrspace {
-    symbol: Symbol,
-    addrspace: Option<u32>,
-    span: Span,
 }
 
 struct PendingLocalCalleeAddrspace {
@@ -7755,7 +8115,6 @@ struct Parser<'a> {
     function_shape: Option<(usize, usize, usize, usize)>,
     current_function: Option<FuncId>,
     explicit_function_addrspaces: FastHashSet<Symbol>,
-    pending_callee_addrspaces: Vec<PendingCalleeAddrspace>,
     pending_local_callee_addrspaces: Vec<PendingLocalCalleeAddrspace>,
     pending_block_addresses: Vec<(ConstId, FuncId, Symbol)>,
     pending_deref_expressions: Vec<(MetadataId, MetadataId)>,
@@ -7777,7 +8136,6 @@ struct Parser<'a> {
     saw_forward_local: bool,
     // Tracks whether any function or global can live outside address space 0.
     // When nothing does, the deferred call-address-space check cannot fail.
-    saw_nonzero_addrspace: bool,
     program_addrspace: Cell<Option<u32>>,
     align_cache: Vec<Option<(u64, u64)>>,
     /// Whether a constant is all zeros, cached per `ConstId`. Nested
@@ -7813,11 +8171,21 @@ struct Parser<'a> {
     pending_uses: Vec<(UseKey, ConstId)>,
     saw_debug_record: bool,
     saw_debug_intrinsic: bool,
-    forward_global_types: FastHashMap<Symbol, TypeId>,
+    /// The type and place of the first use of a global value not yet defined.
+    forward_global_types: FastHashMap<Symbol, (TypeId, Span)>,
+    /// What `dso_local_equivalent` names before its definition, at its first
+    /// use each. C++ keeps them apart from the other uses of a global value.
+    dso_local_equivalents: FastHashMap<Symbol, Span>,
     summary_gv_ids: FastHashSet<u32>,
     summary_vtable_refs: Vec<u32>,
     summary_text: SummaryText,
-    pending_global_attr_groups: Vec<(GlobalId, Option<u32>, Vec<Attribute>)>,
+    pending_global_attr_groups: Vec<(GlobalId, Vec<u32>, Vec<Attribute>)>,
+    /// The functions with a list of attributes that is not one group, at the
+    /// function or at a call in it.
+    pending_attr_lists: Vec<FuncId>,
+    /// Whether a call in the current function has such a list.
+    has_attr_list: bool,
+    referenced_attr_groups: FastHashSet<u32>,
     /// Type spellings contributed by the attribute group being parsed, so
     /// replacing the group can release them from the module index.
     group_type_keys: Option<Vec<String>>,
@@ -7861,7 +8229,6 @@ impl<'a> Parser<'a> {
             function_shape: None,
             current_function: None,
             explicit_function_addrspaces: FastHashSet::default(),
-            pending_callee_addrspaces: Vec::new(),
             pending_local_callee_addrspaces: Vec::new(),
             pending_block_addresses: Vec::new(),
             pending_deref_expressions: Vec::new(),
@@ -7873,7 +8240,6 @@ impl<'a> Parser<'a> {
             implicit_spans: FastHashMap::default(),
             release: None,
             saw_forward_local: false,
-            saw_nonzero_addrspace: false,
             program_addrspace: Cell::new(None),
             align_cache: Vec::new(),
             zero_constants: FastHashMap::default(),
@@ -7892,10 +8258,14 @@ impl<'a> Parser<'a> {
             saw_debug_record: false,
             saw_debug_intrinsic: false,
             forward_global_types: FastHashMap::default(),
+            dso_local_equivalents: FastHashMap::default(),
             summary_gv_ids: FastHashSet::default(),
             summary_vtable_refs: Vec::new(),
             summary_text: SummaryText::default(),
             pending_global_attr_groups: Vec::new(),
+            pending_attr_lists: Vec::new(),
+            has_attr_list: false,
+            referenced_attr_groups: FastHashSet::default(),
             group_type_keys: None,
         }
     }
@@ -10254,7 +10624,14 @@ impl<'a> Parser<'a> {
                 after: false,
             })));
         }
+        let span = self.peek().span;
         let ty = self.parse_type()?;
+        if matches!(self.module.types.get(ty), Type::Metadata) {
+            return Err(Error::parse_at(
+                "invalid metadata-value-metadata roundtrip",
+                span,
+            ));
+        }
         if matches!(self.peek_kind(), TokenKind::Local(_)) {
             let Some(function) = function else {
                 // LLParser::parseValueAsMetadata: no function, no locals.
@@ -11003,6 +11380,7 @@ impl<'a> Parser<'a> {
         }
         // LLParser checks these before the type, at the symbol's name.
         check_local_linkage(linkage, visibility, dll_storage, span)?;
+        let ty_span = self.peek().span;
         let (ty, init) = if kind.is_alias() {
             let value_ty = self.parse_type()?;
             self.expect_punct(',')?;
@@ -11044,7 +11422,7 @@ impl<'a> Parser<'a> {
         let mut sanitize_memtag = false;
         let mut sanitize_address_dyninit = false;
         let mut metadata = Vec::new();
-        let mut attr_group = None;
+        let mut attr_groups: Vec<u32> = Vec::new();
         let mut inline_attrs: Vec<Attribute> = Vec::new();
         loop {
             // LLParser::parseGlobal: `, property` until there is no comma, and
@@ -11069,7 +11447,8 @@ impl<'a> Parser<'a> {
                     inline_attrs.push(self.parse_attribute_token()?);
                 }
                 TokenKind::AttrGroup(value) => {
-                    attr_group = Some(value);
+                    self.referenced_attr_groups.insert(value);
+                    attr_groups.push(value);
                     self.advance();
                 }
                 TokenKind::Ident(key) => match &*key {
@@ -11169,16 +11548,14 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        if addrspace != 0 {
-            self.saw_nonzero_addrspace = true;
-        }
-        if let Some(expected) = self.forward_global_types.get(&symbol).copied() {
-            let actual = self.module.types.pointer_in(addrspace);
-            if expected != actual {
-                return Err(
-                    self.error("forward reference and definition of global have different types")
-                );
-            }
+        if let Some((expected, _)) = self.forward_global_types.remove(&symbol)
+            && expected != self.module.types.pointer_in(addrspace)
+        {
+            let what = if kind.is_alias() { "alias" } else { "global" };
+            return Err(Error::parse_at(
+                format!("forward reference and definition of {what} have different types"),
+                ty_span,
+            ));
         }
         let global = Global {
             name: symbol,
@@ -11204,7 +11581,7 @@ impl<'a> Parser<'a> {
             sanitize_memtag,
             sanitize_address_dyninit,
             comdat,
-            attr_group,
+            attr_group: attr_groups.first().copied(),
             metadata: (!metadata.is_empty()).then(|| Box::new(metadata)),
         };
         let is_variable = self
@@ -11227,9 +11604,9 @@ impl<'a> Parser<'a> {
         if unnamed {
             self.module.mark_unnamed_global(id);
         }
-        if !inline_attrs.is_empty() {
+        if !inline_attrs.is_empty() || attr_groups.len() > 1 {
             self.pending_global_attr_groups
-                .push((id, attr_group, inline_attrs));
+                .push((id, attr_groups, inline_attrs));
         }
         Ok(())
     }
@@ -11523,13 +11900,30 @@ impl<'a> Parser<'a> {
                 ret_span,
             ));
         }
-        if let Some(expected) = self.forward_global_types.get(&symbol).copied() {
-            let actual = self.module.types.pointer_in(function.addrspace);
-            if expected != actual {
-                return Err(self.error(format!(
-                    "invalid forward reference to function '{name}' with wrong type"
-                )));
-            }
+        let fn_pointer_ty = self.module.types.pointer_in(function.addrspace);
+        if let Some((first, first_span)) = self.forward_global_types.remove(&symbol)
+            && first != fn_pointer_ty
+        {
+            let expected = self.module.types.display(fn_pointer_ty);
+            let first = self.module.types.display(first);
+            let name = self.global_display_name(symbol);
+            return Err(if self.module.name(symbol).starts_with('\0') {
+                Error::parse_at(
+                    format!(
+                        "type of definition and forward reference of '@{name}' disagree: \
+                         expected '{expected}' but was '{first}'"
+                    ),
+                    span,
+                )
+            } else {
+                Error::parse_at(
+                    format!(
+                        "invalid forward reference to function '{name}' with wrong type: \
+                         expected '{expected}' but was '{first}'"
+                    ),
+                    first_span,
+                )
+            });
         }
         let function_id = self.module.reserve_function(symbol);
         self.implicit_functions.remove(&function_id);
@@ -11550,6 +11944,7 @@ impl<'a> Parser<'a> {
         if !is_declaration {
             self.expect_punct('{')?;
             self.current_function = Some(function_id);
+            self.module.functions[function_id].addrspace = function.addrspace;
             self.body_functions.push(function_id);
             let result = self.parse_body(&mut function);
             self.current_function = None;
@@ -11562,6 +11957,15 @@ impl<'a> Parser<'a> {
             self.check_pending_local_callee_addrspaces(&function)?;
         }
         let id = function_id;
+        if std::mem::take(&mut self.has_attr_list)
+            || match function.attrs.as_slice() {
+                [] => false,
+                [attr] => !attr.0.starts_with('#'),
+                _ => true,
+            }
+        {
+            self.pending_attr_lists.push(id);
+        }
         if !function.is_declaration {
             self.function_shape = Some((
                 function.param_count(),
@@ -11629,6 +12033,8 @@ impl<'a> Parser<'a> {
         // list ends, at the first token that is not an attribute.
         let mut misplaced = None;
         let mut builtin = None;
+        // After the section and the clauses like it, `align` is no attribute.
+        let mut after_list = false;
         loop {
             let in_list = match self.peek_kind() {
                 TokenKind::AttrGroup(_) | TokenKind::Str(_) => true,
@@ -11647,11 +12053,14 @@ impl<'a> Parser<'a> {
             match self.peek_kind().clone() {
                 TokenKind::AttrGroup(value) => {
                     self.advance();
+                    self.referenced_attr_groups.insert(value);
                     attrs.push(group_reference_attribute(value));
                 }
                 TokenKind::Str(_) => attrs.push(self.parse_attribute_token()?),
                 TokenKind::Ident(text) => {
-                    if crate::attrs::is_attribute_keyword(&text) {
+                    if crate::attrs::is_attribute_keyword(&text)
+                        && !(after_list && &*text == "align")
+                    {
                         if &*text == "builtin" {
                             builtin = Some(self.peek().span);
                         }
@@ -11659,6 +12068,7 @@ impl<'a> Parser<'a> {
                             self.parse_placed_attribute(AttrPlace::Function, &mut misplaced)?,
                         );
                     } else {
+                        after_list |= matches!(&*text, "section" | "partition" | "comdat");
                         match &*text {
                             "personality" => {
                                 self.advance();
@@ -11666,27 +12076,12 @@ impl<'a> Parser<'a> {
                                 let value = if let TokenKind::Global(_) = self.peek_kind() {
                                     let (name, span, quoted) = self.expect_global()?;
                                     let symbol = self.reference_symbol(&name, quoted, span)?;
+                                    self.check_global_reference(symbol, ty, span)?;
                                     if let Some(id) = self.module.global_named(symbol)
                                         && self.module.types.is_valid(self.module.globals[id].ty)
                                     {
-                                        let actual = self.module.globals[id].addrspace;
-                                        if let Type::Pointer(parsed) = self.module.types.get(ty)
-                                            && *parsed != actual
-                                        {
-                                            return Err(self.error(format!(
-                                                "personality pointer address space {parsed} does not match @{name} address space {actual}"
-                                            )));
-                                        }
                                         Operand::global(ty, id)
                                     } else if let Some(id) = self.module.function_named(symbol) {
-                                        let actual = self.module.functions[id].addrspace;
-                                        if let Type::Pointer(parsed) = self.module.types.get(ty)
-                                            && *parsed != actual
-                                        {
-                                            return Err(self.error(format!(
-                                                "personality pointer address space {parsed} does not match @{name} address space {actual}"
-                                            )));
-                                        }
                                         Operand::function(ty, id)
                                     } else {
                                         Operand::function(
@@ -11724,14 +12119,17 @@ impl<'a> Parser<'a> {
                                 function.set_prologue(Some(value));
                             }
                             "align" => {
+                                self.advance();
                                 let value = self.parse_alignment()?;
                                 function.set_align(Some(value));
                             }
                             "prefalign" => {
                                 self.advance();
-                                self.expect_punct('(')?;
+                                let span = self.peek().span;
+                                self.expect_token('(', "expected '('")?;
                                 let value = self.expect_u64("preferred alignment")?;
-                                self.expect_punct(')')?;
+                                self.expect_token(')', "expected ')'")?;
+                                let value = check_alignment(value, span)?;
                                 function.set_preferred_align(Some(value));
                             }
                             "addrspace" => {
@@ -11740,9 +12138,6 @@ impl<'a> Parser<'a> {
                                 let value = self.expect_int()?;
                                 self.expect_punct(')')?;
                                 function.addrspace = self.parse_addrspace(value)?;
-                                if function.addrspace != 0 {
-                                    self.saw_nonzero_addrspace = true;
-                                }
                                 self.explicit_function_addrspaces.insert(function.name);
                             }
                             "unnamed_addr" | "local_unnamed_addr" => {
@@ -11989,24 +12384,22 @@ impl<'a> Parser<'a> {
                 type_span,
             ));
         };
-        if width > 128 {
-            return Err(Error::parse_at(
-                "constant range attributes wider than 128 bits are not supported",
-                type_span,
-            ));
-        }
         let bound = |parser: &mut Self| {
             let span = parser.peek().span;
-            let (value, _, bits) = parser.take_attr_apsint()?;
+            let (value, signed, bits) = parser.take_attr_apsint()?;
+            if width > 128 && (bits > 128 || !signed && value > i128::MAX as u128) {
+                return Err(Error::parse_at(
+                    "bounds of a constant range wider than 128 bits are not supported",
+                    span,
+                ));
+            }
             if bits > width {
                 return Err(Error::parse_at(
                     "integer is too large for the bit width of specified type",
                     span,
                 ));
             }
-            // As the signed number of the type's width, which C++ prints.
-            let unused = 128 - width;
-            Ok((value << unused) as i128 >> unused)
+            Ok(signed_in(width, value as i128))
         };
         let lower = bound(self)?;
         self.expect_token(',', "expected ','")?;
@@ -12015,15 +12408,7 @@ impl<'a> Parser<'a> {
             return Err(self.error("the range represent the empty set but limits aren't 0!"));
         }
         self.expect_token(')', "expected ')'")?;
-        let mut text = String::with_capacity(32);
-        text.push_str("range(i");
-        write_u64(&mut text, u64::from(width));
-        text.push(' ');
-        write_i128(&mut text, lower);
-        text.push_str(", ");
-        write_i128(&mut text, upper);
-        text.push(')');
-        Ok(Attribute(text))
+        Ok(Attribute(range_text(width, lower, upper)))
     }
 
     /// LLParser::parseInitializesAttr, after the keyword.
@@ -13381,7 +13766,7 @@ impl<'a> Parser<'a> {
                 let ty = self.parse_type()?;
                 if base && !self.is_pointer_or_vector(ty) {
                     return Err(Error::parse_at(
-                        "getelementptr constant expression base must be a pointer",
+                        "base of getelementptr must be a pointer",
                         span,
                     ));
                 }
@@ -13562,7 +13947,6 @@ impl<'a> Parser<'a> {
             // and its uses cannot be counted as LLParser counts them.
             ConstKind::Expr(_) if self.intern_exprs => UseKey::Const(id),
             ConstKind::String(_)
-            | ConstKind::MetadataString(_)
             | ConstKind::Expr(_)
             | ConstKind::BlockAddress { .. }
             | ConstKind::InlineAsm(_) => return None,
@@ -13651,32 +14035,22 @@ impl<'a> Parser<'a> {
             }
             TokenKind::CStr(bytes) => {
                 self.check_string_constant_type(ty, bytes.len(), span)?;
+                // ConstantDataArray::get: all zero is `zeroinitializer`.
+                if bytes.iter().all(|byte| *byte == 0) {
+                    return Ok(Some(self.module.const_zero(ty)));
+                }
                 self.module
                     .add_constant(Constant::new(ty, ConstKind::String(bytes.into_owned())))
             }
-            TokenKind::MetaStr(bytes) => self.module.add_constant(Constant::new(
-                ty,
-                ConstKind::MetadataString(bytes.into_owned()),
-            )),
-            TokenKind::Meta(name) => {
-                if self.at_punct('(') {
-                    self.skip_balanced_group();
-                }
-                self.module.add_constant(Constant::new(
-                    ty,
-                    ConstKind::MetadataString(name.into_owned().into_bytes()),
-                ))
-            }
             TokenKind::Global(name) => {
-                if self.module.types.is_valid(ty)
-                    && !matches!(self.module.types.get(ty), Type::Pointer(_))
-                {
-                    return Err(Error::parse_at(
-                        "global variable reference must have pointer type",
-                        span,
-                    ));
-                }
                 let symbol = self.reference_symbol(&name, quoted, span)?;
+                if let Some(open) = self.open_constants.last()
+                    && matches!(open.kind, OpenConstantKind::DsoLocalEquivalent)
+                {
+                    self.check_dso_local_equivalent(symbol, ty, open.span, span)?;
+                } else if self.module.types.is_valid(ty) {
+                    self.check_global_reference(symbol, ty, span)?;
+                }
                 if self.module.global_named(symbol).is_none()
                     && self.module.name(symbol).starts_with("llvm.")
                     && self
@@ -13691,9 +14065,6 @@ impl<'a> Parser<'a> {
                 } else if let Some(id) = self.module.global_named(symbol) {
                     ConstKind::Global(id)
                 } else {
-                    if self.module.types.is_valid(ty) {
-                        self.forward_global_types.entry(symbol).or_insert(ty);
-                    }
                     ConstKind::Function(self.module.function_or_insert(symbol))
                 };
                 self.module.add_constant(Constant::new(ty, kind))
@@ -13761,7 +14132,9 @@ impl<'a> Parser<'a> {
                         self.expect_punct('(')?;
                     }
                     if let OpenConstantKind::Gep { source_ty, .. } = &mut kind {
+                        let ty_span = self.peek().span;
                         *source_ty = self.parse_type()?;
+                        self.reject_void(*source_ty, ty_span)?;
                         self.expect_punct(',')?;
                     }
                     self.open_constant(kind, ty, span);
@@ -13868,23 +14241,39 @@ impl<'a> Parser<'a> {
         ))
     }
 
+    /// The lanes of a vector type, and whether they are scalable.
+    fn vector_width(&self, ty: TypeId) -> Option<(u32, bool)> {
+        match self.module.types.get(ty) {
+            Type::Vector { len, scalable, .. } => Some((*len, *scalable)),
+            _ => None,
+        }
+    }
+
     fn finish_const_splat(&mut self, ty: TypeId, operands: usize) -> Result<ConstId> {
         self.expect_punct(')')?;
         let [(elem_ty, value)] = self.take_open_operands(operands);
-        let Type::Vector { len, scalable, .. } = *self.module.types.get(ty) else {
+        if self.vector_width(ty).is_none() {
             return Err(self.error("splat constant used with a non-vector type"));
+        }
+        Ok(self.const_splat(ty, elem_ty, value))
+    }
+
+    /// `ConstantVector::getSplat`: the vector `ty` with `value` in each lane.
+    fn const_splat(&mut self, ty: TypeId, elem_ty: TypeId, value: ConstId) -> ConstId {
+        let Some((len, scalable)) = self.vector_width(ty) else {
+            return value;
         };
         if self.is_zero_constant(value) {
             if matches!(self.module.types.get(elem_ty), Type::Pointer(_)) {
-                return Ok(self.module.const_null(ty));
+                return self.module.const_null(ty);
             }
-            return Ok(self.module.const_zero(ty));
+            return self.module.const_zero(ty);
         }
         if matches!(self.module.constant(value).kind, ConstKind::Poison) {
-            return Ok(self.module.const_poison(ty));
+            return self.module.const_poison(ty);
         }
         if matches!(self.module.constant(value).kind, ConstKind::Undef) {
-            return Ok(self.module.const_undef(ty));
+            return self.module.const_undef(ty);
         }
         if scalable {
             let poison = self.module.const_poison(ty);
@@ -13909,11 +14298,10 @@ impl<'a> Parser<'a> {
                     mask: Operand::constant(mask_ty, mask),
                 }),
             ));
-            return Ok(shuffle);
+            return shuffle;
         }
         let elems = vec![value; len as usize];
-        let id = self.const_aggregate(ty, elems);
-        Ok(id)
+        self.const_aggregate(ty, elems)
     }
 
     fn finish_const_ptrauth(&mut self, ty: TypeId, operands: usize) -> Result<ConstId> {
@@ -14254,7 +14642,7 @@ impl<'a> Parser<'a> {
         match self.module.constant(vector).kind.clone() {
             ConstKind::Aggregate(elems) if elems.len() == len as usize => Ok(elems),
             ConstKind::ZeroInitializer | ConstKind::Null => {
-                Ok(vec![self.const_scalar_zero(elem); len as usize])
+                Ok(vec![self.module.const_null_value(elem); len as usize])
             }
             ConstKind::Undef => Ok(vec![self.module.const_undef(elem); len as usize]),
             ConstKind::Poison => Ok(vec![self.module.const_poison(elem); len as usize]),
@@ -14273,18 +14661,11 @@ impl<'a> Parser<'a> {
     ) -> Result<ConstId> {
         self.expect_punct(')')?;
         let [(vector_ty, vector), (index_ty, index_id)] = self.take_open_operands(operands);
-        let (len, elem, scalable) = match self.module.types.get(vector_ty) {
-            Type::Vector {
-                len,
-                elem,
-                scalable,
-            } => (*len, *elem, *scalable),
-            _ => {
-                return Err(Error::parse_at(
-                    "extractelement requires a vector operand",
-                    span,
-                ));
-            }
+        let Some(elem) = self.module.types.vector_element(vector_ty) else {
+            return Err(Error::parse_at(
+                "extractelement requires a vector operand",
+                span,
+            ));
         };
         if self.module.types.is_valid(result_ty) && result_ty != elem {
             return Err(Error::parse_at(
@@ -14298,48 +14679,13 @@ impl<'a> Parser<'a> {
                 span,
             ));
         }
-        let expr = |parser: &mut Self| {
-            parser.module.add_constant(Constant::new(
-                elem,
-                ConstKind::Expr(ConstExpr::ExtractElement {
-                    vector: Operand::constant(vector_ty, vector),
-                    index: Operand::constant(index_ty, index_id),
-                }),
-            ))
-        };
-        let index = match self.module.constant(index_id).kind.clone() {
-            ConstKind::Int(index) => index,
-            ConstKind::ZeroInitializer => 0,
-            ConstKind::Undef | ConstKind::Poison => {
-                return Ok(self.module.const_poison(elem));
-            }
-            _ => return Ok(expr(self)),
-        };
-        let in_range = index < u128::from(len);
-        if scalable
-            && !in_range
-            && !matches!(
-                self.module.constant(vector).kind,
-                ConstKind::Undef | ConstKind::Poison
-            )
-        {
-            return Ok(expr(self));
-        }
-        let folded = match self.module.constant(vector).kind.clone() {
-            ConstKind::Aggregate(elems) if in_range => elems
-                .get(index as usize)
-                .copied()
-                .unwrap_or_else(|| self.module.const_poison(elem)),
-            ConstKind::Aggregate(_) => self.module.const_poison(elem),
-            ConstKind::ZeroInitializer if in_range => self.const_scalar_zero(elem),
-            ConstKind::ZeroInitializer => self.module.const_poison(elem),
-            ConstKind::Null if in_range => self.const_scalar_zero(elem),
-            ConstKind::Null => self.module.const_poison(elem),
-            ConstKind::Undef => self.module.const_undef(elem),
-            ConstKind::Poison => self.module.const_poison(elem),
-            _ => expr(self),
-        };
-        Ok(folded)
+        Ok(self.module.add_constant(Constant::new(
+            elem,
+            ConstKind::Expr(ConstExpr::ExtractElement {
+                vector: Operand::constant(vector_ty, vector),
+                index: Operand::constant(index_ty, index_id),
+            }),
+        )))
     }
 
     fn scalable_lane_zero(&self, id: ConstId) -> Option<ConstKind> {
@@ -14382,18 +14728,6 @@ impl<'a> Parser<'a> {
             ConstKind::Float128(bits) => bits == 0,
             ConstKind::Null => true,
             _ => false,
-        }
-    }
-
-    fn const_scalar_zero(&mut self, ty: TypeId) -> ConstId {
-        match self.module.types.get(ty) {
-            Type::Int(_) => self.module.const_int(ty, 0),
-            Type::Float(FloatKind::Fp128 | FloatKind::PpcFp128) => {
-                self.module.const_float128(ty, 0)
-            }
-            Type::Float(_) => self.module.const_float_bits(ty, 0),
-            Type::Pointer(_) => self.module.const_null(ty),
-            _ => self.module.const_zero(ty),
         }
     }
 
@@ -14494,6 +14828,84 @@ impl<'a> Parser<'a> {
         ))
     }
 
+    /// Checks one more index of a getelementptr with `width` lanes so far, or
+    /// `None` for a scalar, and returns the lanes it has then.
+    fn check_gep_index(
+        &self,
+        ty: TypeId,
+        width: Option<(u32, bool)>,
+        span: Span,
+    ) -> Result<Option<(u32, bool)>> {
+        let (elem, lanes) = match self.module.types.get(ty) {
+            Type::Vector {
+                elem,
+                len,
+                scalable,
+            } => (*elem, Some((*len, *scalable))),
+            _ => (ty, None),
+        };
+        if !matches!(self.module.types.get(elem), Type::Int(_)) {
+            let message = "getelementptr index must be an integer";
+            return Err(Error::parse_at(message, span));
+        }
+        if lanes.is_some() && width.is_some() && lanes != width {
+            let message = "getelementptr vector index has a wrong number of elements";
+            return Err(Error::parse_at(message, span));
+        }
+        Ok(lanes.or(width))
+    }
+
+    /// `LLParser::checkGEPIndices`: the indices step through the type, and
+    /// not into a vector whose elements are not whole bytes.
+    fn check_gep_indices(
+        &self,
+        source_ty: TypeId,
+        ptr_ty: TypeId,
+        indices: &[GepIndex],
+        span: Span,
+    ) -> Result<()> {
+        let types = &self.module.types;
+        // One index steps over the whole type.
+        let [_, steps @ ..] = indices else {
+            return Ok(());
+        };
+        if steps.is_empty() {
+            return Ok(());
+        }
+        if !crate::verify::gep_indices_are_valid(&self.module, source_ty, ptr_ty, indices) {
+            return Err(Error::parse_at("invalid getelementptr indices", span));
+        }
+        let mut current = source_ty;
+        for step in steps {
+            current = match types.get(current) {
+                Type::Array { elem, .. } => *elem,
+                Type::Vector { elem, .. } => {
+                    let bits = match types.get(*elem) {
+                        Type::Pointer(addrspace) => Some(self.module.pointer_bits(*addrspace)),
+                        elem => elem.int_bits().map(u64::from),
+                    };
+                    if bits.is_some_and(|bits| bits % 8 != 0) {
+                        return Err(Error::parse_at(
+                            "getelementptr into vector with non-byte-addressable element type",
+                            span,
+                        ));
+                    }
+                    *elem
+                }
+                Type::Struct { fields, .. } => {
+                    let field = crate::verify::gep_struct_index(&self.module, &step.value)
+                        .and_then(|index| fields.get(usize::try_from(index).ok()?));
+                    match field {
+                        Some(field) => *field,
+                        None => return Ok(()),
+                    }
+                }
+                _ => return Ok(()),
+            };
+        }
+        Ok(())
+    }
+
     fn finish_const_gep(
         &mut self,
         result_ty: TypeId,
@@ -14504,9 +14916,6 @@ impl<'a> Parser<'a> {
         operands: usize,
     ) -> Result<ConstId> {
         self.expect_punct(')')?;
-        if self.open_operands.len() > operands + 1 {
-            self.check_gep_base(source_ty, span)?;
-        }
         let ptr = self.open_operands[operands];
         let mut indices: Vec<GepIndex> = self
             .open_operands
@@ -14517,34 +14926,78 @@ impl<'a> Parser<'a> {
                 value,
             })
             .collect();
-        let ptr_const = operand_const_id(ptr).expect("a constant's operands are constants");
-        let zero_offset = inrange.is_none()
-            && indices.iter().all(|index| match index.value.kind() {
-                OperandKind::Const(id) => {
-                    matches!(self.module.constant(id).kind, ConstKind::Int(0))
+        let inrange = match inrange {
+            Some((lower, upper)) => {
+                // The bounds have the width of an index.
+                let types = &self.module.types;
+                let scalar = match types.get(ptr.ty) {
+                    Type::Vector { elem, .. } => types.get(*elem),
+                    scalar => scalar,
+                };
+                let bits = match scalar {
+                    Type::Pointer(addrspace) => self.module.address_bits(*addrspace),
+                    _ => 64,
+                };
+                let unused = 128 - bits.clamp(1, 128) as u32;
+                let wrap = |bound: i128| bound << unused >> unused;
+                let (lower, upper) = (wrap(lower), wrap(upper));
+                if lower >= upper {
+                    let message = "expected end to be larger than start";
+                    return Err(Error::parse_at(message, span));
                 }
-                _ => false,
-            });
-        if inrange.is_none() && (indices.is_empty() || zero_offset) {
-            return Ok(ptr_const);
-        }
-        let result_ty = if self.module.types.is_valid(result_ty) {
-            result_ty
-        } else {
-            let mut ty = ptr.ty;
-            if !matches!(self.module.types.get(ty), Type::Vector { .. })
-                && let Some((len, scalable)) =
-                    indices
-                        .iter()
-                        .find_map(|index| match self.module.types.get(index.ty) {
-                            Type::Vector { len, scalable, .. } => Some((*len, *scalable)),
-                            _ => None,
-                        })
-            {
-                ty = self.module.types.vector(ty, len, scalable);
+                Some((lower, upper))
             }
-            ty
+            None => None,
         };
+        let base_width = self.vector_width(ptr.ty);
+        let mut width = base_width;
+        for index in &indices {
+            width = self.check_gep_index(index.ty, width, span)?;
+        }
+        if let Some((_, true)) = width {
+            // C++ has no such constant and asserts (divergence D-0035).
+            let message = "constant getelementptr cannot make a scalable vector";
+            return Err(Error::parse_at(message, span));
+        }
+        if !indices.is_empty() {
+            self.check_gep_base(source_ty, span)?;
+        }
+        if self.module.is_scalable_type(source_ty) {
+            return Err(Error::parse_at(
+                "invalid base element for constant getelementptr",
+                span,
+            ));
+        }
+        self.check_gep_indices(source_ty, ptr.ty, &indices, span)?;
+        let ty = match width {
+            Some((len, scalable)) if base_width.is_none() => {
+                self.module.types.vector(ptr.ty, len, scalable)
+            }
+            _ => ptr.ty,
+        };
+        if self.module.types.is_valid(result_ty) && result_ty != ty {
+            return Err(self.constant_type_mismatch(ty, result_ty, span));
+        }
+        let result_ty = ty;
+        let ptr_const = operand_const_id(ptr).expect("a constant's operands are constants");
+        // ConstantFoldGetElementPtr, which keeps an `inrange`.
+        let no_offset = |index: &GepIndex| match index.value.kind() {
+            OperandKind::Const(id) => matches!(
+                self.module.constant(id).kind,
+                ConstKind::Int(0)
+                    | ConstKind::ZeroInitializer
+                    | ConstKind::Undef
+                    | ConstKind::Poison
+            ),
+            _ => false,
+        };
+        if indices.is_empty() || inrange.is_none() && indices.iter().all(no_offset) {
+            return Ok(if base_width.is_none() && width.is_some() {
+                self.const_splat(result_ty, ptr.ty, ptr_const)
+            } else {
+                ptr_const
+            });
+        }
         self.module
             .normalize_gep_indices(source_ty, result_ty, &mut indices);
         Ok(self.module.add_constant(Constant::new(
@@ -14902,6 +15355,7 @@ impl<'a> Parser<'a> {
         if matches!(self.peek_kind(), TokenKind::Global(_)) {
             let (name, span, quoted) = self.expect_global()?;
             let symbol = self.reference_symbol(&name, quoted, span)?;
+            self.check_global_reference(symbol, ty, span)?;
             if let Some(id) = self.module.global_named(symbol)
                 && self.module.types.is_valid(self.module.globals[id].ty)
             {
@@ -15033,29 +15487,26 @@ impl<'a> Parser<'a> {
         Ok(self.block_or_insert(function, symbol))
     }
 
+    /// The pointer type of the callee of a call that names `addrspace`.
+    fn callee_type(&mut self, addrspace: Option<u32>) -> TypeId {
+        let addrspace = addrspace.unwrap_or_else(|| self.program_address_space());
+        self.module.types.pointer_in(addrspace)
+    }
+
     fn queue_callee_addrspace(
         &mut self,
         callee: Operand,
         addrspace: Option<u32>,
         span: Span,
     ) -> Result<()> {
-        if addrspace.is_some_and(|addrspace| addrspace != 0) {
-            self.saw_nonzero_addrspace = true;
-        }
         match callee.kind() {
             OperandKind::Function(id) => {
-                self.pending_callee_addrspaces.push(PendingCalleeAddrspace {
-                    symbol: self.module.functions[id].name,
-                    addrspace,
-                    span,
-                })
+                let ty = self.callee_type(addrspace);
+                self.check_global_reference(self.module.functions[id].name, ty, span)?;
             }
             OperandKind::Global(id) => {
-                self.pending_callee_addrspaces.push(PendingCalleeAddrspace {
-                    symbol: self.module.globals[id].name,
-                    addrspace,
-                    span,
-                })
+                let ty = self.callee_type(addrspace);
+                self.check_global_reference(self.module.globals[id].name, ty, span)?;
             }
             OperandKind::Local(local) => {
                 self.pending_local_callee_addrspaces
@@ -15066,15 +15517,9 @@ impl<'a> Parser<'a> {
                     });
             }
             OperandKind::Const(id) => {
-                let dso_value = match &self.module.constant(id).kind {
-                    ConstKind::Expr(ConstExpr::DsoLocalEquivalent { value }) => Some(*value),
-                    ConstKind::InlineAsm { .. } => return Ok(()),
-                    _ => None,
-                };
-                if let Some(value) = dso_value {
-                    return self.queue_callee_addrspace(value, addrspace, span);
+                if !matches!(self.module.constant(id).kind, ConstKind::InlineAsm { .. }) {
+                    self.check_operand_callee_addrspace(callee, addrspace, span)?;
                 }
-                self.check_operand_callee_addrspace(callee, addrspace, span)?;
             }
             _ => self.check_operand_callee_addrspace(callee, addrspace, span)?,
         }
@@ -15082,20 +15527,17 @@ impl<'a> Parser<'a> {
     }
 
     fn check_operand_callee_addrspace(
-        &self,
+        &mut self,
         callee: Operand,
         addrspace: Option<u32>,
         span: Span,
     ) -> Result<()> {
-        let expected = addrspace.unwrap_or_else(|| self.program_address_space());
+        let expected_ty = self.callee_type(addrspace);
         if self.module.types.is_valid(callee.ty)
-            && let Type::Pointer(actual) = self.module.types.get(callee.ty)
-            && *actual != expected
+            && matches!(self.module.types.get(callee.ty), Type::Pointer(_))
+            && callee.ty != expected_ty
         {
-            return Err(Error::parse_at(
-                format!("call uses pointer address space {expected}, but the callee uses {actual}"),
-                span,
-            ));
+            return Err(self.constant_type_mismatch(callee.ty, expected_ty, span));
         }
         Ok(())
     }
@@ -15127,48 +15569,6 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn check_pending_callee_addrspaces(&self) -> Result<()> {
-        if self.program_address_space() == 0 && !self.saw_nonzero_addrspace {
-            return Ok(());
-        }
-        for pending in &self.pending_callee_addrspaces {
-            let actual = if let Some(global) = self.module.global_named(pending.symbol)
-                && self.module.types.is_valid(self.module.globals[global].ty)
-            {
-                Some(self.module.globals[global].addrspace)
-            } else {
-                self.module
-                    .function_named(pending.symbol)
-                    .map(|function| self.module.functions[function].addrspace)
-            };
-            // An undeclared intrinsic is declared after this, and the call
-            // takes its address space.
-            if self
-                .module
-                .function_named(pending.symbol)
-                .is_some_and(|function| self.implicit_functions.contains_key(&function))
-                && self.module.name(pending.symbol).starts_with("llvm.")
-            {
-                continue;
-            }
-            let expected = pending
-                .addrspace
-                .unwrap_or_else(|| self.program_address_space());
-            if let Some(actual) = actual
-                && actual != expected
-            {
-                return Err(Error::parse_at(
-                    format!(
-                        "call uses address space {expected}, but @{} is in address space {actual}",
-                        self.module.name(pending.symbol)
-                    ),
-                    pending.span,
-                ));
-            }
-        }
-        Ok(())
-    }
-
     fn parse_callee(&mut self, function: &mut Function, addrspace: Option<u32>) -> Result<Operand> {
         match self.peek_kind().clone() {
             TokenKind::Ident(text) if &*text == "asm" => {
@@ -15178,7 +15578,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(text) if matches!(&*text, "undef" | "poison" | "null") => {
                 self.advance();
-                let ty = self.module.types.pointer();
+                let ty = self.callee_type(addrspace);
                 let constant = match &*text {
                     "undef" => self.module.const_undef(ty),
                     "poison" => self.module.const_poison(ty),
@@ -15192,9 +15592,10 @@ impl<'a> Parser<'a> {
                 Ok(Operand::constant(ty, constant))
             }
             TokenKind::Ident(text) if &*text == "dso_local_equivalent" => {
+                let span = self.peek().span;
                 self.advance();
                 let (ty, value) =
-                    self.parse_global_value_operand("dso_local_equivalent", addrspace)?;
+                    self.parse_global_value_operand("dso_local_equivalent", span, addrspace)?;
                 let constant = self.module.add_constant(Constant::new(
                     ty,
                     ConstKind::Expr(ConstExpr::DsoLocalEquivalent { value }),
@@ -15202,8 +15603,9 @@ impl<'a> Parser<'a> {
                 Ok(Operand::constant(ty, constant))
             }
             TokenKind::Ident(text) if &*text == "no_cfi" => {
+                let span = self.peek().span;
                 self.advance();
-                let (ty, value) = self.parse_global_value_operand("no_cfi", addrspace)?;
+                let (ty, value) = self.parse_global_value_operand("no_cfi", span, addrspace)?;
                 let constant = self.module.add_constant(Constant::new(
                     ty,
                     ConstKind::Expr(ConstExpr::NoCfi { value }),
@@ -15276,6 +15678,7 @@ impl<'a> Parser<'a> {
     fn parse_global_value_operand(
         &mut self,
         what: &str,
+        keyword_span: Span,
         expected_addrspace: Option<u32>,
     ) -> Result<(TypeId, Operand)> {
         let token = self.take();
@@ -15289,32 +15692,25 @@ impl<'a> Parser<'a> {
             }
         };
         let symbol = self.reference_symbol(&name, quoted, span)?;
-        if let Some(id) = self.module.function_named(symbol) {
-            let ty = self
-                .module
-                .types
-                .pointer_in(self.module.functions[id].addrspace);
-            let operand = Operand::function(ty, id);
-            self.record_operand_use(operand)?;
-            Ok((ty, operand))
+        let ty = self.callee_type(expected_addrspace);
+        if what == "dso_local_equivalent" {
+            self.check_dso_local_equivalent(symbol, ty, keyword_span, span)?;
+        } else {
+            self.check_global_reference(symbol, ty, span)?;
+        }
+        // The value has this type: the checks above compared the two.
+        let operand = if let Some(id) = self.module.function_named(symbol) {
+            Operand::function(ty, id)
         } else if let Some(id) = self.module.global_named(symbol) {
-            let ty = self
-                .module
-                .types
-                .pointer_in(self.module.globals[id].addrspace);
-            let operand = Operand::global(ty, id);
-            self.record_operand_use(operand)?;
-            Ok((ty, operand))
+            Operand::global(ty, id)
         } else {
             let id = self.module.function_or_insert(symbol);
             self.implicit_functions.insert(id, symbol);
             self.implicit_spans.entry(id).or_insert(span);
-            let addrspace = expected_addrspace.unwrap_or_else(|| self.program_address_space());
-            let ty = self.module.types.pointer_in(addrspace);
-            let operand = Operand::function(ty, id);
-            self.record_operand_use(operand)?;
-            Ok((ty, operand))
-        }
+            Operand::function(ty, id)
+        };
+        self.record_operand_use(operand)?;
+        Ok((ty, operand))
     }
 
     fn parse_inline_asm(&mut self, fn_ty: TypeId) -> Result<ConstId> {
@@ -15753,32 +16149,38 @@ impl<'a> Parser<'a> {
             "getelementptr" => {
                 self.advance();
                 let flags = self.parse_gep_flags();
+                let ty_span = self.peek().span;
                 let source_ty = self.parse_type()?;
+                self.reject_void(source_ty, ty_span)?;
                 if !self.eat_punct(',') {
                     return Err(self.error("expected comma after getelementptr's type"));
                 }
                 let ptr_span = self.peek().span;
                 let ptr_ty = self.parse_type()?;
                 let ptr = self.parse_value_forward(function, ptr_ty)?;
+                if !self.is_pointer_or_vector(ptr_ty) {
+                    let message = "base of getelementptr must be a pointer";
+                    return Err(Error::parse_at(message, ptr_span));
+                }
+                let base_width = self.vector_width(ptr_ty);
+                let mut width = base_width;
                 let mut indices = Vec::new();
                 while self.eat_punct(',') {
+                    let span = self.peek().span;
                     let idx_ty = self.parse_type()?;
                     let value = self.parse_value_forward(function, idx_ty)?;
+                    width = self.check_gep_index(idx_ty, width, span)?;
                     indices.push(GepIndex { ty: idx_ty, value });
                 }
                 if !indices.is_empty() {
                     self.check_gep_base(source_ty, ptr_span)?;
+                    self.check_gep_indices(source_ty, ptr_ty, &indices, ptr_span)?;
                 }
-                let result_ty = match self.module.types.get(ptr_ty) {
-                    Type::Vector { .. } => ptr_ty,
-                    _ => indices
-                        .iter()
-                        .find_map(|index| match self.module.types.get(index.ty) {
-                            Type::Vector { len, scalable, .. } => Some((*len, *scalable)),
-                            _ => None,
-                        })
-                        .map(|(len, scalable)| self.module.types.vector(ptr_ty, len, scalable))
-                        .unwrap_or(ptr_ty),
+                let result_ty = match width {
+                    Some((len, scalable)) if base_width.is_none() => {
+                        self.module.types.vector(ptr_ty, len, scalable)
+                    }
+                    _ => ptr_ty,
                 };
                 Ok((
                     InstKind::Gep {
@@ -16730,7 +17132,6 @@ impl<'a> Parser<'a> {
         };
         let callee_span = self.peek().span;
         let callee = self.parse_callee(function, callee_addrspace)?;
-        self.queue_callee_addrspace(callee, callee_addrspace, self.peek().span)?;
         self.expect_punct('(')?;
         let mut args = Vec::new();
         let mut arg_attrs: Vec<Arc<Vec<Attribute>>> = Vec::new();
@@ -16802,9 +17203,21 @@ impl<'a> Parser<'a> {
         // callbr hands it on, to report after its labels.
         let report_arg_error_now = mnemonic == "call";
         self.parse_call_attrs(&mut attrs)?;
+        self.has_attr_list |= match attrs.as_slice() {
+            [] => false,
+            [attr] => !attr.0.starts_with('#'),
+            _ => true,
+        };
         crate::attrs::upgrade_memory_keywords(&mut attrs);
         crate::attrs::sort_attributes(&mut attrs);
         let operand_bundles = self.parse_operand_bundles(function)?;
+        // The callee is checked before the arguments, where those are.
+        if let Err(error) = self.queue_callee_addrspace(callee, callee_addrspace, callee_span) {
+            if report_arg_error_now {
+                return Err(error);
+            }
+            arg_error = Some(error);
+        }
         let fn_ty = if matches!(self.module.types.get(ty), Type::Function { .. }) {
             ty
         } else if let OperandKind::Function(id) = callee.kind() {
@@ -16929,6 +17342,7 @@ impl<'a> Parser<'a> {
             match self.peek_kind().clone() {
                 TokenKind::AttrGroup(value) => {
                     self.advance();
+                    self.referenced_attr_groups.insert(value);
                     attrs.push(group_reference_attribute(value));
                 }
                 // The label of the next block may look like an attribute.
@@ -17230,6 +17644,167 @@ impl<'a> Parser<'a> {
         }
         self.next_unnamed = u64::from(slot) + 1;
         Ok(self.unnamed_slot_symbol(slot))
+    }
+
+    /// `LLParser::getGlobalVal`: a use of `@symbol` has the type of the value,
+    /// or that of its first use while nothing defines it.
+    fn check_global_reference(&mut self, symbol: Symbol, ty: TypeId, span: Span) -> Result<()> {
+        let Type::Pointer(addrspace) = *self.module.types.get(ty) else {
+            return Err(Error::parse_at(
+                "global variable reference must have pointer type",
+                span,
+            ));
+        };
+        let global = self.module.global_named(symbol);
+        let global = global.map(|id| &self.module.globals[id]);
+        let actual = if let Some(global) = global.filter(|g| self.module.types.is_valid(g.ty)) {
+            global.addrspace
+        } else if let Some(id) = self.defined_function(symbol) {
+            self.module.functions[id].addrspace
+        } else {
+            let first = self.forward_global_types.entry(symbol);
+            match *self.module.types.get(first.or_insert((ty, span)).0) {
+                Type::Pointer(actual) => actual,
+                _ => addrspace,
+            }
+        };
+        if actual == addrspace {
+            return Ok(());
+        }
+        let actual = self.module.types.pointer_in(actual);
+        Err(Error::parse_at(
+            format!(
+                "'@{}' defined with type '{}' but expected '{}'",
+                self.global_display_name(symbol),
+                self.module.types.display(actual),
+                self.module.types.display(ty)
+            ),
+            span,
+        ))
+    }
+
+    /// The function `symbol` names once something defines it.
+    fn defined_function(&self, symbol: Symbol) -> Option<FuncId> {
+        self.module.function_named(symbol).filter(|id| {
+            self.current_function == Some(*id)
+                || !self.module.functions[*id].is_placeholder
+                    && !self.implicit_functions.contains_key(id)
+        })
+    }
+
+    /// `dso_local_equivalent @symbol`, written at `span` with the name at
+    /// `name_span`, as a value of type `ty`. C++ takes a name that nothing
+    /// defines yet for one of address space 0, and fails an assertion when it
+    /// is another (divergence D-0031).
+    fn check_dso_local_equivalent(
+        &mut self,
+        symbol: Symbol,
+        ty: TypeId,
+        span: Span,
+        name_span: Span,
+    ) -> Result<()> {
+        let global = self.module.global_named(symbol);
+        let global = global.map(|id| &self.module.globals[id]);
+        let actual = if let Some(global) = global.filter(|g| self.module.types.is_valid(g.ty)) {
+            if !matches!(self.module.types.get(global.ty), Type::Function { .. }) {
+                return Err(Error::parse_at(NOT_A_FUNCTION_EQUIVALENT, name_span));
+            }
+            global.addrspace
+        } else if let Some(id) = self.defined_function(symbol) {
+            self.module.functions[id].addrspace
+        } else {
+            self.dso_local_equivalents
+                .entry(symbol)
+                .or_insert(name_span);
+            0
+        };
+        let actual = self.module.types.pointer_in(actual);
+        if ty == actual || !self.module.types.is_valid(ty) {
+            return Ok(());
+        }
+        Err(self.constant_type_mismatch(actual, ty, span))
+    }
+
+    fn constant_type_mismatch(&self, actual: TypeId, expected: TypeId, span: Span) -> Error {
+        let actual = self.module.types.display(actual);
+        let expected = self.module.types.display(expected);
+        Error::parse_at(
+            format!(
+                "constant expression type mismatch: got type '{actual}' but expected '{expected}'"
+            ),
+            span,
+        )
+    }
+
+    /// The order of the forward references in LLParser's maps: the names,
+    /// then the numbers.
+    fn forward_reference_order(&self, symbol: Symbol) -> (bool, u32, &str) {
+        let name = self.module.name(symbol);
+        match name.strip_prefix("\0unnamed") {
+            Some(slot) => (true, slot.parse::<u32>().unwrap_or(u32::MAX), name),
+            None => (false, 0, name),
+        }
+    }
+
+    /// The `dso_local_equivalent`s written before what they name, as
+    /// `validateEndOfModule` resolves them: the numbers first.
+    fn check_forward_dso_local_equivalents(&self) -> Result<()> {
+        let mut dso_local: Vec<(&Symbol, &Span)> = self.dso_local_equivalents.iter().collect();
+        dso_local.sort_by_key(|(symbol, _)| {
+            let (is_number, slot, name) = self.forward_reference_order(**symbol);
+            (!is_number, slot, name)
+        });
+        for (&symbol, &span) in dso_local {
+            let global = self.module.global_named(symbol);
+            let global = global.map(|id| &self.module.globals[id]);
+            let addrspace = if let Some(id) = self.defined_function(symbol) {
+                self.module.functions[id].addrspace
+            } else if let Some(global) = global.filter(|g| self.module.types.is_valid(g.ty)) {
+                if !matches!(self.module.types.get(global.ty), Type::Function { .. }) {
+                    return Err(Error::parse_at(NOT_A_FUNCTION_EQUIVALENT, span));
+                }
+                global.addrspace
+            } else {
+                // C++ prints no number here.
+                let name = self.module.name(symbol);
+                let name = if name.starts_with('\0') { "" } else { name };
+                let what = format!("unknown function '{name}' referenced by");
+                return Err(Error::parse_at(
+                    format!("{what} dso_local_equivalent"),
+                    span,
+                ));
+            };
+            if addrspace != 0 {
+                let message = "constant expression type mismatch: got type";
+                return Err(Error::parse_at(
+                    format!("{message} 'ptr addrspace({addrspace})' but expected 'ptr'"),
+                    span,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The error for what is used and never defined, as
+    /// `validateEndOfModule` reports it: the smallest name, or the smallest
+    /// number when all have names. The intrinsics are declared later.
+    fn undefined_global(&self) -> Option<Error> {
+        let (&symbol, &(_, span)) = self
+            .forward_global_types
+            .iter()
+            .filter(|(symbol, _)| !self.module.name(**symbol).starts_with("llvm."))
+            .min_by_key(|(symbol, _)| self.forward_reference_order(**symbol))?;
+        let name = self.global_display_name(symbol);
+        Some(Error::parse_at(
+            format!("use of undefined value '@{name}'"),
+            span,
+        ))
+    }
+
+    /// The name of a global value as written: a number when it has none.
+    fn global_display_name(&self, symbol: Symbol) -> &str {
+        let name = self.module.name(symbol);
+        name.strip_prefix("\0unnamed").unwrap_or(name)
     }
 
     /// Resolves a forward reference without consuming a definition slot.
@@ -18540,33 +19115,13 @@ impl<'a> Parser<'a> {
         Ok(MetadataAttachment { kind, node })
     }
 
-    fn skip_balanced_group(&mut self) {
-        let mut depth = 0i32;
-        loop {
-            match self.peek_kind() {
-                TokenKind::Punct('(' | '[' | '{' | '<') => {
-                    depth += 1;
-                    self.advance();
-                }
-                TokenKind::Punct(')' | ']' | '}' | '>') => {
-                    depth -= 1;
-                    self.advance();
-                    if depth <= 0 {
-                        return;
-                    }
-                }
-                TokenKind::Eof => return,
-                _ => {
-                    self.advance();
-                }
-            }
-        }
-    }
-
     fn error(&self, message: impl Into<String>) -> Error {
         Error::parse_at(message, self.peek().span)
     }
 }
+
+const NOT_A_FUNCTION_EQUIVALENT: &str =
+    "expected a function, alias to function, or ifunc in dso_local_equivalent";
 
 /// The constant expressions LLParser::parseValID names in "<op> constexprs
 /// are no longer supported".
@@ -19175,17 +19730,10 @@ def:
     }
 
     #[test]
-    fn forward_dso_initializer_uses_function_address_space() {
-        let source = r#"
-target datalayout = "P1"
-@d = global ptr addrspace(1) dso_local_equivalent @f
-
-define void @f() addrspace(1) {
-entry:
-  ret void
-}
-"#;
-        let module = parse_module(source).expect("parse forward dso initializer");
+    fn dso_initializer_uses_function_address_space() {
+        let define = "define void @f() addrspace(1) {\n  ret void\n}\n";
+        let global = "@d = global ptr addrspace(1) dso_local_equivalent @f\n";
+        let module = parse_module(&format!("{define}{global}")).expect("parse dso initializer");
         assert!(verify_module(&module).is_ok());
         let d = module
             .globals
@@ -19198,8 +19746,20 @@ entry:
             panic!("d should use dso_local_equivalent");
         };
         assert!(matches!(module.types.get(value.ty), Type::Pointer(1)));
-        assert!(
-            print_module(&module).contains("@d = global ptr addrspace(1) dso_local_equivalent @f")
+        assert!(print_module(&module).contains(global));
+
+        // C++ takes a function that comes later for one of address space 0.
+        let error = parse_module(&format!("{global}{define}")).expect_err("a later function");
+        assert_eq!(
+            error.message,
+            "constant expression type mismatch: got type 'ptr' but expected 'ptr addrspace(1)'"
+        );
+        // divergence D-0031: C++ fails an assertion here.
+        let global = "@d = global ptr dso_local_equivalent @f\n";
+        let error = parse_module(&format!("{global}{define}")).expect_err("a later function");
+        assert_eq!(
+            error.message,
+            "constant expression type mismatch: got type 'ptr addrspace(1)' but expected 'ptr'"
         );
     }
 
@@ -19304,7 +19864,10 @@ entry:
 }
 "#;
         let error = parse_module(source).expect_err("implicit call address space mismatch");
-        assert!(error.message.contains("address space"), "{error:?}");
+        assert_eq!(
+            error.message,
+            "'@g' defined with type 'ptr' but expected 'ptr addrspace(1)'"
+        );
     }
 
     #[test]
@@ -19495,7 +20058,10 @@ entry:
 }
 "#;
         let error = parse_module(source).expect_err("mismatched call address space");
-        assert!(error.message.contains("address space"), "{error:?}");
+        assert_eq!(
+            error.message,
+            "'@g' defined with type 'ptr' but expected 'ptr addrspace(1)'"
+        );
     }
 
     #[test]
@@ -19515,7 +20081,11 @@ entry:
         parse_module(valid).expect("matching forward call address space");
         let invalid = valid.replace("define void @f() addrspace(1)", "define void @f()");
         let error = parse_module(&invalid).expect_err("mismatched forward call address space");
-        assert!(error.message.contains("address space"), "{error:?}");
+        assert_eq!(
+            error.message,
+            "invalid forward reference to function 'f' with wrong type: \
+             expected 'ptr' but was 'ptr addrspace(1)'"
+        );
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! Shared textual attribute semantics used by the parser, verifier, and
 //! bitcode layer.
 
+use core::cmp::Ordering;
+
 /// Attribute::canUseAsFnAttr: the attribute's `FnAttr` property.
 pub const FN_ATTR: u8 = 1;
 /// Attribute::canUseAsParamAttr: the attribute's `ParamAttr` property.
@@ -235,24 +237,69 @@ pub fn upgrade_memory_keywords(attrs: &mut Vec<crate::inst::Attribute>) {
 /// left alone.
 pub fn sort_attributes(attrs: &mut Vec<crate::inst::Attribute>) {
     fn key(text: &str) -> (u8, &str) {
-        if let Some(rest) = text.strip_prefix('"') {
-            (u8::MAX, rest.split('"').next().unwrap_or(rest))
+        if text.starts_with('"') {
+            (u8::MAX, string_attribute_key(text))
         } else {
             let name = attribute_name(text);
             attribute_kind(name).map_or((u8::MAX - 1, name), |kind| (kind, ""))
         }
     }
+    fn order(a: &str, b: &str) -> Ordering {
+        let (a, b) = (key(a), key(b));
+        a.0.cmp(&b.0).then_with(|| compare_keys(a.1, b.1))
+    }
     let sorted = attrs
         .windows(2)
-        .all(|pair| key(&pair[0].0) < key(&pair[1].0));
+        .all(|pair| order(&pair[0].0, &pair[1].0).is_lt());
     if sorted || attrs.iter().any(|attr| attr.0.starts_with('#')) {
         return;
     }
     // Stable, so the last of the equal ones is the one written last.
-    attrs.sort_by(|a, b| key(&a.0).cmp(&key(&b.0)));
+    attrs.sort_by(|a, b| order(&a.0, &b.0));
     attrs.reverse();
     attrs.dedup_by(|a, b| key(&a.0) == key(&b.0));
     attrs.reverse();
+}
+
+/// The key of a string attribute, between its quotes.
+fn string_attribute_key(text: &str) -> &str {
+    let rest = text.strip_prefix('"').unwrap_or(text);
+    // `"` inside a key is written `\22`.
+    rest.split_once('"').map_or(rest, |(key, _)| key)
+}
+
+/// The order of string attributes in a set: by the bytes of their keys.
+pub(crate) fn compare_string_attributes(a: &str, b: &str) -> Ordering {
+    compare_keys(string_attribute_key(a), string_attribute_key(b))
+}
+
+fn compare_keys(a: &str, b: &str) -> Ordering {
+    if a.contains('\\') || b.contains('\\') {
+        unescaped(a).cmp(unescaped(b))
+    } else {
+        a.cmp(b)
+    }
+}
+
+/// The bytes that text with `\\` and `\xx` escapes stands for.
+fn unescaped(text: &str) -> impl Iterator<Item = u8> {
+    let mut rest = text.as_bytes();
+    core::iter::from_fn(move || {
+        let digit = |byte: u8| (byte as char).to_digit(16).map(|digit| digit as u8);
+        if let [b'\\', b'\\', tail @ ..] = rest {
+            rest = tail;
+            return Some(b'\\');
+        }
+        if let [b'\\', high, low, tail @ ..] = rest
+            && let (Some(high), Some(low)) = (digit(*high), digit(*low))
+        {
+            rest = tail;
+            return Some(high << 4 | low);
+        }
+        let (&first, tail) = rest.split_first()?;
+        rest = tail;
+        Some(first)
+    })
 }
 
 /// The bits of `CaptureComponents`. `address` includes `address_is_null`, and

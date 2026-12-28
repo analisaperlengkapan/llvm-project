@@ -123,15 +123,14 @@ with `cargo xtask bench` numbers.
 The perf guard measures three fixed inputs, so a tool that is quadratic in
 some construct passes it as long as the corpus has few of them; a fuzzer
 then finds it as a timeout. `cargo xtask scale --check`
-(`utils/rust-native/rn_scale.py`) writes each of about 60 shapes (blocks,
+(`utils/rust-native/rn_scale.py`) writes each of about 170 shapes (blocks,
 phi operands, attribute groups, named types, named metadata, debug records,
 ...) with N and with 8N copies of the construct, and measures the CPU time of
 `llvm-as-rust` (with and without the verifier) and `llvm-dis-rust`, best of
 3, with each tool pinned to one CPU. A linear tool takes 5 to 10 times as
 long on the larger module and a quadratic one about 64 times. More than 8
 times fails (`--max-growth`: the ideal ratio; n log n reaches 10.4 at N=1,000
-and n^1.5 22.6, so both fail), when the larger module takes at least 25 ms (below that,
-process start-up dominates), and only if a second measurement with 9 runs
+and n^1.5 22.6, so both fail), but only if a second measurement with 9 runs
 agrees: on a loaded machine one measurement of a linear shape reached 17
 times. A tool still over the limit then fails at once when it is over 1.25
 times the limit (`--time-ceiling`). Between the two, instructions decide:
@@ -140,7 +139,20 @@ and the same limit applies to that count. The count does not change from run
 to run, so a linear tool whose time grows a little past 8x because more of
 the larger module misses the cache passes. The count leaves out what the
 kernel does for the tool, such as zeroing fresh pages; the ceiling is there
-for that. Without valgrind the time verdict stands. Ratios of CPU time on the same machine in the same run do not depend
+for that. Without valgrind the time verdict stands.
+
+A tool that takes less than 25 ms on the larger module (`--min-ms`) is not
+judged by its time, most of which is process start-up. Its instructions
+decide, against the same limit, and it fails when they cannot be counted.
+Over the limit, they are counted once more at 64N, and the tool fails when a
+byte added from 8N to 64N costs more than one added from N to 8N. The headers
+and the path in a small bitcode file cost less than the rest, which made a
+linear reader of 5 KB seem to grow by 0.8% in CI. What every size has does not
+count in the added bytes, and growth that is not linear is larger there.
+About half of the measurements are like that; until 2026-12 they were not
+checked at all.
+
+Ratios of CPU time on the same machine in the same run do not depend
 on its speed, so `rn-oracle-gates` runs the probe on every push and PR.
 `--cxx` adds C++ `llvm-as` and `llvm-dis` columns from `build/oracle-perf`
 for comparison.

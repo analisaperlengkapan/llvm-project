@@ -29,9 +29,10 @@ Follow `docs/rust-native/PORTING-GUIDE.md`. This is the checklist version.
 2. Implement it in the Rust data model (ids and arenas, no transliterated C++).
 3. Run:
    ```sh
-   cd llvm-rs && cargo xtask ci && cargo xtask diff && cargo xtask lit --check
+   cd llvm-rs && cargo xtask ci && cargo xtask diff && cargo xtask lit --check && cargo xtask sweep --check
    ```
-4. If tests newly pass: `cargo xtask lit --update`.
+4. If tests newly pass or files got better: `cargo xtask lit --update`,
+   `cargo xtask sweep --update`. CI fails on an improvement that is not recorded.
    For a construct the tool loops over (records, blocks, attributes, kinds,
    operands), add a shape to `utils/rust-native/rn_scale.py`, many small and
    a few large, and run `cargo xtask scale --check --shape <name>`.

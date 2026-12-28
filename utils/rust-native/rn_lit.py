@@ -11,11 +11,17 @@ the llvm-rs binaries. A generated lit site config points llvm_tools_dir at
 the overlay; nothing under llvm/ is modified (rule R1).
 
 Results go to a ledger (docs/rust-native/status/lit-ledger.json) that works
-as a ratchet: with --check, a test that passed in the ledger and no longer
-passes is a regression and the command fails.
+as a ratchet. With --check, the command fails when a test that passed in the
+ledger no longer passes, and also when the ledger is out of date: a test
+passes that it lists as failing, or it was recorded for another upstream
+commit. A test that passes and is not recorded could fail again unnoticed.
+--update records this run.
+
+The daily upstream sync checks the old ledger against new tests before it
+records them: --synced leaves only the regressions to fail.
 
 Usage:
-  rn_lit.py [--update | --check] [suite ...]
+  rn_lit.py [--update | --check [--synced]] [suite ...]
   suites default to Assembler Bitcode Verifier (relative to llvm/test).
 """
 
@@ -49,8 +55,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 4)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--update", action="store_true", help="rewrite the ledger with this run")
-    mode.add_argument("--check", action="store_true", help="fail on regressions against the ledger")
-    return parser.parse_args()
+    mode.add_argument("--check", action="store_true",
+                      help="fail on regressions, and on a ledger that is out of date")
+    parser.add_argument("--synced", action="store_true",
+                        help="with --check, before --update after an upstream merge: only regressions fail")
+    args = parser.parse_args()
+    if args.synced and not args.check:
+        parser.error("--synced needs --check")
+    return args
 
 
 def build_overlay(oracle_bin: Path, rust_bin: Path, overlay_bin: Path, mapping: dict[str, str]) -> None:
@@ -129,6 +141,36 @@ def tests_using(paths: list[Path], tools: list[str]) -> set[str]:
     return used
 
 
+def compare(old: dict[str, str], results: dict[str, str], synced: bool) -> int:
+    """The ratchet: 1 when a test regressed or, unless upstream was `synced`
+    since, when the ledger does not say what the tests do now."""
+    # A test upstream deleted is not a regression, unless so many vanish
+    # that discovery itself is broken.
+    removed = [name for name in old if name not in results]
+    for name in removed[:50]:
+        print(f"REMOVED-UPSTREAM {name}: {old[name]}")
+    if len(removed) > max(20, len(old) // 20):
+        sys.exit(f"rn_lit: {len(removed)} of {len(old)} ledger tests were not found; lit discovery is broken")
+    regressions = [name for name, code in old.items()
+                   if name in results and code in PASSING and results[name] not in PASSING]
+    fixed = [name for name, code in old.items()
+             if code not in PASSING and results.get(name) in PASSING]
+    new = [name for name in results if name not in old]
+    for name in regressions[:50]:
+        print(f"REGRESSION {name}: {old[name]} -> {results[name]}")
+    for name in fixed[:50]:
+        print(f"NEWLY-PASSING {name}: {old[name]} -> {results[name]}")
+    print(f"rn_lit: {len(regressions)} regressions, {len(fixed)} newly passing, "
+          f"{len(new)} new upstream tests, {len(removed)} removed upstream")
+    if regressions:
+        print("rn_lit: FAIL: tests that passed no longer pass")
+        return 1
+    if synced or not (fixed or new or removed):
+        return 0
+    print("rn_lit: FAIL: out of date; run with --update to record the newly passing tests")
+    return 1
+
+
 def main() -> int:
     args = parse_args()
     mapping = dict(item.split("=", 1) for item in (args.map or DEFAULT_MAP))
@@ -189,28 +231,15 @@ def main() -> int:
     if args.check:
         if not args.ledger.exists():
             sys.exit(f"rn_lit: no ledger at {args.ledger}; run with --update first")
-        old = json.loads(args.ledger.read_text())["tests"]
-        # A test upstream deleted is not a regression, unless so many vanish
-        # that discovery itself is broken.
-        removed = [name for name in old if name not in results]
-        for name in removed[:50]:
-            print(f"REMOVED-UPSTREAM {name}: {old[name]['code']}")
-        if len(removed) > max(20, len(old) // 20):
-            sys.exit(f"rn_lit: {len(removed)} of {len(old)} ledger tests were not found; lit discovery is broken")
-        regressions = [name for name, entry in old.items()
-                       if name in results and entry["code"] in PASSING and results[name] not in PASSING]
-        fixed = [name for name, entry in old.items()
-                 if entry["code"] not in PASSING and results.get(name) in PASSING]
-        for name in regressions[:50]:
-            print(f"REGRESSION {name}: {old[name]['code']} -> {results.get(name, 'MISSING')}")
-        for name in fixed[:50]:
-            print(f"NEWLY-PASSING {name}: {old[name]['code']} -> {results[name]}")
-        new = [name for name in results if name not in old]
-        print(f"rn_lit: {len(regressions)} regressions, {len(fixed)} newly passing, "
-              f"{len(new)} new upstream tests, {len(removed)} removed upstream")
-        if fixed:
-            print("rn_lit: ratchet: run with --update to record the newly passing tests")
-        return 1 if regressions else 0
+        recorded = json.loads(args.ledger.read_text())
+        old = {name: entry["code"] for name, entry in recorded["tests"].items()}
+        if not args.synced and recorded["upstream_base"] != upstream:
+            print(f"rn_lit: the ledger is of upstream {recorded['upstream_base'][:12]}, "
+                  f"this tree of {upstream[:12] or 'an unknown commit (is there a local main?)'}")
+            compare(old, results, synced=True)
+            print("rn_lit: FAIL: out of date; run with --update to record this upstream commit")
+            return 1
+        return compare(old, results, args.synced)
 
     if args.update:
         args.ledger.parent.mkdir(parents=True, exist_ok=True)

@@ -188,13 +188,10 @@ fn rebuild_result(
         operand_bundles: Vec::new(),
     };
     let result = function.inst_result(old);
-    let location = function.inst_metadata.debug_loc(old);
-    let records = function.inst_metadata.debug_records(old).to_vec();
     let mut new = Vec::with_capacity(1 + 2 * upgrade.fields.len());
     let mut add = |module: &mut Module, kind: InstKind| {
         let function = &mut module.functions[caller];
         let inst = function.add_inst(block, Instruction::new(kind));
-        function.inst_metadata.set_debug_loc(inst, location);
         new.push(inst);
         inst
     };
@@ -210,11 +207,6 @@ fn rebuild_result(
             data: Box::new(data),
         },
     );
-    if !records.is_empty() {
-        module.functions[caller]
-            .inst_metadata
-            .set_debug_records(call, records);
-    }
     let aggregate = define(module, call, upgrade.literal);
     let mut rebuilt = Operand::constant(old_ret, upgrade.poison);
     for (index, (field, place)) in upgrade.fields.iter().enumerate() {

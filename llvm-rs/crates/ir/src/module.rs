@@ -372,14 +372,15 @@ fn same_debug_content(a: &Metadata, b: &Metadata) -> bool {
 
 /// Key for the scalar constant cache.
 ///
-/// Aggregates, strings, constant expressions, inline asm, and unresolved
-/// block addresses are left
-/// un-uniqued; their payloads are large enough that a second copy in the key
-/// would cost more than the duplicate they replace.
+/// Aggregates and strings have caches of their own. Constant expressions,
+/// inline asm, and unresolved block addresses are left un-uniqued; their
+/// payloads are large enough that a second copy in the key would cost more
+/// than the duplicate they replace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ConstantKey {
     Int(TypeId, u128),
     Float(TypeId, u64),
+    Float128(TypeId, u128),
     Null(TypeId),
     Undef(TypeId),
     Poison(TypeId),
@@ -399,7 +400,6 @@ enum MetadataValueKey {
     Scalar(ConstantKey),
     Aggregate(TypeId, Vec<u32>),
     String(TypeId, Vec<u8>),
-    MetadataString(TypeId, Vec<u8>),
     Unsupported(TypeId, ConstId),
 }
 
@@ -617,6 +617,7 @@ impl ConstantKey {
         Some(match constant.kind {
             ConstKind::Int(value) => Self::Int(ty, value),
             ConstKind::Float(bits) => Self::Float(ty, bits),
+            ConstKind::Float128(bits) => Self::Float128(ty, bits),
             ConstKind::Null => Self::Null(ty),
             ConstKind::Undef => Self::Undef(ty),
             ConstKind::Poison => Self::Poison(ty),
@@ -965,6 +966,8 @@ pub struct Module {
     pub interner: Interner,
     constant_keys: FastHashMap<ConstantKey, ConstId>,
     aggregate_keys: FastHashMap<AggregateKey, ConstId>,
+    /// Strings by the hash of their type and bytes.
+    string_keys: FastHashMap<u64, ConstId>,
     /// Folded element-wise bitcasts of vectors, by source and target type.
     vector_bitcasts: FastHashMap<(ConstId, TypeId), ConstId>,
     last_constant: Option<(ConstantKey, ConstId)>,
@@ -1067,18 +1070,6 @@ struct Reachability {
 }
 
 impl Module {
-    /// Returns true when the module has anything to print after its header.
-    pub fn has_body(&self) -> bool {
-        !self.module_asm.is_empty()
-            || self.named_types.iter().any(|&id| self.types.is_defined(id))
-            || !self.globals.is_empty()
-            || !self.functions.is_empty()
-            || !self.comdats.is_empty()
-            || !self.attr_groups().is_empty()
-            || !self.metadata_nodes.is_empty()
-            || !self.named_metadata.is_empty()
-            || self.summary.is_some()
-    }
     /// Creates an empty module.
     pub fn new() -> Self {
         Self::default()
@@ -1746,14 +1737,6 @@ impl Module {
                             const_map[value.index()] = Some(id);
                             values.push(Some(id));
                         }
-                        ConstKind::MetadataString(bytes) => {
-                            let id = self.add_constant(Constant::new(
-                                ty,
-                                ConstKind::MetadataString(bytes.clone()),
-                            ));
-                            const_map[value.index()] = Some(id);
-                            values.push(Some(id));
-                        }
                         ConstKind::Expr(_)
                         | ConstKind::Global(_)
                         | ConstKind::Function(_)
@@ -1802,7 +1785,7 @@ impl Module {
         let constant = self.constants.get(root);
         if !matches!(
             constant.kind,
-            ConstKind::Aggregate(_) | ConstKind::String(_) | ConstKind::MetadataString(_)
+            ConstKind::Aggregate(_) | ConstKind::String(_)
         ) {
             return keys.intern(
                 ConstantKey::new(constant)
@@ -1839,12 +1822,6 @@ impl Module {
                         }
                         ConstKind::String(bytes) => {
                             let key = keys.intern(MetadataValueKey::String(ty, bytes.clone()));
-                            cache.insert(id, key);
-                            values.push(key);
-                        }
-                        ConstKind::MetadataString(bytes) => {
-                            let key =
-                                keys.intern(MetadataValueKey::MetadataString(ty, bytes.clone()));
                             cache.insert(id, key);
                             values.push(key);
                         }
@@ -3371,7 +3348,13 @@ impl Module {
                     live_stack.push(id);
                 }
             }
-            for (inst_id, inst) in function.insts.iter() {
+            // In block order: an upgrade adds instructions at the end of the
+            // arena, and leaves those it replaces there.
+            for inst_id in function
+                .blocks_in_order()
+                .flat_map(|(_, block)| block.insts.iter().copied())
+            {
+                let inst = &function.insts[inst_id];
                 let inst_metadata = function.inst_metadata.get(inst_id);
                 live_stack.extend(inst_metadata.nodes());
                 for record in inst_metadata.debug_records {
@@ -6944,6 +6927,10 @@ impl Module {
             );
             function.set_local_type(old_result, item.to);
             function.set_inst_result(inttoptr, Some(old_result));
+            // The reader gives what follows the cast to the new last one.
+            let attachments = function.inst_metadata.all_metadata(item.inst);
+            function.inst_metadata.set_metadata(inttoptr, attachments);
+            function.inst_metadata.set_debug_loc(item.inst, None);
             function.defer_inst_replacement(
                 item.block,
                 original_len,
@@ -8240,10 +8227,7 @@ impl Module {
             | ConstKind::ZeroInitializer
             | ConstKind::Aggregate(_)
             | ConstKind::Expr(_) => Some((UseListTarget::Const(constant), None)),
-            ConstKind::String(_)
-            | ConstKind::MetadataString(_)
-            | ConstKind::BlockAddress { .. }
-            | ConstKind::InlineAsm(_) => None,
+            ConstKind::String(_) | ConstKind::BlockAddress { .. } | ConstKind::InlineAsm(_) => None,
         }
     }
 
@@ -8801,6 +8785,20 @@ impl Module {
             self.aggregate_keys.insert(key, id);
             return id;
         }
+        if let ConstKind::String(bytes) = &constant.kind {
+            // By their hash, because a string can be long.
+            let mut hasher = llvm_rust_support::FastHasher::default();
+            (constant.ty, bytes).hash(&mut hasher);
+            let hash = hasher.finish();
+            if let Some(&id) = self.string_keys.get(&hash)
+                && self.constants[id] == constant
+            {
+                return id;
+            }
+            let id = self.constants.alloc(constant);
+            self.string_keys.insert(hash, id);
+            return id;
+        }
         let Some(key) = ConstantKey::new(&constant) else {
             return self.constants.alloc(constant);
         };
@@ -8817,6 +8815,42 @@ impl Module {
         self.constant_keys.insert(key, id);
         self.last_constant = Some((key, id));
         id
+    }
+
+    /// `ConstantFoldExtractElementInstruction` for a vector whose lanes are
+    /// known; one built by an expression stays.
+    fn fold_extract_element(
+        &mut self,
+        ty: TypeId,
+        vector: ConstId,
+        index: ConstId,
+    ) -> Option<ConstId> {
+        let kind = &self.constant(vector).kind;
+        let index = &self.constant(index).kind;
+        if matches!(kind, ConstKind::Poison)
+            || matches!(index, ConstKind::Undef | ConstKind::Poison)
+        {
+            return Some(self.const_poison(ty));
+        }
+        if matches!(kind, ConstKind::Undef) {
+            return Some(self.const_undef(ty));
+        }
+        let index = match *index {
+            ConstKind::Int(index) => index,
+            ConstKind::ZeroInitializer => 0,
+            _ => return None,
+        };
+        let Type::Vector { len, scalable, .. } = *self.types.get(self.constant(vector).ty) else {
+            return None;
+        };
+        if index >= u128::from(len) {
+            return (!scalable).then(|| self.const_poison(ty));
+        }
+        match kind {
+            ConstKind::Aggregate(elements) => elements.get(index as usize).copied(),
+            ConstKind::ZeroInitializer | ConstKind::Null => Some(self.const_null_value(ty)),
+            _ => None,
+        }
     }
 
     /// Whether `bitcast (bitcast (src to mid) to dst)` may become one
@@ -9104,6 +9138,11 @@ impl Module {
                 }
                 Some(self.const_aggregate(ty, elements))
             }
+            ConstExpr::ExtractElement { vector, index } => {
+                let vector = operand_const_id(*vector)?;
+                let index = operand_const_id(*index)?;
+                self.fold_extract_element(ty, vector, index)
+            }
             ConstExpr::Gep(gep) => {
                 let base = operand_const_id(gep.ptr)?;
                 if gep.inrange.is_none()
@@ -9119,12 +9158,13 @@ impl Module {
                     ConstKind::Undef => Some(self.const_undef(ty)),
                     ConstKind::Poison => Some(self.const_poison(ty)),
                     ConstKind::Null | ConstKind::ZeroInitializer
-                        if gep.indices.iter().all(|index| {
-                            operand_const_id(index.value).is_some_and(|id| {
-                                matches!(self.constant(id).kind, ConstKind::Int(0))
-                                    || is_zero_aggregate(self, id)
-                            })
-                        }) =>
+                        if gep.inrange.is_none()
+                            && gep.indices.iter().all(|index| {
+                                operand_const_id(index.value).is_some_and(|id| {
+                                    matches!(self.constant(id).kind, ConstKind::Int(0))
+                                        || is_zero_aggregate(self, id)
+                                })
+                            }) =>
                     {
                         Some(self.const_null(ty))
                     }
@@ -9521,8 +9561,30 @@ impl Module {
         self.const_aggregate_created(ty, elems).0
     }
 
+    /// The bytes of an array of `i8` with elements that are all integers.
+    fn bytes_of_array(&self, ty: TypeId, elements: &[ConstId]) -> Option<Vec<u8>> {
+        let Type::Array { elem, .. } = self.types.get(ty) else {
+            return None;
+        };
+        if self.types.get(*elem).int_bits() != Some(8) {
+            return None;
+        }
+        let byte = |id: &ConstId| match self.constants.get(*id).kind {
+            ConstKind::Int(value) => Some(value as u8),
+            _ => None,
+        };
+        elements.iter().map(byte).collect()
+    }
+
     /// Creates or reuses an aggregate constant, reporting whether it was new.
     pub fn const_aggregate_created(&mut self, ty: TypeId, elems: Vec<ConstId>) -> (ConstId, bool) {
+        // One ConstantDataArray, whichever way it is written.
+        if !elems.is_empty()
+            && let Some(bytes) = self.bytes_of_array(ty, &elems)
+        {
+            let string = Constant::new(ty, ConstKind::String(bytes));
+            return (self.add_constant(string), false);
+        }
         let key = AggregateKey {
             ty,
             elements: elems.clone(),
@@ -9566,10 +9628,11 @@ impl Module {
                     && let OperandKind::Const(value) = index.value.kind()
                 {
                     let vector_ty = self.types.vector(index.ty, len, scalable);
-                    let kind = if matches!(self.constant(value).kind, ConstKind::Int(0)) {
-                        ConstKind::ZeroInitializer
-                    } else {
-                        ConstKind::Aggregate(vec![value; len as usize])
+                    let kind = match self.constant(value).kind {
+                        ConstKind::Int(0) => ConstKind::ZeroInitializer,
+                        ConstKind::Undef => ConstKind::Undef,
+                        ConstKind::Poison => ConstKind::Poison,
+                        _ => ConstKind::Aggregate(vec![value; len as usize]),
                     };
                     index.ty = vector_ty;
                     index.value = Operand::constant(

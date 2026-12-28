@@ -1,0 +1,2 @@
+@a = global x86_fp80 0xK7FFF0000000000000000
+@b = global <2 x x86_fp80> splat (x86_fp80 0xKFFFF0000000000000000)

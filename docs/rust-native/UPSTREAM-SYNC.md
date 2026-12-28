@@ -16,7 +16,9 @@ git fetch upstream main && git branch -f main upstream/main   # local main = ups
 git switch rust-native
 utils/rust-native/sync-upstream.sh            # merge main, re-apply pruning, audit
 cd llvm-rs && cargo xtask oracle              # rebuild both oracle builds
-cargo xtask lit --check                       # classify new failures
+cargo xtask lit --check --synced              # classify new failures
+cargo xtask sweep --check --synced            # nothing may crash llvm-rs
+cargo xtask lit --update && cargo xtask sweep --update   # CI wants the ledgers of this commit
 cargo xtask diff
 cargo xtask upstream-delta --write            # status/upstream-backlog.md
 python3 ../utils/rust-native/gen_intrinsics.py  # intrinsic names, types, attributes

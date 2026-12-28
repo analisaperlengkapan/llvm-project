@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 307,
-   "PASS": 1017,
+   "FAIL": 287,
+   "PASS": 1037,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 303,
-   "PASS": 837,
+   "FAIL": 283,
+   "PASS": 857,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -535,7 +535,7 @@
    "rust": false
   },
   "Assembler/autoupgrade-invalid-masked-align.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/autoupgrade-invalid-name-mangling.ll": {
@@ -547,7 +547,7 @@
    "rust": true
   },
   "Assembler/autoupgrade-lifetime-intrinsics-invalid.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/autoupgrade-lifetime-intrinsics.ll": {
@@ -707,7 +707,7 @@
    "rust": true
   },
   "Assembler/constant-getelementptr-scalable_pointee.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/constant-splat-diagnostics.ll": {
@@ -1003,7 +1003,7 @@
    "rust": true
   },
   "Assembler/getelementptr_invalid_ptr.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/getelementptr_struct.ll": {
@@ -1023,7 +1023,7 @@
    "rust": true
   },
   "Assembler/getelementptr_vec_idx2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/getelementptr_vec_idx3.ll": {
@@ -1035,7 +1035,7 @@
    "rust": true
   },
   "Assembler/getelementptr_vec_struct.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/getelementptr_vscale_struct.ll": {
@@ -1099,7 +1099,7 @@
    "rust": true
   },
   "Assembler/implicit-intrinsic-declaration-invalid.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/implicit-intrinsic-declaration-invalid2.ll": {
@@ -1519,7 +1519,7 @@
    "rust": true
   },
   "Assembler/invalid-interleave.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-inttype.ll": {
@@ -1559,7 +1559,7 @@
    "rust": true
   },
   "Assembler/invalid-metadata-attachment-has-type.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-metadata-function-local-attachments.ll": {
@@ -1903,7 +1903,7 @@
    "rust": true
   },
   "Assembler/opaque-ptr-invalid-forward-ref.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/opaque-ptr-struct-types.ll": {
@@ -1939,7 +1939,7 @@
    "rust": false
   },
   "Assembler/prefalign-error1.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/prefalign-error2.ll": {
@@ -1947,11 +1947,11 @@
    "rust": true
   },
   "Assembler/prefalign-error3.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/prefalign-error4.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/print-formatted.ll": {
@@ -2015,7 +2015,7 @@
    "rust": false
   },
   "Assembler/resource-intrinsic-attributes.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/riscv_vls_cc.ll": {
@@ -3607,7 +3607,7 @@
    "rust": true
   },
   "Verifier/2006-12-12-IntrinsicDefine.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/2007-12-21-InvokeParamAttrs.ll": {
@@ -4239,7 +4239,7 @@
    "rust": true
   },
   "Verifier/denormal_fpenv.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/deoptimize-intrinsic.ll": {
@@ -4495,7 +4495,7 @@
    "rust": true
   },
   "Verifier/gep-vector-non-byte-element.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/get-active-lane-mask.ll": {
@@ -4615,7 +4615,7 @@
    "rust": false
   },
   "Verifier/intrinsic-immarg.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/invalid-cleanuppad-chain.ll": {
@@ -5055,7 +5055,7 @@
    "rust": true
   },
   "Verifier/nvvm-preserve-reg-abi.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/opaque-ptr-invalid.ll": {
@@ -5463,7 +5463,7 @@
    "rust": true
   },
   "Verifier/x86_intr.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   }
  }

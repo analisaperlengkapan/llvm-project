@@ -15,6 +15,9 @@ pub enum ErrorKind {
     VerifyDebugInfo,
     Io,
     Internal,
+    /// What C++ ends the program for (`reportFatalUsageError`), in place of
+    /// an error of the input file.
+    FatalUsage,
 }
 
 impl ErrorKind {
@@ -27,6 +30,7 @@ impl ErrorKind {
             Self::VerifyDebugInfo => "debug info verification error",
             Self::Io => "I/O error",
             Self::Internal => "internal error",
+            Self::FatalUsage => "fatal error",
         }
     }
 }
@@ -101,6 +105,11 @@ impl Error {
     /// Creates an internal error.
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Internal, message)
+    }
+
+    /// Creates an error that C++ reports with `reportFatalUsageError`.
+    pub fn fatal_usage(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::FatalUsage, message)
     }
 
     /// Renders the error against a source buffer.

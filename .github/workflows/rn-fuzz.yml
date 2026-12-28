@@ -1,8 +1,12 @@
 # Fuzzing (rule R7; docs/rust-native/TESTING.md, layer 4): the cargo-fuzz
-# targets in llvm-rs/fuzz run on the llvm-as and llvm-dis code paths. Not a
-# required check. A crash, hang or blown memory limit fails the run, and the
-# inputs are uploaded as the `fuzz-findings` artifact. The corpus grows
-# across runs through the cache.
+# targets in llvm-rs/fuzz run on the llvm-as and llvm-dis code paths. A crash,
+# hang, blown memory limit or changed round trip fails the job, and the inputs
+# are uploaded as the `fuzz-findings` artifact. The corpus grows across runs
+# through the cache.
+#
+# The rust-native ruleset requires this job before a merge, so it runs on
+# every pull request: a check that a path filter skips never reports, and the
+# pull request could not merge.
 name: rn-fuzz
 
 permissions:
@@ -19,11 +23,6 @@ on:
         default: '900'
   pull_request:
     branches: [rust-native]
-    paths:
-      - 'llvm-rs/crates/**'
-      - 'llvm-rs/fuzz/**'
-      - 'llvm-rs/xtask/**'
-      - '.github/workflows/rn-fuzz.yml'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -62,20 +61,11 @@ jobs:
           (cd llvm-rs && rustup show active-toolchain || rustup toolchain install)
           (cd llvm-rs/fuzz && rustup show active-toolchain || rustup toolchain install)
           command -v cargo-fuzz || cargo install cargo-fuzz --locked --version 0.13.2
-      - name: Fuzz assemble and disassemble
+      - name: Fuzz every target
         working-directory: llvm-rs
         env:
           SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && '120' || inputs.seconds || '900' }}
-        run: cargo xtask fuzz assemble disassemble --seconds "$SECONDS_PER_TARGET" --jobs "$(nproc)" --keep-going
-      # The roundtrip property still fails on known writer, reader and printer
-      # gaps (docs/rust-native/TESTING.md section 4). Until they are fixed, its
-      # findings are uploaded without failing the job.
-      - name: Fuzz roundtrip (known backlog, does not fail the job)
-        continue-on-error: true
-        working-directory: llvm-rs
-        env:
-          SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && '120' || inputs.seconds || '900' }}
-        run: cargo xtask fuzz roundtrip --seconds "$SECONDS_PER_TARGET" --jobs "$(nproc)" --keep-going
+        run: cargo xtask fuzz all --seconds "$SECONDS_PER_TARGET" --jobs "$(nproc)" --keep-going
       - name: Upload the inputs that failed
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
