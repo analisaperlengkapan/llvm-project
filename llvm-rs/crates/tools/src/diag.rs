@@ -44,7 +44,13 @@ pub fn render_source_error(program: &str, buffer: &str, source: &str, error: &Er
         .position(|&b| b == b'\n' || b == b'\r')
         .map_or(bytes.len(), |index| offset + index);
     let line_no = 1 + bytes[..line_start].iter().filter(|&&b| b == b'\n').count();
-    let column = offset - line_start;
+    // As in SourceMgr, a carriage return ends the line that is shown, but the
+    // column and the caret count from the last line feed.
+    let column = bytes[..offset]
+        .iter()
+        .rev()
+        .take_while(|&&b| b != b'\n')
+        .count();
     out.push_str(&format!(
         "{buffer}:{line_no}:{}: error: {}\n",
         column + 1,
@@ -124,6 +130,28 @@ mod tests {
             "<stdin>:1:10: error: use of undefined value '%x'\n\
              \x20       ret i32 %x\n\
              \x20               ^\n"
+        );
+    }
+
+    /// A carriage return ends the line that is shown, but not the one that
+    /// the column and the caret count from.
+    #[test]
+    fn columns_count_from_the_line_feed() {
+        let source = "define void @f() {\r  ret void\r}\r\t@g = global i32 x ; c\r\n";
+        let error = Error::parse_at("expected value token", Span::point(49));
+        assert_eq!(
+            render_source_error("llvm-as", "t.ll", source, &error),
+            "llvm-as: t.ll:1:50: error: expected value token\n\
+             \x20       @g = global i32 x ; c\n\
+             \x20                            ^\n"
+        );
+        let source = "@a = global i32 0\n; c\r%bad\r@h = global i32 0\n";
+        let error = Error::parse_at("expected '=' after name", Span::point(27));
+        assert_eq!(
+            render_source_error("llvm-as", "t.ll", source, &error),
+            "llvm-as: t.ll:2:10: error: expected '=' after name\n\
+             @h = global i32 0\n\
+             \x20        ^\n"
         );
     }
 
