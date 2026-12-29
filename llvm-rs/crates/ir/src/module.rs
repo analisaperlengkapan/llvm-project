@@ -9889,7 +9889,10 @@ pub(crate) fn for_each_const_expr_operand(expr: &ConstExpr, mut visit: impl FnMu
     }
 }
 
-fn for_each_const_expr_operand_mut(expr: &mut ConstExpr, mut visit: impl FnMut(&mut Operand)) {
+pub(crate) fn for_each_const_expr_operand_mut(
+    expr: &mut ConstExpr,
+    mut visit: impl FnMut(&mut Operand),
+) {
     match expr {
         ConstExpr::Gep(gep) => {
             visit(&mut gep.ptr);

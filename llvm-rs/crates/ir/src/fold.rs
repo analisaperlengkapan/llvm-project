@@ -11,8 +11,8 @@
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr};
 use crate::inst::{BinOp, CastOp};
 use crate::module::{
-    Module, ScalableTypes, for_each_const_expr_operand, int_mask, is_removed_const_expr,
-    is_supported_cast_op, operand_const_id,
+    Module, ScalableTypes, for_each_const_expr_operand, for_each_const_expr_operand_mut, int_mask,
+    is_removed_const_expr, is_supported_cast_op, operand_const_id,
 };
 use crate::ty::{FloatKind, Type, TypeId};
 use crate::value::Operand;
@@ -29,8 +29,8 @@ pub(crate) const FOLDED_LANES: u64 = 1 << 26;
 /// take grows with the number of operations in the input.
 const FREE_LANES: u32 = 256;
 
-/// A walk down more `insertelement`s than this is remembered, up to
-/// [`FOUND_LANES`] steps in all.
+/// The answer of a walk over more lanes or `insertelement`s than this is
+/// remembered, for up to [`FOUND_LANES`] of the latter in all.
 const SHORT_WALK: usize = 8;
 const FOUND_LANES: usize = 1 << 20;
 
@@ -49,6 +49,9 @@ pub(crate) struct FoldState {
     /// The splats of [`Module::const_splat`]. Text names the same one again
     /// and again, and only the first has new lanes.
     splats: llvm_rust_support::FastHashMap<(TypeId, ConstId), ConstId>,
+    /// The one value in every lane, or None, of vectors that are not short:
+    /// many operations can ask for it.
+    splat_values: llvm_rust_support::FastHashMap<ConstId, Option<ConstId>>,
     /// Where a lane of an `insertelement` below others was found. Without
     /// this, n extracts from n of them cost n * n.
     found_lanes: llvm_rust_support::FastHashMap<(ConstId, u128), Lane>,
@@ -57,6 +60,9 @@ pub(crate) struct FoldState {
     removed: llvm_rust_support::FastHashSet<ConstId>,
     scalable_types: ScalableTypes,
 }
+
+/// Slots of [`Module::fold_constant_slots`], and the vectors they stand for.
+pub type LongVectors = llvm_rust_support::FastHashMap<ConstId, ConstId>;
 
 /// A constant that refers to itself through its operands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +75,7 @@ impl Default for FoldState {
             casts: Default::default(),
             gep_lanes: Default::default(),
             splats: Default::default(),
+            splat_values: Default::default(),
             found_lanes: Default::default(),
             removed: Default::default(),
             scalable_types: Default::default(),
@@ -133,11 +140,15 @@ impl Module {
     /// their operands could still be unknown: each after its operands, as
     /// `BitcodeReader::materializeValue` creates them. `folded` gets each
     /// slot with an expression that folded and the constant it equals now.
+    ///
+    /// The answer has the slots whose constant is a long vector. Only the
+    /// constant has its lanes, and is what the slot stands for: a copy for
+    /// each of n operations on n lanes would cost n * n.
     pub fn fold_constant_slots(
         &mut self,
         slots: std::ops::Range<u32>,
         mut folded: impl FnMut(ConstId, ConstId),
-    ) -> Result<(), CyclicConstant> {
+    ) -> Result<LongVectors, CyclicConstant> {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum State {
             New,
@@ -146,6 +157,7 @@ impl Module {
         }
         let mut states = vec![State::New; slots.len()];
         let mut stack = Vec::new();
+        let mut long = LongVectors::default();
         for root in slots.clone() {
             stack.push(ConstId::from_raw(root));
             while let Some(&id) = stack.last() {
@@ -179,7 +191,7 @@ impl Module {
                     State::Open => {
                         stack.pop();
                         states[slot] = State::Done;
-                        self.fold_constant_slot(id, &mut folded);
+                        self.fold_constant_slot(id, &mut long, &mut folded);
                     }
                     State::Done => {
                         stack.pop();
@@ -187,10 +199,30 @@ impl Module {
                 }
             }
         }
-        Ok(())
+        Ok(long)
     }
 
-    fn fold_constant_slot(&mut self, id: ConstId, folded: &mut impl FnMut(ConstId, ConstId)) {
+    fn fold_constant_slot(
+        &mut self,
+        id: ConstId,
+        long: &mut LongVectors,
+        folded: &mut impl FnMut(ConstId, ConstId),
+    ) {
+        if !long.is_empty() {
+            match &mut self.constants[id].kind {
+                ConstKind::Aggregate(elements) => {
+                    for element in elements {
+                        *element = *long.get(element).unwrap_or(element);
+                    }
+                }
+                ConstKind::Expr(expr) => for_each_const_expr_operand_mut(expr, |operand| {
+                    if let Some(vector) = operand_const_id(*operand).and_then(|id| long.get(&id)) {
+                        *operand = Operand::constant(operand.ty, *vector);
+                    }
+                }),
+                _ => {}
+            }
+        }
         let is_removed = |module: &Self, id: ConstId| module.folds.removed.contains(&id);
         let any_removed = !self.folds.removed.is_empty();
         let ty = self.constant(id).ty;
@@ -230,20 +262,16 @@ impl Module {
                     return;
                 };
                 let expr = self.upgrade_bitcast(ty, expr);
-                let source = self.fold_const_expr(ty, &expr).filter(|source| {
-                    // The slot gets a copy of the lanes.
-                    match &self.constant(*source).kind {
-                        ConstKind::Aggregate(lanes) => {
-                            let lanes = u32::try_from(lanes.len()).unwrap_or(u32::MAX);
-                            self.take_lanes(lanes)
-                        }
-                        _ => true,
-                    }
-                });
-                self.constants[id].kind = match source {
+                self.constants[id].kind = match self.fold_const_expr(ty, &expr) {
                     Some(source) => {
                         folded(id, source);
-                        self.constant(source).kind.clone()
+                        match &self.constant(source).kind {
+                            ConstKind::Aggregate(lanes) if lanes.len() > FREE_LANES as usize => {
+                                long.insert(id, source);
+                                ConstKind::Expr(expr)
+                            }
+                            kind => kind.clone(),
+                        }
                     }
                     None => ConstKind::Expr(expr),
                 };
@@ -410,6 +438,20 @@ impl Module {
 
     /// `Constant::getSplatValue`: the one value in every lane of `vector`.
     fn splat_value(&mut self, vector: ConstId) -> Option<ConstId> {
+        let long = matches!(&self.constant(vector).kind,
+            ConstKind::Aggregate(lanes) if lanes.len() > SHORT_WALK);
+        if !long {
+            return self.find_splat_value(vector);
+        }
+        if let Some(value) = self.folds.splat_values.get(&vector) {
+            return *value;
+        }
+        let value = self.find_splat_value(vector);
+        self.folds.splat_values.insert(vector, value);
+        value
+    }
+
+    fn find_splat_value(&mut self, vector: ConstId) -> Option<ConstId> {
         let constant = self.constant(vector);
         let (elem, _, _) = self.vector_shape(constant.ty)?;
         match &constant.kind {

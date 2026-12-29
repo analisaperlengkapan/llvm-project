@@ -4726,6 +4726,7 @@ impl Reader {
             let base = self.values.len() as u32;
             note_constant_type_ids(block, base, &mut self.old_type_ids.values);
         }
+        let first_value = self.values.len();
         self.values
             .extend(ids.iter().copied().map(ValueRef::Constant));
         for (index, (code, ty, record, type_index)) in records.iter().enumerate() {
@@ -4738,18 +4739,24 @@ impl Reader {
                 self.note_block_address(id, function, block);
             }
         }
-        self.fold_constant_slots(&ids)
+        for (slot, vector) in self.fold_constant_slots(&ids)? {
+            let index = (slot.raw() - ids[0].raw()) as usize;
+            self.values[first_value + index] = ValueRef::Constant(vector);
+        }
+        Ok(())
     }
 
     /// Folds the constants of a block, now that every slot is filled. The
-    /// slots in `ids` are consecutive.
-    fn fold_constant_slots(&mut self, ids: &[ConstId]) -> Result<()> {
+    /// slots in `ids` are consecutive. The answer has the slots that another
+    /// constant takes the place of.
+    fn fold_constant_slots(&mut self, ids: &[ConstId]) -> Result<llvm_rust_ir::LongVectors> {
         let (Some(first), Some(last)) = (ids.first(), ids.last()) else {
-            return Ok(());
+            return Ok(llvm_rust_ir::LongVectors::default());
         };
         let mut addresses = Vec::new();
         let targets = &self.block_address_targets;
-        self.module
+        let long = self
+            .module
             .fold_constant_slots(first.raw()..last.raw() + 1, |slot, source| {
                 // The block is not known yet: look for it for both.
                 if let Some(&target) = targets.get(&source) {
@@ -4760,7 +4767,7 @@ impl Reader {
         for (slot, (function, block)) in addresses {
             self.note_block_address(slot, function, block);
         }
-        Ok(())
+        Ok(long)
     }
 
     fn debug_metadata_opt(&mut self, bc_id: u64) -> Result<Option<MetadataId>> {
@@ -7478,7 +7485,12 @@ impl Reader {
                 self.note_block_address(id, function, block);
             }
         }
-        self.fold_constant_slots(&slots)?;
+        let long = self.fold_constant_slots(&slots)?;
+        if !long.is_empty() {
+            for id in &mut ids {
+                *id = *long.get(id).unwrap_or(id);
+            }
+        }
         Ok(ids)
     }
 
@@ -12419,6 +12431,53 @@ mod tests {
             "{:?}",
             kind(6)
         );
+    }
+
+    /// The slots of a long folded vector stand for one constant, for users in
+    /// the same block and for later ones.
+    #[test]
+    fn slots_share_a_long_folded_vector() {
+        let mut reader = test_reader(Vec::new());
+        let types = &mut reader.module.types;
+        let i32_ty = types.int(32);
+        let float_ty = types.float(llvm_rust_ir::FloatKind::Float);
+        let floats_ty = types.vector(float_ty, 300, false);
+        reader.types = vec![
+            i32_ty,
+            types.vector(i32_ty, 300, false),
+            floats_ty,
+            types.array(floats_ty, 2),
+        ];
+        let record = |code, operands: Vec<u64>| {
+            Item::Record(Record {
+                code,
+                operands: operands.into(),
+                blob: None,
+            })
+        };
+        let block = Block {
+            id: CONSTANTS_BLOCK,
+            code_len: 4,
+            items: vec![
+                // The array comes first: its elements have no value yet.
+                record(CST_SETTYPE, vec![3]),
+                record(CST_AGGREGATE, vec![1, 2]),
+                record(CST_SETTYPE, vec![2]),
+                record(CST_CE_CAST, vec![11, 1, 3]),
+                record(CST_CE_CAST, vec![11, 1, 3]),
+                record(CST_SETTYPE, vec![1]),
+                record(CST_DATA, (0..300).collect()),
+            ],
+        };
+        reader.read_constants(&block, true).expect("constants");
+        let vector = match reader.values[1..3] {
+            [ValueRef::Constant(first), ValueRef::Constant(second)] if first == second => first,
+            _ => panic!("two slots with one constant"),
+        };
+        let lanes = &reader.module.constant(vector).kind;
+        assert!(matches!(lanes, ConstKind::Aggregate(lanes) if lanes.len() == 300));
+        let array = &reader.module.constant(ConstId::from_raw(0)).kind;
+        assert_eq!(*array, ConstKind::Aggregate(vec![vector, vector]));
     }
 
     #[test]
