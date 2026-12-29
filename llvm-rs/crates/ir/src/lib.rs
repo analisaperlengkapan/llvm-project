@@ -59,8 +59,8 @@ pub use inst::{
 };
 pub use linkage::{Linkage, Visibility};
 pub use module::{
-    AttrGroupParts, CodeModel, Comdat, ComdatSelection, DebugInfoUpgrade, DllStorageClass,
-    GLOBAL_SANITIZE_ADDRESS_DYNINIT, GLOBAL_SANITIZE_ALL, GLOBAL_SANITIZE_MEMTAG,
+    AliaseeObject, AttrGroupParts, CodeModel, Comdat, ComdatSelection, DebugInfoUpgrade,
+    DllStorageClass, GLOBAL_SANITIZE_ADDRESS_DYNINIT, GLOBAL_SANITIZE_ALL, GLOBAL_SANITIZE_MEMTAG,
     GLOBAL_SANITIZE_NO_ADDRESS, GLOBAL_SANITIZE_NO_HWADDRESS, Global, GlobalId, GlobalKind,
     Metadata, MetadataId, MetadataOperand, Module, ModuleAsm, NamedMetadataList, ThreadLocal,
     UseListOrder, UseListTarget, canonicalize_data_layout, canonicalize_section_name,

@@ -224,6 +224,7 @@ entry:
     fn only_metadata_is_parsed_apart() {
         for (before, after) in [
             ("declare void @f()", "@h = global i32 0"),
+            ("declare void @f()", "; a\r@h = global i32 0"),
             ("declare void @f()", "@h = alias i32, ptr @f"),
             ("declare void @f()", "module asm \"x\""),
             ("declare void @f()", "%t = type { i32 }"),

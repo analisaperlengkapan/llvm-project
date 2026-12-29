@@ -17,13 +17,18 @@ pub fn buffer_name(path: Option<&str>) -> &str {
     }
 }
 
+/// Renders what `reportFatalUsageError` prints before it ends the program.
+pub fn render_fatal_usage(error: &Error) -> String {
+    format!("LLVM ERROR: {}\n", error.message)
+}
+
 /// Renders a source error as `prog: file:line:col: error: message` followed
 /// by the source line and the caret line. `program` is `argv[0]` as given.
 /// The result ends with a newline. It holds the bytes of the source line,
 /// which need not be UTF-8.
 pub fn render_source_error(program: &str, buffer: &str, source: &[u8], error: &Error) -> Vec<u8> {
     if error.kind == ErrorKind::FatalUsage {
-        return format!("LLVM ERROR: {}\n", error.message).into_bytes();
+        return render_fatal_usage(error).into_bytes();
     }
     let mut out = Vec::new();
     if !program.is_empty() {
@@ -48,7 +53,13 @@ pub fn render_source_error(program: &str, buffer: &str, source: &[u8], error: &E
         .iter()
         .filter(|&&byte| byte == b'\n')
         .count();
-    let column = offset - line_start;
+    // As in SourceMgr, a carriage return ends the line that is shown, but the
+    // column and the caret count from the last line feed.
+    let column = source[..offset]
+        .iter()
+        .rev()
+        .take_while(|&&byte| byte != b'\n')
+        .count();
     let message = &error.message;
     out.extend_from_slice(
         format!("{buffer}:{line_no}:{}: error: {message}\n", column + 1).as_bytes(),
@@ -130,6 +141,28 @@ mod tests {
             "<stdin>:1:10: error: use of undefined value '%x'\n\
              \x20       ret i32 %x\n\
              \x20               ^\n"
+        );
+    }
+
+    /// A carriage return ends the line that is shown, but not the one that
+    /// the column and the caret count from.
+    #[test]
+    fn columns_count_from_the_line_feed() {
+        let source = "define void @f() {\r  ret void\r}\r\t@g = global i32 x ; c\r\n";
+        let error = Error::parse_at("expected value token", Span::point(49));
+        assert_eq!(
+            rendered("llvm-as", "t.ll", source, &error),
+            "llvm-as: t.ll:1:50: error: expected value token\n\
+             \x20       @g = global i32 x ; c\n\
+             \x20                            ^\n"
+        );
+        let source = "@a = global i32 0\n; c\r%bad\r@h = global i32 0\n";
+        let error = Error::parse_at("expected '=' after name", Span::point(27));
+        assert_eq!(
+            rendered("llvm-as", "t.ll", source, &error),
+            "llvm-as: t.ll:2:10: error: expected '=' after name\n\
+             @h = global i32 0\n\
+             \x20        ^\n"
         );
     }
 

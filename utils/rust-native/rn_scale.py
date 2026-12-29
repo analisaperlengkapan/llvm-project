@@ -502,6 +502,22 @@ def metadata_nodes(n):
     return s + "".join(f"!{k} = !{{i32 {k}}}\n" for k in range(n))
 
 
+@shape(4000)
+def metadata_on_one_line(n):
+    # A reader that looks for the end of the line at each definition reads
+    # all those after it.
+    s = "!n = !{" + ", ".join(f"!{k}" for k in range(n)) + "} "
+    return s + " ".join(f"!{k} = !{{i32 {k}}}" for k in range(n)) + "\n"
+
+
+@shape(4000)
+def metadata_lines_end_with_carriage_returns(n):
+    # As above, when it takes only a line feed for the end of a line. Every
+    # other definition is equal to the one before it.
+    s = "!n = !{" + ", ".join(f"!{k}" for k in range(n)) + "}\r"
+    return s + "".join(f"!{k} = !{{i32 {k // 2}}}\r" for k in range(n)) + "\n"
+
+
 @shape(2000)
 def self_referential_metadata(n):
     # Every node points at itself. The canonicalizer must not look for an
@@ -907,6 +923,71 @@ def dbg_addr_wide_expression(n):
     s += '!7 = !DILocalVariable(name: "p", arg: 1, scope: !4, file: !1, line: 1, type: !6)\n'
     s += f"!8 = !DIExpression({expr})\n"
     return s + "!9 = !DILocation(line: 1, column: 1, scope: !4)\n"
+
+
+SUMMARY_FLAGS = (
+    "flags: (linkage: external, visibility: default, notEligibleToImport: 0, "
+    "live: 0, dsoLocal: 0, canAutoHide: 0, importType: definition, "
+    "noRenameOnPromotion: 0)"
+)
+
+
+def summary_variable(number, name):
+    return (
+        f'^{number} = gv: (name: "{name}", summaries: (variable: (module: ^0, '
+        f"{SUMMARY_FLAGS}, varFlags: (readonly: 0, writeonly: 0, constant: 0))))\n"
+    )
+
+
+SUMMARY_MODULE = '^0 = module: (path: "m.o", hash: (0, 0, 0, 0, 0))\n'
+
+
+@shape(4000)
+def summary_types(n):
+    # A summary with n types of each kind, all of which one function names.
+    tests = ", ".join(f"^{k + 3}" for k in range(2 * n))
+    s = "@v = global i32 0\ndefine void @f() {\n  ret void\n}\n" + SUMMARY_MODULE
+    s += summary_variable(1, "v")
+    s += f'^2 = gv: (name: "f", summaries: (function: (module: ^0, {SUMMARY_FLAGS}, '
+    s += f"insts: 1, typeIdInfo: (typeTests: ({tests})))))\n"
+    s += "".join(
+        f'^{k + 3} = typeid: (name: "t{k}", summary: (typeTestRes: '
+        "(kind: allOnes, sizeM1BitWidth: 7)))\n"
+        for k in range(n)
+    )
+    return s + "".join(
+        f'^{k + n + 3} = typeidCompatibleVTable: (name: "v{k}", '
+        "summary: ((offset: 16, ^1)))\n"
+        for k in range(n)
+    )
+
+
+@shape(4000)
+def summary_numbers_given_again(n):
+    # One number for n variables and one for n types; each entry of a function
+    # refers to both, so finding what it means must not search the others.
+    s = "".join(f"@v{k} = global i32 0\n" for k in range(n))
+    s += "".join(f"define void @f{k}() {{\n  ret void\n}}\n" for k in range(n))
+    s += SUMMARY_MODULE
+    for k in range(n):
+        s += summary_variable(1, f"v{k}")
+        s += f'^{k + 3} = gv: (name: "f{k}", summaries: (function: (module: ^0, '
+        s += f"{SUMMARY_FLAGS}, insts: 1, refs: (^1), "
+        s += "typeIdInfo: (typeTests: (^2)))))\n"
+        s += f'^2 = typeidCompatibleVTable: (name: "t{k}", summary: ((offset: 16, ^1)))\n'
+    return s
+
+
+@shape(4000)
+def summary_entries_by_guid(n):
+    # One function calls n functions that the module does not have, and refers
+    # to n more: each is an entry with only a GUID, with a number of its own.
+    s = "define void @f() {\n  ret void\n}\n" + SUMMARY_MODULE
+    s += "".join(f"^{k + 1} = gv: (guid: {k + 5})\n" for k in range(2 * n))
+    calls = ", ".join(f"(callee: ^{k + 1})" for k in range(n))
+    refs = ", ".join(f"^{k + n + 1}" for k in range(n))
+    s += f'^{2 * n + 1} = gv: (name: "f", summaries: (function: (module: ^0, '
+    return s + f"{SUMMARY_FLAGS}, insts: 1, calls: ({calls}), refs: ({refs}))))\n"
 
 
 @shape(4000)
@@ -1707,6 +1788,30 @@ def nested_metadata(n):
         '!llvm.dbg.cu = !{!6}\n!llvm.module.flags = !{!8}\n'
         '!8 = !{i32 2, !"Debug Info Version", i32 3}\n'
     )
+
+
+@shape(1000, rust_only=True)
+def metadata_above_merged_nodes(n):
+    """Two equal chains of N nodes that differ only in how the last expression
+    is written, and N equal pairs of tuples above equal types."""
+    s = ""
+    for first, end in ((0, "DW_OP_deref "), (n + 1, "DW_OP_deref")):
+        for k in range(first, first + n):
+            s += (
+                f"!{k} = !{{!{k + 1}}}\n" if (k - first) % 2
+                else f"!{k} = !GenericDINode(tag: 3, operands: {{!{k + 1}}})\n"
+            )
+        s += f"!{first + n} = !{{!DIExpression({end})}}\n"
+    pairs = range(2 * n + 2, 8 * n + 2, 3)
+    for k in pairs:
+        s += (
+            f"!{k} = !{{!{k + 1}}}\n"
+            f"!{k + 1} = !DIDerivedType(tag: DW_TAG_pointer_type, baseType: !{k + 2})\n"
+            f'!{k + 2} = !DIBasicType(name: "t{(k - pairs.start) // 6}")\n'
+        )
+    s += f"!named = !{{!0, !{n + 1}}}\n"
+    s += "!pairs = !{" + ", ".join(f"!{k}" for k in pairs) + "}\n"
+    return s
 
 
 @shape(4000, rust_only=True)

@@ -849,6 +849,40 @@ needs no test.
 - **Reason:** ADR-0010 exception 3.
 - **Upstream:** not reported yet. Found in the review of the older differences.
 
+## D-0043: module summaries that LLParser or the writer asserts on
+
+- **Input:** `llvm-as` on a summary in which
+  - two `typeidCompatibleVTable` entries have one name, and the globals of the
+    first have their entries later;
+  - an entry is `gv: (guid: 0)`;
+  - two lists of a `typeIdInfo` use a type that is defined later;
+  - `flags` has bits above `0xfff`;
+  - a variable that is defined has no summary, while another global has one;
+  - the references of a variable or a `typeidCompatibleVTable` lead to an entry
+    with only a GUID;
+  - an alias has no summary, or its `aliasee` is an entry without one;
+  - two globals of different kinds share a GUID, as `@f` and `@"\01f"` do.
+
+  And `llvm-dis` on a summary that names an ifunc.
+- **C++** (oracle at upstream b2a02fa0943d, assertions on): the second entry
+  makes the vector of the type grow, which leaves the pointers to its forward
+  references dangling, and `addGlobalValueToIndex` fails the assertion
+  `Forward referenced ValueInfo expected to be empty`; the lists do the same to
+  `Forward referenced type id GUID expected to be 0`. It takes the GUID 0 for
+  none, and fails `!Name.empty()`. `setFlags` fails `Flags <= 0xfff`. The writer
+  fails `V.isDeclaration()` for the variable, and asks for the number of a null
+  value for the references. An alias without a summary fails `GlobalValue not
+  found in index`, an aliasee without one `Aliasee must be a definition`. For a
+  shared GUID, the writer casts the summary of one global to the kind of the
+  other. The index of `llvm-dis` has no entry for an ifunc, and
+  `getValueInfoFromValueId` asserts that it finds one.
+- **Rust:** reads and writes them. The second entry adds to the first, as it
+  does in C++ when the globals have their entries before. A GUID that no name
+  goes with gets a `FS_VALUE_GUID` record, as it does for the references of a
+  function. An ifunc that a summary names gets an entry.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in the reviews of the `roundtrip` fixes.
+
 ## D-0044: a label as metadata
 
 - **Input:** `llvm-as` on `call void @g(metadata !DIArgList(label %a))`, on
@@ -859,6 +893,19 @@ needs no test.
 - **Rust:** rejects the module: `a label cannot be metadata`.
 - **Reason:** ADR-0010 exception 1.
 - **Upstream:** not reported yet. Found in the review of the older differences.
+
+## D-0045: the order of more than 16 references of a function summary
+
+- **Input:** `llvm-as` on a function summary with more than 16 `refs`.
+- **C++:** `parseOptionalRefs` sorts them by kind (plain, `readonly`,
+  `writeonly`) with `llvm::sort`. That is `std::sort`, which may move equal
+  elements: what comes out depends on the C++ library that LLVM was built with.
+  libstdc++, which the oracle uses, moves them when there are more than 16.
+- **Rust:** keeps the order of the text within each kind, as libstdc++ does for
+  up to 16.
+- **Reason:** the order has no meaning, and C++ LLVM does not define it, so there
+  is no output to match. None of the exceptions of ADR-0010 names this case.
+- **Upstream:** nothing to report.
 
 ## D-0046: the address of a numbered block after its function
 
@@ -930,6 +977,7 @@ needs no test.
   operand must have integer or pointer type`.
 - **Reason:** ADR-0010 exception 1.
 - **Upstream:** not reported yet. Found in the review of the older differences.
+
 
 ## Closed
 
