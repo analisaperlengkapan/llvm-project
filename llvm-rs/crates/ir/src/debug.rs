@@ -1262,7 +1262,7 @@ fn wide_bit_length(limbs: [u64; 3]) -> u32 {
     0
 }
 
-fn wide_negate(mut limbs: [u64; 3]) -> [u64; 3] {
+pub(crate) fn wide_negate(mut limbs: [u64; 3]) -> [u64; 3] {
     let mut carry = 1u64;
     for limb in &mut limbs {
         let (value, overflow) = (!*limb).overflowing_add(carry);

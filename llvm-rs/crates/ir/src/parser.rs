@@ -1551,7 +1551,12 @@ enum TokenKind<'a> {
     AttrGroup(u32),
     DbgRecord(Cow<'a, str>),
     Ident(Cow<'a, str>),
+    /// An integer, in two's complement. `Token::negative` tells whether it is
+    /// signed.
     Int(u128),
+    /// An integer of more than 128 bits, or a hexadecimal zero, which has the
+    /// width of its digits: see [`apsint`].
+    WideInt(&'a str),
     Float(Cow<'a, str>),
     Str(Cow<'a, [u8]>),
     CStr(Cow<'a, [u8]>),
@@ -1611,9 +1616,7 @@ impl<'a> Lexer<'a> {
                 // As in LLLexer, a line end is white space.
                 b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
                 b';' => {
-                    while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
-                        self.pos += 1;
-                    }
+                    self.read_bytes_while(|byte| byte != b'\n');
                 }
                 b'/' if self.peek_byte_at(1) == Some(b'*') => {
                     self.pos += 2;
@@ -1637,13 +1640,20 @@ impl<'a> Lexer<'a> {
                         let bytes = self.read_quoted(start + 1, "string constant")?;
                         return Ok(Some(self.token(TokenKind::MetaStr(bytes), start)));
                     }
-                    let name = if self.peek_byte().is_some_and(|byte| byte.is_ascii_digit()) {
+                    let is_number = self.peek_byte().is_some_and(|byte| byte.is_ascii_digit());
+                    let name = if is_number {
                         self.read_while(|byte| byte.is_ascii_digit())
                     } else {
                         self.read_while(is_metadata_name_char)
                     };
-                    if name.is_empty() {
-                        return Ok(Some(self.token(TokenKind::Punct('!'), start)));
+                    // A number may go on, as in `!0x1`: it is read apart.
+                    if name.is_empty() || is_number && self.peek_byte().is_some_and(is_ident_char) {
+                        self.pos = start + 1;
+                        let kind = match self.read_string_apart() {
+                            Some(bytes) => TokenKind::MetaStr(bytes),
+                            None => TokenKind::Punct('!'),
+                        };
+                        return Ok(Some(self.token(kind, start)));
                     }
                     return Ok(Some(self.meta_token(Cow::Borrowed(name), start)));
                 }
@@ -1693,28 +1703,12 @@ impl<'a> Lexer<'a> {
                     self.pos += 1;
                     return Ok(Some(self.token(TokenKind::Punct(byte as char), start)));
                 }
-                b'.' if self.bytes[self.pos..].starts_with(b"...") => {
-                    self.pos += 3;
-                    return Ok(Some(self.token(TokenKind::Ellipsis, start)));
+                b'a'..=b'z' | b'A'..=b'Z' | b'_' => return self.read_word(start).map(Some),
+                b'0'..=b'9' => return self.read_number(start).map(Some),
+                b'-' if self.peek_byte_at(1).is_some_and(|b| b.is_ascii_digit()) => {
+                    return self.read_number(start).map(Some);
                 }
-                b'-' | b'+' if self.peek_byte_at(1).is_some_and(|b| b.is_ascii_digit()) => {
-                    return Ok(Some(self.read_number(start)?));
-                }
-                b'+' if self
-                    .peek_byte_at(1)
-                    .is_some_and(|b| b.is_ascii_alphabetic()) =>
-                {
-                    self.pos += 1;
-                    let rest_start = self.pos;
-                    self.read_while(is_ident_char);
-                    let text = Cow::Owned(format!("+{}", &self.source[rest_start..self.pos]));
-                    return Ok(Some(self.token(TokenKind::Ident(text), start)));
-                }
-                b'0'..=b'9' => return Ok(Some(self.read_number(start)?)),
-                b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'.' | b'-' => {
-                    let ident = Cow::Borrowed(self.read_while(is_ident_char));
-                    return Ok(Some(self.token(TokenKind::Ident(ident), start)));
-                }
+                b'-' | b'+' | b'.' => return self.read_signed(start).map(Some),
                 _ => {
                     self.pos += 1;
                     return Ok(Some(self.token(TokenKind::Invalid, start)));
@@ -1753,20 +1747,15 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    #[inline(always)]
     fn sigil_token(&self, kind: TokenKind<'a>, start: usize) -> Token<'a> {
-        let quoted = self.bytes.get(start + 1) == Some(&b'"');
-        let numeric = !quoted
-            && match &kind {
-                TokenKind::Local(name) | TokenKind::Global(name) => {
-                    !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit())
-                }
-                _ => false,
-            };
+        // A name that starts with a digit has only digits.
+        let first = self.bytes.get(start + 1).copied().unwrap_or(0);
         Token {
             kind,
             span: Span::new(start, self.pos),
-            quoted,
-            numeric,
+            quoted: first == b'"',
+            numeric: first.is_ascii_digit(),
             negative: false,
         }
     }
@@ -1806,16 +1795,22 @@ impl<'a> Lexer<'a> {
         self.bytes.get(self.pos + offset).copied()
     }
 
+    /// Moves past the bytes that `predicate` holds for.
     #[inline(always)]
-    fn read_while(&mut self, predicate: impl Fn(u8) -> bool) -> &'a str {
-        let start = self.pos;
+    fn read_bytes_while(&mut self, predicate: impl Fn(u8) -> bool) {
         let bytes = self.bytes;
-        let mut pos = start;
+        let mut pos = self.pos;
         while pos < bytes.len() && predicate(bytes[pos]) {
             pos += 1;
         }
         self.pos = pos;
-        &self.source[start..pos]
+    }
+
+    #[inline(always)]
+    fn read_while(&mut self, predicate: impl Fn(u8) -> bool) -> &'a str {
+        let start = self.pos;
+        self.read_bytes_while(predicate);
+        &self.source[start..self.pos]
     }
 
     /// The name after a `%` or `@`: `LLLexer::LexVar`.
@@ -1843,12 +1838,20 @@ impl<'a> Lexer<'a> {
         if digits.len() < 10 || digits.parse::<u32>().is_ok() {
             return Cow::Borrowed(digits);
         }
-        let (message, value) = match digits.parse::<u64>() {
-            Ok(value) => ("invalid value number (too large)", value as u32),
-            Err(_) => ("constant bigger than 64 bits detected", 0),
+        // As in C++, this does not see every number that is too large.
+        let value = digits.bytes().try_fold(0u64, |value, byte| {
+            let next = value.wrapping_mul(10).wrapping_add(u64::from(byte - b'0'));
+            (next >= value).then_some(next)
+        });
+        let message = match value {
+            Some(value) if u32::try_from(value).is_ok() => None,
+            Some(_) => Some("invalid value number (too large)"),
+            None => Some("constant bigger than 64 bits detected"),
         };
-        self.number_error = Some(Error::parse_at(message, Span::new(start, self.pos)));
-        Cow::Owned(value.to_string())
+        if let Some(message) = message {
+            self.set_number_error(message, start);
+        }
+        Cow::Owned((value.unwrap_or(0) as u32).to_string())
     }
 
     fn read_quoted_name(&mut self, start: usize, what: &str) -> Result<Cow<'a, str>> {
@@ -1896,55 +1899,361 @@ impl<'a> Lexer<'a> {
         ))
     }
 
+    /// The string that belongs to the `!` or the `c` just read, which are
+    /// tokens of their own in C++: white space may be between them. `None` if
+    /// something else follows, or a string without an end.
+    #[cold]
+    fn read_string_apart(&mut self) -> Option<Cow<'a, [u8]>> {
+        let end = self.pos;
+        while let Some(byte) = self.peek_byte() {
+            match byte {
+                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+                b';' => self.read_bytes_while(|byte| byte != b'\n'),
+                b'/' if self.peek_byte_at(1) == Some(b'*') => {
+                    let start = self.pos;
+                    self.pos += 2;
+                    if self.skip_block_comment(start).is_err() {
+                        break;
+                    }
+                }
+                b'"' => match self.read_quoted(self.pos, "string constant") {
+                    Ok(bytes) => return Some(bytes),
+                    Err(_) => break,
+                },
+                _ => break,
+            }
+        }
+        self.pos = end;
+        None
+    }
+
+    /// `LLLexer::LexIdentifier`: a label takes every [`is_ident_char`], but
+    /// another word ends where it can: `i32-1` is `i32` and `-1`.
+    #[inline(always)]
+    fn read_word(&mut self, start: usize) -> Result<Token<'a>> {
+        self.read_bytes_while(is_word_char);
+        let is_label = match self.peek_byte() {
+            Some(b':') => true,
+            Some(b'-' | b'.' | b'$') => self.at_label_tail(),
+            _ => false,
+        };
+        if is_label {
+            self.read_bytes_while(is_ident_char);
+        } else {
+            match self.bytes[start..self.pos] {
+                [b'i' | b'b', b'0'..=b'9', ..] => self.read_bit_width(start)?,
+                [first @ (b'u' | b's' | b'f'), b'0', b'x', ..] => {
+                    if let Some(kind) = self.read_hex_word(start) {
+                        let mut token = self.token(kind, start);
+                        token.negative = first == b's';
+                        return Ok(token);
+                    }
+                }
+                [b'c'] => {
+                    if let Some(bytes) = self.read_string_apart() {
+                        return Ok(self.token(TokenKind::CStr(bytes), start));
+                    }
+                }
+                // `cc10` is `cc` and `10`.
+                [b'c', b'c', ref rest @ ..] if rest != b"c" => self.pos = start + 2,
+                _ => {}
+            }
+        }
+        let word = Cow::Borrowed(&self.source[start..self.pos]);
+        Ok(self.token(TokenKind::Ident(word), start))
+    }
+
+    /// The digits of `i32` or `b8`, which end the word.
+    #[inline(always)]
+    fn read_bit_width(&mut self, start: usize) -> Result<()> {
+        if matches!(
+            self.bytes[start..self.pos],
+            [b'i', b'1' | b'8'] | [b'i', b'3', b'2'] | [b'i', b'6', b'4']
+        ) {
+            return Ok(());
+        }
+        let mut bits = 0u32;
+        self.pos = start + 1;
+        while let Some(byte @ b'0'..=b'9') = self.peek_byte() {
+            bits = bits
+                .saturating_mul(10)
+                .saturating_add(u32::from(byte - b'0'));
+            self.pos += 1;
+        }
+        if valid_bit_width(bits) {
+            return Ok(());
+        }
+        Err(Error::parse_at(
+            "bitwidth for integer or byte type out of range",
+            Span::new(start, self.pos),
+        ))
+    }
+
+    /// `isLabelTail`: whether a colon follows the rest of a label.
+    fn at_label_tail(&self) -> bool {
+        self.bytes[self.pos..]
+            .iter()
+            .find(|byte| !is_ident_char(**byte))
+            == Some(&b':')
+    }
+
+    /// The number that `word` is: `[us]0x` and an integer, or `f0x` and the
+    /// bits of a floating-point value.
+    #[cold]
+    fn read_hex_word(&mut self, start: usize) -> Option<TokenKind<'a>> {
+        let word = &self.source[start..self.pos];
+        let digits = &word[3..];
+        if !digits.starts_with(|first: char| first.is_ascii_hexdigit()) {
+            return None;
+        }
+        if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            self.pos = start + 3;
+            return Some(TokenKind::Invalid);
+        }
+        if word.starts_with('f') {
+            return Some(TokenKind::Float(Cow::Borrowed(word)));
+        }
+        let value = match u128::from_str_radix(digits, 16) {
+            Ok(value) if value != 0 => value,
+            _ => return Some(TokenKind::WideInt(word)),
+        };
+        // `s0x7` has three bits, and all are set: it is -1.
+        let unused = value.leading_zeros();
+        Some(TokenKind::Int(if word.starts_with('s') {
+            ((value << unused) as i128 >> unused) as u128
+        } else {
+            value
+        }))
+    }
+
+    /// `LLLexer::LexDigitOrNegative`, at a digit or at a `-` before one.
     #[inline(always)]
     fn read_number(&mut self, start: usize) -> Result<Token<'a>> {
-        let bytes = self.bytes;
-        let mut pos = start;
+        let negative = self.bytes[start] == b'-';
+        let first = start + usize::from(negative);
+        let mut pos = first;
         let mut value = 0u64;
-        let mut decimal = true;
-        while pos < bytes.len() && is_number_char(bytes[pos]) {
-            if bytes[pos] == b'/' && bytes.get(pos + 1) == Some(&b'*') {
-                break;
-            }
-            let byte = bytes[pos];
-            if decimal {
-                if byte.is_ascii_digit() {
-                    match value
-                        .checked_mul(10)
-                        .and_then(|value| value.checked_add(u64::from(byte - b'0')))
-                    {
-                        Some(next) => value = next,
-                        None => decimal = false,
-                    }
-                } else {
-                    decimal = false;
-                }
-            }
+        while let Some(byte @ b'0'..=b'9') = self.bytes.get(pos) {
+            value = value.wrapping_mul(10).wrapping_add(u64::from(byte - b'0'));
             pos += 1;
         }
         self.pos = pos;
-        let text = &self.source[start..pos];
-        let kind = if decimal {
-            TokenKind::Int(u128::from(value))
-        } else if is_float_literal(text) {
-            TokenKind::Float(Cow::Borrowed(text))
-        } else if text.starts_with('+') {
-            // LLLexer::LexPositive reads a floating-point constant only.
-            TokenKind::Ident(Cow::Borrowed(text))
-        } else {
-            match parse_int_literal(text) {
-                Some(value) => TokenKind::Int(value),
-                None => TokenKind::Ident(Cow::Borrowed(text)),
+        if self
+            .peek_byte()
+            .is_some_and(|byte| is_ident_char(byte) || byte == b':')
+            && let Some(token) = self.read_number_tail(start)?
+        {
+            return Ok(token);
+        }
+        let value = u128::from(value);
+        let kind = if pos - first > 19 {
+            let text = &self.source[start..pos];
+            match text[first - start..].parse::<u128>() {
+                Ok(value) if negative => TokenKind::Int(value.wrapping_neg()),
+                Ok(value) => TokenKind::Int(value),
+                Err(_) => TokenKind::WideInt(text),
             }
+        } else if negative {
+            TokenKind::Int(value.wrapping_neg())
+        } else {
+            TokenKind::Int(value)
         };
-        let negative = text.starts_with('-')
-            || (matches!(kind, TokenKind::Int(value) if value > i128::MAX as u128)
-                && text
-                    .strip_prefix(['s', 'S'])
-                    .is_some_and(|rest| rest.starts_with("0x") || rest.starts_with("0X")));
         let mut token = self.token(kind, start);
         token.negative = negative;
         Ok(token)
+    }
+
+    /// What digits before a character of a label start, if no integer.
+    #[cold]
+    fn read_number_tail(&mut self, start: usize) -> Result<Option<Token<'a>>> {
+        let digits = &self.source[start..self.pos];
+        if self.peek_byte() == Some(b':') && !digits.starts_with('-') {
+            // The number of a label, which names it as `%1` does.
+            self.pos = start;
+            let number = self.read_id(start).parse().unwrap_or(0);
+            return Ok(Some(self.token(TokenKind::Int(number), start)));
+        }
+        if self.at_label_tail() {
+            self.pos = start;
+            let label = Cow::Borrowed(self.read_while(is_ident_char));
+            return Ok(Some(self.token(TokenKind::Ident(label), start)));
+        }
+        if self.peek_byte() != Some(b'.') {
+            let rest = &self.bytes[start..];
+            return if rest.starts_with(b"0x") {
+                self.read_hex_float(start).map(Some)
+            } else if rest.starts_with(b"-0x") {
+                self.read_float_word(start).map(Some)
+            } else {
+                Ok(None)
+            };
+        }
+        Ok(Some(self.read_fraction(start)))
+    }
+
+    /// A decimal floating-point literal, from its `.`.
+    fn read_fraction(&mut self, start: usize) -> Token<'a> {
+        self.pos += 1;
+        self.read_while(|byte| byte.is_ascii_digit());
+        if matches!(self.peek_byte(), Some(b'e' | b'E')) {
+            let sign = matches!(self.peek_byte_at(1), Some(b'+' | b'-'));
+            let digits = 1 + usize::from(sign);
+            if self
+                .peek_byte_at(digits)
+                .is_some_and(|byte| byte.is_ascii_digit())
+            {
+                self.pos += digits;
+                self.read_while(|byte| byte.is_ascii_digit());
+            }
+        }
+        self.float_token(start)
+    }
+
+    fn float_token(&self, start: usize) -> Token<'a> {
+        let text = Cow::Borrowed(&self.source[start..self.pos]);
+        self.token(TokenKind::Float(text), start)
+    }
+
+    /// The byte at `start`, which no token starts with.
+    fn invalid_token(&mut self, start: usize) -> Token<'a> {
+        self.pos = start + 1;
+        self.token(TokenKind::Invalid, start)
+    }
+
+    /// What starts with a `.`, with a `+`, or with a `-` that has no digit
+    /// after it: `LLLexer::LexPositive` and the rest of `LexDigitOrNegative`.
+    #[cold]
+    fn read_signed(&mut self, start: usize) -> Result<Token<'a>> {
+        let sign = self.bytes[start];
+        if sign != b'+' && self.at_label_tail() {
+            let label = Cow::Borrowed(self.read_while(is_ident_char));
+            return Ok(self.token(TokenKind::Ident(label), start));
+        }
+        if sign == b'.' {
+            if self.bytes[start..].starts_with(b"...") {
+                self.pos += 3;
+                return Ok(self.token(TokenKind::Ellipsis, start));
+            }
+            return Ok(self.invalid_token(start));
+        }
+        if sign == b'+' && self.peek_byte_at(1).is_some_and(|b| b.is_ascii_digit()) {
+            self.pos += 1;
+            self.read_while(|byte| byte.is_ascii_digit());
+            return match self.peek_byte() {
+                Some(b'x') => self.read_float_word(start),
+                Some(b'.') => Ok(self.read_fraction(start)),
+                _ => Ok(self.invalid_token(start)),
+            };
+        }
+        self.read_float_word(start)
+    }
+
+    /// `LLLexer::LexFloatStr`: a special value, or a hexadecimal literal with
+    /// a `.`, after a sign or none.
+    fn read_float_word(&mut self, start: usize) -> Result<Token<'a>> {
+        self.pos = start + usize::from(matches!(self.bytes[start], b'+' | b'-'));
+        if self.peek_byte() != Some(b'0') {
+            let word = self.read_while(is_ident_char);
+            if matches!(word, "inf" | "qnan") {
+                return Ok(self.float_token(start));
+            }
+            let mut message = "bad payload format for nan literal";
+            if matches!(word, "nan" | "snan") && self.peek_byte() == Some(b'(') {
+                self.pos += 1;
+                let payload = self.read_while(|byte| byte != b')' && byte != 0);
+                if self.peek_byte() == Some(b')') {
+                    self.pos += 1;
+                    // C++ crashes for other characters after the `0x`.
+                    if payload
+                        .strip_prefix("0x")
+                        .is_some_and(|digits| digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                    {
+                        return Ok(self.float_token(start));
+                    }
+                } else {
+                    message = "unclosed nan literal";
+                }
+            }
+            return Err(Error::parse_at(message, Span::new(start, start + 1)));
+        }
+        self.pos += 1;
+        if self.peek_byte() != Some(b'x') {
+            return Ok(self.invalid_token(start));
+        }
+        self.pos += 1;
+        if self.read_while(|byte| byte.is_ascii_hexdigit()).is_empty()
+            || self.peek_byte() != Some(b'.')
+        {
+            return Ok(self.invalid_token(start));
+        }
+        self.pos += 1;
+        self.read_while(|byte| byte.is_ascii_hexdigit());
+        if !matches!(self.peek_byte(), Some(b'p' | b'P')) {
+            return Ok(self.invalid_token(start));
+        }
+        self.pos += 1;
+        if matches!(self.peek_byte(), Some(b'+' | b'-')) {
+            self.pos += 1;
+        }
+        self.read_while(|byte| byte.is_ascii_digit());
+        Ok(self.float_token(start))
+    }
+
+    /// `LLLexer::Lex0x`: the bits of a floating-point value after a `0x`, and
+    /// after a letter for the types other than double.
+    fn read_hex_float(&mut self, start: usize) -> Result<Token<'a>> {
+        self.pos = start + 2;
+        let letter = self
+            .peek_byte()
+            .filter(|byte| matches!(byte, b'K' | b'L' | b'M' | b'H' | b'R'));
+        self.pos += usize::from(letter.is_some());
+        let digits = self.read_while(|byte| byte.is_ascii_hexdigit());
+        if digits.is_empty() {
+            return Ok(self.invalid_token(start));
+        }
+        if self.peek_byte() == Some(b'.') {
+            return self.read_float_word(start);
+        }
+        let limit = match letter {
+            Some(b'K') => 20,
+            Some(b'L' | b'M') => 32,
+            _ => 16,
+        };
+        let mut text = Cow::Borrowed(&self.source[start..self.pos]);
+        if limit == 16 {
+            // As in C++, this does not see every number that is too large.
+            let value = digits.bytes().try_fold(0u64, |value, byte| {
+                let next = value
+                    .wrapping_mul(16)
+                    .wrapping_add(u64::from(hex_digit(byte)?));
+                (next >= value).then_some(next)
+            });
+            if value.is_none() {
+                self.set_number_error("constant bigger than 64 bits detected", start);
+            }
+            let value = value.unwrap_or(0);
+            if let Some(letter) = letter
+                && value > 0xffff
+            {
+                let name = if letter == b'H' { "half" } else { "bfloat" };
+                return Err(Error::parse_at(
+                    format!("hexadecimal constant too large for {name} (16-bit)"),
+                    Span::new(start, self.pos),
+                ));
+            }
+            if digits.len() > limit {
+                let letter = letter.map_or("", |_| &text[2..3]);
+                text = Cow::Owned(format!("0x{letter}{value:X}"));
+            }
+        } else if digits.len() > limit {
+            self.set_number_error("constant bigger than 128 bits detected", start);
+            text = Cow::Borrowed(&self.source[start..start + 3 + limit]);
+        }
+        Ok(self.token(TokenKind::Float(text), start))
+    }
+
+    fn set_number_error(&mut self, message: &str, start: usize) {
+        self.number_error = Some(Error::parse_at(message, Span::new(start, self.pos)));
     }
 }
 
@@ -1952,30 +2261,12 @@ fn is_ident_char(byte: u8) -> bool {
     IDENT_CHAR[byte as usize]
 }
 
-fn is_number_char(byte: u8) -> bool {
-    !matches!(
-        byte,
-        b' ' | b'\t'
-            | b'\r'
-            | b'\n'
-            | b','
-            | b'('
-            | b')'
-            | b'['
-            | b']'
-            | b'{'
-            | b'}'
-            | b'<'
-            | b'>'
-            | b'='
-            | b':'
-            | b';'
-            | b'!'
-            | b'|'
-    )
+/// Whether a word that is no label may have `byte` in it.
+fn is_word_char(byte: u8) -> bool {
+    WORD_CHAR[byte as usize]
 }
 
-const fn build_ident_table() -> [bool; 256] {
+const fn build_ident_table(label: bool) -> [bool; 256] {
     let mut table = [false; 256];
     let mut byte = 0usize;
     while byte < 256 {
@@ -1983,86 +2274,18 @@ const fn build_ident_table() -> [bool; 256] {
         table[byte] = (ch >= b'a' && ch <= b'z')
             || (ch >= b'A' && ch <= b'Z')
             || (ch >= b'0' && ch <= b'9')
-            || matches!(ch, b'_' | b'.' | b'$' | b'-');
+            || ch == b'_'
+            || (label && matches!(ch, b'.' | b'$' | b'-'));
         byte += 1;
     }
     table
 }
 
-const IDENT_CHAR: [bool; 256] = build_ident_table();
+const IDENT_CHAR: [bool; 256] = build_ident_table(true);
+const WORD_CHAR: [bool; 256] = build_ident_table(false);
 
 fn is_metadata_name_char(byte: u8) -> bool {
     byte == b'\\' || IDENT_CHAR[byte as usize]
-}
-
-fn is_float_literal(text: &str) -> bool {
-    if text.starts_with("u0x") || text.starts_with("s0x") {
-        return false;
-    }
-    if text.starts_with("0x") {
-        return true;
-    }
-    text.bytes().any(|byte| matches!(byte, b'.' | b'e' | b'E'))
-}
-
-fn parse_int_literal(text: &str) -> Option<u128> {
-    if text.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-        let mut value = 0u64;
-        let mut decimal = true;
-        for byte in text.bytes() {
-            if !byte.is_ascii_digit() {
-                decimal = false;
-                break;
-            }
-            match value
-                .checked_mul(10)
-                .and_then(|value| value.checked_add(u64::from(byte - b'0')))
-            {
-                Some(next) => value = next,
-                None => {
-                    decimal = false;
-                    break;
-                }
-            }
-        }
-        if decimal {
-            return Some(u128::from(value));
-        }
-    }
-    let (negative, rest) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text),
-    };
-    let (signed_hex, hex) = if let Some(hex) = rest
-        .strip_prefix("s0x")
-        .or_else(|| rest.strip_prefix("S0x"))
-    {
-        (true, Some(hex))
-    } else if let Some(hex) = rest
-        .strip_prefix("u0x")
-        .or_else(|| rest.strip_prefix("U0x"))
-    {
-        (false, Some(hex))
-    } else {
-        (false, None)
-    };
-    let mut value = if let Some(hex) = hex {
-        u128::from_str_radix(hex, 16).ok()?
-    } else {
-        rest.parse::<u128>().ok()?
-    };
-    if signed_hex {
-        // LLVM's `s0x` literals are signed at their significant bit width.
-        let bits = (128 - value.leading_zeros()).max(1);
-        if bits < 128 && value & (1u128 << (bits - 1)) != 0 {
-            value = value.wrapping_sub(1u128 << bits);
-        }
-    }
-    Some(if negative {
-        (!value).wrapping_add(1)
-    } else {
-        value
-    })
 }
 
 fn parse_hex_float_parts(rest: &str) -> Option<(u128, i32, bool)> {
@@ -2834,62 +3057,141 @@ fn hex_digit(byte: u8) -> Option<u8> {
     }
 }
 
+/// The bits of a floating-point literal, in the words of LLParser if `kind`
+/// cannot hold it.
 pub(crate) fn parse_float_bits(text: &str, kind: FloatKind) -> Option<u128> {
+    parse_float_literal(text, kind).ok()
+}
+
+/// Whether a literal is `lltok::APFloat`: the bits of a double.
+fn is_double_bits(text: &str) -> bool {
+    text.strip_prefix("0x")
+        .is_some_and(|digits| digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+fn parse_float_literal(text: &str, kind: FloatKind) -> core::result::Result<u128, &'static str> {
+    if is_double_bits(text) {
+        let bits = u64::from_str_radix(&text[2..], 16).unwrap_or(0);
+        return convert_double_bits(bits, kind);
+    }
+    if let Some((width, bits)) = parse_float_pattern(text) {
+        let expected = match kind {
+            FloatKind::Half | FloatKind::BFloat => 16,
+            FloatKind::Float => 32,
+            FloatKind::Double => 64,
+            FloatKind::X86Fp80 => 80,
+            FloatKind::Fp128 | FloatKind::PpcFp128 => 128,
+        };
+        if width != expected {
+            return Err("float hex literal has incorrect number of bits");
+        }
+        // This module has the first of the two doubles in the high bits.
+        return Ok(match kind {
+            FloatKind::PpcFp128 => bits.rotate_left(64),
+            _ => bits,
+        });
+    }
     if let Some(bits) = crate::float::parse_special(text, kind) {
-        return Some(bits);
+        return Ok(bits);
     }
-    if let Some(rest) = text.strip_prefix("f0x") {
-        let digits = match kind {
-            FloatKind::Half | FloatKind::BFloat => 4,
-            FloatKind::Float => 8,
-            FloatKind::Double => 16,
-            FloatKind::X86Fp80 => 20,
-            FloatKind::Fp128 | FloatKind::PpcFp128 => 32,
-        };
-        if rest.len() != digits {
-            return None;
-        }
-        let raw = u128::from_str_radix(rest, 16).ok()?;
-        return Some(match kind {
-            FloatKind::PpcFp128 => ((raw & u128::from(u64::MAX)) << 64) | (raw >> 64),
-            _ => raw,
-        });
-    }
-    let (negative, unsigned) = match text.strip_prefix('-') {
+    let (negative, digits) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
-        None => match text.strip_prefix('+') {
-            Some(rest) => (false, rest),
-            None => (false, text),
-        },
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
     };
-    if let Some(rest) = unsigned.strip_prefix("0x")
-        && (rest.contains('.') || rest.contains('p') || rest.contains('P'))
-    {
-        let (sig, exp2, sticky) = parse_hex_float_parts(rest)?;
-        return Some(encode_binary(negative, sig, exp2, sticky, kind));
+    const OVERFLOW: &str = "floating-point constant overflowed type";
+    const UNDERFLOW: &str = "floating-point constant underflowed type";
+    let invalid = "invalid floating-point literal";
+    let (bits, is_zero) = if let Some(digits) = digits.strip_prefix("0x") {
+        let (sig, exp2, sticky) = parse_hex_float_parts(digits).ok_or(invalid)?;
+        let bits = encode_binary(negative, sig, exp2, sticky, kind);
+        (bits, sig == 0 && !sticky)
+    } else {
+        let max_digits = significant_digits(kind).ok_or(invalid)?;
+        let (significand, exp10) = parse_decimal_parts(digits, max_digits).ok_or(invalid)?;
+        let is_zero = digits
+            .bytes()
+            .take_while(|byte| !matches!(byte, b'e' | b'E'))
+            .all(|byte| matches!(byte, b'0' | b'.'));
+        // Out of range in one direction or the other.
+        let log2 = significand.bit_len() as f64 + exp10 as f64 * std::f64::consts::LOG2_10;
+        let out_of_range = if log2 > 0.0 { OVERFLOW } else { UNDERFLOW };
+        let bits = parse_decimal_bits(negative, significand, exp10, kind).ok_or(out_of_range)?;
+        (bits, is_zero)
+    };
+    let infinity = crate::float::parse_special("+inf", kind).ok_or(invalid)?;
+    let sign = match kind {
+        FloatKind::Half | FloatKind::BFloat => 1 << 15,
+        FloatKind::Float => 1 << 31,
+        FloatKind::Double => 1 << 63,
+        FloatKind::X86Fp80 => 1 << 79,
+        FloatKind::Fp128 | FloatKind::PpcFp128 => 1u128 << 127,
+    };
+    match bits & !sign {
+        0 if !is_zero => Err(UNDERFLOW),
+        value if value == infinity => Err(OVERFLOW),
+        _ => Ok(bits),
     }
-    if let Some(rest) = text.strip_prefix("0x") {
-        let (tag, digits) = match rest.as_bytes().first() {
-            Some(b'H') | Some(b'R') | Some(b'K') | Some(b'L') | Some(b'M') => {
-                (rest.as_bytes()[0] as char, &rest[1..])
-            }
-            _ => ('\0', rest),
-        };
-        let bits = u128::from_str_radix(digits, 16).ok()?;
-        if matches!(tag, 'H' | 'R') && bits > 0xffff {
-            return None;
-        }
-        return Some(match tag {
-            'H' => bits,
-            'R' => bits,
-            'K' => bits & ((1u128 << 80) - 1),
-            'L' => ((bits & u128::from(u64::MAX)) << 64) | (bits >> 64),
-            'M' => bits,
-            _ => encode_f64(f64::from_bits(bits as u64), kind),
+}
+
+/// `lltok::FloatHexLiteral`: the bits after `f0x`, or after `0x` and a letter,
+/// and how many they are.
+fn parse_float_pattern(text: &str) -> Option<(usize, u128)> {
+    if let Some(digits) = text.strip_prefix("f0x") {
+        return Some(match u128::from_str_radix(digits, 16) {
+            Ok(bits) => (digits.len() * 4, bits),
+            // No type is that wide.
+            Err(_) => (usize::MAX, 0),
         });
     }
-    let (significand, exp10) = parse_decimal_parts(unsigned, significant_digits(kind)?)?;
-    parse_decimal_bits(negative, significand, exp10, kind)
+    let rest = text.strip_prefix("0x")?;
+    let digits = rest.get(1..)?;
+    let value = |digits: &str| u128::from_str_radix(digits, 16).unwrap_or(0);
+    match rest.as_bytes()[0] {
+        b'H' | b'R' => Some((16, value(digits))),
+        // The first four digits are the high bits, even of a shorter number.
+        b'K' => {
+            let (high, low) = digits.split_at(digits.len().min(4));
+            Some((80, value(high) << 64 | value(low)))
+        }
+        // The first sixteen are the low bits, if there are as many.
+        b'L' | b'M' => {
+            let (low, high) = digits.split_at(if digits.len() < 16 { 0 } else { 16 });
+            Some((128, value(high) << 64 | value(low)))
+        }
+        _ => None,
+    }
+}
+
+/// `ConstantFP::isValueValidForType` for a double: the type must hold it
+/// without loss, and only LLLexer's own literals are of the wide types.
+fn convert_double_bits(bits: u64, kind: FloatKind) -> core::result::Result<u128, &'static str> {
+    let wide = match kind {
+        FloatKind::Double => return Ok(u128::from(bits)),
+        FloatKind::Half | FloatKind::BFloat | FloatKind::Float => None,
+        FloatKind::X86Fp80 => Some("floating point constant does not have type 'x86_fp80'"),
+        FloatKind::Fp128 => Some("floating point constant does not have type 'fp128'"),
+        FloatKind::PpcFp128 => Some("floating point constant does not have type 'ppc_fp128'"),
+    };
+    if let Some(message) = wide {
+        return Err(message);
+    }
+    let converted = encode_f64(f64::from_bits(bits), kind);
+    let (back, fraction_bits) = match kind {
+        FloatKind::Half => (crate::float::half_to_f64(converted as u16), 10),
+        FloatKind::BFloat => (crate::float::bfloat_to_f64(converted as u16), 7),
+        _ => (f64::from(f32::from_bits(converted as u32)), 23),
+    };
+    let is_exact = if f64::from_bits(bits).is_nan() {
+        // The bits of a NaN that do not fit are dropped.
+        bits << (12 + fraction_bits) == 0
+    } else {
+        back.to_bits() == bits
+    };
+    if is_exact {
+        Ok(converted)
+    } else {
+        Err("floating point constant invalid for type")
+    }
 }
 
 fn round_shift(value: u64, shift: u32) -> u64 {
@@ -7346,6 +7648,7 @@ fn token_text(kind: &TokenKind<'_>) -> String {
         TokenKind::DbgRecord(name) => format!("#{name}"),
         TokenKind::Ident(text) => text.to_string(),
         TokenKind::Int(value) => value.to_string(),
+        TokenKind::WideInt(text) => text.to_string(),
         TokenKind::Float(text) => text.to_string(),
         TokenKind::Str(bytes) => quote_bytes(bytes),
         TokenKind::CStr(bytes) => format!("c{}", quote_bytes(bytes)),
@@ -7391,43 +7694,77 @@ fn is_param_or_return_attr_keyword(text: &str) -> bool {
     crate::attrs::attribute_positions(text).is_some() || text == "nocapture"
 }
 
-/// The `lltok::APSInt` a token is: a decimal number, or a hexadecimal one
-/// after `u0x` or `s0x`. Its value in two's complement, whether it is signed,
-/// and the fewest bits that hold it, which LLLexer gives it. (`s0x7` has three
-/// bits, all set: it is -1.) `None` for any other token. A number that needs
-/// more than 128 bits, which no attribute takes, is any one of 129.
+/// The `lltok::APSInt` a token is: its value in two's complement, whether it
+/// is signed, and the fewest bits that hold it, which LLLexer gives it. `None`
+/// for any other token. A number that needs more than 128 bits is any one of
+/// 129.
 fn apsint(token: &Token<'_>) -> Option<(u128, bool, u32)> {
-    match &token.kind {
-        TokenKind::Int(value) if token.negative => {
-            Some((*value, true, 129 - (!value).leading_zeros()))
-        }
-        TokenKind::Int(value) => Some((*value, false, (128 - value.leading_zeros()).max(1))),
-        TokenKind::Ident(text) => {
-            let decimal = text.strip_prefix('-').unwrap_or(text);
-            if !decimal.is_empty() && decimal.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Some((u128::MAX, text.starts_with('-'), 129));
+    let signed = token.negative;
+    match token.kind {
+        TokenKind::Int(0) => Some((0, signed, 1)),
+        TokenKind::Int(value) if signed => Some((value, true, 129 - (!value).leading_zeros())),
+        TokenKind::Int(value) => Some((value, false, 128 - value.leading_zeros())),
+        TokenKind::WideInt(text) => {
+            let zeros = text.trim_start_matches(['s', 'u']).strip_prefix("0x");
+            match zeros {
+                Some(zeros) if zeros.bytes().all(|byte| byte == b'0') => {
+                    Some((0, signed, u32::try_from(zeros.len()).ok()?.checked_mul(4)?))
+                }
+                _ => Some((u128::MAX, signed, 129)),
             }
-            let signed = text.starts_with('s');
-            let digits = text.strip_prefix(['s', 'u'])?.strip_prefix("0x")?;
-            if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                return None;
-            }
-            let Ok(value) = u128::from_str_radix(digits, 16) else {
-                return Some((u128::MAX, signed, 129));
-            };
-            if value == 0 {
-                return Some((0, signed, u32::try_from(digits.len()).ok()?.checked_mul(4)?));
-            }
-            let unused = value.leading_zeros();
-            let value = if signed {
-                ((value << unused) as i128 >> unused) as u128
-            } else {
-                value
-            };
-            Some((value, signed, 128 - unused))
         }
         _ => None,
     }
+}
+
+/// `LLParser::parseUInt32`.
+fn uint32(token: &Token<'_>) -> Result<u32> {
+    let message = match apsint(token) {
+        Some((value, false, _)) => match u32::try_from(value) {
+            Ok(value) => return Ok(value),
+            Err(_) => "expected 32-bit integer (too large)",
+        },
+        _ => "expected integer",
+    };
+    Err(Error::parse_at(message, token.span))
+}
+
+/// The low 192 bits of a [`TokenKind::WideInt`], in two's complement, and
+/// whether it has no other ones.
+fn wide_int(text: &str) -> ([u64; 3], bool) {
+    let (radix, digits) = match text.trim_start_matches(['s', 'u']).strip_prefix("0x") {
+        Some(digits) => (16, digits),
+        None => (10, text.trim_start_matches('-')),
+    };
+    let mut limbs = [0u64; 3];
+    let mut fits = true;
+    for byte in digits.bytes() {
+        let mut carry = u128::from(hex_digit(byte).unwrap_or(0));
+        for limb in &mut limbs {
+            let value = u128::from(*limb) * radix + carry;
+            *limb = value as u64;
+            carry = value >> 64;
+        }
+        fits &= carry == 0;
+    }
+    if text.starts_with('s') {
+        // The highest bit is the sign.
+        let digits = digits.trim_start_matches('0');
+        let first = digits.bytes().next().and_then(hex_digit).unwrap_or(0);
+        let bits = (digits.len() * 4).saturating_sub(first.leading_zeros() as usize - 4);
+        for (index, limb) in limbs.iter_mut().enumerate() {
+            let used = bits.saturating_sub(index * 64);
+            if used < 64 && bits != 0 {
+                *limb |= u64::MAX << used;
+            }
+        }
+    } else if text.starts_with('-') {
+        let mut carry = true;
+        for limb in &mut limbs {
+            (*limb, carry) = (!*limb).overflowing_add(u64::from(carry));
+        }
+    }
+    (limbs, fits)
 }
 
 /// The text of `range(iN lower, upper)`.
@@ -8115,7 +8452,7 @@ enum OpenType {
         len: u64,
     },
     Vector {
-        size: u128,
+        size: u64,
         size_span: Span,
         scalable: bool,
     },
@@ -8803,9 +9140,7 @@ impl<'a> Parser<'a> {
         let mut max = 0u32;
         let mut ordered = true;
         loop {
-            let value = self.expect_int()?;
-            let index = u32::try_from(value)
-                .map_err(|_| self.error("uselistorder index is out of range"))?;
+            let index = self.expect_uint32()?;
             let position = indices.len() as u32;
             offset = offset.wrapping_add(index.wrapping_sub(position));
             max = max.max(index);
@@ -8815,7 +9150,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.expect_punct('}')?;
+        self.expect_token('}', "expected '}' here")?;
         if indices.len() < 2 {
             return Err(Error::parse_at("expected >= 2 uselistorder indexes", open));
         }
@@ -8959,13 +9294,9 @@ impl<'a> Parser<'a> {
             // `! 0 = ...`: LLLexer reads `!` and the number apart.
             _ => {
                 token = self.take();
-                match token.kind {
-                    TokenKind::Int(number) if !token.negative => {
-                        token.numeric = true;
-                        Cow::Owned(number.to_string())
-                    }
-                    _ => return Err(Error::parse_at("expected integer", token.span)),
-                }
+                let number = uint32(&token)?;
+                token.numeric = true;
+                Cow::Owned(number.to_string())
             }
         };
         if token.quoted {
@@ -9364,16 +9695,8 @@ impl<'a> Parser<'a> {
     /// `LLParser::parseMDNodeID`, after a `!` that the lexer read apart from
     /// the number.
     fn parse_metadata_number(&mut self) -> Result<MetadataId> {
-        let token = self.take();
-        match token.kind {
-            TokenKind::Int(value) if !token.negative => {
-                let number = u32::try_from(value).map_err(|_| {
-                    Error::parse_at("expected 32-bit integer (too large)", token.span)
-                })?;
-                self.metadata_ref(number)
-            }
-            _ => Err(Error::parse_at("expected integer", token.span)),
-        }
+        let number = self.expect_uint32()?;
+        self.metadata_ref(number)
     }
 
     /// `LLParser::parseSpecializedMDNode`, from the token after the node's
@@ -9725,34 +10048,14 @@ impl<'a> Parser<'a> {
     }
 
     /// The integer token at hand (LLLexer's `APSInt`): its value when it
-    /// fits, and whether it was written with a sign.
+    /// fits, and whether it is signed.
     fn debug_integer(&self) -> Option<(Option<i128>, bool)> {
-        match self.peek_kind() {
-            TokenKind::Int(value) => {
-                let negative = self.peek().negative;
-                let signed = *value as i128;
-                // A negative value is in two's complement; one that reads
-                // as positive did not fit.
-                let fits = if negative {
-                    *value == 0 || signed < 0
-                } else {
-                    signed >= 0
-                };
-                Some((fits.then_some(signed), negative))
-            }
-            // `u0x10`, which only a field's value reads as an integer.
-            TokenKind::Ident(text) if text.starts_with("u0x") => {
-                let value = parse_int_literal(text)?;
-                Some((i128::try_from(value).ok(), false))
-            }
-            // An integer too wide for the token.
-            TokenKind::Ident(text) => {
-                let digits = text.strip_prefix('-').unwrap_or(text);
-                (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
-                    .then(|| (None, text.starts_with('-')))
-            }
-            _ => None,
-        }
+        let (value, signed, bits) = apsint(self.peek())?;
+        // A signed value is in two's complement; one that reads as positive
+        // did not fit.
+        let number = value as i128;
+        let fits = bits <= 128 && (value == 0 || signed == (number < 0));
+        Some((fits.then_some(number), signed))
     }
 
     /// `MDUnsignedField`.
@@ -9798,41 +10101,32 @@ impl<'a> Parser<'a> {
     /// `MDAPSIntField`, once [`Self::debug_integer`] has seen an integer.
     fn take_debug_integer(&mut self) -> Result<DebugFieldValue<'a>> {
         let negative = self.peek().negative;
-        let value = match self.peek_kind() {
-            TokenKind::Int(value) => {
-                let value = *value;
+        let value = match (self.peek_kind(), apsint(self.peek())) {
+            (_, Some((value, true, ..=128))) => {
+                let signed = value as i128;
+                if value != 0 && signed >= 0 {
+                    return Err(self.error("negative debug metadata value is out of range"));
+                }
+                match i64::try_from(signed) {
+                    Ok(signed) => DebugFieldValue::Signed(signed),
+                    Err(_) => DebugFieldValue::WideSigned(signed),
+                }
+            }
+            (_, Some((value, false, ..=128))) => match u64::try_from(value) {
+                Ok(value) => DebugFieldValue::Int(value),
+                Err(_) => DebugFieldValue::WideInt(value),
+            },
+            (TokenKind::WideInt(text), _) => {
+                let (mut limbs, true) = wide_int(text) else {
+                    return Err(self.error("debug metadata value is too large"));
+                };
                 if negative {
-                    let signed = value as i128;
-                    if value != 0 && signed >= 0 {
-                        return Err(self.error("negative debug metadata value is out of range"));
-                    }
-                    match i64::try_from(signed) {
-                        Ok(signed) => DebugFieldValue::Signed(signed),
-                        Err(_) => DebugFieldValue::WideSigned(signed),
-                    }
-                } else {
-                    match u64::try_from(value) {
-                        Ok(value) => DebugFieldValue::Int(value),
-                        Err(_) => DebugFieldValue::WideInt(value),
-                    }
+                    limbs = debug::wide_negate(limbs);
                 }
-            }
-            TokenKind::Ident(text) if text.starts_with("u0x") => {
-                let value = parse_int_literal(text)
-                    .ok_or_else(|| self.error("debug metadata value is too large"))?;
-                match u64::try_from(value) {
-                    Ok(value) => DebugFieldValue::Int(value),
-                    Err(_) => DebugFieldValue::WideInt(value),
-                }
-            }
-            TokenKind::Ident(text) => {
-                let digits = text.strip_prefix('-').unwrap_or(text);
-                let (low, high) = debug::parse_decimal_wide(digits)
-                    .ok_or_else(|| self.error("debug metadata value is too large"))?;
                 DebugFieldValue::BigInt {
-                    low,
-                    high,
-                    negative: text.starts_with('-'),
+                    low: u128::from(limbs[0]) | u128::from(limbs[1]) << 64,
+                    high: limbs[2],
+                    negative,
                 }
             }
             _ => unreachable!("an integer was just seen"),
@@ -10600,7 +10894,7 @@ impl<'a> Parser<'a> {
                 }
                 continue;
             }
-            self.expect_punct('}')?;
+            self.expect_token('}', "expected end of metadata node")?;
             break;
         }
         Ok(())
@@ -10616,7 +10910,7 @@ impl<'a> Parser<'a> {
         loop {
             if *after {
                 if !self.eat_metadata_comma() {
-                    self.expect_punct('}')?;
+                    self.expect_token('}', "expected end of metadata node")?;
                     return Ok(None);
                 }
                 if self.at_punct('}') {
@@ -11505,10 +11799,7 @@ impl<'a> Parser<'a> {
                 }
                 "addrspace" => {
                     self.advance();
-                    self.expect_punct('(')?;
-                    let value = self.expect_int()?;
-                    self.expect_punct(')')?;
-                    addrspace = self.parse_addrspace(value)?;
+                    addrspace = self.parse_addrspace()?;
                 }
                 "global" => {
                     is_const = false;
@@ -11850,7 +12141,7 @@ impl<'a> Parser<'a> {
                 }
                 "cc" => {
                     self.advance();
-                    calling_conv = self.expect_int()? as u32;
+                    calling_conv = self.expect_uint32()?;
                 }
                 "ccc" => {
                     self.advance();
@@ -11859,10 +12150,9 @@ impl<'a> Parser<'a> {
                 "riscv_vls_cc" => {
                     self.advance();
                     let vlen = if self.eat_punct('(') {
-                        let value = self.expect_int()?;
+                        let value = self.expect_uint32()?;
                         self.expect_punct(')')?;
-                        u32::try_from(value)
-                            .map_err(|_| self.error("RISC-V ABI VLEN is out of range"))?
+                        value
                     } else {
                         128
                     };
@@ -11871,16 +12161,6 @@ impl<'a> Parser<'a> {
                 }
                 other if crate::parse_calling_conv(other).is_some() => {
                     calling_conv = crate::parse_calling_conv(other).unwrap();
-                    self.advance();
-                }
-                other
-                    if other.strip_prefix("cc").is_some_and(|digits| {
-                        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-                    }) =>
-                {
-                    calling_conv = other[2..]
-                        .parse()
-                        .map_err(|_| self.error("calling convention is out of range"))?;
                     self.advance();
                 }
                 other if is_param_or_return_attr_keyword(other) => {
@@ -12289,17 +12569,14 @@ impl<'a> Parser<'a> {
                                 self.advance();
                                 let span = self.peek().span;
                                 self.expect_token('(', "expected '('")?;
-                                let value = self.expect_u64("preferred alignment")?;
+                                let value = self.expect_uint64()?;
                                 self.expect_token(')', "expected ')'")?;
                                 let value = check_alignment(value, span)?;
                                 function.set_preferred_align(Some(value));
                             }
                             "addrspace" => {
                                 self.advance();
-                                self.expect_punct('(')?;
-                                let value = self.expect_int()?;
-                                self.expect_punct(')')?;
-                                function.addrspace = self.parse_addrspace(value)?;
+                                function.addrspace = self.parse_addrspace()?;
                                 self.explicit_function_addrspaces.insert(function.name);
                             }
                             "unnamed_addr" | "local_unnamed_addr" => {
@@ -13157,7 +13434,9 @@ impl<'a> Parser<'a> {
                     self.advance();
                     Some((name, numeric))
                 } else {
-                    None
+                    let what = if self.peek().numeric { "id" } else { "name" };
+                    self.advance();
+                    return Err(self.error(format!("expected '=' after instruction {what}")));
                 }
             } else {
                 None
@@ -13405,11 +13684,8 @@ impl<'a> Parser<'a> {
     ) -> Result<Option<TypeId>> {
         let mut ints = Vec::new();
         while self.eat_punct(',') {
-            if let TokenKind::Int(value) = self.peek_kind() {
-                let value = u32::try_from(*value)
-                    .map_err(|_| self.error("target type integer parameter is out of range"))?;
-                self.advance();
-                ints.push(value);
+            if apsint(self.peek()).is_some() {
+                ints.push(self.expect_uint32()?);
             } else if !ints.is_empty() {
                 return Err(self.error("expected uint32 param"));
             } else {
@@ -13417,7 +13693,7 @@ impl<'a> Parser<'a> {
                 return Ok(None);
             }
         }
-        self.expect_punct(')')?;
+        self.expect_token(')', "expected ')' in target extension type")?;
         let error = match name.as_str() {
             "aarch64.svcount" if !types.is_empty() || !ints.is_empty() => {
                 Some("target extension type aarch64.svcount should have no parameters")
@@ -13501,10 +13777,7 @@ impl<'a> Parser<'a> {
                 "opaque" => self.module.types.intern(Type::Opaque),
                 "ptr" => {
                     let addrspace = if self.eat_ident("addrspace") {
-                        self.expect_punct('(')?;
-                        let addrspace = self.expect_int()?;
-                        self.expect_punct(')')?;
-                        self.parse_addrspace(addrspace)?
+                        self.parse_addrspace()?
                     } else {
                         0
                     };
@@ -13561,8 +13834,7 @@ impl<'a> Parser<'a> {
     fn parse_type_open(&mut self, token: char, open: &mut OpenTypes) -> Result<Option<TypeId>> {
         match token {
             '[' => {
-                let len = self.expect_int()? as u64;
-                self.expect_ident_is("x")?;
+                let len = self.parse_element_count()?;
                 open.push(OpenType::Array { len });
                 Ok(None)
             }
@@ -13570,12 +13842,11 @@ impl<'a> Parser<'a> {
             '<' if self.eat_punct('{') => self.parse_struct_head(true, open),
             '<' => {
                 let scalable = self.eat_ident("vscale");
-                if scalable {
-                    self.expect_ident_is("x")?;
+                if scalable && !self.eat_ident("x") {
+                    return Err(self.error("expected 'x' after vscale"));
                 }
                 let size_span = self.peek().span;
-                let size = self.expect_int()?;
-                self.expect_ident_is("x")?;
+                let size = self.parse_element_count()?;
                 open.push(OpenType::Vector {
                     size,
                     size_span,
@@ -13585,6 +13856,24 @@ impl<'a> Parser<'a> {
             }
             _ => self.parse_target_type(open),
         }
+    }
+
+    /// The number of elements of an array or a vector, up to its `x`.
+    #[inline(always)]
+    fn parse_element_count(&mut self) -> Result<u64> {
+        let token = self.peek();
+        let count = match token.kind {
+            TokenKind::Int(count) if !token.negative && count <= u128::from(u64::MAX) => count,
+            _ => match apsint(token) {
+                Some((count, false, ..=64)) => count,
+                _ => return Err(self.error("expected number in address space")),
+            },
+        };
+        self.advance();
+        if !self.eat_ident("x") {
+            return Err(self.error("expected 'x' after element count"));
+        }
+        Ok(count as u64)
     }
 
     /// Reads the fields of a struct after its `{` up to the first one.
@@ -13621,7 +13910,7 @@ impl<'a> Parser<'a> {
     ) -> Result<Option<TypeId>> {
         let finished = match outer {
             OpenType::Array { len } => {
-                self.expect_punct(']')?;
+                self.expect_token(']', "expected end of sequential type")?;
                 self.module.types.array(ty, len)
             }
             OpenType::Vector {
@@ -13629,7 +13918,7 @@ impl<'a> Parser<'a> {
                 size_span,
                 scalable,
             } => {
-                self.expect_punct('>')?;
+                self.expect_token('>', "expected end of sequential type")?;
                 // LLParser::parseArrayVectorType checks these after `>`.
                 if size == 0 {
                     return Err(Error::parse_at("zero element vector is illegal", size_span));
@@ -13645,7 +13934,7 @@ impl<'a> Parser<'a> {
                     open.push(OpenType::Struct { fields, packed });
                     return Ok(None);
                 }
-                self.expect_punct('}')?;
+                self.expect_token('}', "expected '}' at end of struct")?;
                 self.finish_struct(fields, packed)?
             }
             OpenType::Function {
@@ -13704,11 +13993,8 @@ impl<'a> Parser<'a> {
                     return Err(self.error("ptr* is invalid - use ptr instead"));
                 }
                 self.advance();
-                self.expect_punct('(')?;
-                let addrspace = self.expect_int()?;
-                self.expect_punct(')')?;
+                let addrspace = self.parse_addrspace()?;
                 self.expect_punct('*')?;
-                let addrspace = self.parse_addrspace(addrspace)?;
                 base = self.module.types.pointer_in(addrspace);
                 typed_pointer = true;
                 continue;
@@ -13760,13 +14046,6 @@ impl<'a> Parser<'a> {
         } else {
             Err(Error::parse_at("invalid type for function argument", span))
         }
-    }
-
-    fn parse_addrspace(&mut self, value: u128) -> Result<u32> {
-        if value > MAX_ADDRSPACE {
-            return Err(self.error("invalid address space, must be a 24-bit integer"));
-        }
-        Ok(value as u32)
     }
 
     fn parse_constant(&mut self, ty: TypeId) -> Result<ConstId> {
@@ -14166,10 +14445,18 @@ impl<'a> Parser<'a> {
         let span = token.span;
         let quoted = token.quoted;
         Ok(Some(match token.kind {
-            TokenKind::Int(value) => {
+            TokenKind::Int(_) | TokenKind::WideInt(_) => {
                 let bits = self.module.types.get(ty).int_bits().ok_or_else(|| {
                     Error::parse_at("integer/byte constant must have integer/byte type", span)
                 })?;
+                let value = match token.kind {
+                    TokenKind::Int(value) => value,
+                    TokenKind::WideInt(text) => {
+                        let ([low, high, _], _) = wide_int(text);
+                        u128::from(low) | u128::from(high) << 64
+                    }
+                    _ => unreachable!("matched an integer"),
+                };
                 if bits > 128 && value != 0 {
                     return Err(self.error(format!(
                         "integer constants wider than 128 bits are not supported (found i{bits})"
@@ -14179,17 +14466,16 @@ impl<'a> Parser<'a> {
                 self.module.const_int(ty, value)
             }
             TokenKind::Float(text) => {
-                let kind = match self.module.types.get(ty) {
-                    Type::Float(kind) => *kind,
-                    _ => {
-                        return Err(Error::parse_at(
-                            "floating-point constant invalid for type",
-                            span,
-                        ));
-                    }
+                let Type::Float(kind) = *self.module.types.get(ty) else {
+                    let message = if is_double_bits(&text) {
+                        "floating point constant invalid for type"
+                    } else {
+                        "floating-point constant invalid for type"
+                    };
+                    return Err(Error::parse_at(message, span));
                 };
-                let bits = parse_float_bits(&text, kind)
-                    .ok_or_else(|| self.error(format!("invalid floating literal `{text}`")))?;
+                let bits = parse_float_literal(&text, kind)
+                    .map_err(|message| Error::parse_at(message, span))?;
                 match kind {
                     FloatKind::Fp128 | FloatKind::PpcFp128 | FloatKind::X86Fp80 => {
                         self.module.const_float128(ty, bits)
@@ -14234,37 +14520,10 @@ impl<'a> Parser<'a> {
                 self.module.add_constant(Constant::new(ty, kind))
             }
             TokenKind::Ident(text) => {
-                if self.module.types.is_valid(ty)
-                    && let Type::Float(kind) = self.module.types.get(ty)
-                {
-                    let kind = *kind;
-                    let mut text = text.to_string();
-                    if self.at_punct('(')
-                        && matches!(text.trim_start_matches(['+', '-']), "nan" | "snan")
-                    {
-                        self.expect_punct('(')?;
-                        let payload = match self.take().kind {
-                            TokenKind::Int(value) => value,
-                            TokenKind::Float(value) => value
-                                .strip_prefix("0x")
-                                .and_then(|digits| u128::from_str_radix(digits, 16).ok())
-                                .ok_or_else(|| self.error("invalid NaN payload"))?,
-                            _ => return Err(self.error("invalid NaN payload")),
-                        };
-                        self.expect_punct(')')?;
-                        text.push_str(&format!("(0x{payload:X})"));
-                    }
-                    if let Some(bits) = parse_float_bits(&text, kind) {
-                        return Ok(Some(match kind {
-                            FloatKind::Fp128 | FloatKind::PpcFp128 | FloatKind::X86Fp80 => {
-                                self.module.const_float128(ty, bits)
-                            }
-                            _ => self.module.const_float_bits(ty, bits as u64),
-                        }));
-                    }
-                }
                 let open = match &*text {
                     "getelementptr" => Some(self.open_const_gep(ty, span)?),
+                    // With its string it is a token of its own.
+                    "c" => return Err(self.error("expected string")),
                     "extractelement" => Some(OpenConstantKind::ExtractElement),
                     "insertelement" => Some(OpenConstantKind::InsertElement),
                     "shufflevector" => Some(OpenConstantKind::ShuffleVector),
@@ -14340,8 +14599,12 @@ impl<'a> Parser<'a> {
                             span,
                         ));
                     }
-                    other => {
-                        return Err(self.error(format!("unsupported constant `{other}`")));
+                    "true" | "false" if self.module.types.is_valid(ty) => {
+                        let i1 = self.module.types.int(1);
+                        return Err(self.constant_type_mismatch(i1, ty, span));
+                    }
+                    _ => {
+                        return Err(Error::parse_at("expected value token", span));
                     }
                 };
                 if matches!(kind, ConstKind::ZeroInitializer)
@@ -14965,11 +15228,11 @@ impl<'a> Parser<'a> {
         }
         let flags = self.parse_gep_flags();
         let inrange = if self.eat_ident("inrange") {
-            self.expect_punct('(')?;
-            let lower = self.expect_int()? as i128;
-            self.expect_punct(',')?;
-            let upper = self.expect_int()? as i128;
-            self.expect_punct(')')?;
+            self.expect_token('(', "expected '('")?;
+            let lower = self.expect_inrange_bound()?;
+            self.expect_token(',', "expected ','")?;
+            let upper = self.expect_inrange_bound()?;
+            self.expect_token(')', "expected ')'")?;
             Some((lower, upper))
         } else {
             None
@@ -14979,6 +15242,14 @@ impl<'a> Parser<'a> {
             inrange,
             source_ty: INVALID_TYPE,
         })
+    }
+
+    fn expect_inrange_bound(&mut self) -> Result<i128> {
+        let token = self.take();
+        match apsint(&token) {
+            Some((value, _, _)) => Ok(value as i128),
+            None => Err(Error::parse_at("expected integer", token.span)),
+        }
     }
 
     /// What a getelementptr with indices steps through needs a size.
@@ -16062,10 +16333,7 @@ impl<'a> Parser<'a> {
                     if self.eat_ident("align") {
                         align = Some(self.parse_alignment()?);
                     } else if self.eat_ident("addrspace") {
-                        self.expect_punct('(')?;
-                        let value = self.expect_int()?;
-                        addrspace = self.parse_addrspace(value)?;
-                        self.expect_punct(')')?;
+                        addrspace = self.parse_addrspace()?;
                         saw_addrspace = true;
                     } else {
                         count_span = self.peek().span;
@@ -17222,27 +17490,16 @@ impl<'a> Parser<'a> {
         if let TokenKind::Ident(text) = self.peek_kind() {
             if &**text == "cc" {
                 self.advance();
-                let value = self.expect_int()?;
-                calling_conv = u32::try_from(value)
-                    .map_err(|_| self.error("calling convention is out of range"))?;
+                calling_conv = self.expect_uint32()?;
             } else if &**text == "ccc" {
                 self.advance();
                 calling_conv = 0;
-            } else if let Some(digits) = text
-                .strip_prefix("cc")
-                .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
-            {
-                calling_conv = digits
-                    .parse()
-                    .map_err(|_| self.error("calling convention is out of range"))?;
-                self.advance();
             } else if &**text == "riscv_vls_cc" {
                 self.advance();
                 let vlen = if self.eat_punct('(') {
-                    let value = self.expect_int()?;
+                    let value = self.expect_uint32()?;
                     self.expect_punct(')')?;
-                    u32::try_from(value)
-                        .map_err(|_| self.error("RISC-V ABI VLEN is out of range"))?
+                    value
                 } else {
                     128
                 };
@@ -17266,10 +17523,7 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 self.advance();
-                self.expect_punct('(')?;
-                let addrspace = u32::try_from(self.expect_int()?)
-                    .map_err(|_| self.error("call address space is out of range"))?;
-                self.expect_punct(')')?;
+                let addrspace = self.parse_addrspace()?;
                 if callee_addrspace.replace(addrspace).is_some() {
                     return Err(Error::parse_at("duplicate call address space", span));
                 }
@@ -18024,29 +18278,44 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// `LLParser::parseUInt32`.
     #[inline(always)]
-    fn expect_int(&mut self) -> Result<u128> {
+    fn expect_uint32(&mut self) -> Result<u32> {
         let token = self.take();
         match token.kind {
-            TokenKind::Int(value) => Ok(value),
-            other => Err(Error::parse_at(
-                format!("expected an integer, found {other:?}"),
-                token.span,
-            )),
+            TokenKind::Int(value) if !token.negative && value <= u128::from(u32::MAX) => {
+                Ok(value as u32)
+            }
+            _ => uint32(&token),
         }
     }
 
+    /// `LLParser::parseUInt64`: a number that has more bits is the largest.
     #[inline(always)]
-    fn expect_u64(&mut self, what: &str) -> Result<u64> {
+    fn expect_uint64(&mut self) -> Result<u64> {
         let token = self.take();
-        match token.kind {
-            TokenKind::Int(value) => u64::try_from(value)
-                .map_err(|_| Error::parse_at(format!("{what} is out of range"), token.span)),
-            other => Err(Error::parse_at(
-                format!("expected an integer, found {other:?}"),
-                token.span,
-            )),
+        match apsint(&token) {
+            Some((value, false, _)) => Ok(u64::try_from(value).unwrap_or(u64::MAX)),
+            _ => Err(Error::parse_at("expected integer", token.span)),
         }
+    }
+
+    /// `LLParser::parseOptionalAddrSpace`, after the `addrspace`.
+    fn parse_addrspace(&mut self) -> Result<u32> {
+        self.expect_token('(', "expected '(' in address space")?;
+        if apsint(self.peek()).is_none() {
+            return Err(self.error("expected integer or string constant"));
+        }
+        let span = self.peek().span;
+        let value = self.expect_uint32()?;
+        if u128::from(value) > MAX_ADDRSPACE {
+            return Err(Error::parse_at(
+                "invalid address space, must be a 24-bit integer",
+                span,
+            ));
+        }
+        self.expect_token(')', "expected ')' in address space")?;
+        Ok(value)
     }
 
     fn expect_string(&mut self) -> Result<String> {
@@ -18096,18 +18365,17 @@ impl<'a> Parser<'a> {
 
     fn parse_summary_line(&mut self) -> Result<()> {
         self.advance();
-        let slot = u32::try_from(self.expect_int()?)
-            .map_err(|_| self.error("summary slot is out of range"))?;
+        let slot = self.expect_uint32()?;
         self.expect_punct('=')?;
         let label = self.expect_ident()?;
         self.expect_punct(':')?;
         match label.as_str() {
             "flags" => {
-                self.summary_text.flags = self.expect_u64("summary flags")?;
+                self.summary_text.flags = self.expect_uint64()?;
                 self.summary_text.saw_flags = true;
             }
             "blockcount" => {
-                self.summary_text.block_count = self.expect_u64("summary block count")?;
+                self.summary_text.block_count = self.expect_uint64()?;
                 self.summary_text.saw_block_count = true;
             }
             "module" => self.parse_summary_module(slot)?,
@@ -18137,8 +18405,7 @@ impl<'a> Parser<'a> {
             if index != 0 {
                 self.expect_punct(',')?;
             }
-            *word = u32::try_from(self.expect_int()?)
-                .map_err(|_| self.error("summary module hash is out of range"))?;
+            *word = self.expect_uint32()?;
         }
         self.expect_punct(')')?;
         self.expect_punct(')')?;
@@ -18161,7 +18428,7 @@ impl<'a> Parser<'a> {
             let key = self.expect_ident()?;
             self.expect_punct(':')?;
             match key.as_str() {
-                "guid" => guid = Some(self.expect_u64("summary GUID")?),
+                "guid" => guid = Some(self.expect_uint64()?),
                 "name" => name = Some(self.expect_string_bytes()?),
                 "summaries" => {
                     self.expect_punct('(')?;
@@ -18212,7 +18479,7 @@ impl<'a> Parser<'a> {
             match key.as_str() {
                 "module" => value.module_slot = Some(self.parse_summary_slot()?),
                 "flags" => value.flags = self.parse_summary_flags()?,
-                "insts" => value.insts = self.expect_u64("summary inst count")?,
+                "insts" => value.insts = self.expect_uint64()?,
                 "funcFlags" => value.func_flags = self.parse_summary_func_flags()?,
                 "refs" => value.refs = self.parse_summary_refs()?,
                 "calls" => value.calls = self.parse_summary_calls()?,
@@ -18244,7 +18511,7 @@ impl<'a> Parser<'a> {
 
     fn parse_summary_slot(&mut self) -> Result<u32> {
         self.expect_punct('^')?;
-        u32::try_from(self.expect_int()?).map_err(|_| self.error("summary slot is out of range"))
+        self.expect_uint32()
     }
 
     fn parse_summary_linkage(&mut self) -> Result<Linkage> {
@@ -18320,11 +18587,12 @@ impl<'a> Parser<'a> {
     }
 
     fn expect_summary_bool(&mut self) -> Result<bool> {
-        Ok(match self.expect_int()? {
-            0 => false,
-            1 => true,
-            _ => return Err(self.error("summary boolean must be 0 or 1")),
-        })
+        // LLParser::parseFlag, which only looks whether the number is zero.
+        let token = self.take();
+        match apsint(&token) {
+            Some((value, false, _)) => Ok(value != 0),
+            _ => Err(Error::parse_at("expected integer", token.span)),
+        }
     }
 
     fn parse_summary_func_flags(&mut self) -> Result<u64> {
@@ -18375,8 +18643,7 @@ impl<'a> Parser<'a> {
                 "writeonly" => value.var_writeonly = self.expect_summary_bool()?,
                 "constant" => value.var_constant = self.expect_summary_bool()?,
                 "vcall_visibility" => {
-                    value.vcall_visibility = u8::try_from(self.expect_int()?)
-                        .map_err(|_| self.error("vcall visibility is out of range"))?;
+                    value.vcall_visibility = u8::from(self.expect_summary_bool()?);
                 }
                 other => return Err(self.error(format!("unknown variable summary flag `{other}`"))),
             }
@@ -18403,7 +18670,7 @@ impl<'a> Parser<'a> {
             self.expect_punct(',')?;
             self.expect_ident_is("offset")?;
             self.expect_punct(':')?;
-            let offset = self.expect_u64("vtable offset")?;
+            let offset = self.expect_uint64()?;
             self.expect_punct(')')?;
             funcs.push((slot, offset));
             if self.eat_punct(',') {
@@ -18472,7 +18739,7 @@ impl<'a> Parser<'a> {
                         };
                     }
                     "relbf" => {
-                        self.expect_u64("relative block frequency")?;
+                        self.expect_uint64()?;
                     }
                     "tail" => tail = self.expect_summary_bool()?,
                     other => return Err(self.error(format!("unknown call field `{other}`"))),
@@ -18497,7 +18764,7 @@ impl<'a> Parser<'a> {
         self.expect_punct(',')?;
         self.expect_ident_is("offset")?;
         self.expect_punct(':')?;
-        let offset = self.expect_u64("vfunc offset")?;
+        let offset = self.expect_uint64()?;
         self.expect_punct(')')?;
         Ok((slot, offset))
     }
@@ -18600,7 +18867,7 @@ impl<'a> Parser<'a> {
         let mut values = Vec::new();
         if !self.at_punct(')') {
             loop {
-                values.push(self.expect_u64("summary value")?);
+                values.push(self.expect_uint64()?);
                 if !self.eat_punct(',') {
                     break;
                 }
@@ -18757,11 +19024,11 @@ impl<'a> Parser<'a> {
                         }
                     };
                 }
-                "sizeM1BitWidth" => size_m1_bit_width = self.expect_u64("sizeM1BitWidth")?,
-                "alignLog2" => align_log2 = self.expect_u64("alignLog2")?,
-                "sizeM1" => size_m1 = self.expect_u64("sizeM1")?,
-                "bitMask" => bit_mask = self.expect_u64("bitMask")?,
-                "inlineBits" => inline_bits = self.expect_u64("inlineBits")?,
+                "sizeM1BitWidth" => size_m1_bit_width = self.expect_uint64()?,
+                "alignLog2" => align_log2 = self.expect_uint64()?,
+                "sizeM1" => size_m1 = self.expect_uint64()?,
+                "bitMask" => bit_mask = self.expect_uint64()?,
+                "inlineBits" => inline_bits = self.expect_uint64()?,
                 other => return Err(self.error(format!("unknown type test field `{other}`"))),
             }
             if self.eat_punct(',') {
@@ -18807,7 +19074,7 @@ impl<'a> Parser<'a> {
         self.expect_punct('(')?;
         self.expect_ident_is("offset")?;
         self.expect_punct(':')?;
-        let offset = self.expect_u64("wpd offset")?;
+        let offset = self.expect_uint64()?;
         self.expect_punct(',')?;
         self.expect_ident_is("wpdRes")?;
         self.expect_punct(':')?;
@@ -18880,9 +19147,9 @@ impl<'a> Parser<'a> {
             let key = self.expect_ident()?;
             self.expect_punct(':')?;
             match key.as_str() {
-                "info" => by_arg.info = self.expect_u64("wpd info")?,
-                "byte" => by_arg.byte = self.expect_u64("wpd byte")?,
-                "bit" => by_arg.bit = self.expect_u64("wpd bit")?,
+                "info" => by_arg.info = self.expect_uint64()?,
+                "byte" => by_arg.byte = self.expect_uint64()?,
+                "bit" => by_arg.bit = self.expect_uint64()?,
                 other => return Err(self.error(format!("unknown wpd by-arg field `{other}`"))),
             }
         }
@@ -18907,7 +19174,7 @@ impl<'a> Parser<'a> {
             self.expect_punct('(')?;
             self.expect_ident_is("offset")?;
             self.expect_punct(':')?;
-            let offset = self.expect_u64("vtable offset")?;
+            let offset = self.expect_uint64()?;
             self.expect_punct(',')?;
             let ref_slot = self.parse_summary_slot()?;
             self.expect_punct(')')?;

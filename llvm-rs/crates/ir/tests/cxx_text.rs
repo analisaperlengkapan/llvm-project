@@ -136,3 +136,265 @@ fn a_label_has_its_colon_right_after_it() {
         check_errors(&[(&source, "expected instruction opcode", name)]);
     }
 }
+
+/// A word that is no label ends where `LLLexer::LexIdentifier` ends it, and a
+/// number where its digits do.
+#[test]
+fn words_and_numbers_need_no_space_between_them() {
+    let print = |source: &str| print_module(&parse_module(source).expect(source));
+    for (source, expected) in [
+        ("@a = global i32-1\n", "global i32 -1\n"),
+        (
+            "@a = global [2x i8]zeroinitializer\n",
+            "global [2 x i8] zeroinitializer\n",
+        ),
+        (
+            "@a = global <2x i32> <i32-1, i32u0x2>\n",
+            "global <2 x i32> <i32 -1, i32 2>\n",
+        ),
+        (
+            "%t = type [2x{ i32 }]\n@a = global %t undef\n",
+            "global [2 x { i32 }] undef",
+        ),
+        ("declare cc10 void @f()\n", "declare ghccc void @f()\n"),
+        ("declare ccu0x10 void @f()\n", "declare swiftcc void @f()\n"),
+    ] {
+        assert!(
+            print(source).contains(expected),
+            "{source}: {}",
+            print(source)
+        );
+    }
+    check_errors(&[
+        ("@a = global i32x 0\n", "expected value token", "x 0"),
+        ("@a = global i32.5 0\n", "expected value token", ".5"),
+        ("@a = global i32 1x\n", "expected top-level entity", "x"),
+        (
+            "@a = global [2xi32] undef\n",
+            "expected 'x' after element count",
+            "xi32",
+        ),
+        (
+            "@a = global [-2 x i32] undef\n",
+            "expected number in address space",
+            "-2",
+        ),
+        (
+            "@a = global i0 0\n",
+            "bitwidth for integer or byte type out of range",
+            "i0",
+        ),
+        ("declare ccx void @f()\n", "expected integer", "x void"),
+        ("!0x = !{}\n", "expected integer", "0x"),
+    ]);
+    // A label takes all that is before its colon, but not a number.
+    for label in [
+        "i32-1", "1a", "0x1", "1.0", "-01", "u0x1", "...", "-", ".L", "1$",
+    ] {
+        let source =
+            format!("define void @f() {{\n  br label %\"{label}\"\n{label}:\n  ret void\n}}\n");
+        let module = parse_module(&source).expect(label);
+        llvm_rust_ir::verify_module(&module).expect(label);
+    }
+    let numbered = "define void @f() {\n  br label %1\n001:\n  ret void\n}\n";
+    llvm_rust_ir::verify_module(&parse_module(numbered).expect(numbered)).expect(numbered);
+}
+
+/// `u0x10` and `s0x10` are integers wherever one is read.
+#[test]
+fn hexadecimal_integers() {
+    let print = |source: &str| print_module(&parse_module(source).expect(source));
+    for (source, expected) in [
+        ("@a = global i32 u0x10\n", "i32 16\n"),
+        // The highest bit that is set is the sign.
+        ("@a = global i32 s0x10\n", "i32 -16\n"),
+        ("@a = global i32 s0x7\n", "i32 -1\n"),
+        ("@a = global i8 u0x1F0\n", "i8 -16\n"),
+        ("@a = global i64 s0x80000000\n", "i64 -2147483648\n"),
+        ("@a = global i32 s0x0\n", "i32 0\n"),
+        ("@a = global b8 u0x10\n", "b8 16\n"),
+        // The low bits of a number that no type here holds.
+        (
+            "@a = global i32 u0x100000000000000000000000000000000005\n",
+            "i32 5\n",
+        ),
+        (
+            "@a = global i8 s0x100000000000000000000000000000000005\n",
+            "i8 5\n",
+        ),
+        (
+            "@a = global i8 -340282366920938463463374607431768211457\n",
+            "i8 -1\n",
+        ),
+        ("@a = global [u0x2 x i32] undef\n", "[2 x i32]"),
+        ("@a = global i32 0, align u0x10\n", "align 16\n"),
+        ("@a = addrspace(u0x1) global i32 0\n", "addrspace(1)"),
+        ("declare void @f(i4 range(i4 u0x0, 5))\n", "range(i4 0, 5)"),
+        ("declare void @f(i4 range(i4 -00, 5))\n", "range(i4 0, 5)"),
+        ("!n = !{! u0x0}\n!0 = !{i32 u0x5}\n", "!0 = !{i32 5}\n"),
+        (
+            "!0 = !DIEnumerator(name: \"a\", value: s0x10)\n!n = !{!0}\n",
+            "value: -16)",
+        ),
+        (
+            "!0 = !DIEnumerator(name: \"a\", value: u0x100000000000000000000000000000000)\n!n = !{!0}\n",
+            "value: 340282366920938463463374607431768211456)",
+        ),
+        (
+            "!0 = !DIEnumerator(name: \"a\", value: s0x100000000000000000000000000000000)\n!n = !{!0}\n",
+            "value: -340282366920938463463374607431768211456)",
+        ),
+    ] {
+        assert!(
+            print(source).contains(expected),
+            "{source}: {}",
+            print(source)
+        );
+    }
+    check_errors(&[
+        ("@a = global i32 u0x\n", "expected value token", "u0x"),
+        ("@a = global i32 u0x1g\n", "expected value token", "u0x1g"),
+        ("@a = global i32 U0x1\n", "expected value token", "U0x1"),
+        (
+            "@a = global double u0x10\n",
+            "integer/byte constant must have integer/byte type",
+            "u0x10",
+        ),
+        (
+            "@a = global [s0x2 x i32] undef\n",
+            "expected number in address space",
+            "s0x2",
+        ),
+        (
+            "@a = global i32 0, align s0x8\n",
+            "expected integer",
+            "s0x8",
+        ),
+        // A zero has all the bits of its digits.
+        (
+            "declare void @f(i4 range(i4 u0x00, 5))\n",
+            "integer is too large for the bit width of specified type",
+            "u0x00",
+        ),
+        (
+            "@a = global i32 true\n",
+            "constant expression type mismatch: got type 'i1' but expected 'i32'",
+            "true",
+        ),
+    ]);
+}
+
+/// The literals that `LLParser::parseValID` takes for a floating-point type.
+#[test]
+fn floating_point_literals() {
+    let bits = |ty: &str, text: &str| {
+        let source = format!("@a = global {ty} {text}\n");
+        let printed = print_module(&parse_module(&source).expect(&source));
+        printed[printed.find("@a").expect("a global")..].to_string()
+    };
+    for (ty, one, other) in [
+        // The first four digits are the high bits, even of a short number.
+        ("x86_fp80", "0xK1", "f0x00010000000000000000"),
+        ("x86_fp80", "0xK3FFF8", "f0x3FFF0000000000000008"),
+        // The first sixteen are the low ones, if there are so many.
+        ("fp128", "0xL1", "f0x00000000000000010000000000000000"),
+        ("fp128", "0xM00000000000000003FFF000000000000", "1.0"),
+        ("ppc_fp128", "0xL3FF00000000000000000000000000000", "1.0"),
+        ("half", "0xR3C00", "1.0"),
+        ("float", "0x3FF0000000000000", "1.0"),
+        ("float", "0x7FF4000000000000", "f0x7FA00000"),
+        ("double", "+0x1.8p1", "3.0"),
+    ] {
+        assert_eq!(bits(ty, one), bits(ty, other), "{ty} {one}");
+    }
+    let lossy = "floating point constant invalid for type";
+    let width = "float hex literal has incorrect number of bits";
+    check_errors(&[
+        ("@a = global float 0x3FF0000000000001\n", lossy, "0x3FF"),
+        ("@a = global half 0x7FF0000000000001\n", lossy, "0x7FF"),
+        ("@a = global i32 0x1\n", lossy, "0x1"),
+        (
+            "@a = global fp128 0x3FF0000000000000\n",
+            "floating point constant does not have type 'fp128'",
+            "0x3FF",
+        ),
+        ("@a = global double 0xH3C00\n", width, "0xH"),
+        ("@a = global half f0x3C\n", width, "f0x3C"),
+        (
+            "@a = global i32 1.0\n",
+            "floating-point constant invalid for type",
+            "1.0",
+        ),
+        (
+            "@a = global float 1.0e39\n",
+            "floating-point constant overflowed type",
+            "1.0e39",
+        ),
+        (
+            "@a = global half 1.0e-400\n",
+            "floating-point constant underflowed type",
+            "1.0e-400",
+        ),
+        (
+            "@a = global half 0xH13C00\n",
+            "hexadecimal constant too large for half (16-bit)",
+            "0xH13C00",
+        ),
+        ("@a = global double inf\n", "expected value token", "inf"),
+        (
+            "@a = global double -foo\n",
+            "bad payload format for nan literal",
+            "-foo",
+        ),
+        (
+            "@a = global double +nan(0x1\n",
+            "unclosed nan literal",
+            "+nan",
+        ),
+        ("@a = global double +1\n", "expected value token", "+1"),
+        // The `e` of an exponent without digits is another word.
+        (
+            "@a = global double 1.5e\n",
+            "expected top-level entity",
+            "e",
+        ),
+        // Too large for 64 bits, which is reported instead of another error.
+        (
+            "@a = global double 0x10000000000000001 ?\n",
+            "constant bigger than 64 bits detected",
+            "0x1",
+        ),
+    ]);
+}
+
+/// The `!` of a metadata string and the `c` of an array are tokens of their
+/// own.
+#[test]
+fn a_string_may_stand_apart_from_its_prefix() {
+    let print = |source: &str| print_module(&parse_module(source).expect(source));
+    for space in [" ", "\n", " ; x\n\t", "/* \" */"] {
+        let array = format!("@a = global [2 x i8] c{space}\"ab\"\n");
+        assert!(print(&array).contains("c\"ab\""), "{array}");
+        let node = format!("!0 = !{{!{space}\"a\", ! {{}}}}\n!n = !{{!0}}\n");
+        assert!(print(&node).contains("!{!\"a\", !1}"), "{node}");
+    }
+    check_errors(&[
+        (
+            "@a = global [2 x i8] c \"ab\n",
+            "end of file in string constant",
+            "\"ab",
+        ),
+        ("!0 = !{! \"a\n", "end of file in string constant", "\"a"),
+        (
+            "@a = global [2 x i8] c /* ab\n",
+            "unterminated comment",
+            "/* ab",
+        ),
+        (
+            "@a = c \"ab\"\n",
+            "expected 'global' or 'constant'",
+            "c \"ab\"",
+        ),
+        ("@a = global [2 x i8] c 1\n", "expected string", "1"),
+    ]);
+}

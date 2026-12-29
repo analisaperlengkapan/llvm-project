@@ -4084,7 +4084,9 @@ fn deeply_nested_constants_parse_without_recursion() {
             open.repeat(DEPTH)
         );
         let error = parse_module(&source).expect_err(open);
-        assert!(error.to_string().contains("`foo`"), "{open}: {error}");
+        assert_eq!(error.message, "expected value token", "{open}");
+        let at = error.span.expect("a position").start as usize;
+        assert_eq!(&source[at..], "foo", "{open}");
     }
 }
 
