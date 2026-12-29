@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 283,
-   "PASS": 1041,
+   "FAIL": 233,
+   "PASS": 1091,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 279,
-   "PASS": 861,
+   "FAIL": 229,
+   "PASS": 911,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -195,7 +195,7 @@
    "rust": true
   },
   "Assembler/2004-11-28-InvalidTypeCrash.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/2005-01-03-FPConstantDisassembly.ll": {
@@ -207,7 +207,7 @@
    "rust": true
   },
   "Assembler/2005-05-05-OpaqueUndefValues.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/2005-12-21-ZeroInitVector.ll": {
@@ -635,7 +635,7 @@
    "rust": true
   },
   "Assembler/byte-invalid.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/byte.ll": {
@@ -711,7 +711,7 @@
    "rust": true
   },
   "Assembler/constant-splat-diagnostics.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/constant-splat.ll": {
@@ -1155,7 +1155,7 @@
    "rust": true
   },
   "Assembler/inrange-errors.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/insertextractvalue.ll": {
@@ -1199,27 +1199,27 @@
    "rust": true
   },
   "Assembler/invalid-atomicrmw-add-must-be-integer-type.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-atomicrmw-elementwise.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-atomicrmw-fadd-must-be-fp-type.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-atomicrmw-fsub-must-be-fp-type.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-atomicrmw-scalable.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-atomicrmw-xchg.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-attrgrp.ll": {
@@ -1243,7 +1243,7 @@
    "rust": true
   },
   "Assembler/invalid-c-style-comment2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-c-style-comment3.ll": {
@@ -1251,15 +1251,15 @@
    "rust": true
   },
   "Assembler/invalid-call-float-literal.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-comdat.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-comdat2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-datalayout-override.ll": {
@@ -1491,7 +1491,7 @@
    "rust": true
   },
   "Assembler/invalid-hexint.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-immarg.ll": {
@@ -1523,7 +1523,7 @@
    "rust": true
   },
   "Assembler/invalid-inttype.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-label-call-arg.ll": {
@@ -1535,7 +1535,7 @@
    "rust": true
   },
   "Assembler/invalid-landingpad.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-load-missing-explicit-type.ll": {
@@ -1547,7 +1547,7 @@
    "rust": true
   },
   "Assembler/invalid-mdnode-badref.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-mdnode-vector.ll": {
@@ -1555,7 +1555,7 @@
    "rust": true
   },
   "Assembler/invalid-mdnode-vector2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-metadata-attachment-has-type.ll": {
@@ -1651,7 +1651,7 @@
    "rust": true
   },
   "Assembler/invalid-untyped-metadata.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-uselistorder-function-between-blocks.ll": {
@@ -1755,7 +1755,7 @@
    "rust": true
   },
   "Assembler/memory-attribute-errors.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/memory-attribute.ll": {
@@ -1787,7 +1787,7 @@
    "rust": true
   },
   "Assembler/missing-tbaa.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/module-asm-invalid.ll": {
@@ -1891,7 +1891,7 @@
    "rust": true
   },
   "Assembler/opaque-ptr-cmpxchg.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/opaque-ptr-intrinsic-remangling.ll": {
@@ -1915,7 +1915,7 @@
    "rust": true
   },
   "Assembler/phi-first-class-type.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/pisa-intrinsics-address-space.ll": {
@@ -1943,7 +1943,7 @@
    "rust": true
   },
   "Assembler/prefalign-error2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/prefalign-error3.ll": {
@@ -2195,7 +2195,7 @@
    "rust": true
   },
   "Assembler/unnamed-comdat.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/unnamed.ll": {
@@ -2559,7 +2559,7 @@
    "rust": true
   },
   "Bitcode/blockaddress-addrspace.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Bitcode/blockaddress-aggregate-users.ll": {
@@ -3591,7 +3591,7 @@
    "rust": true
   },
   "Verifier/2002-04-13-RetTypes.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/2002-11-05-GetelementptrPointers.ll": {
@@ -3627,7 +3627,7 @@
    "rust": true
   },
   "Verifier/2008-11-15-RetVoid.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/2009-05-29-InvokeResult1.ll": {
@@ -3899,7 +3899,7 @@
    "rust": true
   },
   "Verifier/alias.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/align-loops-attr.ll": {
@@ -3947,7 +3947,7 @@
    "rust": true
   },
   "Verifier/amdgpu-stridemark-tokenlike.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/annotation-metadata.ll": {
@@ -4143,15 +4143,15 @@
    "rust": false
   },
   "Verifier/comdat-decl1.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/comdat-decl2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/comdat.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/commandline-meta1.ll": {
@@ -4451,7 +4451,7 @@
    "rust": true
   },
   "Verifier/function-metadata-bad.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/function-metadata-good.ll": {
@@ -4523,7 +4523,7 @@
    "rust": true
   },
   "Verifier/global-initializer-sized.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/global-var-too-big.ll": {
@@ -4555,11 +4555,11 @@
    "rust": true
   },
   "Verifier/ifunc-opaque.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/ifunc.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/immarg-param-attribute-invalid.ll": {
@@ -4827,7 +4827,7 @@
    "rust": true
   },
   "Verifier/llvm.used-invalid-type2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/llvm.used-ptr-type.ll": {
@@ -4915,11 +4915,11 @@
    "rust": true
   },
   "Verifier/metadata-function-kcfi-type.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/metadata-function-prof.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/mmra-allowed.ll": {
@@ -5279,7 +5279,7 @@
    "rust": false
   },
   "Verifier/target-ext-vector-invalid.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/target-ext-vector.ll": {
@@ -5319,7 +5319,7 @@
    "rust": true
   },
   "Verifier/token2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/token3.ll": {
@@ -5331,15 +5331,15 @@
    "rust": true
   },
   "Verifier/token5.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/token6.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/token7.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/tokenlike1.ll": {
@@ -5347,15 +5347,15 @@
    "rust": true
   },
   "Verifier/tokenlike5.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/tokenlike6.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/tokenlike7.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/unique-disubprogram.ll": {
