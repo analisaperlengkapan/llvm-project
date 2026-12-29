@@ -7806,8 +7806,14 @@ struct UseListOrder {
 struct SummaryText {
     modules: Vec<(u32, SummaryModule)>,
     gvs: Vec<SummaryGvText>,
-    type_ids: Vec<SummaryTypeIdText>,
+    type_ids: Vec<TypeIdSummary>,
+    /// Where the entry of each name is in `type_ids`: a name has one.
+    type_id_index: FastHashMap<String, usize>,
     vtables: Vec<SummaryVtableText>,
+    vtable_index: FastHashMap<String, usize>,
+    /// The type that each number stands for. A number that is given twice is
+    /// the first of the two.
+    type_slots: FastHashMap<u32, u64>,
     flags: u64,
     block_count: u64,
     saw_flags: bool,
@@ -7817,8 +7823,18 @@ struct SummaryText {
 struct SummaryGvText {
     slot: u32,
     guid: Option<u64>,
-    name: Option<Vec<u8>>,
+    name: Option<String>,
+    /// Where the name or the GUID starts.
+    span: Span,
     summaries: Vec<SummaryValueText>,
+}
+
+/// A type that a summary names: the number of its entry, or its GUID if the
+/// index has no entry for it.
+#[derive(Clone, Copy)]
+enum SummaryTypeText {
+    Slot(u32),
+    Guid(u64),
 }
 
 #[derive(Default)]
@@ -7836,11 +7852,11 @@ struct SummaryValueText {
     vcall_visibility: u8,
     vtable_funcs: Vec<(u32, u64)>,
     aliasee: Option<u32>,
-    type_tests: Vec<u32>,
-    type_test_assume_vcalls: Vec<(u32, u64)>,
-    type_checked_load_vcalls: Vec<(u32, u64)>,
-    type_test_assume_const_vcalls: Vec<(u32, u64, Vec<u64>)>,
-    type_checked_load_const_vcalls: Vec<(u32, u64, Vec<u64>)>,
+    type_tests: Vec<SummaryTypeText>,
+    type_test_assume_vcalls: Vec<(SummaryTypeText, u64)>,
+    type_checked_load_vcalls: Vec<(SummaryTypeText, u64)>,
+    type_test_assume_const_vcalls: Vec<(SummaryTypeText, u64, Vec<u64>)>,
+    type_checked_load_const_vcalls: Vec<(SummaryTypeText, u64, Vec<u64>)>,
     allocs: Vec<AllocInfo>,
     callsites: Vec<SummaryCallsiteText>,
 }
@@ -7851,22 +7867,33 @@ struct SummaryCallsiteText {
     stack_ids: Vec<u64>,
 }
 
-struct SummaryTypeIdText {
-    slot: u32,
-    name: Vec<u8>,
-    kind: u8,
-    size_m1_bit_width: u64,
-    align_log2: u64,
-    size_m1: u64,
-    bit_mask: u64,
-    inline_bits: u64,
-    wpd: Vec<WpdResolution>,
+struct SummaryVtableText {
+    name: String,
+    /// Offsets with the number of the vtable, and how many globals had their
+    /// entry by then.
+    entries: Vec<(u64, u32, usize)>,
 }
 
-struct SummaryVtableText {
-    slot: u32,
-    name: Vec<u8>,
-    entries: Vec<(u64, u32)>,
+/// The global that each number of a summary stands for.
+#[derive(Default)]
+struct SummarySlots {
+    /// The entries with a number, as their position among all and their GUID.
+    entries: FastHashMap<u32, Vec<(usize, u64)>>,
+}
+
+impl SummarySlots {
+    fn insert(&mut self, slot: u32, position: usize, guid: u64) {
+        self.entries.entry(slot).or_default().push((position, guid));
+    }
+
+    /// The global that `slot` stands for where `known` entries have been read:
+    /// the last one of them with that number, else the next one. LLParser
+    /// takes a number that is given twice.
+    fn get(&self, slot: u32, known: usize) -> Option<u64> {
+        let entries = self.entries.get(&slot)?;
+        let before = entries.partition_point(|(position, _)| *position < known);
+        Some(entries[before.saturating_sub(1)].1)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -18059,6 +18086,7 @@ impl<'a> Parser<'a> {
     fn parse_summary_gv(&mut self, slot: u32) -> Result<()> {
         self.summary_gv_ids.insert(slot);
         self.expect_punct('(')?;
+        let span = self.peek().span;
         let mut guid = None;
         let mut name = None;
         let mut summaries = Vec::new();
@@ -18070,7 +18098,7 @@ impl<'a> Parser<'a> {
             self.expect_punct(':')?;
             match key.as_str() {
                 "guid" => guid = Some(self.expect_u64("summary GUID")?),
-                "name" => name = Some(self.expect_string_bytes()?),
+                "name" => name = Some(self.expect_string()?),
                 "summaries" => {
                     self.expect_punct('(')?;
                     if !self.at_punct(')') {
@@ -18095,6 +18123,7 @@ impl<'a> Parser<'a> {
             slot,
             guid,
             name,
+            span,
             summaries,
         });
         Ok(())
@@ -18397,17 +18426,23 @@ impl<'a> Parser<'a> {
         Ok(calls)
     }
 
-    fn parse_summary_vfunc_id(&mut self) -> Result<(u32, u64)> {
+    fn parse_summary_vfunc_id(&mut self) -> Result<(SummaryTypeText, u64)> {
         self.expect_ident_is("vFuncId")?;
         self.expect_punct(':')?;
         self.expect_punct('(')?;
-        let slot = self.parse_summary_slot()?;
+        let ty = if self.at_punct('^') {
+            SummaryTypeText::Slot(self.parse_summary_slot()?)
+        } else {
+            self.expect_ident_is("guid")?;
+            self.expect_punct(':')?;
+            SummaryTypeText::Guid(self.expect_u64("type id GUID")?)
+        };
         self.expect_punct(',')?;
         self.expect_ident_is("offset")?;
         self.expect_punct(':')?;
         let offset = self.expect_u64("vfunc offset")?;
         self.expect_punct(')')?;
-        Ok((slot, offset))
+        Ok((ty, offset))
     }
 
     fn parse_summary_type_id_info(&mut self, value: &mut SummaryValueText) -> Result<()> {
@@ -18423,7 +18458,11 @@ impl<'a> Parser<'a> {
                 "typeTests" => {
                     if !self.at_punct(')') {
                         loop {
-                            value.type_tests.push(self.parse_summary_slot()?);
+                            value.type_tests.push(if self.at_punct('^') {
+                                SummaryTypeText::Slot(self.parse_summary_slot()?)
+                            } else {
+                                SummaryTypeText::Guid(self.expect_u64("type id GUID")?)
+                            });
                             if !self.eat_punct(',') {
                                 break;
                             }
@@ -18490,7 +18529,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn parse_summary_const_vcall(&mut self) -> Result<(u32, u64, Vec<u64>)> {
+    fn parse_summary_const_vcall(&mut self) -> Result<(SummaryTypeText, u64, Vec<u64>)> {
         self.expect_punct('(')?;
         let (slot, offset) = self.parse_summary_vfunc_id()?;
         let mut args = Vec::new();
@@ -18631,7 +18670,7 @@ impl<'a> Parser<'a> {
         self.expect_punct('(')?;
         self.expect_ident_is("name")?;
         self.expect_punct(':')?;
-        let name = self.expect_string_bytes()?;
+        let name = self.expect_name_string()?;
         self.expect_punct(',')?;
         self.expect_ident_is("summary")?;
         self.expect_punct(':')?;
@@ -18639,12 +18678,18 @@ impl<'a> Parser<'a> {
         self.expect_ident_is("typeTestRes")?;
         self.expect_punct(':')?;
         self.expect_punct('(')?;
-        let mut kind = 0u8;
-        let mut size_m1_bit_width = 0;
-        let mut align_log2 = 0;
-        let mut size_m1 = 0;
-        let mut bit_mask = 0;
-        let mut inline_bits = 0;
+        // getOrInsertTypeIdSummary: a second entry of a name adds to the first.
+        let text = &mut self.summary_text;
+        let index = *text.type_id_index.entry(name).or_insert_with_key(|name| {
+            text.type_ids.push(TypeIdSummary {
+                guid: crate::summary::type_id_guid(name),
+                name: name.clone(),
+                ..TypeIdSummary::default()
+            });
+            text.type_ids.len() - 1
+        });
+        let mut type_id = std::mem::take(&mut text.type_ids[index]);
+        text.type_slots.entry(slot).or_insert(type_id.guid);
         loop {
             if self.eat_punct(')') {
                 break;
@@ -18654,22 +18699,25 @@ impl<'a> Parser<'a> {
             match key.as_str() {
                 "kind" => {
                     let name = self.expect_ident()?;
-                    kind = match name.as_str() {
+                    type_id.kind = match name.as_str() {
                         "unsat" => 0,
                         "byteArray" => 1,
                         "inline" => 2,
                         "single" => 3,
                         "allOnes" => 4,
+                        "unknown" => 5,
                         other => {
                             return Err(self.error(format!("unknown type test kind `{other}`")));
                         }
                     };
                 }
-                "sizeM1BitWidth" => size_m1_bit_width = self.expect_u64("sizeM1BitWidth")?,
-                "alignLog2" => align_log2 = self.expect_u64("alignLog2")?,
-                "sizeM1" => size_m1 = self.expect_u64("sizeM1")?,
-                "bitMask" => bit_mask = self.expect_u64("bitMask")?,
-                "inlineBits" => inline_bits = self.expect_u64("inlineBits")?,
+                "sizeM1BitWidth" => {
+                    type_id.size_m1_bit_width = self.expect_u64("sizeM1BitWidth")?;
+                }
+                "alignLog2" => type_id.align_log2 = self.expect_u64("alignLog2")?,
+                "sizeM1" => type_id.size_m1 = self.expect_u64("sizeM1")?,
+                "bitMask" => type_id.bit_mask = self.expect_u64("bitMask")?,
+                "inlineBits" => type_id.inline_bits = self.expect_u64("inlineBits")?,
                 other => return Err(self.error(format!("unknown type test field `{other}`"))),
             }
             if self.eat_punct(',') {
@@ -18678,7 +18726,6 @@ impl<'a> Parser<'a> {
             self.expect_punct(')')?;
             break;
         }
-        let mut wpd = Vec::new();
         if self.eat_punct(',') {
             self.expect_ident_is("wpdResolutions")?;
             self.expect_punct(':')?;
@@ -18687,7 +18734,7 @@ impl<'a> Parser<'a> {
                 if self.eat_punct(')') {
                     break;
                 }
-                wpd.push(self.parse_summary_wpd_resolution()?);
+                type_id.wpd.push(self.parse_summary_wpd_resolution()?);
                 if self.eat_punct(',') {
                     continue;
                 }
@@ -18697,17 +18744,7 @@ impl<'a> Parser<'a> {
         }
         self.expect_punct(')')?;
         self.expect_punct(')')?;
-        self.summary_text.type_ids.push(SummaryTypeIdText {
-            slot,
-            name,
-            kind,
-            size_m1_bit_width,
-            align_log2,
-            size_m1,
-            bit_mask,
-            inline_bits,
-            wpd,
-        });
+        self.summary_text.type_ids[index] = type_id;
         Ok(())
     }
 
@@ -18738,7 +18775,7 @@ impl<'a> Parser<'a> {
             self.expect_punct(':')?;
             match key.as_str() {
                 "singleImplName" => {
-                    wpd.single_impl_name = Some(self.expect_string()?);
+                    wpd.single_impl_name = Some(self.expect_name_string()?);
                 }
                 "resByArg" => {
                     self.expect_punct('(')?;
@@ -18802,12 +18839,24 @@ impl<'a> Parser<'a> {
         self.expect_punct('(')?;
         self.expect_ident_is("name")?;
         self.expect_punct(':')?;
-        let name = self.expect_string_bytes()?;
+        let name = self.expect_name_string()?;
         self.expect_punct(',')?;
         self.expect_ident_is("summary")?;
         self.expect_punct(':')?;
         self.expect_punct('(')?;
-        let mut entries = Vec::new();
+        // getOrInsertTypeIdCompatibleVtableSummary: a second entry of a name
+        // adds to the first.
+        let text = &mut self.summary_text;
+        let guid = crate::summary::type_id_guid(&name);
+        text.type_slots.entry(slot).or_insert(guid);
+        let index = *text.vtable_index.entry(name).or_insert_with_key(|name| {
+            text.vtables.push(SummaryVtableText {
+                name: name.clone(),
+                entries: Vec::new(),
+            });
+            text.vtables.len() - 1
+        });
+        let known = text.gvs.len();
         loop {
             if self.eat_punct(')') {
                 break;
@@ -18819,7 +18868,9 @@ impl<'a> Parser<'a> {
             self.expect_punct(',')?;
             let ref_slot = self.parse_summary_slot()?;
             self.expect_punct(')')?;
-            entries.push((offset, ref_slot));
+            self.summary_text.vtables[index]
+                .entries
+                .push((offset, ref_slot, known));
             if self.eat_punct(',') {
                 continue;
             }
@@ -18827,11 +18878,6 @@ impl<'a> Parser<'a> {
             break;
         }
         self.expect_punct(')')?;
-        self.summary_text.vtables.push(SummaryVtableText {
-            slot,
-            name,
-            entries,
-        });
         Ok(())
     }
 
@@ -18855,42 +18901,39 @@ impl<'a> Parser<'a> {
             .collect();
         let modules: Vec<SummaryModule> = modules.into_iter().map(|(_, module)| module).collect();
 
-        let mut slot_guids: FastHashMap<u32, u64> = FastHashMap::default();
+        let mut slot_guids = SummarySlots::default();
         let mut attached_guids = FastHashMap::default();
-        for gv in &text.gvs {
+        let mut guids = Vec::with_capacity(text.gvs.len());
+        for (position, gv) in text.gvs.iter().enumerate() {
             let guid = if let Some(guid) = gv.guid {
                 guid
             } else if let Some(name) = &gv.name {
-                let name = decode_name_bytes(name);
+                let symbol = self.module.intern(name);
+                if self.module.function_named(symbol).is_none()
+                    && self.module.global_named(symbol).is_none()
+                {
+                    return Err(Error::parse_at(
+                        format!("Reference to undefined global \"{}\"", name),
+                        gv.span,
+                    ));
+                }
                 let linkage = gv
                     .summaries
                     .first()
                     .map(|summary| summary.flags.linkage)
                     .unwrap_or(Linkage::External);
-                self.summary_guid_for_name(&name, linkage, &mut attached_guids)
+                self.summary_guid_for_name(name, linkage, &mut attached_guids)
             } else {
                 gv.slot as u64
             };
-            slot_guids.insert(gv.slot, guid);
+            slot_guids.insert(gv.slot, position, guid);
+            guids.push(guid);
         }
-        let mut type_slot_guids: FastHashMap<u32, u64> = FastHashMap::default();
-        for type_id in &text.type_ids {
-            type_slot_guids.insert(
-                type_id.slot,
-                crate::summary::guid(&decode_name_bytes(&type_id.name)),
-            );
-        }
-        for vtable in &text.vtables {
-            type_slot_guids.insert(
-                vtable.slot,
-                crate::summary::guid(&decode_name_bytes(&vtable.name)),
-            );
-        }
+        let type_slot_guids = text.type_slots;
 
         let mut entries: Vec<GlobalSummary> = Vec::new();
         let mut entry_by_guid: FastHashMap<u64, usize> = FastHashMap::default();
-        for gv in &text.gvs {
-            let guid = slot_guids[&gv.slot];
+        for (position, (gv, &guid)) in text.gvs.iter().zip(&guids).enumerate() {
             let index = *entry_by_guid.entry(guid).or_insert_with(|| {
                 entries.push(GlobalSummary {
                     guid,
@@ -18900,8 +18943,7 @@ impl<'a> Parser<'a> {
                 entries.len() - 1
             });
             if let Some(name) = &gv.name {
-                let name = decode_name_bytes(name);
-                entries[index].name = Some(self.module.intern(&name));
+                entries[index].name = Some(self.module.intern(name));
             }
             for raw in &gv.summaries {
                 let module = module_slots
@@ -18920,7 +18962,7 @@ impl<'a> Parser<'a> {
                             .iter()
                             .map(|(slot, offset)| {
                                 Ok((
-                                    *slot_guids.get(slot).ok_or_else(|| {
+                                    slot_guids.get(*slot, position).ok_or_else(|| {
                                         self.error("vtable references an unknown summary")
                                     })?,
                                     *offset,
@@ -18932,7 +18974,7 @@ impl<'a> Parser<'a> {
                         aliasee: raw
                             .aliasee
                             .map(|slot| {
-                                slot_guids.get(&slot).copied().ok_or_else(|| {
+                                slot_guids.get(slot, position).ok_or_else(|| {
                                     self.error("alias references an unknown summary")
                                 })
                             })
@@ -18945,7 +18987,7 @@ impl<'a> Parser<'a> {
                     .iter()
                     .map(|(slot, kind)| {
                         Ok(SummaryRef {
-                            guid: *slot_guids.get(slot).ok_or_else(|| {
+                            guid: slot_guids.get(*slot, position).ok_or_else(|| {
                                 self.error("summary ref references an unknown value")
                             })?,
                             kind: *kind,
@@ -18962,7 +19004,7 @@ impl<'a> Parser<'a> {
                     .iter()
                     .map(|(slot, hotness, tail)| {
                         Ok(SummaryCall {
-                            guid: *slot_guids.get(slot).ok_or_else(|| {
+                            guid: slot_guids.get(*slot, position).ok_or_else(|| {
                                 self.error("summary call references an unknown value")
                             })?,
                             hotness: *hotness,
@@ -18970,11 +19012,12 @@ impl<'a> Parser<'a> {
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let resolve_type = |slot: &u32| -> Result<u64> {
-                    type_slot_guids
+                let resolve_type = |ty: &SummaryTypeText| match ty {
+                    SummaryTypeText::Guid(guid) => Ok(*guid),
+                    SummaryTypeText::Slot(slot) => type_slot_guids
                         .get(slot)
                         .copied()
-                        .ok_or_else(|| self.error("summary references an unknown type id"))
+                        .ok_or_else(|| self.error("summary references an unknown type id")),
                 };
                 let type_tests = raw
                     .type_tests
@@ -19009,7 +19052,7 @@ impl<'a> Parser<'a> {
                             callee: site
                                 .callee
                                 .map(|slot| {
-                                    slot_guids.get(&slot).copied().ok_or_else(|| {
+                                    slot_guids.get(slot, position).ok_or_else(|| {
                                         self.error("callsite references an unknown value")
                                     })
                                 })
@@ -19037,35 +19080,24 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let type_ids = text
-            .type_ids
-            .iter()
-            .map(|type_id| TypeIdSummary {
-                guid: type_slot_guids[&type_id.slot],
-                name: decode_name_bytes(&type_id.name),
-                kind: type_id.kind,
-                size_m1_bit_width: type_id.size_m1_bit_width,
-                align_log2: type_id.align_log2,
-                size_m1: type_id.size_m1,
-                bit_mask: type_id.bit_mask,
-                inline_bits: type_id.inline_bits,
-                wpd: type_id.wpd.clone(),
-            })
-            .collect();
+        let mut type_ids = text.type_ids;
+        for type_id in &mut type_ids {
+            type_id.sort_resolutions();
+        }
         let type_id_vtables = text
             .vtables
             .iter()
             .map(|vtable| {
                 Ok(TypeIdCompatibleVtable {
-                    guid: type_slot_guids[&vtable.slot],
-                    name: decode_name_bytes(&vtable.name),
+                    guid: crate::summary::type_id_guid(&vtable.name),
+                    name: vtable.name.clone(),
                     entries: vtable
                         .entries
                         .iter()
-                        .map(|(offset, slot)| {
+                        .map(|(offset, slot, known)| {
                             Ok((
                                 *offset,
-                                *slot_guids.get(slot).ok_or_else(|| {
+                                slot_guids.get(*slot, *known).ok_or_else(|| {
                                     self.error("typeidCompatibleVTable references an unknown value")
                                 })?,
                             ))
@@ -19082,12 +19114,6 @@ impl<'a> Parser<'a> {
             };
             let function = self.module.function_named(name);
             let global = self.module.global_named(name);
-            if function.is_none() && global.is_none() {
-                return Err(self.error(format!(
-                    "reference to undefined global \"{}\"",
-                    self.module.name(name)
-                )));
-            }
             if !combined && entry.summaries.is_empty() {
                 let defined = function
                     .is_some_and(|id| !self.module.functions[id].blocks.is_empty())

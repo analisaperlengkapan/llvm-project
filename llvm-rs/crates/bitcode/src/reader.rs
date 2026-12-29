@@ -13,7 +13,7 @@ use llvm_rust_ir::inst::{alignment, metadata_kind_rank};
 use llvm_rust_ir::summary::{
     AllocInfo, CallsiteInfo, GlobalSummary, ImportType, MibInfo, ModuleSummary, RefKind,
     SummaryCall, SummaryFlags, SummaryKind, SummaryModule, SummaryRef, TypeIdCompatibleVtable,
-    TypeIdSummary, ValueSummary, WpdByArg, WpdResolution, global_guid, guid,
+    TypeIdSummary, ValueSummary, WpdByArg, WpdResolution, global_guid, type_id_guid,
 };
 use llvm_rust_ir::ty::INVALID_TYPE;
 use llvm_rust_ir::{
@@ -650,6 +650,7 @@ fn read_bitcode_named_impl(
         summary_type_ids: Vec::new(),
         summary_type_id_vtables: Vec::new(),
         summary_type_id_vtable_index: FastHashMap::default(),
+        summary_type_id_index: FastHashMap::default(),
         function_attr_list_cache: FastHashMap::default(),
         i1: None,
         switch_range_values: 0,
@@ -1132,6 +1133,7 @@ struct Reader {
     /// The position of each vtable name, so many vtable records do not each
     /// scan every earlier table.
     summary_type_id_vtable_index: FastHashMap<String, usize>,
+    summary_type_id_index: FastHashMap<String, usize>,
     /// The function-slot attributes of each attribute list, so globals that
     /// share a wide list do not each scan it.
     function_attr_list_cache: FastHashMap<u64, Option<Arc<Vec<Attribute>>>>,
@@ -1901,12 +1903,16 @@ impl Reader {
         } else {
             vec![SummaryModule::default()]
         };
+        let mut type_ids = std::mem::take(&mut self.summary_type_ids);
+        for type_id in &mut type_ids {
+            type_id.sort_resolutions();
+        }
         self.module.summary = Some(ModuleSummary {
             modules,
             flags: self.summary_flags,
             block_count: index.block_count,
             entries,
-            type_ids: std::mem::take(&mut self.summary_type_ids),
+            type_ids,
             type_id_vtables: std::mem::take(&mut self.summary_type_id_vtables),
             combined,
         });
@@ -2062,7 +2068,7 @@ impl Reader {
             .strtab
             .get(offset..offset.saturating_add(length))
             .ok_or_else(|| Error::bitcode("summary string is out of range"))?;
-        Ok(String::from_utf8_lossy(bytes).into_owned())
+        Ok(decode_name_bytes(bytes))
     }
 
     fn read_type_id_vtable(&mut self, operands: &[u64]) -> Result<()> {
@@ -2076,7 +2082,7 @@ impl Reader {
                 None => {
                     let index = self.summary_type_id_vtables.len();
                     self.summary_type_id_vtables.push(TypeIdCompatibleVtable {
-                        guid: guid(&name),
+                        guid: type_id_guid(&name),
                         name: name.clone(),
                         entries: Vec::new(),
                     });
@@ -2096,8 +2102,9 @@ impl Reader {
             return Err(Error::bitcode("truncated type id summary"));
         }
         let name = self.strtab_string(operands, 0)?;
+        let index = self.summary_type_id_index.get(&name).copied();
         let mut type_id = TypeIdSummary {
-            guid: guid(&name),
+            guid: type_id_guid(&name),
             name,
             kind: u8::try_from(operands.at(2)?).unwrap_or(0),
             size_m1_bit_width: operands.at(3)?,
@@ -2149,7 +2156,20 @@ impl Reader {
                 by_arg,
             });
         }
-        self.summary_type_ids.push(type_id);
+        // getOrInsertTypeIdSummary: a second record of a name changes the first.
+        match index {
+            Some(index) => {
+                let first = &mut self.summary_type_ids[index];
+                let mut wpd = std::mem::take(&mut first.wpd);
+                wpd.append(&mut type_id.wpd);
+                *first = TypeIdSummary { wpd, ..type_id };
+            }
+            None => {
+                self.summary_type_id_index
+                    .insert(type_id.name.clone(), self.summary_type_ids.len());
+                self.summary_type_ids.push(type_id);
+            }
+        }
         Ok(())
     }
 
@@ -12542,6 +12562,7 @@ mod tests {
             summary_type_ids: Vec::new(),
             summary_type_id_vtables: Vec::new(),
             summary_type_id_vtable_index: FastHashMap::default(),
+            summary_type_id_index: FastHashMap::default(),
             function_attr_list_cache: FastHashMap::default(),
             i1: None,
             switch_range_values: 0,

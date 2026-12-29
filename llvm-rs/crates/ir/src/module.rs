@@ -3445,7 +3445,7 @@ impl Module {
                 _ => continue,
             };
             let name = name.strip_prefix(&[1]).unwrap_or(&name);
-            let guid = crate::summary::guid(&String::from_utf8_lossy(name));
+            let guid = crate::summary::guid(name);
             let constant = self.add_constant(Constant {
                 ty: i64_ty,
                 kind: ConstKind::Int(u128::from(guid)),

@@ -4606,8 +4606,18 @@ impl<'a> Writer<'a> {
             .ok_or_else(|| Error::bitcode("type missing from bitcode type table"))
     }
 
-    fn summary_strtab(&mut self, text: &str) -> u32 {
-        intern_shared(&mut self.strtab, &mut self.str_offsets, Arc::from(text))
+    /// Where the bytes of a name start in the string table, and how many
+    /// there are.
+    fn summary_strtab(&mut self, name: &str) -> [u64; 2] {
+        let size = llvm_rust_ir::encode_name_bytes(name).len() as u64;
+        // Other characters are bytes here, and text in the names of globals.
+        let offsets = if name.is_ascii() {
+            &mut self.str_offsets
+        } else {
+            &mut self.partition_offsets
+        };
+        let offset = intern_shared_bytes(&mut self.strtab, offsets, Arc::from(name));
+        [u64::from(offset), size]
     }
 
     fn summary_module_value_id(&self, entry: &GlobalSummary) -> Option<u32> {
@@ -4863,8 +4873,7 @@ impl<'a> Writer<'a> {
         }
 
         for table in &summary.type_id_vtables {
-            let offset = self.summary_strtab(&table.name);
-            let mut record = vec![u64::from(offset), table.name.len() as u64];
+            let mut record = self.summary_strtab(&table.name).to_vec();
             for (address, guid) in &table.entries {
                 let Some(value_id) = guid_values.get(guid) else {
                     continue;
@@ -5092,10 +5101,10 @@ impl<'a> Writer<'a> {
     }
 
     fn type_id_record(&mut self, type_id: &TypeIdSummary) -> Vec<u64> {
-        let offset = self.summary_strtab(&type_id.name);
+        let [offset, size] = self.summary_strtab(&type_id.name);
         let mut record = vec![
-            u64::from(offset),
-            type_id.name.len() as u64,
+            offset,
+            size,
             u64::from(type_id.kind),
             type_id.size_m1_bit_width,
             type_id.align_log2,
@@ -5107,8 +5116,7 @@ impl<'a> Writer<'a> {
             record.push(wpd.offset);
             record.push(u64::from(wpd.kind));
             let name = wpd.single_impl_name.as_deref().unwrap_or("");
-            record.push(u64::from(self.summary_strtab(name)));
-            record.push(name.len() as u64);
+            record.extend(self.summary_strtab(name));
             record.push(wpd.by_arg.len() as u64);
             for by_arg in &wpd.by_arg {
                 record.push(by_arg.args.len() as u64);

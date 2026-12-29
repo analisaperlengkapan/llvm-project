@@ -3,6 +3,7 @@
 use llvm_rust_support::Symbol;
 
 use crate::linkage::{Linkage, Visibility};
+use crate::names::encode_name_bytes;
 
 /// One module summary index.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -14,7 +15,10 @@ pub struct ModuleSummary {
     pub flags: u64,
     pub block_count: u64,
     pub entries: Vec<GlobalSummary>,
+    /// One for each name. A name may hold any byte, which
+    /// [`crate::names::decode_name_bytes`] makes a character.
     pub type_ids: Vec<TypeIdSummary>,
+    /// One for each name.
     pub type_id_vtables: Vec<TypeIdCompatibleVtable>,
     pub combined: bool,
 }
@@ -119,6 +123,27 @@ pub struct TypeIdSummary {
     pub wpd: Vec<WpdResolution>,
 }
 
+/// The GUID of a type, whose name here is one that
+/// [`crate::names::decode_name_bytes`] made.
+pub fn type_id_guid(name: &str) -> u64 {
+    guid(&encode_name_bytes(name))
+}
+
+impl TypeIdSummary {
+    /// Puts the resolutions in the order of C++'s maps: by offset, and by
+    /// their arguments. Of two with one key, the last stays.
+    pub fn sort_resolutions(&mut self) {
+        self.wpd.reverse();
+        self.wpd.sort_by_key(|wpd| wpd.offset);
+        self.wpd.dedup_by_key(|wpd| wpd.offset);
+        for wpd in &mut self.wpd {
+            wpd.by_arg.reverse();
+            wpd.by_arg.sort_by(|a, b| a.args.cmp(&b.args));
+            wpd.by_arg.dedup_by(|a, b| a.args == b.args);
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WpdResolution {
     pub offset: u64,
@@ -203,9 +228,9 @@ pub fn global_guid(name: &str, linkage: Linkage, source_filename: Option<&str>) 
             .filter(|file| !file.is_empty())
             .unwrap_or("<unknown>");
         // GlobalIdentifierDelimiter (llvm/IR/GlobalValue.h).
-        guid(&format!("{file};{name}"))
+        guid(format!("{file};{name}").as_bytes())
     } else {
-        guid(name)
+        guid(name.as_bytes())
     }
 }
 
@@ -276,8 +301,8 @@ impl ImportType {
 }
 
 /// Returns the LLVM global-value GUID: the low 64 bits of the MD5 digest.
-pub fn guid(name: &str) -> u64 {
-    let digest = md5(name.as_bytes());
+pub fn guid(name: &[u8]) -> u64 {
+    let digest = md5(name);
     u64::from_le_bytes(digest[..8].try_into().expect("eight-byte slice"))
 }
 
@@ -387,20 +412,20 @@ mod tests {
         );
         assert_eq!(
             global_guid("\u{1}foo", Linkage::External, Some("x.c")),
-            guid("foo")
+            guid(b"foo")
         );
         for file in [None, Some("")] {
             assert_eq!(
                 global_guid("helper", Linkage::Internal, file),
-                guid("<unknown>;helper")
+                guid(b"<unknown>;helper")
             );
         }
     }
 
     #[test]
     fn guids_match_llvm() {
-        assert_eq!(guid("foo"), 6699318081062747564);
-        assert_eq!(guid("bar"), 16434608426314478903);
-        assert_eq!(guid("baz"), 7546896869197086323);
+        assert_eq!(guid(b"foo"), 6699318081062747564);
+        assert_eq!(guid(b"bar"), 16434608426314478903);
+        assert_eq!(guid(b"baz"), 7546896869197086323);
     }
 }
