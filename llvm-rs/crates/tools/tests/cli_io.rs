@@ -323,3 +323,41 @@ fn a_fatal_error_leaves_no_output_of_an_earlier_run() {
     assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
     std::fs::remove_dir(&directory).unwrap();
 }
+
+/// divergence D-0053: an error, and no output of this or an earlier run.
+#[test]
+fn a_text_without_end_is_not_written() {
+    let directory = std::env::temp_dir().join(format!("llvm-dis-large-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    // Each type has the one before it twice.
+    let mut source = format!("%t0 = type target(\"{}\")\n", "a".repeat(40_000));
+    for index in 1..60 {
+        let last = index - 1;
+        source.push_str(&format!(
+            "%t{index} = type target(\"t\", %t{last}, %t{last})\n"
+        ));
+    }
+    source.push_str("@g = external global %t59\n");
+    let bitcode = directory.join("in.bc");
+    let assembled = run_with_stdin(
+        env!("CARGO_BIN_EXE_llvm-as-rust"),
+        &["-", "-o", bitcode.to_str().unwrap()],
+        source.as_bytes(),
+    );
+    assert!(assembled.status.success());
+    let output_path = directory.join("out.ll");
+    std::fs::write(&output_path, b"old").unwrap();
+    let program = env!("CARGO_BIN_EXE_llvm-dis-rust");
+    let output = Command::new(program)
+        .args([&bitcode, std::path::Path::new("-o"), &output_path])
+        .output()
+        .expect("run llvm-dis");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!("{program}: error: the text of the module is too large\n")
+    );
+    std::fs::remove_file(&bitcode).unwrap();
+    // Nothing else is left.
+    std::fs::remove_dir(&directory).unwrap();
+}

@@ -75,7 +75,7 @@ pub use parser::{
     upgrade_annotation_intrinsics, upgrade_bf16_intrinsics, upgrade_intrinsic_declarations,
     upgrade_legacy_intrinsic_names, upgrade_mem_intrinsics,
 };
-pub use print::{print_module, print_module_chunks};
+pub use print::{TEXT_TOO_LARGE, print_module, print_module_chunks, print_module_within};
 pub use struct_returns::upgrade_struct_returns;
 pub use ty::{FloatKind, Type, TypeId, TypeTable, UNNAMED_TYPE_PREFIX, struct_key, struct_name};
 pub use value::{Operand, OperandKind};

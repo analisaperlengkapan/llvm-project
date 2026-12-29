@@ -13,7 +13,7 @@ use llvm_rust_bitcode::{
 };
 use llvm_rust_ir::{
     Module, parse_module, parse_module_bytes, parse_module_without_debug_info_upgrade,
-    print_module, verify_module,
+    print_module, print_module_within, verify_module,
 };
 use llvm_rust_support::{Error, ErrorKind};
 
@@ -41,8 +41,8 @@ pub fn assemble(data: &[u8]) {
             "parsing the module in parts gives entries other ids"
         );
         assert_eq!(
-            print_module(&in_parts),
-            print_module(&module),
+            print_module_within(&in_parts, data.len()).ok(),
+            print_module_within(&module, data.len()).ok(),
             "parsing the module in parts changes it"
         );
         assert!(
@@ -54,7 +54,7 @@ pub fn assemble(data: &[u8]) {
         return;
     };
     if verify_module(&module).is_ok() {
-        let _ = print_module(&module);
+        let _ = print_module_within(&module, data.len());
     }
 }
 
@@ -75,7 +75,7 @@ pub fn disassemble(data: &[u8]) {
         return;
     };
     let _ = verify_module(&module);
-    let _ = print_module(&module);
+    let _ = print_module_within(&module, data.len());
 }
 
 /// Round trips of a module that verifies:
@@ -93,7 +93,10 @@ pub fn roundtrip(data: &[u8]) {
     if verify_module(&module).is_err() {
         return;
     }
-    let mut text = print_module(&module);
+    // Divergence D-0053: such a text is left out.
+    let Ok(mut text) = print_module_within(&module, data.len()) else {
+        return;
+    };
     let mut again = print_again(&text);
     if declares_an_old_name(&text) {
         text = again;
