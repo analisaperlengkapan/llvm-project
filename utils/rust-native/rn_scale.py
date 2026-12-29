@@ -387,6 +387,23 @@ def aliases(n):
     return "@g = global i32 0\n" + "".join(f"@a{k} = alias i32, ptr @g\n" for k in range(n))
 
 
+# C++ follows every alias to the end of its chain, in a recursion.
+@shape(4000, rust_only=True)
+def alias_chain(n):
+    s = "define ptr @r() {\n  ret ptr null\n}\n@a0 = alias ptr (), ptr @r\n"
+    s += "".join(f"@a{k} = alias ptr (), ptr @a{k - 1}\n" for k in range(1, n))
+    s += "".join(f"@b{k} = alias ptr (), ptr @b{k + 1}\n" for k in range(n))
+    s += f"@b{n} = alias ptr (), ptr @r\n"
+    return s + "".join(f"@i{k} = ifunc void (), ptr @a{k}\n" for k in range(n))
+
+
+@rejected
+@shape(4000, rust_only=True)
+def alias_cycle(n):
+    s = "".join(f"@a{k} = alias i32, ptr @a{k + 1}\n" for k in range(n))
+    return s + f"@a{n} = alias i32, ptr @a0\n"
+
+
 @shape(2000)
 def comdats(n):
     return "".join(f"$c{k} = comdat any\n@g{k} = global i32 0, comdat($c{k})\n" for k in range(n))
@@ -415,6 +432,18 @@ def blockaddresses(n):
     s += ", ".join(f"label %b{k}" for k in range(n))
     s += "]\n"
     return s + "".join(f"b{k}:\n  ret void\n" for k in range(n)) + "}\n"
+
+
+@shape(2000)
+def blockaddresses_elsewhere(n):
+    """Blocks of functions above, below and of the function itself."""
+    blocks = "".join(f"b{k}:\n  br label %b{k + 1}\n" for k in range(n)) + f"b{n}:\n  ret void\n}}\n"
+    s = "define void @above() {\n  br label %b0\n" + blocks
+    for k in range(n):
+        s += f"define void @f{k}(ptr %p) {{\n  store ptr blockaddress(@above, %b{k}), ptr %p\n"
+        s += f"  store ptr blockaddress(@below, %b{k}), ptr %p\n  br label %b\nb:\n"
+        s += f"  store ptr blockaddress(@f{k}, %c), ptr %p\n  br label %c\nc:\n  ret void\n}}\n"
+    return s + "define void @below() {\n  br label %b0\n" + blocks
 
 
 @shape(2000)
