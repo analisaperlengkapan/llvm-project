@@ -9533,7 +9533,6 @@ impl<'a> Parser<'a> {
             return Err(self.metadata_redefinition());
         }
         let id = self.metadata_ref(number)?;
-        self.note_metadata_definition(id);
         if !self.at_ident("distinct")
             && !matches!(self.peek_kind(), TokenKind::MetaStr(_))
             && self.at_punct('!')
@@ -9545,6 +9544,8 @@ impl<'a> Parser<'a> {
                 self.metadata_operand_scratch = operands;
                 return Err(error);
             }
+            // A node is made when its operands are there.
+            self.note_metadata_definition(id);
             let resolved = self.metadata_operands_resolved(&operands);
             if resolved {
                 let hash = hash_metadata_operands(&operands);
@@ -9581,12 +9582,14 @@ impl<'a> Parser<'a> {
                 return Err(error);
             }
             let (metadata, resolved) = self.parse_metadata_node_with_resolution(true)?;
+            self.note_metadata_definition(id);
             if resolved {
                 self.mark_metadata_resolved(id);
             }
             metadata
         } else if self.at_debug_tag() {
             let (metadata, _) = self.parse_metadata_node_with_resolution(false)?;
+            self.note_metadata_definition(id);
             if let Some(hash) = hash_debug_entry(&metadata) {
                 if let Some(existing) = self.cached_debug_node(hash, &metadata) {
                     self.redirect_number(number, id, existing);
@@ -9748,7 +9751,13 @@ impl<'a> Parser<'a> {
     }
 
     fn add_inline_node(&mut self, metadata: Metadata, resolved: bool) -> MetadataId {
+        let is_tuple = matches!(metadata, Metadata::Node { .. });
         let id = self.module.add_metadata(metadata);
+        if is_tuple {
+            // It is older than the node that it is in, and than a later one
+            // with the same operands.
+            self.note_metadata_definition(id);
+        }
         if resolved {
             self.mark_metadata_resolved(id);
         }

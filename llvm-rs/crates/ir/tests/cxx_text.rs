@@ -398,3 +398,25 @@ fn a_string_may_stand_apart_from_its_prefix() {
         ("@a = global [2 x i8] c 1\n", "expected string", "1"),
     ]);
 }
+
+/// C++ makes a node when it has its operands: one that is written in another
+/// is older than that, and a later node with its operands is the same node,
+/// even if that one then turns out to refer to itself.
+#[test]
+fn nodes_in_nodes_are_older_than_a_cycle() {
+    let source = include_str!("../../../tests/corpus/cyclic_inline_nodes.ll");
+    let printed = print_module(&parse_module(source).expect("cycles"));
+    assert_eq!(
+        printed.trim(),
+        "\
+!n = !{!0, !2, !1, !3, !4, !4, !6}
+
+!0 = !{!1, !1}
+!1 = distinct !{!1}
+!2 = !{}
+!3 = distinct !{!3, !2}
+!4 = !{!5, !6}
+!5 = !{!6, !4}
+!6 = distinct !{!6}"
+    );
+}
