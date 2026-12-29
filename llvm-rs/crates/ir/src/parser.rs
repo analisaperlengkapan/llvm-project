@@ -1611,18 +1611,7 @@ impl<'a> Lexer<'a> {
                 }
                 b'/' if self.peek_byte_at(1) == Some(b'*') => {
                     self.pos += 2;
-                    match self.bytes[self.pos..]
-                        .windows(2)
-                        .position(|window| window == b"*/")
-                    {
-                        Some(offset) => self.pos += offset + 2,
-                        None => {
-                            return Err(Error::parse_at(
-                                "unterminated comment",
-                                Span::new(start, self.bytes.len()),
-                            ));
-                        }
-                    }
+                    self.skip_block_comment(start)?;
                 }
                 b'%' | b'@' => {
                     self.pos += 1;
@@ -1714,6 +1703,25 @@ impl<'a> Lexer<'a> {
             }
         }
         Ok(None)
+    }
+
+    /// `LLLexer::SkipCComment`. It takes the byte after a `*` with it, so
+    /// `**/` does not end a comment.
+    fn skip_block_comment(&mut self, start: usize) -> Result<()> {
+        while let Some(byte) = self.peek_byte() {
+            self.pos += 1;
+            if byte == b'*' {
+                self.pos += 1;
+                if self.bytes.get(self.pos - 1) == Some(&b'/') {
+                    return Ok(());
+                }
+            }
+        }
+        self.pos = self.bytes.len();
+        Err(Error::parse_at(
+            "unterminated comment",
+            Span::new(start, self.pos),
+        ))
     }
 
     fn token(&self, kind: TokenKind<'a>, start: usize) -> Token<'a> {
