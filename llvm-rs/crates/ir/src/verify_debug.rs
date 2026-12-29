@@ -1586,8 +1586,7 @@ impl<'m> DebugVerifier<'m> {
             encoding,
             kind: fixed_kind,
             factor,
-            numerator,
-            denominator,
+            ratio,
             ..
         } = kind
         else {
@@ -1602,7 +1601,7 @@ impl<'m> DebugVerifier<'m> {
             self.fail("invalid kind", [node(id)]);
         } else if *fixed_kind == RATIONAL && *factor != 0 {
             self.fail("factor should be 0 for rationals", [node(id)]);
-        } else if *fixed_kind != RATIONAL && !(numerator.is_zero() && denominator.is_zero()) {
+        } else if *fixed_kind != RATIONAL && ratio.iter().any(|value| !value.is_zero()) {
             self.fail(
                 "numerator and denominator should be 0 for non-rationals",
                 [node(id)],

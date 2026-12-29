@@ -5490,8 +5490,7 @@ impl Reader {
                 flags,
                 kind,
                 factor,
-                numerator,
-                denominator,
+                ratio: Box::new([numerator, denominator]),
             },
         )
     }

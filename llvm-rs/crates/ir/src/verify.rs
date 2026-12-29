@@ -204,12 +204,9 @@ fn verify_function_entry(
         errors.push(error);
         goes_on = false;
     }
-    let predecessors = collect_predecessors(function);
+    let predecessors = Predecessors::of(function);
     if goes_on && let Some(entry) = function.entry() {
-        let has_predecessors = predecessors
-            .get(entry.index())
-            .is_some_and(|blocks| !blocks.is_empty());
-        let message = if has_predecessors {
+        let message = if !predecessors.get(entry).is_empty() {
             Some("Entry block to function must not have predecessors!")
         } else if taken.contains(&id) {
             Some("blockaddress may not be used with the entry block!")
@@ -232,7 +229,7 @@ fn verify_function_entry(
             module.name(function.name)
         )));
     }
-    verify_function(module, id, function, ret, predecessors, checked, errors);
+    verify_function(module, id, function, ret, &predecessors, checked, errors);
 }
 
 /// The first of the types that only an intrinsic may take or return, and
@@ -2116,7 +2113,7 @@ fn verify_function(
     func_id: FuncId,
     function: &Function,
     ret: crate::ty::TypeId,
-    mut predecessors: Vec<Vec<crate::function::BlockId>>,
+    predecessors: &Predecessors,
     checked: &mut AttrCheckCache,
     errors: &mut Vec<VerifyError>,
 ) {
@@ -2149,9 +2146,6 @@ fn verify_function(
             "function @{} with exception-handling instructions requires a personality",
             module.name(function.name)
         )));
-    }
-    for list in &mut predecessors {
-        list.sort_unstable();
     }
     let mut equivalent_constants = FastHashMap::default();
     let mut zero_constants = FastHashMap::default();
@@ -2235,16 +2229,18 @@ fn verify_function(
                 checked,
                 errors,
             );
-            limit_instruction_errors(errors, before, &inst.kind);
-            for error in &mut errors[before..] {
-                mark_instruction_dump(error, func_id, function, inst_id);
+            if errors.len() > before {
+                limit_instruction_errors(errors, before, &inst.kind);
+                for error in &mut errors[before..] {
+                    mark_instruction_dump(error, func_id, function, inst_id);
+                }
             }
             if let InstKind::Phi { incoming, .. } = &inst.kind {
                 verify_phi_predecessors(
                     module,
                     (func_id, block_id, inst_id),
                     incoming,
-                    &predecessors,
+                    predecessors,
                     &mut equivalent_constants,
                     &mut zero_constants,
                     errors,
@@ -2254,17 +2250,53 @@ fn verify_function(
     }
 }
 
-fn collect_predecessors(function: &Function) -> Vec<Vec<crate::function::BlockId>> {
-    let mut predecessors = vec![Vec::new(); function.blocks.len()];
+/// The blocks that each block of a function can be reached from: one entry for
+/// each edge, in the order of the blocks.
+struct Predecessors {
+    /// Where the list of each block ends in `sources`. It starts where the
+    /// one before it ends.
+    ends: Vec<usize>,
+    sources: Vec<BlockId>,
+}
+
+impl Predecessors {
+    fn of(function: &Function) -> Self {
+        let mut ends = vec![0; function.blocks.len()];
+        for_each_edge(function, |dest, _| {
+            if let Some(count) = ends.get_mut(dest.index()) {
+                *count += 1;
+            }
+        });
+        let mut edges = 0;
+        for end in &mut ends {
+            edges += core::mem::replace(end, edges);
+        }
+        // Each edge moves the end of its list from the start to the end.
+        let mut sources = vec![BlockId::from_raw(0); edges];
+        for_each_edge(function, |dest, source| {
+            if let Some(end) = ends.get_mut(dest.index()) {
+                sources[*end] = source;
+                *end += 1;
+            }
+        });
+        Self { ends, sources }
+    }
+
+    fn get(&self, block: BlockId) -> &[BlockId] {
+        let index = block.index();
+        let start = index.checked_sub(1).map_or(0, |before| self.ends[before]);
+        &self.sources[start..self.ends[index]]
+    }
+}
+
+/// Calls `visit` with the destination and the source of every edge between
+/// blocks.
+fn for_each_edge(function: &Function, mut visit: impl FnMut(BlockId, BlockId)) {
     for (source, block) in function.blocks.iter() {
         let Some(inst_id) = block.insts.last().copied() else {
             continue;
         };
-        let mut add = |dest: crate::function::BlockId| {
-            if let Some(list) = predecessors.get_mut(dest.index()) {
-                list.push(source);
-            }
-        };
+        let mut add = |dest: BlockId| visit(dest, source);
         match &function.insts[inst_id].kind {
             InstKind::Br { dest } => add(*dest),
             InstKind::CondBr {
@@ -2320,14 +2352,13 @@ fn collect_predecessors(function: &Function) -> Vec<Vec<crate::function::BlockId
             _ => {}
         }
     }
-    predecessors
 }
 
 fn verify_phi_predecessors(
     module: &Module,
     (func, block, inst): (FuncId, BlockId, InstId),
     incoming: &[(Operand, crate::function::BlockId)],
-    predecessors: &[Vec<crate::function::BlockId>],
+    predecessors: &Predecessors,
     equivalent_constants: &mut FastHashMap<
         (crate::constant::ConstId, crate::constant::ConstId),
         bool,
@@ -2335,9 +2366,7 @@ fn verify_phi_predecessors(
     zero_constants: &mut FastHashMap<crate::constant::ConstId, bool>,
     errors: &mut Vec<VerifyError>,
 ) {
-    let Some(expected) = predecessors.get(block.index()) else {
-        return;
-    };
+    let expected = predecessors.get(block);
     let mut values: Vec<_> = incoming
         .iter()
         .map(|(value, block)| (*block, *value))

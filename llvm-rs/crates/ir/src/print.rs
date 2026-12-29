@@ -2914,8 +2914,7 @@ fn write_debug_node(module: &Module, node: &DebugNode, ids: &MetadataNumbers, ou
             flags,
             kind,
             factor,
-            numerator,
-            denominator,
+            ratio,
         } => {
             if *tag != 0x24 {
                 debug_field(out, &mut first, "tag");
@@ -2960,7 +2959,7 @@ fn write_debug_node(module: &Module, node: &DebugNode, ids: &MetadataNumbers, ou
             debug_field(out, &mut first, "kind");
             write_debug_enum(out, u64::from(*kind), debug::fixed_point_kind_name(*kind));
             if *kind == 2 {
-                for (field, value) in [("numerator", numerator), ("denominator", denominator)] {
+                for (field, value) in ["numerator", "denominator"].into_iter().zip(ratio.iter()) {
                     debug_field(out, &mut first, field);
                     let _ = match value.signed() {
                         Some(value) if *encoding == debug::DW_ATE_SIGNED_FIXED => {

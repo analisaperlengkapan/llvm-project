@@ -9322,6 +9322,8 @@ mod tests {
         // must not grow the 32-byte entry.
         assert_eq!(core::mem::size_of::<crate::debug::DebugLocation>(), 24);
         assert_eq!(core::mem::size_of::<Metadata>(), 32);
+        // The other debug nodes have one allocation of this size each.
+        assert!(core::mem::size_of::<crate::debug::DebugNode>() <= 128);
     }
 
     #[test]

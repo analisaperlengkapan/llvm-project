@@ -275,8 +275,10 @@ pub enum DebugKind {
         flags: u32,
         kind: u32,
         factor: u64,
-        numerator: DebugInt,
-        denominator: DebugInt,
+        /// The numerator and the denominator. They are boxed because few
+        /// modules have this type, and in here they would make every node
+        /// larger.
+        ratio: Box<[DebugInt; 2]>,
     },
     SubrangeType {
         name: Option<MetadataId>,

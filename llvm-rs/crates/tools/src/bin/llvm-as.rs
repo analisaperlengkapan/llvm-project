@@ -270,8 +270,9 @@ fn run(argv0: &str) -> std::result::Result<(), Failure> {
     // The parallel parser pays a split and metadata-merge cost that only
     // large modules amortize; ordinary modules parse faster on one thread.
     let is_large = source.len() >= 8 * 1024 * 1024;
-    let mut module = match core::str::from_utf8(&source) {
-        Ok(text) if is_large => parse_module_parallel_without_debug_info_upgrade(text),
+    let large_text = is_large.then(|| core::str::from_utf8(&source));
+    let mut module = match large_text {
+        Some(Ok(text)) => parse_module_parallel_without_debug_info_upgrade(text),
         _ => parse_module_bytes(&source, true),
     }
     .map_err(|error| Failure(diag::render_source_error(argv0, &buffer, &source, &error)))?;

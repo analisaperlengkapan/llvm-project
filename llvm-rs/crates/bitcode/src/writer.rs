@@ -2517,8 +2517,7 @@ impl<'a> Writer<'a> {
                 flags,
                 kind,
                 factor,
-                numerator,
-                denominator,
+                ratio,
             } => {
                 record.push(u64::from(node.distinct) | 2);
                 record.push(u64::from(*tag));
@@ -2529,7 +2528,7 @@ impl<'a> Writer<'a> {
                 record.push(u64::from(*flags));
                 record.push(u64::from(*kind));
                 record.push(*factor);
-                for value in [*numerator, *denominator] {
+                for value in **ratio {
                     let (value, bits) = (value.value(), value.bits());
                     let words: u32 = if value >> 64 == 0 { 1 } else { 2 };
                     record.push((u64::from(words) << 32) | u64::from(bits));

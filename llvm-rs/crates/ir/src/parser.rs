@@ -1744,10 +1744,10 @@ impl<'a> Lexer<'a> {
                     self.pos += 1;
                     return Ok(Some(self.token(TokenKind::Punct(byte as char), start)));
                 }
-                b'a'..=b'z' | b'A'..=b'Z' | b'_' => return self.read_word(start).map(Some),
-                b'0'..=b'9' => return self.read_number(start).map(Some),
+                b'a'..=b'z' | b'A'..=b'Z' | b'_' => return self.read_word(start),
+                b'0'..=b'9' => return self.read_number(start),
                 b'-' if self.peek_byte_at(1).is_some_and(|b| b.is_ascii_digit()) => {
-                    return self.read_number(start).map(Some);
+                    return self.read_number(start);
                 }
                 b'-' | b'+' | b'.' => return self.read_signed(start).map(Some),
                 _ => {
@@ -1946,7 +1946,7 @@ impl<'a> Lexer<'a> {
     /// `LLLexer::LexIdentifier`: a label takes every [`is_ident_char`], but
     /// another word ends where it can: `i32-1` is `i32` and `-1`.
     #[inline(always)]
-    fn read_word(&mut self, start: usize) -> Result<Token<'a>> {
+    fn read_word(&mut self, start: usize) -> Result<Option<Token<'a>>> {
         self.read_bytes_while(is_word_char);
         let is_label = match self.peek_byte() {
             Some(b':') => true,
@@ -1962,7 +1962,7 @@ impl<'a> Lexer<'a> {
                     if let Some(kind) = self.read_hex_word(start) {
                         let mut token = self.token(kind, start);
                         token.negative = first == b's';
-                        return Ok(token);
+                        return Ok(Some(token));
                     }
                 }
                 // `cc10` is `cc` and `10`.
@@ -1971,7 +1971,7 @@ impl<'a> Lexer<'a> {
             }
         }
         let word = Cow::Borrowed(&self.source[start..self.pos]);
-        Ok(self.token(TokenKind::Ident(word), start))
+        Ok(Some(self.token(TokenKind::Ident(word), start)))
     }
 
     /// The digits of `i32` or `b8`, which end the word.
@@ -2039,7 +2039,7 @@ impl<'a> Lexer<'a> {
 
     /// `LLLexer::LexDigitOrNegative`, at a digit or at a `-` before one.
     #[inline(always)]
-    fn read_number(&mut self, start: usize) -> Result<Token<'a>> {
+    fn read_number(&mut self, start: usize) -> Result<Option<Token<'a>>> {
         let negative = self.bytes[start] == b'-';
         let first = start + usize::from(negative);
         let mut pos = first;
@@ -2054,7 +2054,7 @@ impl<'a> Lexer<'a> {
             .is_some_and(|byte| is_ident_char(byte) || byte == b':')
             && let Some(token) = self.read_number_tail(start)?
         {
-            return Ok(token);
+            return Ok(Some(token));
         }
         let value = u128::from(value);
         let kind = if pos - first > 19 {
@@ -2071,7 +2071,7 @@ impl<'a> Lexer<'a> {
         };
         let mut token = self.token(kind, start);
         token.negative = negative;
-        Ok(token)
+        Ok(Some(token))
     }
 
     /// What digits before a character of a label start, if no integer.
@@ -8046,6 +8046,15 @@ impl<'a> TokenWindow<'a> {
         self.len -= 1;
         token
     }
+
+    /// Takes the first of two tokens, whose place `next` gets as the second.
+    #[inline(always)]
+    fn advance(&mut self, next: Token<'a>) -> Token<'a> {
+        debug_assert_eq!(self.len, 2);
+        let slot = &mut self.slots[self.head];
+        self.head = (self.head + 1) & 1;
+        slot.replace(next).expect("parser always keeps a token")
+    }
 }
 
 enum DebugFieldValue<'a> {
@@ -8253,6 +8262,52 @@ struct SummaryText {
     /// same for the summaries of aliases.
     undefined_values: FastHashMap<u32, Span>,
     undefined_aliasees: FastHashMap<u32, Span>,
+}
+
+/// The blocks of the function being read, by name.
+#[derive(Default)]
+struct BlockIds {
+    ids: FastHashMap<Symbol, BlockId>,
+    /// One bit for each symbol: whether `ids` has it. Every instruction asks
+    /// this for the name of its result, and hardly any of them is a block's.
+    known: Vec<u64>,
+}
+
+impl BlockIds {
+    fn bit(symbol: Symbol) -> (usize, u64) {
+        ((symbol.raw() / 64) as usize, 1 << (symbol.raw() % 64))
+    }
+
+    #[inline(always)]
+    fn contains(&self, symbol: Symbol) -> bool {
+        let (word, bit) = Self::bit(symbol);
+        self.known.get(word).is_some_and(|known| known & bit != 0)
+    }
+
+    fn get(&self, symbol: Symbol) -> Option<BlockId> {
+        if self.contains(symbol) {
+            self.ids.get(&symbol).copied()
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, symbol: Symbol, block: BlockId) {
+        let (word, bit) = Self::bit(symbol);
+        if word >= self.known.len() {
+            self.known.resize(word + 1, 0);
+        }
+        self.known[word] |= bit;
+        self.ids.insert(symbol, block);
+    }
+
+    /// Costs what the function had, not the size of the module.
+    fn clear(&mut self) {
+        for &symbol in self.ids.keys() {
+            self.known[Self::bit(symbol).0] = 0;
+        }
+        self.ids.clear_for_reuse();
+    }
 }
 
 /// The blocks of one function that `blockaddress` named before its body.
@@ -8655,7 +8710,7 @@ struct Parser<'a> {
     local_names: FastHashMap<Cow<'a, str>, LocalId>,
     /// The blocks of the function being parsed, by name. Looking each label
     /// up in the function was quadratic in its number of blocks.
-    block_ids: FastHashMap<Symbol, BlockId>,
+    block_ids: BlockIds,
     short_locals: FastHashMap<u64, LocalId>,
     local_cache: [LocalCacheEntry; LOCAL_CACHE_LEN],
     local_generation: u32,
@@ -8790,7 +8845,7 @@ impl<'a> Parser<'a> {
             attachment_location_spans: Vec::new(),
             module: Module::new(),
             local_names: FastHashMap::with_capacity_and_hasher(64, Default::default()),
-            block_ids: FastHashMap::default(),
+            block_ids: BlockIds::default(),
             short_locals: FastHashMap::default(),
             local_cache: [LocalCacheEntry::default(); LOCAL_CACHE_LEN],
             local_generation: 1,
@@ -8867,30 +8922,32 @@ impl<'a> Parser<'a> {
     #[inline(always)]
     fn ensure(&mut self, lookahead: usize) {
         while self.tokens.len() < lookahead && !self.finished {
-            self.read_token();
+            let token = self.read_token();
+            self.tokens.push(token);
         }
     }
 
-    /// Adds the next token to the window, unless the input has ended.
+    /// The next token of the input. The last one is the end of the file, or
+    /// stands for an error of the lexer.
     #[inline(always)]
-    fn read_token(&mut self) {
-        if self.finished {
-            return;
-        }
+    fn read_token(&mut self) -> Token<'a> {
         match self.lexer.next_token() {
-            Ok(Some(token)) => self.tokens.push(token),
-            Ok(None) => {
-                self.tokens.push(self.lexer.eof_token());
-                self.finished = true;
-            }
-            Err(error) => {
-                let mut token = self.lexer.eof_token();
-                token.span = error.span.unwrap_or(token.span);
-                self.tokens.push(token);
-                self.lex_error = Some(error);
-                self.finished = true;
-            }
+            Ok(Some(token)) => token,
+            Ok(None) => self.last_token(None),
+            Err(error) => self.last_token(Some(error)),
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn last_token(&mut self, error: Option<Error>) -> Token<'a> {
+        self.finished = true;
+        let mut token = self.lexer.eof_token();
+        if let Some(error) = error {
+            token.span = error.span.unwrap_or(token.span);
+            self.lex_error = Some(error);
+        }
+        token
     }
 
     fn release_consumed(&mut self) {
@@ -10672,10 +10729,12 @@ impl<'a> Parser<'a> {
                 flags: debug_int(fields, "flags").unwrap_or(0) as u32,
                 kind: debug_int(fields, "kind").unwrap_or(0) as u32,
                 factor: debug_int(fields, "factor").unwrap_or(0),
-                numerator: debug_wide_value(fields, "numerator")
-                    .ok_or_else(|| self.error("debug metadata value is too large"))?,
-                denominator: debug_wide_value(fields, "denominator")
-                    .ok_or_else(|| self.error("debug metadata value is too large"))?,
+                ratio: Box::new([
+                    debug_wide_value(fields, "numerator")
+                        .ok_or_else(|| self.error("debug metadata value is too large"))?,
+                    debug_wide_value(fields, "denominator")
+                        .ok_or_else(|| self.error("debug metadata value is too large"))?,
+                ]),
             },
             "DISubrangeType" => DebugKind::SubrangeType {
                 name: self.debug_string(fields, "name"),
@@ -11794,7 +11853,7 @@ impl<'a> Parser<'a> {
         symbol: Symbol,
         span: Span,
     ) -> Result<()> {
-        let found = self.block_ids.get(&symbol).copied();
+        let found = self.block_ids.get(symbol);
         let target = match found {
             Some(block) => block,
             None => {
@@ -11825,9 +11884,12 @@ impl<'a> Parser<'a> {
 
     #[cold]
     fn bind_own_block_addresses(&mut self, function: &mut Function) -> Result<()> {
-        for (constant, name, span) in core::mem::take(&mut self.own_block_addresses) {
+        // The list keeps its allocation: this can be every instruction.
+        let mut addresses = core::mem::take(&mut self.own_block_addresses);
+        for (constant, name, span) in addresses.drain(..) {
             self.bind_block_address(function, constant, name, span)?;
         }
+        self.own_block_addresses = addresses;
         Ok(())
     }
 
@@ -13752,7 +13814,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_body(&mut self, function: &mut Function) -> Result<()> {
-        self.block_ids.clear_for_reuse();
+        self.block_ids.clear();
         self.block_uses = None;
         let mut current: Option<BlockId> = None;
         let mut current_terminated = false;
@@ -13940,7 +14002,7 @@ impl<'a> Parser<'a> {
                     self.check_value_id("instruction", "%", value, name_loc)?;
                 }
                 let (symbol, name, numeric) = self.local_symbol(result_name)?;
-                if self.block_ids.contains_key(&symbol) {
+                if self.block_ids.contains(symbol) {
                     return Err(self.block_named_as_value(function, symbol, name_loc));
                 }
                 let local = if !self.saw_forward_local {
@@ -14065,7 +14127,7 @@ impl<'a> Parser<'a> {
         symbol: Symbol,
         span: Span,
     ) -> Result<BlockId> {
-        if let Some(&block) = self.block_ids.get(&symbol) {
+        if let Some(block) = self.block_ids.get(symbol) {
             return Ok(block);
         }
         let name = self.module.name(symbol);
@@ -14092,8 +14154,8 @@ impl<'a> Parser<'a> {
     fn block_named_as_value(&self, function: &Function, symbol: Symbol, span: Span) -> Error {
         let defined = self
             .block_ids
-            .get(&symbol)
-            .is_some_and(|&block| function.blocks[block].is_defined());
+            .get(symbol)
+            .is_some_and(|block| function.blocks[block].is_defined());
         if defined {
             let name = self.module.name(symbol);
             return Error::parse_at(
@@ -14177,14 +14239,28 @@ impl<'a> Parser<'a> {
 
     /// `LLParser::parseType`.
     fn parse_type(&mut self) -> Result<TypeId> {
+        // No other type starts with it, and none but it is void.
+        if self.at_ident("void") {
+            return self.parse_type_from_void();
+        }
+        self.parse_type_with_void()
+    }
+
+    #[cold]
+    fn parse_type_from_void(&mut self) -> Result<TypeId> {
         let span = self.peek().span;
-        let ty = self.parse_type_or_void()?;
+        let ty = self.parse_type_with_void()?;
         self.reject_void(ty, span)?;
         Ok(ty)
     }
 
     /// `LLParser::parseType` with `AllowVoid`: what a function returns.
     fn parse_type_or_void(&mut self) -> Result<TypeId> {
+        self.parse_type_with_void()
+    }
+
+    #[inline(always)]
+    fn parse_type_with_void(&mut self) -> Result<TypeId> {
         // Nearly every type is one token.
         match self.parse_type_start()? {
             TypeStart::Type(ty) if !self.at_type_suffix() => Ok(ty),
@@ -15782,7 +15858,7 @@ impl<'a> Parser<'a> {
         if !own && self.module.functions[function].is_declaration {
             return Err(Error::parse_at(BLOCK_ADDRESS_OF_DECLARATION, name_span));
         }
-        let own_block = own.then(|| self.block_ids.get(&label).copied()).flatten();
+        let own_block = own.then(|| self.block_ids.get(label)).flatten();
         let block = match own_block {
             Some(block) => block,
             // The instruction being read names a block that is not known yet.
@@ -16548,7 +16624,7 @@ impl<'a> Parser<'a> {
         }
         let symbol = self.local_reference_symbol(&name, numeric);
         let is_label = matches!(self.module.types.get(ty), Type::Label);
-        if self.block_ids.contains_key(&symbol) {
+        if self.block_ids.contains(symbol) {
             if is_label {
                 return Ok(None);
             }
@@ -16673,10 +16749,10 @@ impl<'a> Parser<'a> {
         }
         let (name, numeric, span) = self.expect_local()?;
         let symbol = self.local_reference_symbol(&name, numeric);
-        if !self.block_ids.contains_key(&symbol) {
+        if !self.block_ids.contains(symbol) {
             self.resolve_own_block_addresses(function)?;
         }
-        if let Some(&block) = self.block_ids.get(&symbol) {
+        if let Some(block) = self.block_ids.get(symbol) {
             return Ok(block);
         }
         if self.local_lookup(&name, numeric).is_some() {
@@ -18893,11 +18969,13 @@ impl<'a> Parser<'a> {
 
     #[inline(always)]
     fn advance(&mut self) {
-        if self.tokens.len() > 1 {
-            self.tokens.pop_front();
-            self.read_token();
-        } else {
+        if self.tokens.len() < 2 {
             self.fill_window();
+        } else if self.finished {
+            self.tokens.pop_front();
+        } else {
+            let token = self.read_token();
+            self.tokens.advance(token);
         }
     }
 
@@ -18911,13 +18989,13 @@ impl<'a> Parser<'a> {
 
     #[inline(always)]
     fn take(&mut self) -> Token<'a> {
-        if self.tokens.len() > 1 {
-            // One token of the two is left, so one is missing.
-            let token = self.tokens.pop_front();
-            self.read_token();
-            token
-        } else {
+        if self.tokens.len() < 2 {
             self.peek().clone()
+        } else if self.finished {
+            self.tokens.pop_front()
+        } else {
+            let token = self.read_token();
+            self.tokens.advance(token)
         }
     }
 
