@@ -40,22 +40,39 @@ fn swap_line_breaks(source: &str) -> String {
     result
 }
 
-/// `source` with a carriage return for every line feed outside of strings.
-fn return_carriages(source: &str) -> String {
+/// `source` with `change` made to each character outside of strings. It is
+/// also given whether the character is in a comment, or ends one.
+fn change_outside_strings(source: &str, change: fn(char, bool) -> char) -> String {
     let (mut in_string, mut in_comment) = (false, false);
-    let replace = |ch| {
+    let change = |ch| {
+        let was_in_comment = in_comment;
         match ch {
             '"' if !in_comment => in_string = !in_string,
             ';' if !in_string => in_comment = true,
-            '\n' if !in_string => {
-                in_comment = false;
-                return '\r';
-            }
+            '\n' => in_comment = false,
             _ => {}
         }
-        ch
+        if in_string {
+            ch
+        } else {
+            change(ch, was_in_comment)
+        }
     };
-    source.chars().map(replace).collect()
+    source.chars().map(change).collect()
+}
+
+/// `source` with a carriage return for every line feed.
+fn return_carriages(source: &str) -> String {
+    change_outside_strings(source, |ch, _| if ch == '\n' { '\r' } else { ch })
+}
+
+/// `source` with a NUL for all white space but the ends of comments.
+fn write_nuls(source: &str) -> String {
+    change_outside_strings(source, |ch, in_comment| match ch {
+        ' ' | '\t' => '\0',
+        '\n' if !in_comment => '\0',
+        _ => ch,
+    })
 }
 
 /// Checks that each text of the corpus gives the same module after `change`.
@@ -86,6 +103,31 @@ fn line_breaks_are_white_space() {
 #[test]
 fn a_carriage_return_ends_a_line() {
     check_corpus(return_carriages);
+}
+
+#[test]
+fn a_nul_is_white_space() {
+    check_corpus(write_nuls);
+}
+
+/// A NUL ends a word, a number and an unquoted name, but no comment.
+#[test]
+fn a_nul_ends_a_token() {
+    let source = "~~@a~=~global~i32~1~, align~4~;~@b = global i32 0
+define~i32~@f(i32~%x)~{~/*~*/~entry:~%y~=~add~i32~%x,~-1~ret~i32~%y~}
+!0~=~!~{~i32~16~}~!n~=~!{!0}~";
+    let printed = print_module(&parse_module(&source.replace('~', "\0")).expect(source));
+    for part in [
+        "@a = global i32 1, align 4\n",
+        "%y = add i32 %x, -1\n",
+        "!0 = !{i32 16}",
+    ] {
+        assert!(printed.contains(part), "{part}: {printed}");
+    }
+    assert!(!printed.contains("@b"), "{printed}");
+    parse_module("@a = glo\0bal i32 0").expect_err("two words");
+    let error = parse_module("@\"a\0b\" = global i32 0").expect_err("a name with a NUL");
+    assert_eq!(error.message, "NUL character is not allowed in names");
 }
 
 /// LLLexer ends a line comment at a line feed or a carriage return. What
