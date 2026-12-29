@@ -1024,3 +1024,26 @@ fn text_that_crashes_cxx() {
         ),
     ]);
 }
+
+/// `writeDIFixedPointType` leaves out a factor of zero.
+#[test]
+fn fixed_point_types() {
+    let node = |rest: &str| {
+        format!(
+            "!0 = !DIFixedPointType(name: \"a\", size: 8, encoding: DW_ATE_signed_fixed, {rest})\n"
+        )
+    };
+    for (written, printed) in [
+        ("kind: Binary, factor: 0", "kind: Binary"),
+        ("kind: Decimal", "kind: Decimal"),
+        ("kind: Decimal, factor: -3", "kind: Decimal, factor: -3"),
+        (
+            "kind: Rational",
+            "kind: Rational, numerator: 0, denominator: 0",
+        ),
+    ] {
+        let source = format!("!n = !{{!0}}\n{}", node(written));
+        let module = parse_module(&source).expect(written);
+        assert!(print_module(&module).ends_with(&node(printed)), "{written}");
+    }
+}

@@ -2961,7 +2961,7 @@ fn write_debug_node(module: &Module, node: &DebugNode, ids: &MetadataNumbers, ou
                 let _ = write!(out, "{numerator}");
                 debug_field(out, &mut first, "denominator");
                 let _ = write!(out, "{denominator}");
-            } else {
+            } else if *factor != 0 {
                 debug_field(out, &mut first, "factor");
                 let _ = write!(out, "{}", *factor as i64);
             }
