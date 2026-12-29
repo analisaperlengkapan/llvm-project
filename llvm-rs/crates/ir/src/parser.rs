@@ -139,9 +139,6 @@ pub fn parse_prefix(
     parser.reserve_for(split);
     parser.ensure(2);
     parser.parse_top_level()?;
-    if let Some(error) = parser.lex_error {
-        return Err(error);
-    }
     for id in &parser.summary_vtable_refs {
         if !parser.summary_gv_ids.contains(id) {
             return Err(parser.error(format!("use of undefined summary '^{id}'")));
@@ -222,9 +219,6 @@ pub fn parse_metadata_block(source: &str) -> core::result::Result<MetadataBlock<
     parser.redirected_numbers = Some(Vec::new());
     parser.ensure(2);
     parser.parse_top_level()?;
-    if let Some(error) = parser.lex_error {
-        return Err(error);
-    }
     Ok(MetadataBlock {
         redirected_numbers: parser.redirected_numbers.take().unwrap_or_default(),
         slots: parser.metadata_slots.iter().collect(),
@@ -260,9 +254,6 @@ fn parse_module_with_options<'a>(
     parser.reserve_for(estimate_metadata_start(source));
     parser.ensure(2);
     parser.parse_top_level()?;
-    if let Some(error) = parser.lex_error {
-        return Err(error);
-    }
     for id in &parser.summary_vtable_refs {
         if !parser.summary_gv_ids.contains(id) {
             return Err(parser.error(format!("use of undefined summary '^{id}'")));
@@ -272,6 +263,14 @@ fn parse_module_with_options<'a>(
 }
 
 fn finish_parsed_module(
+    mut parser: Parser<'_>,
+    uniquify: bool,
+) -> core::result::Result<Module, ParseError> {
+    let number_error = parser.lexer.number_error.take();
+    finish_module(parser, uniquify).map_err(|error| number_error.unwrap_or(error))
+}
+
+fn finish_module(
     mut parser: Parser<'_>,
     uniquify: bool,
 ) -> core::result::Result<Module, ParseError> {
@@ -1558,6 +1557,10 @@ enum TokenKind<'a> {
     CStr(Cow<'a, [u8]>),
     Punct(char),
     Ellipsis,
+    /// `lltok::Error`: text that no token starts with. No construct takes it,
+    /// so the parser reports what it expected there.
+    Invalid,
+    /// The end of the input, or an error of the lexer.
     Eof,
 }
 
@@ -1574,6 +1577,8 @@ struct Lexer<'a> {
     source: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    /// The last number that did not fit. See [`Lexer::read_id`].
+    number_error: Option<Error>,
 }
 
 impl<'a> Lexer<'a> {
@@ -1582,6 +1587,7 @@ impl<'a> Lexer<'a> {
             source,
             bytes: source.as_bytes(),
             pos: 0,
+            number_error: None,
         }
     }
 
@@ -1615,7 +1621,9 @@ impl<'a> Lexer<'a> {
                 }
                 b'%' | b'@' => {
                     self.pos += 1;
-                    let name = self.read_sigil_name(start)?;
+                    let Some(name) = self.read_sigil_name(start)? else {
+                        return Ok(Some(self.token(TokenKind::Invalid, start)));
+                    };
                     let kind = if byte == b'%' {
                         TokenKind::Local(name)
                     } else {
@@ -1626,19 +1634,35 @@ impl<'a> Lexer<'a> {
                 b'!' => {
                     self.pos += 1;
                     if self.peek_byte() == Some(b'"') {
-                        let bytes = self.read_quoted(start)?;
+                        let bytes = self.read_quoted(start + 1, "string constant")?;
                         return Ok(Some(self.token(TokenKind::MetaStr(bytes), start)));
                     }
-                    if !self.peek_byte().is_some_and(is_name_char) {
+                    let name = if self.peek_byte().is_some_and(|byte| byte.is_ascii_digit()) {
+                        self.read_while(|byte| byte.is_ascii_digit())
+                    } else {
+                        self.read_while(is_metadata_name_char)
+                    };
+                    if name.is_empty() {
                         return Ok(Some(self.token(TokenKind::Punct('!'), start)));
                     }
-                    let name = self.read_sigil_name(start)?;
-                    return Ok(Some(self.meta_token(name, start)));
+                    return Ok(Some(self.meta_token(Cow::Borrowed(name), start)));
                 }
                 b'$' => {
                     self.pos += 1;
-                    let name = self.read_sigil_name(start)?;
-                    return Ok(Some(self.token(TokenKind::Comdat(name), start)));
+                    if self.peek_byte() == Some(b'"') {
+                        let name = self.read_quoted_name(start, "COMDAT variable name")?;
+                        return Ok(Some(self.token(TokenKind::Comdat(name), start)));
+                    }
+                    // Only a label, as in `$1:`, may have a digit here.
+                    let name = self.read_while(is_ident_char);
+                    if !name.starts_with(|first: char| !first.is_ascii_digit())
+                        && self.peek_byte() != Some(b':')
+                    {
+                        return Ok(Some(self.token(TokenKind::Invalid, start)));
+                    }
+                    return Ok(Some(
+                        self.token(TokenKind::Comdat(Cow::Borrowed(name)), start),
+                    ));
                 }
                 b'#' => {
                     self.pos += 1;
@@ -1649,22 +1673,19 @@ impl<'a> Lexer<'a> {
                         let name = Cow::Borrowed(self.read_while(is_ident_char));
                         return Ok(Some(self.token(TokenKind::DbgRecord(name), start)));
                     }
-                    let digits = self.read_while(|b| b.is_ascii_digit());
-                    let value = digits.parse::<u32>().map_err(|_| {
-                        Error::parse_at(
-                            "invalid attribute group number",
-                            Span::new(start, self.pos),
-                        )
-                    })?;
-                    return Ok(Some(self.token(TokenKind::AttrGroup(value), start)));
+                    let kind = match self.read_id(start).parse() {
+                        Ok(number) => TokenKind::AttrGroup(number),
+                        Err(_) => TokenKind::Invalid,
+                    };
+                    return Ok(Some(self.token(kind, start)));
                 }
                 b'"' => {
-                    let bytes = self.read_quoted(start)?;
+                    let bytes = self.read_quoted(start, "string constant")?;
                     return Ok(Some(self.token(TokenKind::Str(bytes), start)));
                 }
                 b'c' if self.peek_byte_at(1) == Some(b'"') => {
                     self.pos += 1;
-                    let bytes = self.read_quoted(start)?;
+                    let bytes = self.read_quoted(start + 1, "string constant")?;
                     return Ok(Some(self.token(TokenKind::CStr(bytes), start)));
                 }
                 b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'<' | b'>' | b',' | b'=' | b':'
@@ -1695,10 +1716,8 @@ impl<'a> Lexer<'a> {
                     return Ok(Some(self.token(TokenKind::Ident(ident), start)));
                 }
                 _ => {
-                    return Err(Error::parse_at(
-                        format!("unexpected character `{}`", byte as char),
-                        Span::new(start, start + 1),
-                    ));
+                    self.pos += 1;
+                    return Ok(Some(self.token(TokenKind::Invalid, start)));
                 }
             }
         }
@@ -1799,38 +1818,59 @@ impl<'a> Lexer<'a> {
         &self.source[start..pos]
     }
 
+    /// The name after a `%` or `@`: `LLLexer::LexVar`.
     #[inline(always)]
-    fn read_sigil_name(&mut self, start: usize) -> Result<Cow<'a, str>> {
-        if self.peek_byte() == Some(b'"') {
-            let bytes = self.read_quoted(start)?;
-            if bytes.contains(&0) {
-                return Err(Error::parse_at(
-                    "NUL character is not allowed in names",
-                    Span::new(start, self.pos),
-                ));
+    fn read_sigil_name(&mut self, start: usize) -> Result<Option<Cow<'a, str>>> {
+        let name = match self.peek_byte() {
+            Some(b'"') => {
+                return self
+                    .read_quoted_name(start, "global variable name")
+                    .map(Some);
             }
-            return match bytes {
-                Cow::Borrowed(bytes) => {
-                    core::str::from_utf8(bytes).map(Cow::Borrowed).map_err(|_| {
-                        Error::parse_at("name is not valid UTF-8", Span::new(start, self.pos))
-                    })
-                }
-                Cow::Owned(bytes) => String::from_utf8(bytes).map(Cow::Owned).map_err(|_| {
-                    Error::parse_at("name is not valid UTF-8", Span::new(start, self.pos))
-                }),
-            };
-        }
-        let name = self.read_while(is_name_char);
-        if name.is_empty() {
-            return Err(Error::parse_at(
-                "expected a name after sigil",
-                Span::new(start, self.pos),
-            ));
-        }
-        Ok(Cow::Borrowed(name))
+            Some(b'0'..=b'9') => return Ok(Some(self.read_id(start))),
+            _ => self.read_while(is_ident_char),
+        };
+        Ok((!name.is_empty()).then_some(Cow::Borrowed(name)))
     }
 
-    fn read_quoted(&mut self, start: usize) -> Result<Cow<'a, [u8]>> {
+    /// The digits of a number that names something: `LLLexer::LexUIntID`.
+    ///
+    /// It takes the low 32 bits of a number that has more, or 0 for one of
+    /// more than 64 bits. That is an error only if there is another one, which
+    /// is then not reported: see [`Parser::lexer_error_first`].
+    fn read_id(&mut self, start: usize) -> Cow<'a, str> {
+        let digits = self.read_while(|byte| byte.is_ascii_digit());
+        if digits.len() < 10 || digits.parse::<u32>().is_ok() {
+            return Cow::Borrowed(digits);
+        }
+        let (message, value) = match digits.parse::<u64>() {
+            Ok(value) => ("invalid value number (too large)", value as u32),
+            Err(_) => ("constant bigger than 64 bits detected", 0),
+        };
+        self.number_error = Some(Error::parse_at(message, Span::new(start, self.pos)));
+        Cow::Owned(value.to_string())
+    }
+
+    fn read_quoted_name(&mut self, start: usize, what: &str) -> Result<Cow<'a, str>> {
+        let bytes = self.read_quoted(start, what)?;
+        let error = |message| Error::parse_at(message, Span::new(start, self.pos));
+        if bytes.contains(&0) {
+            return Err(error("NUL character is not allowed in names"));
+        }
+        let invalid = "name is not valid UTF-8";
+        match bytes {
+            Cow::Borrowed(bytes) => core::str::from_utf8(bytes)
+                .map(Cow::Borrowed)
+                .map_err(|_| error(invalid)),
+            Cow::Owned(bytes) => String::from_utf8(bytes)
+                .map(Cow::Owned)
+                .map_err(|_| error(invalid)),
+        }
+    }
+
+    /// The bytes of a string at the next `"`. `start` is where C++ reports
+    /// that the input ends in it, and `what` it says that it is.
+    fn read_quoted(&mut self, start: usize, what: &str) -> Result<Cow<'a, [u8]>> {
         debug_assert_eq!(self.bytes[self.pos], b'"');
         let content_start = self.pos + 1;
         let mut escapes = false;
@@ -1851,7 +1891,7 @@ impl<'a> Lexer<'a> {
             }
         }
         Err(Error::parse_at(
-            "unterminated string",
+            format!("end of file in {what}"),
             Span::new(start, self.bytes.len()),
         ))
     }
@@ -1951,7 +1991,7 @@ const fn build_ident_table() -> [bool; 256] {
 
 const IDENT_CHAR: [bool; 256] = build_ident_table();
 
-fn is_name_char(byte: u8) -> bool {
+fn is_metadata_name_char(byte: u8) -> bool {
     byte == b'\\' || IDENT_CHAR[byte as usize]
 }
 
@@ -7311,7 +7351,7 @@ fn token_text(kind: &TokenKind<'_>) -> String {
         TokenKind::CStr(bytes) => format!("c{}", quote_bytes(bytes)),
         TokenKind::Punct(ch) => ch.to_string(),
         TokenKind::Ellipsis => "...".to_string(),
-        TokenKind::Eof => String::new(),
+        TokenKind::Invalid | TokenKind::Eof => String::new(),
     }
 }
 
@@ -8350,8 +8390,10 @@ impl<'a> Parser<'a> {
                 self.finished = true;
             }
             Err(error) => {
+                let mut token = self.lexer.eof_token();
+                token.span = error.span.unwrap_or(token.span);
+                self.tokens.push(token);
                 self.lex_error = Some(error);
-                self.tokens.push(self.lexer.eof_token());
                 self.finished = true;
             }
         }
@@ -8401,8 +8443,47 @@ impl<'a> Parser<'a> {
         if preferred { pref } else { abi }
     }
 
+    /// `result`, or the error of the lexer that C++ reports in its place:
+    /// `LLLexer::Error` gives the lexer's errors the higher priority.
+    ///
+    /// The window is a token ahead of LLParser, so such an error counts only
+    /// once the parser is at its token.
+    fn lexer_error_first(&mut self, result: Result<()>) -> Result<()> {
+        let lexer_error = if self.at_eof() && self.lex_error.is_some() {
+            self.lex_error.take()
+        } else if result.is_err() {
+            self.lexer.number_error.take()
+        } else {
+            None
+        };
+        let Some(lexer_error) = lexer_error else {
+            return result;
+        };
+        let start = |error: &Error| error.span.map_or(0, |span| span.start);
+        if start(&lexer_error) > self.peek().span.start {
+            return result;
+        }
+        // The parser may report a token that it has already taken. LLParser
+        // is then still at it.
+        if let Err(error) = &result
+            && let Some(span) = error.span
+        {
+            let mut lexer = Lexer::new(self.lexer.source);
+            lexer.pos = span.end as usize;
+            let next = match lexer.next_token() {
+                Ok(token) => token.map(|token| token.span.start),
+                Err(error) => Some(start(&error)),
+            };
+            if span.start < start(&lexer_error) && next == Some(start(&lexer_error)) {
+                return result;
+            }
+        }
+        Err(lexer_error)
+    }
+
     fn parse_top_level(&mut self) -> Result<()> {
         let result = self.parse_top_level_entities();
+        let result = self.lexer_error_first(result);
         // C++ rejects a recursive struct as the definition that closes the
         // cycle is parsed, so nothing after it, and no later error, is seen.
         let definitions: Vec<TypeId> = self.struct_definitions.iter().map(|&(id, _)| id).collect();
@@ -10684,7 +10765,13 @@ impl<'a> Parser<'a> {
             })));
         }
         let span = self.peek().span;
-        let ty = self.parse_type()?;
+        let ty = self.parse_type().map_err(|mut error| {
+            // LLParser::parseType says so where no type starts.
+            if error.message == "expected type" && error.span == Some(span) {
+                error.message = "expected metadata operand".to_string();
+            }
+            error
+        })?;
         if matches!(self.module.types.get(ty), Type::Metadata) {
             return Err(Error::parse_at(
                 "invalid metadata-value-metadata roundtrip",
@@ -11451,8 +11538,7 @@ impl<'a> Parser<'a> {
             }
         }
         if !saw_kind {
-            return Err(self
-                .error("expected `global`, `constant`, `alias`, or `ifunc` in global definition"));
+            return Err(self.error("expected 'global' or 'constant'"));
         }
         // LLParser checks these before the type, at the symbol's name.
         check_local_linkage(linkage, visibility, dll_storage, span)?;
@@ -13008,9 +13094,6 @@ impl<'a> Parser<'a> {
                 return Ok(());
             }
             if self.at_eof() {
-                if let Some(error) = self.lex_error.take() {
-                    return Err(error);
-                }
                 return Err(self.error("found end of file when expecting more instructions"));
             }
             if self.at_ident("uselistorder") {
@@ -13294,10 +13377,12 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// A `LabelStr` or `LabelID` token: a name with a colon right after it.
     fn is_label_start(&self) -> bool {
         match self.peek_kind() {
             TokenKind::Ident(_) | TokenKind::Int(_) | TokenKind::Str(_) | TokenKind::Comdat(_) => {
                 matches!(self.peek_kind_at(1), TokenKind::Punct(':'))
+                    && self.tokens.get(1).span.start == self.peek().span.end
             }
             _ => false,
         }
@@ -13439,18 +13524,21 @@ impl<'a> Parser<'a> {
                 "i64" => self.module.types.int(64),
                 "i128" => self.module.types.int(128),
                 other => {
-                    if let Some(bits) = other.strip_prefix('i') {
-                        match bits.parse::<u32>() {
-                            Ok(bits) if valid_bit_width(bits) => self.module.types.int(bits),
-                            _ => return Err(self.error(format!("invalid integer type `{other}`"))),
-                        }
-                    } else if let Some(bits) = other.strip_prefix('b') {
-                        match bits.parse::<u32>() {
-                            Ok(bits) if valid_bit_width(bits) => self.module.types.byte(bits),
-                            _ => return Err(self.error(format!("invalid byte type `{other}`"))),
-                        }
-                    } else {
+                    let digits = other.strip_prefix(['i', 'b']).unwrap_or_default();
+                    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
                         return Err(Error::parse_at("expected type", span));
+                    }
+                    match digits.parse::<u32>() {
+                        Ok(bits) if valid_bit_width(bits) && other.starts_with('i') => {
+                            self.module.types.int(bits)
+                        }
+                        Ok(bits) if valid_bit_width(bits) => self.module.types.byte(bits),
+                        _ => {
+                            return Err(Error::parse_at(
+                                "bitwidth for integer or byte type out of range",
+                                span,
+                            ));
+                        }
                     }
                 }
             },
@@ -16706,7 +16794,7 @@ impl<'a> Parser<'a> {
                         Some(to),
                     ))
                 } else {
-                    Err(self.error(format!("unsupported instruction `{other}`")))
+                    Err(self.error("expected instruction opcode"))
                 }
             }
         }
@@ -20712,7 +20800,10 @@ entry:
     fn rejects_zero_width_integer_and_byte_types() {
         for source in ["@g = global b0 0", "@g = global i0 0"] {
             let error = parse_module(source).expect_err("zero width type");
-            assert!(error.message.contains("invalid"), "{error:?}");
+            assert_eq!(
+                error.message,
+                "bitwidth for integer or byte type out of range"
+            );
         }
     }
 
