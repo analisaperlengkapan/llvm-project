@@ -296,3 +296,11 @@ fn a_vector_that_is_too_large_is_an_error() {
     let source = "@v = global <4294967295 x i8> splat (i8 0)\n";
     parse_module(source).expect("a zero vector has no lanes");
 }
+
+/// Only the first of equal splats has new lanes.
+#[test]
+fn a_repeated_splat_is_one_vector() {
+    let store = "  store <1024 x i8> splat (i8 1), ptr %p\n".repeat(100_000);
+    let source = format!("define void @f(ptr %p) {{\n{store}  ret void\n}}\n");
+    parse_module(&source).expect("C++ takes 16 MB for it");
+}

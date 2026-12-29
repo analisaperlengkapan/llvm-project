@@ -18,16 +18,21 @@ use crate::ty::{FloatKind, Type, TypeId};
 use crate::value::Operand;
 
 /// How many lanes the folds of one module may make beyond [`FREE_LANES`] for
-/// each: 256 MiB with the keys that find an equal vector, as much as LLVM's
-/// data vectors of `i64` need. A module can apply n operations to one vector
+/// each: 512 MiB with the keys that find an equal vector, as much as LLVM's
+/// data vectors of `i64` need. Bitcode can apply n operations to one vector
 /// of n lanes, or splat one lane to 2^32 of them. A vector expression over
 /// the budget stays as it is: divergence D-0054
 /// (docs/rust-native/divergences.md).
-pub(crate) const FOLDED_LANES: u64 = 1 << 25;
+pub(crate) const FOLDED_LANES: u64 = 1 << 26;
 
 /// Vectors with no more lanes than this do not use the budget: what they
 /// take grows with the number of operations in the input.
 const FREE_LANES: u32 = 256;
+
+/// A walk down more `insertelement`s than this is remembered, up to
+/// [`FOUND_LANES`] steps in all.
+const SHORT_WALK: usize = 8;
+const FOUND_LANES: usize = 1 << 20;
 
 /// What the folds of one module remember.
 #[derive(Clone, Debug)]
@@ -41,6 +46,12 @@ pub(crate) struct FoldState {
     /// The scalar `getelementptr` of one lane of a vector one, by the vector
     /// expression and the index. A chain of them shares its levels.
     gep_lanes: llvm_rust_support::FastHashMap<(ConstId, ConstId), ConstId>,
+    /// The splats of [`Module::const_splat`]. Text names the same one again
+    /// and again, and only the first has new lanes.
+    splats: llvm_rust_support::FastHashMap<(TypeId, ConstId), ConstId>,
+    /// Where a lane of an `insertelement` below others was found. Without
+    /// this, n extracts from n of them cost n * n.
+    found_lanes: llvm_rust_support::FastHashMap<(ConstId, u128), Lane>,
     /// Constants from bitcode that hold an expression LLVM no longer has.
     /// They become instructions, which are not folded.
     removed: llvm_rust_support::FastHashSet<ConstId>,
@@ -57,6 +68,8 @@ impl Default for FoldState {
             lanes_left: FOLDED_LANES,
             casts: Default::default(),
             gep_lanes: Default::default(),
+            splats: Default::default(),
+            found_lanes: Default::default(),
             removed: Default::default(),
             scalable_types: Default::default(),
         }
@@ -74,6 +87,7 @@ enum BitcastScalar {
 }
 
 /// Where one lane of a vector constant comes from.
+#[derive(Clone, Copy, Debug)]
 enum Lane {
     Known(ConstId),
     /// The same lane of each vector operand of this `getelementptr`.
@@ -215,7 +229,18 @@ impl Module {
                 else {
                     return;
                 };
-                self.constants[id].kind = match self.fold_const_expr(ty, &expr) {
+                let expr = self.upgrade_bitcast(ty, expr);
+                let source = self.fold_const_expr(ty, &expr).filter(|source| {
+                    // The slot gets a copy of the lanes.
+                    match &self.constant(*source).kind {
+                        ConstKind::Aggregate(lanes) => {
+                            let lanes = u32::try_from(lanes.len()).unwrap_or(u32::MAX);
+                            self.take_lanes(lanes)
+                        }
+                        _ => true,
+                    }
+                });
+                self.constants[id].kind = match source {
                     Some(source) => {
                         folded(id, source);
                         self.constant(source).kind.clone()
@@ -225,6 +250,28 @@ impl Module {
             }
             _ => {}
         }
+    }
+
+    /// `UpgradeBitCastExpr`: old bitcode can cast a pointer to another
+    /// address space with a `bitcast`.
+    fn upgrade_bitcast(&mut self, ty: TypeId, expr: ConstExpr) -> ConstExpr {
+        if let ConstExpr::Cast {
+            op: CastOp::BitCast,
+            value,
+        } = expr
+            && let (Type::Pointer(from), Type::Pointer(to)) =
+                (self.types.get(value.ty), self.types.get(ty))
+            && from != to
+            && let Some(pointer) = operand_const_id(value)
+        {
+            let i64_ty = self.types.int(64);
+            let address = self.const_cast(i64_ty, CastOp::PtrToInt, pointer);
+            return ConstExpr::Cast {
+                op: CastOp::IntToPtr,
+                value: Operand::constant(i64_ty, address),
+            };
+        }
+        expr
     }
 
     /// `Constant::isNullValue`.
@@ -326,10 +373,16 @@ impl Module {
         if self.is_undef_or_poison(value) {
             return Some(self.const_undef(ty));
         }
+        if let Some(&splat) = self.folds.splats.get(&(ty, value)) {
+            return Some(splat);
+        }
         if !scalable {
-            return self
-                .take_lanes(len)
-                .then(|| self.const_aggregate(ty, vec![value; len as usize]));
+            if !self.take_lanes(len) {
+                return None;
+            }
+            let splat = self.const_aggregate(ty, vec![value; len as usize]);
+            self.folds.splats.insert((ty, value), splat);
+            return Some(splat);
         }
         let poison = Operand::constant(ty, self.const_poison(ty));
         let i64_ty = self.types.int(64);
@@ -369,10 +422,11 @@ impl Module {
             }
             ConstKind::Aggregate(lanes) => {
                 let first = *lanes.first()?;
-                lanes[1..]
-                    .iter()
-                    .all(|lane| *lane == first)
-                    .then_some(first)
+                // Each record of bitcode has its own slot, equal or not.
+                let same = |lane: ConstId| {
+                    lane == first || self.constant(lane).kind == self.constant(first).kind
+                };
+                lanes[1..].iter().all(|lane| same(*lane)).then_some(first)
             }
             // The form of `const_splat` for a scalable vector.
             ConstKind::Expr(ConstExpr::ShuffleVector { lhs, rhs, mask }) => {
@@ -541,6 +595,22 @@ impl Module {
     /// The lane that `index` selects from `vector`, as
     /// `ConstantFoldExtractElementInstruction` finds it.
     fn find_lane(&mut self, vector: ConstId, index: ConstId) -> Lane {
+        let mut passed = Vec::new();
+        let found = self.walk_to_lane(vector, index, &mut passed);
+        if passed.len() > SHORT_WALK
+            && let Some(lane) = self.int_value(index)
+        {
+            let left = FOUND_LANES.saturating_sub(self.folds.found_lanes.len());
+            let steps = passed.iter().take(left).map(|vector| (*vector, lane));
+            for step in steps {
+                self.folds.found_lanes.insert(step, found);
+            }
+        }
+        found
+    }
+
+    /// Goes down the `insertelement`s of other lanes, which end in `passed`.
+    fn walk_to_lane(&mut self, vector: ConstId, index: ConstId, passed: &mut Vec<ConstId>) -> Lane {
         let mut vector = vector;
         loop {
             let constant = self.constant(vector);
@@ -577,6 +647,10 @@ impl Module {
                     if at == lane {
                         return Lane::Known(value);
                     }
+                    if let Some(found) = self.folds.found_lanes.get(&(vector, lane)) {
+                        return *found;
+                    }
+                    passed.push(vector);
                     vector = inner;
                 }
                 ConstKind::Aggregate(lanes) if in_range => {
@@ -763,14 +837,12 @@ impl Module {
         if scalable {
             return None;
         }
-        let mask = match &self.constant(mask).kind {
-            ConstKind::Aggregate(lanes) => lanes.clone(),
-            _ => return None,
-        };
         let (elem, len, _) = self.vector_shape(self.constant(lhs).ty)?;
-        if !self.take_lanes(u32::try_from(mask.len()).ok()?) {
+        let (_, mask_len, _) = self.vector_shape(self.constant(mask).ty)?;
+        if !self.take_lanes(mask_len) {
             return None;
         }
+        let mask = self.known_lanes(mask)?;
         let mut lanes = Vec::with_capacity(mask.len());
         for lane in mask {
             lanes.push(match self.int_value(lane) {

@@ -12363,6 +12363,64 @@ mod tests {
         }
     }
 
+    /// What C++ `llvm-dis` gives for the same records.
+    #[test]
+    fn folds_see_equal_lanes_and_old_pointer_casts() {
+        let mut reader = test_reader(Vec::new());
+        let types = &mut reader.module.types;
+        let i32_ty = types.int(32);
+        let i64_ty = types.int(64);
+        let other_ptr_ty = types.pointer_in(1);
+        reader.types = vec![
+            i32_ty,
+            types.vector(i32_ty, 2, false),
+            i64_ty,
+            types.pointer(),
+            other_ptr_ty,
+        ];
+        let record = |code, operands: &[u64]| {
+            Item::Record(Record {
+                code,
+                operands: operands.to_vec().into(),
+                blob: None,
+            })
+        };
+        let block = Block {
+            id: CONSTANTS_BLOCK,
+            code_len: 4,
+            items: vec![
+                // Two records with -1, a vector of them, and its bits.
+                record(CST_SETTYPE, &[0]),
+                record(CST_INTEGER, &[3]),
+                record(CST_INTEGER, &[3]),
+                record(CST_SETTYPE, &[1]),
+                record(CST_AGGREGATE, &[0, 1]),
+                record(CST_SETTYPE, &[2]),
+                record(CST_CE_CAST, &[11, 1, 2]),
+                // A pointer, and a bitcast to another address space.
+                record(CST_INTEGER, &[10]),
+                record(CST_SETTYPE, &[3]),
+                record(CST_CE_CAST, &[10, 2, 4]),
+                record(CST_SETTYPE, &[4]),
+                record(CST_CE_CAST, &[11, 3, 5]),
+            ],
+        };
+        reader.read_constants(&block, true).expect("constants");
+        let kind = |id| &reader.module.constant(ConstId::from_raw(id)).kind;
+        assert_eq!(*kind(3), ConstKind::Int(u128::from(u64::MAX)));
+        assert!(
+            matches!(
+                kind(6),
+                ConstKind::Expr(ConstExpr::Cast {
+                    op: CastOp::IntToPtr,
+                    ..
+                })
+            ),
+            "{:?}",
+            kind(6)
+        );
+    }
+
     #[test]
     fn module_constants_can_reference_later_values() {
         let mut reader = test_reader(Vec::new());
