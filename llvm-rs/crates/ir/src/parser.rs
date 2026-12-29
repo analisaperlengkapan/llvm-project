@@ -71,7 +71,34 @@ pub fn parse_module(source: &str) -> core::result::Result<Module, ParseError> {
 pub fn parse_module_without_debug_info_upgrade(
     source: &str,
 ) -> core::result::Result<Module, ParseError> {
-    parse_module_with_options(source, |_| {}, false)
+    parse_module_with_options(Lexer::new(source), |_| {}, false)
+}
+
+/// Parses a module that may have any bytes in its strings and comments, as
+/// [`parse_module`] or, to keep the debug info as written,
+/// [`parse_module_without_debug_info_upgrade`] does.
+pub fn parse_module_bytes(
+    source: &[u8],
+    keep_debug_info: bool,
+) -> core::result::Result<Module, ParseError> {
+    if let Ok(source) = core::str::from_utf8(source) {
+        return parse_module_with_options(Lexer::new(source), |_| {}, !keep_debug_info);
+    }
+    let text: String = source
+        .iter()
+        .map(|&byte| {
+            if byte.is_ascii() {
+                byte as char
+            } else {
+                '\x7f'
+            }
+        })
+        .collect();
+    let lexer = Lexer {
+        bytes: source,
+        ..Lexer::new(&text)
+    };
+    parse_module_with_options(lexer, |_| {}, !keep_debug_info)
 }
 
 /// Finds where the lines of metadata at the end of a module start.
@@ -238,15 +265,16 @@ pub fn parse_module_with_release<'a>(
     source: &'a str,
     release: impl FnMut(usize) + 'a,
 ) -> core::result::Result<Module, ParseError> {
-    parse_module_with_options(source, release, true)
+    parse_module_with_options(Lexer::new(source), release, true)
 }
 
 fn parse_module_with_options<'a>(
-    source: &'a str,
+    lexer: Lexer<'a>,
     release: impl FnMut(usize) + 'a,
     drop_invalid_debug_info: bool,
 ) -> core::result::Result<Module, ParseError> {
-    let mut parser = Parser::new(Lexer::new(source));
+    let source = lexer.source;
+    let mut parser = Parser::new(lexer);
     parser.drop_invalid_debug_info = drop_invalid_debug_info;
     parser.record_uses = source.contains("uselistorder");
     parser.intern_exprs = parser.record_uses;
@@ -1579,6 +1607,8 @@ struct Token<'a> {
 }
 
 struct Lexer<'a> {
+    /// The source, for the words in it. If that is not UTF-8, each byte that
+    /// is not ASCII is another one here: `bytes` has what a string holds.
     source: &'a str,
     bytes: &'a [u8],
     pos: usize,
@@ -8805,8 +8835,11 @@ impl<'a> Parser<'a> {
         if let Err(error) = &result
             && let Some(span) = error.span
         {
-            let mut lexer = Lexer::new(self.lexer.source);
-            lexer.pos = span.end as usize;
+            let mut lexer = Lexer {
+                bytes: self.lexer.bytes,
+                pos: span.end as usize,
+                ..Lexer::new(self.lexer.source)
+            };
             let next = match lexer.next_token() {
                 Ok(token) => token.map(|token| token.span.start),
                 Err(error) => Some(start(&error)),
@@ -9379,6 +9412,10 @@ impl<'a> Parser<'a> {
     /// the last one ends it.
     fn metadata_line_suffix(&self, start: usize) -> Option<(&'a str, usize)> {
         let source = self.lexer.source;
+        // Text that hides bytes does not tell whether two lines are equal.
+        if !core::ptr::eq(source.as_bytes(), self.lexer.bytes) {
+            return None;
+        }
         let line_end = start + source[start..].find('\n')?;
         let suffix = &source[start..line_end];
         let body = suffix.trim_start().strip_prefix('=')?.trim_start();

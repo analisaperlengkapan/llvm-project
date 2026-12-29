@@ -26,11 +26,6 @@ impl MappedSource {
         &self.bytes
     }
 
-    /// Returns the source bytes as UTF-8 text.
-    pub fn as_str(&self) -> Result<&str, core::str::Utf8Error> {
-        core::str::from_utf8(&self.bytes)
-    }
-
     /// Retained for callers that previously released mapped pages.
     pub fn release(&self, _upto: usize) {}
 }
@@ -58,7 +53,6 @@ mod tests {
         }
         let source = MappedSource::open(&path).unwrap();
         assert_eq!(source.as_bytes(), bytes);
-        assert!(source.as_str().is_err());
         source.release(4096);
         assert_eq!(source.as_bytes(), bytes);
         std::fs::remove_file(path).unwrap();
@@ -70,7 +64,6 @@ mod tests {
         std::fs::File::create(&path).unwrap();
         let source = MappedSource::open(&path).unwrap();
         assert!(source.as_bytes().is_empty());
-        assert_eq!(source.as_str().unwrap(), "");
         std::fs::remove_file(path).unwrap();
     }
 }

@@ -47,7 +47,7 @@ cpp = ["llvm/lib/AsmParser", "llvm/include/llvm/AsmParser"]
 tests = ["llvm/test/Assembler"]
 rust = ["llvm-rs/crates/ir/src/parser.rs", "llvm-rs/crates/ir/src/names.rs", "llvm-rs/crates/ir/src/debug_fields.rs"]
 synced_upstream = "334b050eeef1a1c15e4dca6e111d042ae339c195"
-notes = "moves to crates/asmparser in the M1 split"
+notes = "moves to crates/asmparser in the M1 split. Rejected, unlike in C++: names, sections and other strings that the module keeps as text when they are not UTF-8, and integers of more than 128 bits"
 
 [[component]]
 id = "asmwriter"

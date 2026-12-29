@@ -1,7 +1,7 @@
 //! What text the parser takes, and what it says about other text, as C++
 //! llvm-as does.
 
-use llvm_rust_ir::{parse_module, print_module};
+use llvm_rust_ir::{parse_module, parse_module_bytes, print_module};
 
 /// Checks the message for each source, and the text that it points at.
 fn check_errors(cases: &[(&str, &str, &str)]) {
@@ -419,6 +419,50 @@ fn nodes_in_nodes_are_older_than_a_cycle() {
 !5 = !{!6, !4}
 !6 = distinct !{!6}"
     );
+}
+
+/// The bytes in a comment or a string need not be UTF-8.
+#[test]
+fn a_source_need_not_be_utf8() {
+    let source = b"; \xff\xc3\n@a /* \xe9 */ = global [3 x i8] c\"\xff\xc3\xa9\"\n\
+        @b = global i32 0 \"x\"=\"\xfe\"\n\
+        !0 = !{!\"\xff\"}\n!1 = !{!\"\xfe\"}\n!2 = !{!\"\xff\"}\n!3 = !{!\"\\FE\"}\n\
+        !n = !{!0, !1, !2, !3}\n";
+    for keep_debug_info in [false, true] {
+        let module = parse_module_bytes(source, keep_debug_info).expect("a module");
+        assert_eq!(
+            print_module(&module),
+            "\
+@a = global [3 x i8] c\"\\FF\\C3\\A9\"
+@b = global i32 0 #0
+
+attributes #0 = { \"x\"=\"\\FE\" }
+
+!n = !{!0, !1, !0, !1}
+
+!0 = !{!\"\\FF\"}
+!1 = !{!\"\\FE\"}
+"
+        );
+    }
+    // Elsewhere such a byte starts no token. The position counts bytes.
+    for (source, message, at) in [
+        (
+            &b"; \xff\n@a = \xff global i32 0\n"[..],
+            "expected 'global' or 'constant'",
+            9,
+        ),
+        (b"@a = global i32 0 \xe9\n", "expected top-level entity", 18),
+        (
+            b"@a = global i32 0 ; \xff\n@a = global i32 0\n",
+            "redefinition of global '@a'",
+            22,
+        ),
+    ] {
+        let error = parse_module_bytes(source, false).expect_err(message);
+        assert_eq!(error.message, message);
+        assert_eq!(error.span.expect("a position").start, at, "{message}");
+    }
 }
 
 /// `LLParser::parseMemoryAttr`.

@@ -19,78 +19,79 @@ pub fn buffer_name(path: Option<&str>) -> &str {
 
 /// Renders a source error as `prog: file:line:col: error: message` followed
 /// by the source line and the caret line. `program` is `argv[0]` as given.
-/// The result ends with a newline.
-pub fn render_source_error(program: &str, buffer: &str, source: &str, error: &Error) -> String {
+/// The result ends with a newline. It holds the bytes of the source line,
+/// which need not be UTF-8.
+pub fn render_source_error(program: &str, buffer: &str, source: &[u8], error: &Error) -> Vec<u8> {
     if error.kind == ErrorKind::FatalUsage {
-        return format!("LLVM ERROR: {}\n", error.message);
+        return format!("LLVM ERROR: {}\n", error.message).into_bytes();
     }
-    let mut out = String::new();
+    let mut out = Vec::new();
     if !program.is_empty() {
-        out.push_str(program);
-        out.push_str(": ");
+        out.extend_from_slice(program.as_bytes());
+        out.extend_from_slice(b": ");
     }
     let Some(span) = error.span else {
-        out.push_str(&format!("{buffer}: error: {}\n", error.message));
+        out.extend_from_slice(format!("{buffer}: error: {}\n", error.message).as_bytes());
         return out;
     };
     let offset = (span.start as usize).min(source.len());
-    let bytes = source.as_bytes();
-    let line_start = bytes[..offset]
+    let is_line_end = |&byte: &u8| byte == b'\n' || byte == b'\r';
+    let line_start = source[..offset]
         .iter()
-        .rposition(|&b| b == b'\n' || b == b'\r')
+        .rposition(is_line_end)
         .map_or(0, |index| index + 1);
-    let line_end = bytes[offset..]
+    let line_end = source[offset..]
         .iter()
-        .position(|&b| b == b'\n' || b == b'\r')
-        .map_or(bytes.len(), |index| offset + index);
-    let line_no = 1 + bytes[..line_start].iter().filter(|&&b| b == b'\n').count();
+        .position(is_line_end)
+        .map_or(source.len(), |index| offset + index);
+    let line_no = 1 + source[..line_start]
+        .iter()
+        .filter(|&&byte| byte == b'\n')
+        .count();
     let column = offset - line_start;
-    out.push_str(&format!(
-        "{buffer}:{line_no}:{}: error: {}\n",
-        column + 1,
-        error.message
-    ));
-    let line = &bytes[line_start..line_end];
+    let message = &error.message;
+    out.extend_from_slice(
+        format!("{buffer}:{line_no}:{}: error: {message}\n", column + 1).as_bytes(),
+    );
+    let line = &source[line_start..line_end];
     push_expanded(&mut out, line);
-    if line.iter().any(|&b| b >= 0x80) {
+    if !line.is_ascii() {
         return out;
     }
     // The caret line, laid out like the source line so tabs keep their width.
     let caret_at = column.min(line.len());
     let mut out_col = 0;
     for index in 0..=caret_at {
-        let ch = if index == caret_at { '^' } else { ' ' };
+        let byte = if index == caret_at { b'^' } else { b' ' };
         if index < line.len() && line[index] == b'\t' {
             loop {
-                out.push(ch);
+                out.push(byte);
                 out_col += 1;
                 if out_col % TAB_STOP == 0 {
                     break;
                 }
             }
         } else {
-            out.push(ch);
+            out.push(byte);
             out_col += 1;
         }
     }
-    out.push('\n');
+    out.push(b'\n');
     out
 }
 
 /// LLVM's `printSourceLine`: the line with tabs expanded, then a newline. A
 /// column is a byte, as in LLVM.
-fn push_expanded(out: &mut String, line: &[u8]) {
-    let mut out_col = 0;
+fn push_expanded(out: &mut Vec<u8>, line: &[u8]) {
+    let start = out.len();
     for (index, part) in line.split(|&byte| byte == b'\t').enumerate() {
         if index > 0 {
-            let spaces = TAB_STOP - out_col % TAB_STOP;
-            out.extend(std::iter::repeat_n(' ', spaces));
-            out_col += spaces;
+            let column = out.len() - start;
+            out.resize(out.len() + TAB_STOP - column % TAB_STOP, b' ');
         }
-        out.push_str(&String::from_utf8_lossy(part));
-        out_col += part.len();
+        out.extend_from_slice(part);
     }
-    out.push('\n');
+    out.push(b'\n');
 }
 
 #[cfg(test)]
@@ -98,12 +99,22 @@ mod tests {
     use super::*;
     use llvm_rust_support::{Error, Span};
 
+    fn rendered(program: &str, buffer: &str, source: &str, error: &Error) -> String {
+        String::from_utf8(render_source_error(
+            program,
+            buffer,
+            source.as_bytes(),
+            error,
+        ))
+        .expect("UTF-8")
+    }
+
     #[test]
     fn renders_like_smdiagnostic() {
         let source = "@B = external global i32\n\n@B = external global i32\n";
         let error = Error::parse_at("redefinition of global '@B'", Span::point(26));
         assert_eq!(
-            render_source_error("llvm-as", "t.ll", source, &error),
+            rendered("llvm-as", "t.ll", source, &error),
             "llvm-as: t.ll:3:1: error: redefinition of global '@B'\n\
              @B = external global i32\n\
              ^\n"
@@ -115,7 +126,7 @@ mod tests {
         let source = "\tret i32 %x\n";
         let error = Error::parse_at("use of undefined value '%x'", Span::point(9));
         assert_eq!(
-            render_source_error("", "<stdin>", source, &error),
+            rendered("", "<stdin>", source, &error),
             "<stdin>:1:10: error: use of undefined value '%x'\n\
              \x20       ret i32 %x\n\
              \x20               ^\n"
@@ -127,7 +138,7 @@ mod tests {
         let source = "define void @f(";
         let error = Error::parse_at("expected type", Span::point(source.len()));
         assert_eq!(
-            render_source_error("llvm-as", "<stdin>", source, &error),
+            rendered("llvm-as", "<stdin>", source, &error),
             "llvm-as: <stdin>:1:16: error: expected type\ndefine void @f(\n               ^\n"
         );
     }
@@ -138,7 +149,7 @@ mod tests {
         let source = "@g = global i32 1 ; \u{e9}\tz\t\u{e9}\u{e9}\tb\n";
         let error = Error::parse_at("redefinition of global '@g'", Span::point(0));
         assert_eq!(
-            render_source_error("", "t.ll", source, &error),
+            rendered("", "t.ll", source, &error),
             "t.ll:1:1: error: redefinition of global '@g'\n\
              @g = global i32 1 ; \u{e9}  z       \u{e9}\u{e9}    b\n"
         );

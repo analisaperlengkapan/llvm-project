@@ -69,10 +69,10 @@ pub use module::{
 pub use names::{decode_name_bytes, encode_name_bytes};
 pub use parser::{
     MetadataBlock, ParseError, PrefixParse, lex_count, mangle_type, mangle_type_matches,
-    metadata_suffix_start, parse_metadata_block, parse_module, parse_module_with_release,
-    parse_module_without_debug_info_upgrade, parse_prefix, upgrade_annotation_intrinsics,
-    upgrade_bf16_intrinsics, upgrade_intrinsic_declarations, upgrade_legacy_intrinsic_names,
-    upgrade_mem_intrinsics,
+    metadata_suffix_start, parse_metadata_block, parse_module, parse_module_bytes,
+    parse_module_with_release, parse_module_without_debug_info_upgrade, parse_prefix,
+    upgrade_annotation_intrinsics, upgrade_bf16_intrinsics, upgrade_intrinsic_declarations,
+    upgrade_legacy_intrinsic_names, upgrade_mem_intrinsics,
 };
 pub use print::{print_module, print_module_chunks};
 pub use struct_returns::upgrade_struct_returns;
