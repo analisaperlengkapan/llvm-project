@@ -185,7 +185,8 @@ A new shape that ends with metadata gets this without a change to the probe,
 unless a merge cannot take it either.
 
 Ratios of CPU time on the same machine in the same run do not depend
-on its speed, so `rn-oracle-gates` runs the probe on every push and PR.
+on its speed, so `rn-oracle-gates` runs the probe on every push and PR: a part
+of the shapes in each of a few jobs, with `--shard K/N`.
 `--cxx` adds C++ `llvm-as` and `llvm-dis` columns from `build/oracle-perf`
 for comparison.
 
