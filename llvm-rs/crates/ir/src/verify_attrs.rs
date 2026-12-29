@@ -1706,7 +1706,8 @@ fn oracle_function_error<'a, P>(
         .then_some("oracle function must have a fixed argument list")
 }
 
-/// The attribute checks of `Verifier::visitFunction`.
+/// The attribute checks of `Verifier::visitFunction`. Returns false when one
+/// of them fails that ends `visitFunction`.
 pub(crate) fn verify_function_attributes(
     module: &Module,
     id: FuncId,
@@ -1714,7 +1715,7 @@ pub(crate) fn verify_function_attributes(
     (ret, params, varargs): (TypeId, &[TypeId], bool),
     checked: &mut AttrCheckCache,
     errors: &mut Vec<VerifyError>,
-) {
+) -> bool {
     let mut report = Report {
         errors,
         function: Some(id),
@@ -1724,7 +1725,8 @@ pub(crate) fn verify_function_attributes(
         && (0..params.len().min(2))
             .any(|index| checked.facts(module, function.param_attrs(index)).has(SRET))
     {
-        return report.fail("Invalid struct return type!");
+        report.fail("Invalid struct return type!");
+        return false;
     }
     let param_kinds = Subject {
         ret,
@@ -1743,17 +1745,19 @@ pub(crate) fn verify_function_attributes(
     .verify(module, checked, &mut report);
     let facts = checked.facts(module, &function.attrs);
     if facts.has(BUILTIN) {
-        return report.fail("Attribute 'builtin' can only be applied to a callsite.");
+        report.fail("Attribute 'builtin' can only be applied to a callsite.");
+        return false;
     }
     let ret_kinds = checked.facts(module, &function.ret_attrs).kinds;
     if (param_kinds | ret_kinds) & ELEMENTTYPE != 0 {
-        return report.fail("Attribute 'elementtype' can only be applied to a callsite.");
+        report.fail("Attribute 'elementtype' can only be applied to a callsite.");
+        return false;
     }
+    let errors = report.errors.len();
     if facts.has(NAKED) {
-        let errors = report.errors.len();
         verify_naked(id, function, &mut report);
         if report.errors.len() > errors {
-            return;
+            return false;
         }
     }
     verify_calling_convention(
@@ -1763,6 +1767,7 @@ pub(crate) fn verify_function_attributes(
         checked,
         &mut report,
     );
+    report.errors.len() == errors
 }
 
 /// The restrictions of a function's calling convention, from

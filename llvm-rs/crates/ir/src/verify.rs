@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use llvm_rust_support::{Error, FastHashMap, FastHashSet, Symbol};
 
 use crate::constant::{ConstExpr, ConstId, ConstKind};
+use crate::debug::DebugKind;
 use crate::function::{BlockId, FuncId, Function, LocalId};
 use crate::inline_asm::{ConstraintKind, parse_constraints};
 use crate::inst::{
@@ -308,7 +309,9 @@ fn verify_function_entry(
             module.name(comdat)
         )));
     }
-    verify_function_attributes(
+    // Each part of visitFunction that fails ends it, but for the checks in
+    // verifyFunctionAttrs and in verifyFunctionMetadata.
+    let mut goes_on = verify_function_attributes(
         module,
         id,
         function,
@@ -316,14 +319,13 @@ fn verify_function_entry(
         checked,
         errors,
     );
-    // visitFunction ends at its first failed check, but it goes on after
-    // verifyFunctionMetadata.
-    let value_error = function_value_error(module, id, ret, &params);
-    if value_error.is_none() && !function.metadata().is_empty() {
-        errors.extend(function_metadata_error(module, function));
-        errors.extend(function_attachment_error(id, function));
+    if goes_on && let Some(error) = function_value_error(module, id, ret, &params) {
+        errors.push(error);
+        goes_on = false;
     }
-    errors.extend(value_error);
+    if goes_on && !function.metadata().is_empty() {
+        verify_function_metadata(module, function, errors);
+    }
     if function.is_declaration {
         if function.comdat().is_some() {
             errors.push(Error::verify(format!(
@@ -331,13 +333,24 @@ fn verify_function_entry(
                 module.name(function.name)
             )));
         }
-        verify_intrinsic_declaration(module, id, function, taken, errors);
+        let attachment_error = goes_on
+            .then(|| function_attachment_error(id, function))
+            .flatten();
+        goes_on &= attachment_error.is_none();
+        errors.extend(attachment_error);
+        if goes_on {
+            verify_intrinsic_declaration(module, id, function, taken, errors);
+        }
         return;
     }
-    if module.name(function.name).starts_with("llvm.") {
+    if goes_on && module.name(function.name).starts_with("llvm.") {
         let mut error = Error::verify("llvm intrinsics cannot be defined!");
         push_dumps(&mut error, &[Dump::Function(id)]);
         errors.push(error);
+        goes_on = false;
+    }
+    if goes_on {
+        errors.extend(function_attachment_error(id, function));
     }
     if function.entry().is_none() {
         errors.push(Error::verify(format!(
@@ -428,28 +441,53 @@ fn call_value_error(module: &Module, data: &CallData) -> Option<VerifyError> {
 }
 
 /// `Verifier::verifyFunctionMetadata`: what the attachments of a function or
-/// a declaration must have in them.
-fn function_metadata_error(module: &Module, function: &Function) -> Option<VerifyError> {
-    by_kind(function.metadata()).find_map(|attachment| {
-        let (count, operands) = metadata_operand_prefix(module, attachment.node)?;
+/// a declaration must have in them. It ends at the first error, unless that
+/// is one of `verifyUnknownProfileMetadata`.
+fn verify_function_metadata(module: &Module, function: &Function, errors: &mut Vec<VerifyError>) {
+    for attachment in by_kind(function.metadata()) {
+        let Some((count, operands)) = metadata_operand_prefix(module, attachment.node) else {
+            continue;
+        };
+        let is_unknown_profile = attachment.kind == "prof"
+            && count >= 2
+            && metadata_string(module, &operands[0]) == Some(b"unknown");
         let message = match attachment.kind.as_str() {
-            "prof" => profile_error(module, count, &operands)?,
-            "kcfi_type" => kcfi_type_error(module, count, &operands)?,
-            "reqd_work_group_size" => work_group_error(module, count, &operands)?,
-            _ => return None,
+            "prof" if is_unknown_profile => unknown_profile_error(module, count, &operands),
+            "prof" => profile_error(module, count, &operands),
+            "kcfi_type" => kcfi_type_error(module, count, &operands),
+            "reqd_work_group_size" => work_group_error(module, count, &operands),
+            _ => None,
+        };
+        let Some(message) = message else {
+            continue;
         };
         let mut error = Error::verify(message);
-        // verifyUnknownProfileMetadata does not print the node for these.
-        if message != UNKNOWN_PROFILE_NAME && message != UNKNOWN_PROFILE_EMPTY {
+        // C++ does not print the node for the other errors of such a profile.
+        if !is_unknown_profile || count != 2 {
             push_dumps(&mut error, &[Dump::Metadata(attachment.node)]);
         }
-        Some(error)
-    })
+        errors.push(error);
+        if !is_unknown_profile {
+            return;
+        }
+    }
 }
 
-const UNKNOWN_PROFILE_NAME: &str =
-    "'unknown' !prof should have an additional operand of type string";
-const UNKNOWN_PROFILE_EMPTY: &str = "the 'unknown' !prof operand should not be an empty string";
+/// `Verifier::verifyUnknownProfileMetadata`.
+fn unknown_profile_error(
+    module: &Module,
+    count: usize,
+    operands: &[MetadataOperand; 3],
+) -> Option<&'static str> {
+    if count != 2 {
+        return Some("'unknown' !prof should have a single additional operand");
+    }
+    match metadata_string(module, &operands[1]) {
+        None => Some("'unknown' !prof should have an additional operand of type string"),
+        Some(b"") => Some("the 'unknown' !prof operand should not be an empty string"),
+        Some(_) => None,
+    }
+}
 
 fn profile_error(
     module: &Module,
@@ -459,21 +497,10 @@ fn profile_error(
     if count < 2 {
         return Some("!prof annotations should have no less than 2 operands");
     }
-    let name = metadata_string(module, &operands[0]);
-    if name == Some(b"unknown") {
-        if count != 2 {
-            return Some("'unknown' !prof should have a single additional operand");
-        }
-        return match metadata_string(module, &operands[1]) {
-            None => Some(UNKNOWN_PROFILE_NAME),
-            Some(b"") => Some(UNKNOWN_PROFILE_EMPTY),
-            Some(_) => None,
-        };
-    }
     if matches!(operands[0], MetadataOperand::Null) {
         return Some("first operand should not be null");
     }
-    match name {
+    match metadata_string(module, &operands[0]) {
         None => return Some("expected string with name of the !prof annotation"),
         Some(b"function_entry_count") => {}
         Some(_) => return Some("first operand should be 'function_entry_count'"),
@@ -1263,8 +1290,8 @@ fn metadata_operands(module: &Module, id: MetadataId) -> Option<Vec<MetadataOper
     match module.metadata(id) {
         Metadata::Node { operands, .. } => Some(operands.clone()),
         Metadata::Debug(node) => match &node.kind {
-            crate::debug::DebugKind::Expression { .. } => Some(Vec::new()),
-            crate::debug::DebugKind::Generic {
+            DebugKind::Expression { .. } => Some(Vec::new()),
+            DebugKind::Generic {
                 header, operands, ..
             } => {
                 let mut view = Vec::with_capacity(1 + operands.len());
@@ -1323,8 +1350,8 @@ fn metadata_operand_prefix(
             Some((operands.len(), prefix))
         }
         Metadata::Debug(node) => match &node.kind {
-            crate::debug::DebugKind::Expression { .. } => Some((0, prefix)),
-            crate::debug::DebugKind::Generic {
+            DebugKind::Expression { .. } => Some((0, prefix)),
+            DebugKind::Generic {
                 header, operands, ..
             } => {
                 prefix[0] = match *header {
@@ -1339,9 +1366,118 @@ fn metadata_operand_prefix(
                 }
                 Some((1 + operands.len(), prefix))
             }
-            _ => None,
+            kind => {
+                let (count, operands) = specialized_operand_prefix(kind);
+                Some((
+                    count,
+                    operands.map(|operand| generic_node_operand(module, operand)),
+                ))
+            }
         },
+        Metadata::Location { location, .. } => {
+            prefix[0] = generic_node_operand(module, location.scope);
+            prefix[1] = generic_node_operand(module, location.inlined_at);
+            Some((1 + usize::from(location.inlined_at.is_some()), prefix))
+        }
         _ => None,
+    }
+}
+
+/// The operands of a specialized node as its `getImpl` lists them
+/// (llvm/lib/IR/DebugInfoMetadata.cpp): the first three, and how many there
+/// are, or 4 if there are more.
+fn specialized_operand_prefix(kind: &DebugKind) -> (usize, [Option<MetadataId>; 3]) {
+    match *kind {
+        // These have no operands, or none that are asked for here.
+        DebugKind::AssignId
+        | DebugKind::Expression { .. }
+        | DebugKind::ArgList { .. }
+        | DebugKind::Generic { .. } => (0, [None; 3]),
+        DebugKind::Enumerator { name, .. } => (1, [name, None, None]),
+        DebugKind::LexicalBlock { scope, file, .. }
+        | DebugKind::LexicalBlockFile { scope, file, .. } => (2, [file, scope, None]),
+        DebugKind::TemplateTypeParameter { name, ty, .. } => (2, [name, ty, None]),
+        DebugKind::GlobalVariableExpression {
+            variable,
+            expression,
+        } => (2, [variable, expression, None]),
+        DebugKind::Macro { name, value, .. } => (2, [name, value, None]),
+        DebugKind::MacroFile { file, nodes, .. } => (2, [file, nodes, None]),
+        DebugKind::Label {
+            scope, name, file, ..
+        } => (3, [scope, name, file]),
+        DebugKind::Namespace { scope, name, .. } => (3, [None, scope, name]),
+        DebugKind::TemplateValueParameter {
+            name, ty, value, ..
+        } => (3, [name, ty, value]),
+        DebugKind::File {
+            filename,
+            directory,
+            checksum,
+            ..
+        } => (4, [filename, directory, checksum]),
+        DebugKind::BasicType {
+            name, scope, file, ..
+        }
+        | DebugKind::DerivedType {
+            name, scope, file, ..
+        }
+        | DebugKind::FixedPointType {
+            name, scope, file, ..
+        }
+        | DebugKind::SubrangeType {
+            name, scope, file, ..
+        }
+        | DebugKind::CompositeType {
+            name, scope, file, ..
+        }
+        | DebugKind::Module {
+            name, scope, file, ..
+        }
+        | DebugKind::Subprogram {
+            name, scope, file, ..
+        } => (4, [file, scope, name]),
+        DebugKind::StringType { name, .. } => (4, [None, None, name]),
+        DebugKind::SubroutineType { .. } => (4, [None; 3]),
+        DebugKind::CompileUnit {
+            file,
+            producer,
+            flags,
+            ..
+        } => (4, [file, producer, flags]),
+        DebugKind::GlobalVariable {
+            scope, name, file, ..
+        }
+        | DebugKind::LocalVariable {
+            scope, name, file, ..
+        } => (4, [scope, name, file]),
+        DebugKind::ImportedEntity {
+            scope,
+            entity,
+            name,
+            ..
+        } => (4, [scope, entity, name]),
+        DebugKind::Subrange {
+            count,
+            lower_bound,
+            upper_bound,
+            ..
+        }
+        | DebugKind::GenericSubrange {
+            count,
+            lower_bound,
+            upper_bound,
+            ..
+        } => (4, [count, lower_bound, upper_bound]),
+        DebugKind::CommonBlock {
+            scope,
+            declaration,
+            name,
+            ..
+        } => (4, [scope, declaration, name]),
+        DebugKind::ObjCProperty {
+            name, file, getter, ..
+        } => (4, [name, file, getter]),
     }
 }
 

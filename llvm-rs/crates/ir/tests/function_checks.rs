@@ -31,6 +31,52 @@ fn messages_match_cxx() {
     }
 }
 
+/// `Verifier::visitFunction` ends at the first check that fails, but for the
+/// checks of the attributes and of the attached nodes.
+#[test]
+fn the_first_failed_check_ends_a_function() {
+    for (source, expected) in ENDS_THE_FUNCTION {
+        assert_eq!(verify(source), *expected, "{source}");
+    }
+}
+
+/// The operands of a node that is no tuple are the ones that C++ stores.
+#[test]
+fn an_attachment_may_be_a_specialized_node() {
+    for (source, expected) in SPECIALIZED_NODES {
+        assert_eq!(verify(source), *expected, "{source}");
+    }
+}
+
+/// C++ fails an assertion on each of these.
+#[test]
+fn functions_that_crash_cxx() {
+    for (source, expected) in [
+        // divergence D-0036: C++ fails an assertion.
+        (
+            "declare !reqd_work_group_size !0 void @f()\n!0 = !{null, i32 1, i32 1}\n",
+            "reqd_work_group_size operands must be integer constants\n!_ = !{null, i32 1, i32 1}\n",
+        ),
+        (
+            "define void @f() !prof !0 {\n  ret void\n}\n!0 = !{!\"unknown\", null}\n",
+            "'unknown' !prof should have an additional operand of type string\n",
+        ),
+        // divergence D-0037: C++ fails an assertion.
+        (
+            "declare float @llvm.experimental.constrained.ceil.f32(float, metadata)\n\
+             define void @f() personality ptr null {\n  \
+             %x = invoke float @llvm.experimental.constrained.ceil.f32(float 1.0, metadata !\"fpexcept.strict\") \
+             to label %a unwind label %b\na:\n  ret void\nb:\n  \
+             %l = landingpad { ptr, i32 } cleanup\n  ret void\n}\n",
+            "Cannot invoke an intrinsic other than donothing, patchpoint, statepoint, coro_resume, \
+             coro_destroy, clang.arc.attachedcall, wasm.(re)throw or bpf.unwind.exit\n  \
+             %x = invoke float @llvm.experimental.constrained.ceil.f32(float 1.000000e+00, metadata !\"fpexcept.strict\")\n          to label %a unwind label %b\n",
+        ),
+    ] {
+        assert_eq!(verify(source), expected, "{source}");
+    }
+}
+
 #[test]
 fn valid_functions_verify() {
     for source in ACCEPTED {
@@ -241,4 +287,144 @@ const ACCEPTED: &[&str] = &[
     "define void @f(float %a, double %d) {\n  %x = call float @llvm.experimental.constrained.fadd.f32(float %a, float %a, metadata !\"round.towardzero\", metadata !\"fpexcept.ignore\")\n  ret void\n}\n",
     "define void @f(float %a, double %d) {\n  %x = call i1 @llvm.experimental.constrained.fcmp.f32(float %a, float %a, metadata !\"une\", metadata !\"fpexcept.maytrap\")\n  ret void\n}\n",
     "define void @f(float %a, double %d) {\n  %x = call float @llvm.fptrunc.round.f32.f64(double %d, metadata !\"round.tonearest\")\n  ret void\n}\n",
+];
+
+#[rustfmt::skip]
+const ENDS_THE_FUNCTION: &[(&str, &str)] = &[
+    (
+        "declare x86_intrcc void @g(metadata)\n",
+        "Calling convention parameter requires byval\nptr @g\n",
+    ),
+    (
+        "declare amdgpu_kernel i32 @g(metadata)\n",
+        "Calling convention requires void return type\nptr @g\n",
+    ),
+    (
+        "declare fastcc void @g(metadata, ...)\n",
+        "Calling convention does not support varargs or perfect forwarding!\nptr @g\n",
+    ),
+    (
+        "declare void @g(ptr elementtype(i32), metadata)\n",
+        "Attribute 'elementtype' can only be applied to intrinsics and inline asm.\nptr @g\nAttribute 'elementtype' can only be applied to a callsite.\nptr @g\n",
+    ),
+    (
+        "declare void @llvm.assume(ptr elementtype(i32))\n",
+        "Attribute 'elementtype' can only be applied to a callsite.\nptr @llvm.assume\n",
+    ),
+    (
+        "declare fastcc void @llvm.assume(ptr, ...)\n",
+        "Calling convention does not support varargs or perfect forwarding!\nptr @llvm.assume\n",
+    ),
+    (
+        "define void @g(token %t) naked {\n  %x = freeze token %t\n  unreachable\n}\n",
+        "cannot use argument of naked function\ntoken %t\n",
+    ),
+    (
+        "define amdgpu_kernel i32 @g() !prof !0 {\n  unreachable\n}\n!0 = !{!\"foo\", i64 1}\n!1 = !{}\n",
+        "Calling convention requires void return type\nptr @g\n",
+    ),
+    (
+        "declare !prof !0 fastcc void @g(...)\n!0 = !{!\"foo\", i64 1}\n",
+        "Calling convention does not support varargs or perfect forwarding!\nptr @g\n",
+    ),
+    (
+        "declare !prof !0 void @llvm.assume(i32)\n!0 = !{!\"function_entry_count\", i64 1}\n",
+        "function declaration may not have a !prof attachment\nptr @llvm.assume\n",
+    ),
+    (
+        "define void @llvm.foo() !prof !0 !prof !0 {\n  ret void\n}\n!0 = !{!\"function_entry_count\", i64 1}\n!1 = !{}\n",
+        "llvm intrinsics cannot be defined!\nptr @llvm.foo\n",
+    ),
+    (
+        "define void @f() !prof !0 !kcfi_type !1 {\n  ret void\n}\n!0 = !{!\"foo\", i64 1}\n!1 = !{}\n",
+        "first operand should be 'function_entry_count'\n!_ = !{!\"foo\", i64 1}\n",
+    ),
+    (
+        "define void @f() !prof !0 !kcfi_type !1 {\n  ret void\n}\n!0 = !{!\"unknown\", i64 1}\n!1 = !{}\n",
+        "'unknown' !prof should have an additional operand of type string\n!kcfi_type must have exactly one operand\n!_ = !{}\n",
+    ),
+    (
+        "define void @f() !prof !0 !kcfi_type !1 {\n  ret void\n}\n!0 = !{!\"unknown\", !\"\"}\n!1 = !{}\n",
+        "the 'unknown' !prof operand should not be an empty string\n!kcfi_type must have exactly one operand\n!_ = !{}\n",
+    ),
+    (
+        "define void @f() !prof !0 !kcfi_type !1 {\n  ret void\n}\n!0 = !{!\"unknown\", !\"a\", !\"b\"}\n!1 = !{}\n",
+        "'unknown' !prof should have a single additional operand\n!_ = !{!\"unknown\", !\"a\", !\"b\"}\n!kcfi_type must have exactly one operand\n!_ = !{}\n",
+    ),
+    (
+        "define void @f() !prof !0 !prof !0 {\n  ret void\n}\n!0 = !{!\"unknown\", i64 1}\n!1 = !{}\n",
+        "'unknown' !prof should have an additional operand of type string\n'unknown' !prof should have an additional operand of type string\nfunction must have a single !prof attachment\nptr @f\n!_ = !{!\"unknown\", i64 1}\n",
+    ),
+];
+
+#[rustfmt::skip]
+const SPECIALIZED_NODES: &[(&str, &str)] = &[
+    (
+        "define void @f() !prof !0 {\n  ret void\n}\n!0 = !DIFile(filename: \"a\", directory: \"b\")\n",
+        "first operand should be 'function_entry_count'\n!_ = !DIFile(filename: \"a\", directory: \"b\")\n",
+    ),
+    (
+        "define void @f() !prof !0 {\n  ret void\n}\n!0 = !DIFile(filename: \"unknown\", directory: \"b\")\n",
+        "'unknown' !prof should have a single additional operand\n!_ = !DIFile(filename: \"unknown\", directory: \"b\")\n",
+    ),
+    (
+        "define void @f() !prof !0 {\n  ret void\n}\n!0 = !DIFile(filename: \"function_entry_count\", directory: \"b\")\n",
+        "expected integer argument to function_entry_count\n!_ = !DIFile(filename: \"function_entry_count\", directory: \"b\")\n",
+    ),
+    (
+        "define void @f() !prof !0 {\n  ret void\n}\n!0 = !DIEnumerator(name: \"unknown\", value: 1)\n",
+        "!prof annotations should have no less than 2 operands\n!_ = !DIEnumerator(name: \"unknown\", value: 1)\n",
+    ),
+    (
+        "define void @f() !prof !0 {\n  ret void\n}\n!0 = !DIMacro(type: DW_MACINFO_define, name: \"a\", value: \"b\")\n",
+        "first operand should be 'function_entry_count'\n!_ = !DIMacro(type: DW_MACINFO_define, name: \"a\", value: \"b\")\n",
+    ),
+    (
+        "define void @f() !prof !0 {\n  ret void\n}\n!0 = !DILocation(line: 1, scope: !4)\n!4 = !DISubprogram(name: \"s\", type: !DISubroutineType(types: null), spFlags: 0)\n",
+        "!prof annotations should have no less than 2 operands\n!_ = !DILocation(line: 1, scope: !_)\nscope points into the type hierarchy\n!_ = !DILocation(line: 1, scope: !_)\n",
+    ),
+    (
+        "define void @f() !prof !0 {\n  ret void\n}\n!0 = !DIExpression(DW_OP_deref)\n",
+        "!prof annotations should have no less than 2 operands\n!DIExpression(DW_OP_deref)\n",
+    ),
+    (
+        "define void @f() !prof !0 {\n  ret void\n}\n!0 = distinct !DIAssignID()\n",
+        "!prof annotations should have no less than 2 operands\n!_ = distinct !DIAssignID()\n",
+    ),
+    (
+        "define void @f() !prof !0 {\n  ret void\n}\n!0 = !DISubrange(count: 1)\n",
+        "expected string with name of the !prof annotation\n!_ = !DISubrange(count: 1)\n",
+    ),
+    (
+        "define void @f() !prof !0 {\n  ret void\n}\n!0 = !DINamespace(name: \"a\", scope: null)\n",
+        "first operand should not be null\n!_ = !DINamespace(name: \"a\", scope: null)\n",
+    ),
+    (
+        "define void @f() !prof !0 {\n  ret void\n}\n!0 = !DITemplateValueParameter(name: \"function_entry_count\", value: i32 2)\n",
+        "second operand should not be null\n!_ = !DITemplateValueParameter(name: \"function_entry_count\", value: i32 2)\n",
+    ),
+    (
+        "define void @f() !prof !0 {\n  ret void\n}\n!0 = !DIImportedEntity(tag: DW_TAG_imported_module, scope: !4)\n!4 = !DISubprogram(name: \"s\", type: !DISubroutineType(types: null), spFlags: 0)\n",
+        "expected string with name of the !prof annotation\n!_ = !DIImportedEntity(tag: DW_TAG_imported_module, scope: !_)\n",
+    ),
+    (
+        "define void @f() !kcfi_type !0 {\n  ret void\n}\n!0 = !DISubrange(count: 1)\n",
+        "!kcfi_type must have exactly one operand\n!_ = !DISubrange(count: 1)\n",
+    ),
+    (
+        "define void @f() !kcfi_type !0 {\n  ret void\n}\n!0 = !DIEnumerator(name: \"a\", value: 1)\n",
+        "expected a constant operand for !kcfi_type\n!_ = !DIEnumerator(name: \"a\", value: 1)\n",
+    ),
+    (
+        "define void @f() !kcfi_type !0 {\n  ret void\n}\n!0 = !DILocation(line: 1, scope: !4)\n!4 = !DISubprogram(name: \"s\", type: !DISubroutineType(types: null), spFlags: 0)\n",
+        "expected a constant operand for !kcfi_type\n!_ = !DILocation(line: 1, scope: !_)\nscope points into the type hierarchy\n!_ = !DILocation(line: 1, scope: !_)\n",
+    ),
+    (
+        "define void @f() !reqd_work_group_size !0 {\n  ret void\n}\n!0 = !DISubrange(count: 1)\n",
+        "reqd_work_group_size must have exactly three operands\n!_ = !DISubrange(count: 1)\n",
+    ),
+    (
+        "define void @f() !reqd_work_group_size !0 {\n  ret void\n}\n!0 = !DILabel(scope: !4, name: \"a\", file: !5, line: 1)\n!4 = !DISubprogram(name: \"s\", type: !DISubroutineType(types: null), spFlags: 0)\n!5 = !DIFile(filename: \"a\", directory: \"b\")\n",
+        "reqd_work_group_size operands must be integer constants\n!_ = !DILabel(scope: !_, name: \"a\", file: !_, line: 1)\n",
+    ),
 ];

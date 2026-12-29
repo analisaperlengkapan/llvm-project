@@ -759,6 +759,35 @@ needs no test.
 - **Reason:** ADR-0010 exception 1.
 - **Upstream:** not reported yet. Found in the review of the `roundtrip` fixes.
 
+## D-0036: a missing operand in the metadata of a function
+
+- **Input:** `llvm-as` on
+  ```llvm
+  declare !reqd_work_group_size !0 void @f()
+  !0 = !{null, i32 1, i32 1}
+  ```
+  or on a function definition with `!prof` and `!{!"unknown", null}`.
+- **C++** (oracle at upstream b2a02fa0943d, assertions on):
+  `Verifier::verifyFunctionMetadata` calls `mdconst::dyn_extract` and
+  `dyn_cast<MDString>` on the operand and fails the assertion `dyn_cast on a
+  non-existent value`.
+- **Rust:** rejects the module with the message of the check that C++ is in:
+  `reqd_work_group_size operands must be integer constants` and `'unknown'
+  !prof should have an additional operand of type string`.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in the review of the older differences.
+
+## D-0037: `invoke` of a constrained floating-point intrinsic
+
+- **Input:** `llvm-as` on `invoke float
+  @llvm.experimental.constrained.fadd.f32(...)`.
+- **C++** (oracle at upstream b2a02fa0943d, assertions on): reports that the
+  intrinsic cannot be invoked, goes on, and fails the assertion of
+  `cast<ConstrainedFPIntrinsic>`, which only a `call` is.
+- **Rust:** rejects the module: `Cannot invoke an intrinsic other than ...`.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in the review of the older differences.
+
 ## Closed
 
 None yet.
