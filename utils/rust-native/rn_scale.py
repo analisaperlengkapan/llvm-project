@@ -1986,6 +1986,33 @@ def constant_extracts(n):
     return s + f"@w = global i64 extractelement (<{n} x i64> <{lanes}>, i64 {n - 1})\n"
 
 
+@shape(4000)
+def constant_vector_folds(n):
+    """Operations on constants of N lanes, one splat in N places, and N sums
+    that fold with the one below."""
+    lanes = ", ".join(f"i32 {k}" for k in range(n))
+    vector = f"<{n} x i32>"
+    s = "@g = global i8 0\n"
+    for k, value in enumerate([
+        f"add ({vector} <{lanes}>, {vector} <{lanes}>)",
+        f"xor ({vector} <{lanes}>, {vector} splat (i32 1))",
+        f"shufflevector ({vector} <{lanes}>, {vector} poison, {vector} <{lanes}>)",
+        f"ptrtoint (<{n} x ptr> getelementptr (i8, ptr @g, {vector} <{lanes}>) to {vector})",
+    ]):
+        s += f"@v{k} = global {vector} {value}\n"
+    base = "ptrtoint (ptr @g to i64)"
+    for k in range(n):
+        s += f"@s{k} = global <1024 x i8> splat (i8 1)\n" if k % 16 == 0 else ""
+        s += f"@a{k} = global i64 add (i64 add (i64 {base}, i64 {k}), i64 1)\n"
+    return s
+
+
+@shape(4000)
+def insertelement_extracts(n):
+    """N extracts of one lane from a chain of N insertelements."""
+    return rn_typed_bitcode.insertelement_extracts(n)
+
+
 for generator, base, *reader_only in rn_bitcode_shapes.SHAPES:
     shape(base, reader_only=any(reader_only))(generator)
 
