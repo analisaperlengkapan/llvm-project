@@ -205,7 +205,7 @@ impl Block {
     }
 
     #[inline]
-    fn is_defined(&self) -> bool {
+    pub(crate) fn is_defined(&self) -> bool {
         self.order != BLOCK_ORDER_UNDEFINED
     }
 }
@@ -1000,6 +1000,9 @@ impl Function {
     fn define_block(&mut self, id: BlockId) {
         if self.blocks[id].is_defined() {
             return;
+        }
+        if self.entry == NO_ENTRY {
+            self.entry = id.raw();
         }
         let order = self.defined_blocks;
         self.blocks[id].order = order;

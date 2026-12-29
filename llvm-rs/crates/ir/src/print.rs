@@ -426,16 +426,16 @@ fn print_module_into(
         }
         let name = module.types.name(id).unwrap_or("anonymous");
         if module.types.is_opaque(id) {
-            let _ = writeln!(out, "%{} = type opaque", quote_name(name));
+            out.push('%');
+            crate::ty::write_struct_name(out, name);
+            out.push_str(" = type opaque\n");
             continue;
         }
         let (fields, packed) = module.types.struct_body(id).unwrap_or((&[], false));
-        let _ = writeln!(
-            out,
-            "%{} = type {}",
-            quote_name(name),
-            struct_body(module, fields, packed)
-        );
+        let body = struct_body(module, fields, packed);
+        out.push('%');
+        crate::ty::write_struct_name(out, name);
+        let _ = writeln!(out, " = type {body}");
     }
     if !named_types.is_empty() {
         out.push('\n');
@@ -448,7 +448,7 @@ fn print_module_into(
         let _ = writeln!(
             out,
             "${} = comdat {}",
-            quote_name(module.name(comdat.name)),
+            quote_comdat_name(module.name(comdat.name)),
             comdat.selection.as_str()
         );
         out.push('\n');
@@ -1415,6 +1415,14 @@ fn print_metadata(
 }
 
 /// `!name = !{!0, !1}`, without the line's end.
+/// A comdat has a name even if that is a number.
+fn quote_comdat_name(name: &str) -> String {
+    if !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit()) {
+        return format!("\"{name}\"");
+    }
+    quote_name(name)
+}
+
 fn write_named_metadata(
     module: &Module,
     name: Symbol,
@@ -2957,10 +2965,15 @@ fn write_debug_node(module: &Module, node: &DebugNode, ids: &MetadataNumbers, ou
             debug_field(out, &mut first, "kind");
             write_debug_enum(out, u64::from(*kind), debug::fixed_point_kind_name(*kind));
             if *kind == 2 {
-                debug_field(out, &mut first, "numerator");
-                let _ = write!(out, "{numerator}");
-                debug_field(out, &mut first, "denominator");
-                let _ = write!(out, "{denominator}");
+                for (field, value) in [("numerator", numerator), ("denominator", denominator)] {
+                    debug_field(out, &mut first, field);
+                    let _ = match value.signed() {
+                        Some(value) if *encoding == debug::DW_ATE_SIGNED_FIXED => {
+                            write!(out, "{value}")
+                        }
+                        _ => write!(out, "{}", value.value()),
+                    };
+                }
             } else if *factor != 0 {
                 debug_field(out, &mut first, "factor");
                 let _ = write!(out, "{}", *factor as i64);
@@ -4144,7 +4157,7 @@ fn print_global(
         out.push_str(", comdat");
         if module.name(comdat) != module.name(global.name) {
             out.push_str("($");
-            out.push_str(&quote_name(module.name(comdat)));
+            out.push_str(&quote_comdat_name(module.name(comdat)));
             out.push(')');
         }
     }
@@ -4301,7 +4314,7 @@ fn print_function(
         out.push_str(" comdat");
         if module.name(comdat) != module.name(function.name) {
             out.push_str("($");
-            out.push_str(&quote_name(module.name(comdat)));
+            out.push_str(&quote_comdat_name(module.name(comdat)));
             out.push(')');
         }
     }
@@ -6066,31 +6079,27 @@ fn write_constant_iter(module: &Module, id: ConstId, out: &mut String, cache: &m
                     write_quoted_bytes(out, &bytes);
                     continue;
                 }
+                // `ConstantVector::getSplatValue`, of which only a number or a
+                // null pointer is written so.
                 if form.uniform_vector {
                     let first = elems[0];
-                    let first_kind = &module.constant(first).kind;
-                    let fixed_pointer = matches!(
-                        module.types.get(constant.ty),
-                        Type::Vector {
-                            scalable: false,
-                            elem,
-                            ..
-                        } if matches!(module.types.get(*elem), Type::Pointer(_))
-                    );
-                    if fixed_pointer && !matches!(first_kind, ConstKind::Null) {
-                        // LLVM prints fixed vectors of non-null pointers as an
-                        // explicit element list rather than a splat.
-                    } else if matches!(first_kind, ConstKind::Int(0) | ConstKind::Float(0)) {
-                        out.push_str("zeroinitializer");
-                    } else {
-                        out.push_str("splat (");
-                        write_type(out, &module.types, module.constant(first).ty);
-                        out.push(' ');
-                        tasks.push(ConstantTask::Char(')'));
-                        tasks.push(ConstantTask::Constant(first));
-                    }
-                    if !fixed_pointer || matches!(first_kind, ConstKind::Null) {
-                        continue;
+                    match module.constant(first).kind {
+                        ConstKind::Int(0) | ConstKind::Float(0) => {
+                            out.push_str("zeroinitializer");
+                            continue;
+                        }
+                        ConstKind::Int(_)
+                        | ConstKind::Float(_)
+                        | ConstKind::Float128(_)
+                        | ConstKind::Null => {
+                            out.push_str("splat (");
+                            write_type(out, &module.types, module.constant(first).ty);
+                            out.push(' ');
+                            tasks.push(ConstantTask::Char(')'));
+                            tasks.push(ConstantTask::Constant(first));
+                            continue;
+                        }
+                        _ => {}
                     }
                 }
                 let (open, close, padded) = match module.types.get(constant.ty) {

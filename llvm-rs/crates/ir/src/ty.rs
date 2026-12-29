@@ -5,8 +5,8 @@
 //! before `%node = type { ... }`.
 
 use core::fmt;
-use core::fmt::Write as _;
 use llvm_rust_support::FastHashMap;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::names::write_name;
@@ -243,6 +243,36 @@ fn primitive_slot(ty: &Type) -> Option<PrimitiveSlot> {
 /// type name. `Module::assign_numeric_type_names` replaces the prefix with the
 /// final `%N` spelling.
 pub const UNNAMED_TYPE_PREFIX: &str = "\0unnamed_type_";
+
+/// Starts the internal name of a struct whose name is a number in quotes:
+/// `%"0"` is another type than `%0`, which has no name.
+const NUMBER_AS_NAME_PREFIX: &str = "\0named_type_";
+
+/// The name that the tables have for the struct named `name`. One of digits
+/// alone is that of a numbered struct there.
+pub fn struct_key(name: &str) -> Cow<'_, str> {
+    if name.bytes().all(|byte| byte.is_ascii_digit()) && !name.is_empty() {
+        Cow::Owned(format!("{NUMBER_AS_NAME_PREFIX}{name}"))
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
+/// The name of a struct as C++ has it, given what the tables have for it.
+pub fn struct_name(key: &str) -> &str {
+    key.strip_prefix(NUMBER_AS_NAME_PREFIX).unwrap_or(key)
+}
+
+/// Writes the name or the number of a struct after its `%`.
+pub(crate) fn write_struct_name(out: &mut String, key: &str) {
+    if let Some(number) = key.strip_prefix(NUMBER_AS_NAME_PREFIX) {
+        out.push('"');
+        out.push_str(number);
+        out.push('"');
+    } else {
+        let _ = write_name(out, key);
+    }
+}
 
 impl TypeTable {
     /// Creates an empty table.
@@ -629,7 +659,7 @@ impl TypeTable {
         TypeDisplay {
             table: self,
             id,
-            limit: usize::MAX,
+            limit: MESSAGE_TYPE_LIMIT,
             with_body: false,
         }
     }
@@ -637,7 +667,7 @@ impl TypeTable {
     /// Returns a display wrapper for the text of LLParser's `getTypeString`,
     /// where a named struct has its body (`%T = type { i32 }`), which stops
     /// after `limit` bytes.
-    pub fn display_bounded(&self, id: TypeId, limit: usize) -> TypeDisplay<'_> {
+    pub(crate) fn display_bounded(&self, id: TypeId, limit: usize) -> TypeDisplay<'_> {
         TypeDisplay {
             table: self,
             id,
@@ -778,6 +808,31 @@ fn float_index(kind: FloatKind) -> usize {
     }
 }
 
+/// The longest text of a type in a message: divergence D-0042.
+pub(crate) const MESSAGE_TYPE_LIMIT: usize = 1 << 16;
+
+/// Writes the start of a literal struct, and leaves the rest on the stack.
+fn push_struct_body(
+    out: &mut String,
+    fields: &[TypeId],
+    packed: bool,
+    stack: &mut Vec<TypeTextItem>,
+) {
+    use TypeTextItem as Item;
+    if fields.is_empty() {
+        out.push_str(if packed { "<{}>" } else { "{}" });
+        return;
+    }
+    out.push_str(if packed { "<{ " } else { "{ " });
+    stack.push(Item::Text(if packed { " }>" } else { " }" }));
+    for (index, field) in fields.iter().enumerate().rev() {
+        stack.push(Item::Type(*field));
+        if index > 0 {
+            stack.push(Item::Text(", "));
+        }
+    }
+}
+
 /// One step of [`write_type`]'s walk: a type still to print, or text that
 /// follows one.
 #[derive(Clone, Copy)]
@@ -785,6 +840,8 @@ enum TypeTextItem {
     Type(TypeId),
     Text(&'static str),
     U64(u64),
+    /// What follows the name of a struct where it is defined.
+    Definition(TypeId),
 }
 
 std::thread_local! {
@@ -842,7 +899,7 @@ fn write_leaf_type(out: &mut String, ty: &Type) -> bool {
             name: Some(name), ..
         } => {
             out.push('%');
-            let _ = write_name(out, name);
+            write_struct_name(out, name);
         }
         Type::Array { .. }
         | Type::Vector { .. }
@@ -902,7 +959,8 @@ fn needs_attribute_key(table: &TypeTable, id: TypeId) -> bool {
             Type::Struct {
                 name: Some(name), ..
             } => {
-                if name.starts_with(UNNAMED_TYPE_PREFIX) {
+                // Unnamed, or a number in quotes.
+                if name.starts_with('\0') {
                     return true;
                 }
                 (1 + name.len(), &[])
@@ -1029,24 +1087,45 @@ fn write_nested_type(
     id: TypeId,
     stack: &mut Vec<TypeTextItem>,
 ) {
-    use TypeTextItem as Item;
     stack.clear();
-    stack.push(Item::Type(id));
+    stack.push(TypeTextItem::Type(id));
     while let Some(item) = stack.pop() {
+        write_type_item(out, table, item, stack);
+    }
+}
+
+fn write_type_item(
+    out: &mut String,
+    table: &TypeTable,
+    item: TypeTextItem,
+    stack: &mut Vec<TypeTextItem>,
+) {
+    use TypeTextItem as Item;
+    {
         let id = match item {
             Item::Type(id) => id,
             Item::Text(text) => {
                 out.push_str(text);
-                continue;
+                return;
             }
             Item::U64(value) => {
                 write_u64(out, value);
-                continue;
+                return;
+            }
+            Item::Definition(id) => {
+                out.push_str(" = type ");
+                match table.struct_body(id) {
+                    Some((fields, packed)) if table.is_defined(id) && !table.is_opaque(id) => {
+                        push_struct_body(out, fields, packed, stack);
+                    }
+                    _ => out.push_str("opaque"),
+                }
+                return;
             }
         };
         let ty = table.get(id);
         if write_leaf_type(out, ty) {
-            continue;
+            return;
         }
         match ty {
             Type::Array { elem, len } => {
@@ -1087,20 +1166,7 @@ fn write_nested_type(
                 fields,
                 packed,
                 name: None,
-            } => {
-                if fields.is_empty() {
-                    out.push_str(if *packed { "<{}>" } else { "{}" });
-                    continue;
-                }
-                out.push_str(if *packed { "<{ " } else { "{ " });
-                stack.push(Item::Text(if *packed { " }>" } else { " }" }));
-                for (index, field) in fields.iter().enumerate().rev() {
-                    stack.push(Item::Type(*field));
-                    if index > 0 {
-                        stack.push(Item::Text(", "));
-                    }
-                }
-            }
+            } => push_struct_body(out, fields, *packed, stack),
             Type::Function {
                 ret,
                 params,
@@ -1184,162 +1250,28 @@ pub struct TypeDisplay<'a> {
     with_body: bool,
 }
 
-const TYPE_DISPLAY_MAX_DEPTH: usize = 64;
-
-struct LimitedWriter<'a, 'b> {
-    inner: &'a mut fmt::Formatter<'b>,
-    remaining: usize,
-}
-
-impl fmt::Write for LimitedWriter<'_, '_> {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        if self.remaining == 0 {
-            return Ok(());
-        }
-        if text.len() <= self.remaining {
-            self.remaining -= text.len();
-            return self.inner.write_str(text);
-        }
-        let available = self.remaining.saturating_sub(3);
-        let mut end = 0;
-        for (index, ch) in text.char_indices() {
-            let next = index + ch.len_utf8();
-            if next > available {
-                break;
-            }
-            end = next;
-        }
-        self.inner.write_str(&text[..end])?;
-        self.remaining = 0;
-        self.inner.write_str("...")
-    }
-}
-
-fn fmt_struct_body(
-    table: &TypeTable,
-    fields: &[TypeId],
-    packed: bool,
-    out: &mut LimitedWriter<'_, '_>,
-    depth: usize,
-) -> fmt::Result {
-    out.write_str(if packed { "<{" } else { "{" })?;
-    for (index, field) in fields.iter().enumerate() {
-        out.write_str(if index == 0 { " " } else { ", " })?;
-        fmt_type(table, *field, out, depth + 1)?;
-    }
-    if !fields.is_empty() {
-        out.write_str(" ")?;
-    }
-    out.write_str(if packed { "}>" } else { "}" })
-}
-
-fn fmt_type(
-    table: &TypeTable,
-    id: TypeId,
-    out: &mut LimitedWriter<'_, '_>,
-    depth: usize,
-) -> fmt::Result {
-    if out.remaining == 0 {
-        return Ok(());
-    }
-    if depth >= TYPE_DISPLAY_MAX_DEPTH {
-        return out.write_str("...");
-    }
-    match table.get(id) {
-        Type::Void => out.write_str("void"),
-        Type::Label => out.write_str("label"),
-        Type::Token => out.write_str("token"),
-        Type::X86Mmx => out.write_str("x86_mmx"),
-        Type::Metadata => out.write_str("metadata"),
-        Type::Opaque => out.write_str("opaque"),
-        Type::Int(bits) => write!(out, "i{bits}"),
-        Type::Byte(bits) => write!(out, "b{bits}"),
-        Type::Float(kind) => out.write_str(kind.as_str()),
-        Type::Pointer(0) => out.write_str("ptr"),
-        Type::Pointer(addrspace) => write!(out, "ptr addrspace({addrspace})"),
-        Type::Array { elem, len } => {
-            write!(out, "[{len} x ")?;
-            fmt_type(table, *elem, out, depth + 1)?;
-            out.write_str("]")
-        }
-        Type::Vector {
-            elem,
-            len,
-            scalable,
-        } => {
-            if *scalable {
-                write!(out, "<vscale x {len} x ")?;
-            } else {
-                write!(out, "<{len} x ")?;
-            }
-            fmt_type(table, *elem, out, depth + 1)?;
-            out.write_str(">")
-        }
-        Type::Target { name, types, ints } => {
-            write!(out, "target(\"{name}\"")?;
-            for ty in types {
-                out.write_str(", ")?;
-                fmt_type(table, *ty, out, depth + 1)?;
-            }
-            for value in ints {
-                write!(out, ", {value}")?;
-            }
-            out.write_str(")")
-        }
-        Type::Struct {
-            name: Some(name), ..
-        } => {
-            out.write_char('%')?;
-            write_name(out, name)
-        }
-        Type::Struct {
-            fields,
-            packed,
-            name: None,
-        } => fmt_struct_body(table, fields, *packed, out, depth),
-        Type::Function {
-            ret,
-            params,
-            varargs,
-        } => {
-            fmt_type(table, *ret, out, depth + 1)?;
-            out.write_str(" (")?;
-            for (index, param) in params.iter().enumerate() {
-                if index > 0 {
-                    out.write_str(", ")?;
-                }
-                fmt_type(table, *param, out, depth + 1)?;
-            }
-            if *varargs {
-                if !params.is_empty() {
-                    out.write_str(", ")?;
-                }
-                out.write_str("...")?;
-            }
-            out.write_char(')')
-        }
-    }
-}
-
 impl fmt::Display for TypeDisplay<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut out = LimitedWriter {
-            inner: f,
-            remaining: self.limit,
-        };
-        fmt_type(self.table, self.id, &mut out, 0)?;
+        let mut out = String::new();
+        let mut stack = vec![TypeTextItem::Type(self.id)];
         if self.with_body && self.table.is_named(self.id) {
-            out.write_str(" = type ")?;
-            match self.table.struct_body(self.id) {
-                Some((fields, packed))
-                    if self.table.is_defined(self.id) && !self.table.is_opaque(self.id) =>
-                {
-                    fmt_struct_body(self.table, fields, packed, &mut out, 0)?;
-                }
-                _ => out.write_str("opaque")?,
-            }
+            stack.insert(0, TypeTextItem::Definition(self.id));
         }
-        Ok(())
+        // The text of a type can be far longer than what defines it.
+        while out.len() <= self.limit
+            && let Some(item) = stack.pop()
+        {
+            write_type_item(&mut out, self.table, item, &mut stack);
+        }
+        if out.len() <= self.limit {
+            return f.write_str(&out);
+        }
+        let mut end = self.limit.saturating_sub(3);
+        while !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        f.write_str(&out[..end])?;
+        f.write_str("...")
     }
 }
 

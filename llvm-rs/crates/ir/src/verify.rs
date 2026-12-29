@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use llvm_rust_support::{Error, FastHashMap, FastHashSet, Symbol};
+use llvm_rust_support::{Error, FastHashMap, FastHashSet};
 
 use crate::constant::{ConstExpr, ConstId, ConstKind};
 use crate::debug::DebugKind;
@@ -13,14 +13,14 @@ use crate::inst::{
     InstKind, Instruction, LandingPadClause, TailKind,
 };
 use crate::intrinsic_types::Intrinsic;
-use crate::linkage::{Linkage, Visibility};
-use crate::module::{Global, GlobalId, GlobalKind, Metadata, MetadataId, MetadataOperand, Module};
+use crate::module::{GlobalId, Metadata, MetadataId, MetadataOperand, Module};
 use crate::ty::{Type, TypeId, TypeTable};
 use crate::value::{Operand, OperandKind};
 use crate::verify_attrs::{
     AttrCheckCache, Call, ELEMENTTYPE, verify_call_attributes, verify_function_attributes,
 };
 use crate::verify_debug::by_kind;
+use crate::verify_globals::GlobalValue;
 use crate::verify_intrinsics::verify_intrinsic_call;
 
 /// Verification error type.
@@ -28,7 +28,7 @@ pub type VerifyError = Error;
 
 /// Verifies module structure. Returns every error found.
 pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
-    let mut errors = verify_module_globals(module);
+    let mut errors = verify_module_tables(module);
     let mut checked = AttrCheckCache::default();
     let taken = FastHashSet::default();
     for (id, function) in module.functions.iter() {
@@ -37,8 +37,8 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
     verify_module_tail(module, errors)
 }
 
-/// Verifies every module-level table except function bodies.
-pub fn verify_module_globals(module: &Module) -> Vec<VerifyError> {
+/// Verifies the types and the constants of a module.
+pub fn verify_module_tables(module: &Module) -> Vec<VerifyError> {
     let mut errors = Vec::new();
 
     let reaches_cycle = types_reaching_a_cycle(&module.types);
@@ -49,11 +49,13 @@ pub fn verify_module_globals(module: &Module) -> Vec<VerifyError> {
         {
             if !module.types.is_defined(id) {
                 errors.push(Error::verify(format!(
-                    "type %{name} is referenced but never defined"
+                    "type {} is referenced but never defined",
+                    module.types.display(id)
                 )));
             } else if reaches_cycle[id as usize] {
                 errors.push(Error::verify(format!(
-                    "identified structure type '{name}' is recursive"
+                    "identified structure type '{}' is recursive",
+                    crate::ty::struct_name(name)
                 )));
             }
         }
@@ -76,143 +78,6 @@ pub fn verify_module_globals(module: &Module) -> Vec<VerifyError> {
                 }
             }
             _ => {}
-        }
-    }
-
-    for (_, global) in module.globals.iter() {
-        if !module.types.is_valid(global.ty) {
-            if module.function_named(global.name).is_some() {
-                continue;
-            }
-            errors.push(Error::verify(format!(
-                "global @{} is referenced but never defined",
-                module.name(global.name)
-            )));
-            continue;
-        }
-        if global.kind == GlobalKind::Variable
-            && (!is_first_class_type(module, global.ty)
-                || (global.init.is_some() && !module.is_sized_type(global.ty)))
-        {
-            errors.push(Error::verify(format!(
-                "invalid type for global variable @{}",
-                module.name(global.name)
-            )));
-            continue;
-        }
-        verify_symbol_visibility(
-            module,
-            if global.kind.is_alias() {
-                "alias"
-            } else {
-                "global"
-            },
-            global.name,
-            global.linkage,
-            global.visibility,
-            &mut errors,
-        );
-        if let Some(comdat) = global.comdat
-            && module.comdat_named(comdat).is_none()
-        {
-            errors.push(Error::verify(format!(
-                "global @{} uses undefined comdat `${}`",
-                module.name(global.name),
-                module.name(comdat)
-            )));
-        }
-        if global.kind.is_alias() {
-            if global.comdat.is_some() {
-                errors.push(Error::verify(format!(
-                    "alias @{} may not be in a comdat",
-                    module.name(global.name)
-                )));
-            }
-            let valid_linkage = if global.kind == GlobalKind::IFunc {
-                matches!(
-                    global.linkage,
-                    Linkage::External
-                        | Linkage::Private
-                        | Linkage::Internal
-                        | Linkage::LinkOnce
-                        | Linkage::Weak
-                        | Linkage::LinkOnceOdr
-                        | Linkage::WeakOdr
-                )
-            } else {
-                matches!(
-                    global.linkage,
-                    Linkage::External
-                        | Linkage::Private
-                        | Linkage::Internal
-                        | Linkage::LinkOnce
-                        | Linkage::Weak
-                        | Linkage::LinkOnceOdr
-                        | Linkage::WeakOdr
-                        | Linkage::AvailableExternally
-                )
-            };
-            if !valid_linkage {
-                errors.push(Error::verify(format!(
-                    "{} @{} has invalid linkage",
-                    if global.kind == GlobalKind::IFunc {
-                        "ifunc"
-                    } else {
-                        "alias"
-                    },
-                    module.name(global.name)
-                )));
-            }
-            match global.init {
-                Some(init) => {
-                    if !matches!(module.types.get(module.constant(init).ty), Type::Pointer(_)) {
-                        errors.push(Error::verify(format!(
-                            "alias @{} target is not a pointer",
-                            module.name(global.name)
-                        )));
-                    } else if global.kind == GlobalKind::IFunc {
-                        verify_ifunc_resolver(module, global, init, &mut errors);
-                    } else {
-                        verify_alias(module, global, init, &mut errors);
-                    }
-                }
-                None => errors.push(Error::verify(format!(
-                    "alias @{} has no target",
-                    module.name(global.name)
-                ))),
-            }
-            continue;
-        }
-        match global.init {
-            Some(init) => {
-                let constant = module.constant(init);
-                if constant.ty != global.ty {
-                    errors.push(Error::verify(format!(
-                        "initializer type for @{} does not match the global type",
-                        module.name(global.name)
-                    )));
-                }
-            }
-            None => {
-                if !matches!(global.linkage, Linkage::External | Linkage::ExternWeak) {
-                    errors.push(Error::verify(format!(
-                        "global @{} has non-external linkage but no initializer",
-                        module.name(global.name)
-                    )));
-                }
-                if global.comdat.is_some() {
-                    errors.push(Error::verify(format!(
-                        "declaration @{} may not be in a comdat",
-                        module.name(global.name)
-                    )));
-                }
-            }
-        }
-        if global.linkage == Linkage::Common && global.comdat.is_some() {
-            errors.push(Error::verify(format!(
-                "'common' global @{} may not be in a comdat",
-                module.name(global.name)
-            )));
         }
     }
 
@@ -271,14 +136,19 @@ fn verify_function_entry(
         )));
         return;
     };
-    verify_symbol_visibility(
-        module,
-        "function",
-        function.name,
-        function.linkage,
-        function.visibility,
-        errors,
-    );
+    let value = GlobalValue {
+        linkage: function.linkage,
+        visibility: function.visibility,
+        dll_storage: function.dll_storage(),
+        is_dso_local: function.dso_local,
+        is_declaration: function.is_declaration,
+        has_comdat: function.comdat().is_some(),
+    };
+    if let Some(message) = value.error() {
+        let mut error = Error::verify(message);
+        push_dumps(&mut error, &[Dump::Function(id)]);
+        errors.push(error);
+    }
     if params.len() != function.param_count() {
         errors.push(Error::verify(format!(
             "function @{} parameter count does not match its type",
@@ -300,15 +170,6 @@ fn verify_function_entry(
             }
         }
     }
-    if let Some(comdat) = function.comdat()
-        && module.comdat_named(comdat).is_none()
-    {
-        errors.push(Error::verify(format!(
-            "function @{} uses undefined comdat `${}`",
-            module.name(function.name),
-            module.name(comdat)
-        )));
-    }
     // Each part of visitFunction that fails ends it, but for the checks in
     // verifyFunctionAttrs and in verifyFunctionMetadata.
     let mut goes_on = verify_function_attributes(
@@ -327,12 +188,6 @@ fn verify_function_entry(
         verify_function_metadata(module, function, errors);
     }
     if function.is_declaration {
-        if function.comdat().is_some() {
-            errors.push(Error::verify(format!(
-                "declaration @{} may not be in a comdat",
-                module.name(function.name)
-            )));
-        }
         let attachment_error = goes_on
             .then(|| function_attachment_error(id, function))
             .flatten();
@@ -349,6 +204,25 @@ fn verify_function_entry(
         errors.push(error);
         goes_on = false;
     }
+    let predecessors = collect_predecessors(function);
+    if goes_on && let Some(entry) = function.entry() {
+        let has_predecessors = predecessors
+            .get(entry.index())
+            .is_some_and(|blocks| !blocks.is_empty());
+        let message = if has_predecessors {
+            Some("Entry block to function must not have predecessors!")
+        } else if taken.contains(&id) {
+            Some("blockaddress may not be used with the entry block!")
+        } else {
+            None
+        };
+        if let Some(message) = message {
+            let mut error = Error::verify(message);
+            push_dumps(&mut error, &[Dump::Block(id, entry)]);
+            errors.push(error);
+            goes_on = false;
+        }
+    }
     if goes_on {
         errors.extend(function_attachment_error(id, function));
     }
@@ -358,7 +232,7 @@ fn verify_function_entry(
             module.name(function.name)
         )));
     }
-    verify_function(module, id, function, ret, checked, errors);
+    verify_function(module, id, function, ret, predecessors, checked, errors);
 }
 
 /// The first of the types that only an intrinsic may take or return, and
@@ -617,21 +491,24 @@ fn function_attachment_error(id: FuncId, function: &Function) -> Option<VerifyEr
     Some(error)
 }
 
+/// Verifies the rest of a module, after its tables and its functions, whose
+/// errors are `errors`: C++ LLVM checks the functions first.
 pub fn verify_module_tail(
     module: &Module,
     mut errors: Vec<VerifyError>,
 ) -> Result<(), Vec<VerifyError>> {
-    let taken = intrinsics_with_address_taken(module);
+    let taken = functions_with_address_taken(module);
     if !taken.is_empty() {
         // The module is invalid. An intrinsic whose address is taken has its
         // error where the intrinsic is, so the functions are checked again.
-        errors = verify_module_globals(module);
+        errors = verify_module_tables(module);
         let mut checked = AttrCheckCache::default();
         for (id, function) in module.functions.iter() {
             verify_function_entry(module, id, function, &taken, &mut checked, &mut errors);
         }
     }
     crate::verify_globals::verify_global_variables(module, &mut errors);
+    crate::verify_globals::verify_aliases(module, &mut errors);
     verify_metadata(module, &mut errors);
     crate::verify_debug::verify_debug_info(module, &mut errors);
     render_dumps(module, &mut errors);
@@ -687,6 +564,9 @@ const ARG_MARK: char = '\u{3}';
 /// The same for a local value that an argument is computed from: the mark,
 /// then the local's index.
 const LOCAL_MARK: char = '\u{5}';
+
+/// A note with the type that the line of the instruction starts with.
+const TYPE_MARK: char = '\u{6}';
 
 impl Dump {
     fn note(self) -> String {
@@ -892,7 +772,12 @@ fn render_dumps(module: &Module, errors: &mut [VerifyError]) {
             continue;
         }
         let notes = std::mem::take(&mut error.notes);
+        let mut line_start = String::new();
         for note in notes {
+            if let Some(ty) = note.strip_prefix(TYPE_MARK) {
+                line_start = ty.to_string();
+                continue;
+            }
             let Some(dump) = Dump::parse(&note) else {
                 if note != NO_DUMP && note != MALFORMED && !note.starts_with([ARG_MARK, LOCAL_MARK])
                 {
@@ -900,7 +785,12 @@ fn render_dumps(module: &Module, errors: &mut [VerifyError]) {
                 }
                 continue;
             };
+            let first = error.notes.len();
             texts.push_text(dump, &mut error.notes);
+            if let Some(line) = error.notes.get_mut(first) {
+                line.insert_str(0, &line_start);
+                line_start.clear();
+            }
         }
     }
 }
@@ -908,8 +798,9 @@ fn render_dumps(module: &Module, errors: &mut [VerifyError]) {
 /// An intrinsic may only be the callee of a call with its own function type,
 /// as `Function::hasAddressTaken` sees it in the C++ verifier. Any other use
 /// (a global initializer, a constant, an argument, a stored value) takes its
-/// address. These are the intrinsics with such a use.
-fn intrinsics_with_address_taken(module: &Module) -> FastHashSet<FuncId> {
+/// address. These are the intrinsics with such a use, and the functions with
+/// a `blockaddress` of their entry block that something uses.
+fn functions_with_address_taken(module: &Module) -> FastHashSet<FuncId> {
     let intrinsics: FastHashSet<FuncId> = module
         .functions
         .iter()
@@ -919,7 +810,22 @@ fn intrinsics_with_address_taken(module: &Module) -> FastHashSet<FuncId> {
         .map(|(id, _)| id)
         .collect();
     let mut taken: FastHashSet<FuncId> = FastHashSet::default();
-    if intrinsics.is_empty() {
+    let is_entry = |function: FuncId, block| {
+        let function = module.functions.try_get(function);
+        function.is_some_and(|function| {
+            function.entry() == Some(block) && function.is_block_defined(block)
+        })
+    };
+    let names_entry = |kind: &ConstKind| match *kind {
+        ConstKind::BlockAddress { function, block } => is_entry(function, block),
+        _ => false,
+    };
+    if intrinsics.is_empty()
+        && !module
+            .constants
+            .values()
+            .any(|value| names_entry(&value.kind))
+    {
         return taken;
     }
     let mut visited: FastHashSet<crate::constant::ConstId> = FastHashSet::default();
@@ -941,6 +847,11 @@ fn intrinsics_with_address_taken(module: &Module) -> FastHashSet<FuncId> {
             match &module.constant(id).kind {
                 ConstKind::Function(function) => {
                     if intrinsics.contains(function) {
+                        taken.insert(*function);
+                    }
+                }
+                ConstKind::BlockAddress { function, block } => {
+                    if is_entry(*function, *block) {
                         taken.insert(*function);
                     }
                 }
@@ -1574,23 +1485,6 @@ fn alias_scope_error(module: &Module, id: MetadataId) -> Option<&'static str> {
     None
 }
 
-fn verify_symbol_visibility(
-    module: &Module,
-    kind: &str,
-    name: Symbol,
-    linkage: Linkage,
-    visibility: Visibility,
-    errors: &mut Vec<VerifyError>,
-) {
-    if matches!(linkage, Linkage::Private | Linkage::Internal) && visibility != Visibility::Default
-    {
-        errors.push(Error::verify(format!(
-            "{kind} @{} with local linkage must have default visibility",
-            module.name(name)
-        )));
-    }
-}
-
 pub(crate) fn di_expression_op_size(op: u64) -> usize {
     match op {
         0x70..=0x8f => 2,
@@ -1717,7 +1611,7 @@ fn types_reaching_a_cycle(types: &TypeTable) -> Vec<bool> {
     reaches
 }
 
-fn is_first_class_type(module: &Module, ty: TypeId) -> bool {
+pub(crate) fn is_first_class_type(module: &Module, ty: TypeId) -> bool {
     matches!(
         module.types.get(ty),
         Type::Int(_)
@@ -2222,6 +2116,7 @@ fn verify_function(
     func_id: FuncId,
     function: &Function,
     ret: crate::ty::TypeId,
+    mut predecessors: Vec<Vec<crate::function::BlockId>>,
     checked: &mut AttrCheckCache,
     errors: &mut Vec<VerifyError>,
 ) {
@@ -2255,7 +2150,6 @@ fn verify_function(
             module.name(function.name)
         )));
     }
-    let mut predecessors = collect_predecessors(function);
     for list in &mut predecessors {
         list.sort_unstable();
     }
@@ -2290,7 +2184,9 @@ fn verify_function(
             } else {
                 if is_eh_pad {
                     if function.entry() == Some(block_id) {
-                        errors.push(Error::verify("EH pad cannot be in entry block"));
+                        let mut error = Error::verify("EH pad cannot be in entry block.");
+                        push_dumps(&mut error, &[Dump::Inst(func_id, inst_id, None)]);
+                        errors.push(error);
                     }
                     if saw_non_phi {
                         errors.push(Error::verify(
@@ -2305,10 +2201,9 @@ fn verify_function(
                 saw_non_phi = true;
             }
             if !is_last && inst.kind.is_terminator() {
-                errors.push(Error::verify(format!(
-                    "instruction after terminator in @{}",
-                    module.name(function.name)
-                )));
+                let mut error = Error::verify("Terminator found in the middle of a basic block!");
+                push_dumps(&mut error, &[Dump::Block(func_id, block_id)]);
+                errors.push(error);
             }
             if is_last && !inst.kind.is_terminator() {
                 errors.push(Error::verify(format!(
@@ -2347,7 +2242,7 @@ fn verify_function(
             if let InstKind::Phi { incoming, .. } = &inst.kind {
                 verify_phi_predecessors(
                     module,
-                    block_id,
+                    (func_id, block_id, inst_id),
                     incoming,
                     &predecessors,
                     &mut equivalent_constants,
@@ -2430,7 +2325,7 @@ fn collect_predecessors(function: &Function) -> Vec<Vec<crate::function::BlockId
 
 fn verify_phi_predecessors(
     module: &Module,
-    block: crate::function::BlockId,
+    (func, block, inst): (FuncId, BlockId, InstId),
     incoming: &[(Operand, crate::function::BlockId)],
     predecessors: &[Vec<crate::function::BlockId>],
     equivalent_constants: &mut FastHashMap<
@@ -2447,9 +2342,17 @@ fn verify_phi_predecessors(
         .iter()
         .map(|(value, block)| (*block, *value))
         .collect();
+    if values.len() != expected.len() {
+        let mut error = Error::verify(
+            "PHINode should have one entry for each predecessor of its parent basic block!",
+        );
+        push_dumps(&mut error, &[Dump::Inst(func, inst, None)]);
+        errors.push(error);
+        return;
+    }
     values.sort_unstable_by_key(|(block, _)| *block);
 
-    let mut mismatch = values.len() != expected.len();
+    let mut mismatch = false;
     let mut conflicting = false;
     for (index, (block, value)) in values.iter().enumerate() {
         if expected.get(index) != Some(block) {
@@ -2778,12 +2681,14 @@ fn verify_instruction(
                     errors.push(Error::verify("atomic load requires an explicit alignment"));
                 }
                 if !ordering.is_load_valid() {
-                    errors.push(Error::verify("invalid atomic load ordering"));
+                    errors.push(Error::verify("Load cannot have Release ordering"));
                 }
-                if !atomic_memory_type_ok(module, *ty) || !atomic_operand_size_ok(module, *ty) {
-                    errors.push(Error::verify(
-                        "atomic load operand must have a power-of-two size and integer, pointer, floating point, or vector type",
-                    ));
+                if !atomic_memory_type_ok(module, *ty) {
+                    let message = "atomic load operand must have integer, byte, pointer, \
+                                   floating point, or vector type!";
+                    errors.push(with_type(module, message, *ty));
+                } else {
+                    errors.extend(atomic_size_error(module, *ty));
                 }
             }
         }
@@ -2804,14 +2709,14 @@ fn verify_instruction(
                     errors.push(Error::verify("atomic store requires an explicit alignment"));
                 }
                 if !ordering.is_store_valid() {
-                    errors.push(Error::verify("invalid atomic store ordering"));
+                    errors.push(Error::verify("Store cannot have Acquire ordering"));
                 }
-                if !atomic_memory_type_ok(module, value.ty)
-                    || !atomic_operand_size_ok(module, value.ty)
-                {
-                    errors.push(Error::verify(
-                        "atomic store operand must have a power-of-two size and integer, pointer, floating point, or vector type",
-                    ));
+                if !atomic_memory_type_ok(module, value.ty) {
+                    let message = "atomic store operand must have integer, byte, pointer, \
+                                   floating point, or vector type!";
+                    errors.push(with_type(module, message, value.ty));
+                } else {
+                    errors.extend(atomic_size_error(module, value.ty));
                 }
             }
         }
@@ -2826,36 +2731,53 @@ fn verify_instruction(
             check_operand(module, function, *ptr, errors, "atomicrmw pointer");
             check_operand(module, function, *value, errors, "atomicrmw value");
             if !ordering.is_rmw_valid() {
-                errors.push(Error::verify("invalid atomicrmw ordering"));
+                errors.push(Error::verify("atomicrmw instructions cannot be unordered."));
             }
-            if *elementwise && !matches!(module.types.get(value.ty), Type::Vector { .. }) {
-                errors.push(Error::verify(
-                    "elementwise atomicrmw requires a vector operand",
-                ));
+            let (scalar, scalable) = scalar_and_scalable(module, value.ty);
+            if scalable {
+                errors.push(Error::verify("atomicrmw operand may not be scalable"));
             }
+            let scalar_type = module.types.get(scalar);
+            let (valid, wanted) = if *op == AtomicRmwOp::Xchg {
+                (
+                    matches!(
+                        scalar_type,
+                        Type::Int(_) | Type::Float(_) | Type::Pointer(_)
+                    ),
+                    "be an integer type, a floating-point type, a pointer type, or a fixed \
+                     vector of any of these types!",
+                )
+            } else if op.is_float() {
+                (
+                    matches!(scalar_type, Type::Float(_)),
+                    "have floating-point or fixed vector of floating-point type!",
+                )
+            } else {
+                (
+                    matches!(scalar_type, Type::Int(_)),
+                    "have integer or fixed vector of integer type!",
+                )
+            };
             if *elementwise && *ordering == AtomicOrdering::SequentiallyConsistent {
                 errors.push(Error::verify(
-                    "atomicrmw elementwise cannot be sequentially consistent",
+                    "atomicrmw elementwise cannot be sequentially consistent.",
                 ));
-            }
-            let value_is_float = match module.types.get(value.ty) {
-                Type::Float(_) => true,
-                Type::Vector { elem, .. } => matches!(module.types.get(*elem), Type::Float(_)),
-                _ => false,
-            };
-            if *op != AtomicRmwOp::Xchg && op.is_float() != value_is_float {
+            } else if *elementwise && scalar == value.ty {
                 errors.push(Error::verify(
-                    "atomicrmw operation does not match the value type",
+                    "atomicrmw elementwise operand must have fixed vector type!",
                 ));
-            }
-            if !atomic_rmw_type_ok(module, *op, value.ty) {
-                errors.push(Error::verify(
-                    "atomicrmw operand type is not supported by the operation",
-                ));
-            } else if !atomic_operand_size_ok(module, value.ty) {
-                errors.push(Error::verify(
-                    "atomicrmw operand size must be a power-of-two byte-sized value",
-                ));
+            } else if !valid {
+                errors.push(Error::verify(format!(
+                    "atomicrmw {} operand must {wanted}",
+                    op.as_str()
+                )));
+            } else if !scalable {
+                let element = elementwise.then(|| atomic_size_error(module, scalar));
+                errors.extend(
+                    element
+                        .flatten()
+                        .or_else(|| atomic_size_error(module, value.ty)),
+                );
             }
             match result_ty {
                 Some(result_ty) if result_ty == value.ty => {}
@@ -2893,13 +2815,10 @@ fn verify_instruction(
                 ));
             }
             if !cmpxchg_type_ok(module, cmp.ty) {
-                errors.push(Error::verify(
-                    "cmpxchg operand must have integer or pointer type",
-                ));
-            } else if !atomic_operand_size_ok(module, cmp.ty) {
-                errors.push(Error::verify(
-                    "cmpxchg operand size must be a power-of-two byte-sized value",
-                ));
+                let message = "cmpxchg operand must have integer or pointer type";
+                errors.push(with_type(module, message, cmp.ty));
+            } else {
+                errors.extend(atomic_size_error(module, cmp.ty));
             }
             let result_ok =
                 result_ty.is_some_and(|result_ty| match module.types.struct_body(result_ty) {
@@ -3314,21 +3233,20 @@ fn verify_instruction(
         } => {
             check_operand(module, function, *value, errors, "switch value");
             check_block(function, *default, errors, "switch default");
-            let mut seen_ints = HashSet::with_capacity(cases.len());
-            let mut seen_ids = HashSet::with_capacity(cases.len());
+            let mut seen = HashSet::with_capacity(cases.len());
             for (case, block) in cases {
-                let duplicate = match switch_case_key(module, *case) {
-                    Some(key) => !seen_ints.insert(key),
-                    None => !seen_ids.insert(*case),
+                let key = switch_case_key(module, *case);
+                let message = if key.is_none() {
+                    "Case value is not a constant integer."
+                } else if module.constant(*case).ty != value.ty {
+                    "Switch constants must all be same type as switch value!"
+                } else if !seen.insert(key) {
+                    "Duplicate integer as switch case"
+                } else {
+                    ""
                 };
-                if duplicate {
-                    errors.push(Error::verify("duplicate case value in switch"));
-                }
-                let constant = module.constant(*case);
-                if constant.ty != value.ty {
-                    errors.push(Error::verify(
-                        "Switch constants must all be same type as switch value!",
-                    ));
+                if !message.is_empty() {
+                    errors.push(Error::verify(message));
                 }
                 check_block(function, *block, errors, "switch case target");
             }
@@ -3493,11 +3411,6 @@ fn verify_instruction(
         }
         InstKind::VaArg { list, ty } => {
             check_operand(module, function, *list, errors, "va_arg list");
-            if module.types.is_valid(list.ty)
-                && !matches!(module.types.get(list.ty), Type::Pointer(_))
-            {
-                errors.push(Error::verify("va_arg list is not a pointer"));
-            }
             if !module.types.is_valid(*ty) {
                 errors.push(Error::verify("va_arg result type is invalid"));
             } else if matches!(
@@ -3786,120 +3699,6 @@ fn check_operand(
     }
 }
 
-fn verify_alias(
-    module: &Module,
-    global: &Global,
-    aliasee: crate::constant::ConstId,
-    errors: &mut Vec<VerifyError>,
-) {
-    let name = module.name(global.name);
-    if !aliasee_is_definition(module, aliasee, 0) {
-        errors.push(Error::verify(format!(
-            "alias @{name} must point to a definition"
-        )));
-    }
-}
-
-fn verify_ifunc_resolver(
-    module: &Module,
-    global: &Global,
-    resolver: crate::constant::ConstId,
-    errors: &mut Vec<VerifyError>,
-) {
-    let name = module.name(global.name);
-    let Some(function) = resolver_function(module, resolver, 0) else {
-        errors.push(Error::verify(format!(
-            "ifunc @{name} must have a function resolver"
-        )));
-        return;
-    };
-    // A placeholder from a reference that was never defined has no type.
-    // LLParser rejects it ("use of undefined value"); without the type there
-    // is nothing more to check.
-    let Some(function) = module
-        .functions
-        .try_get(function)
-        .filter(|function| module.types.is_valid(function.ty))
-    else {
-        errors.push(Error::verify(format!(
-            "ifunc @{name} resolver is undefined"
-        )));
-        return;
-    };
-    if function.is_declaration {
-        errors.push(Error::verify(format!(
-            "ifunc @{name} resolver must be a definition"
-        )));
-    }
-    let returns_pointer = match module.types.get(function.ty) {
-        Type::Function { ret, .. } => matches!(module.types.get(*ret), Type::Pointer(_)),
-        _ => false,
-    };
-    if !returns_pointer {
-        errors.push(Error::verify(format!(
-            "ifunc @{name} resolver must return a pointer"
-        )));
-    }
-}
-
-fn resolver_function(
-    module: &Module,
-    id: crate::constant::ConstId,
-    depth: u32,
-) -> Option<crate::function::FuncId> {
-    if depth > 16 {
-        return None;
-    }
-    match &module.constant(id).kind {
-        ConstKind::Function(function) => Some(*function),
-        ConstKind::Global(global) => module
-            .globals
-            .try_get(*global)
-            .filter(|global| global.kind == GlobalKind::Alias)
-            .and_then(|global| global.init)
-            .and_then(|init| resolver_function(module, init, depth + 1)),
-        ConstKind::Expr(ConstExpr::Cast { value, .. }) => match value.kind() {
-            OperandKind::Const(id) => resolver_function(module, id, depth + 1),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn aliasee_is_definition(module: &Module, id: crate::constant::ConstId, depth: u32) -> bool {
-    if depth > 16 {
-        return false;
-    }
-    match &module.constant(id).kind {
-        ConstKind::Global(global) => module.globals.try_get(*global).is_some_and(|global| {
-            if global.kind.is_alias() {
-                global
-                    .init
-                    .is_some_and(|init| aliasee_is_definition(module, init, depth + 1))
-            } else {
-                global.init.is_some()
-            }
-        }),
-        ConstKind::Function(function) => module
-            .functions
-            .try_get(*function)
-            .is_some_and(|function| !function.is_declaration),
-        ConstKind::Expr(ConstExpr::Cast { value, .. }) => match value.kind() {
-            OperandKind::Const(id) => aliasee_is_definition(module, id, depth + 1),
-            _ => false,
-        },
-        ConstKind::Expr(ConstExpr::Gep(gep)) => match gep.ptr.kind() {
-            OperandKind::Const(id) => aliasee_is_definition(module, id, depth + 1),
-            _ => false,
-        },
-        ConstKind::Expr(ConstExpr::Binary { lhs, .. }) => match lhs.kind() {
-            OperandKind::Const(id) => aliasee_is_definition(module, id, depth + 1),
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
 fn verify_block_address(
     module: &Module,
     ty: crate::ty::TypeId,
@@ -3971,10 +3770,26 @@ fn scalar_and_scalable(module: &Module, ty: TypeId) -> (TypeId, bool) {
     }
 }
 
-fn atomic_operand_size_ok(module: &Module, ty: TypeId) -> bool {
-    module
-        .type_bit_width(ty)
-        .is_some_and(|bits| bits >= 8 && bits.is_power_of_two())
+/// `Verifier::checkAtomicMemAccessSize`.
+fn atomic_size_error(module: &Module, ty: TypeId) -> Option<VerifyError> {
+    let bits = module.type_bit_width(ty).unwrap_or(0);
+    let message = if bits < 8 {
+        "atomic memory access' size must be byte-sized"
+    } else if !bits.is_power_of_two() {
+        "atomic memory access' operand must have a power-of-two size"
+    } else {
+        return None;
+    };
+    Some(with_type(module, message, ty))
+}
+
+/// An error that C++ reports with a type and then the instruction, on the same
+/// line.
+fn with_type(module: &Module, message: &str, ty: TypeId) -> VerifyError {
+    let mut error = Error::verify(message);
+    let ty = module.types.display(ty);
+    error.notes.push(format!("{TYPE_MARK} {ty}"));
+    error
 }
 
 fn atomic_memory_type_ok(module: &Module, ty: TypeId) -> bool {
@@ -3983,26 +3798,6 @@ fn atomic_memory_type_ok(module: &Module, ty: TypeId) -> bool {
         module.types.get(scalar),
         Type::Int(_) | Type::Byte(_) | Type::Float(_) | Type::Pointer(_)
     )
-}
-
-fn atomic_rmw_type_ok(module: &Module, op: AtomicRmwOp, ty: TypeId) -> bool {
-    let is_vector = matches!(module.types.get(ty), Type::Vector { .. });
-    let (scalar, scalable) = scalar_and_scalable(module, ty);
-    if op == AtomicRmwOp::Xchg {
-        return !is_vector
-            && matches!(
-                module.types.get(scalar),
-                Type::Int(_) | Type::Float(_) | Type::Pointer(_)
-            );
-    }
-    if scalable {
-        return false;
-    }
-    if op.is_float() {
-        matches!(module.types.get(scalar), Type::Float(_))
-    } else {
-        matches!(module.types.get(scalar), Type::Int(_))
-    }
 }
 
 fn cmpxchg_type_ok(module: &Module, ty: TypeId) -> bool {

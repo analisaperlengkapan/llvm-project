@@ -6,7 +6,7 @@ use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use llvm_rust_ir::debug::{
-    self, DebugKind, DebugLocation, DebugNode, DebugRecord, DebugRecordKind,
+    self, DebugInt, DebugKind, DebugLocation, DebugNode, DebugRecord, DebugRecordKind,
 };
 use llvm_rust_ir::inline_asm::{ConstraintKind, parse_constraints};
 use llvm_rust_ir::inst::{alignment, metadata_kind_rank};
@@ -2477,10 +2477,7 @@ impl Reader {
                 name.get_or_insert_with(String::new).push_str(&part);
             }
             if matches!(record.code, TYPE_STRUCT_NAMED | TYPE_OPAQUE) {
-                let name = name.take().unwrap_or_else(|| {
-                    unnamed_struct += 1;
-                    Self::unnamed_struct_name(unnamed_struct - 1)
-                });
+                let name = Self::struct_key(name.take(), &mut unnamed_struct);
                 let id = self.module.types.named(&name);
                 self.forward_structs.insert(slot, id);
             } else if record.code == TYPE_TARGET_TYPE {
@@ -2512,8 +2509,14 @@ impl Reader {
         }
     }
 
-    fn unnamed_struct_name(index: usize) -> String {
-        format!("{}{index}", llvm_rust_ir::UNNAMED_TYPE_PREFIX)
+    /// What the type table calls a struct with this name record, or the next
+    /// one of those without.
+    fn struct_key(name: Option<String>, unnamed: &mut usize) -> String {
+        if let Some(name) = name {
+            return llvm_rust_ir::struct_key(&name).into_owned();
+        }
+        *unnamed += 1;
+        format!("{}{}", llvm_rust_ir::UNNAMED_TYPE_PREFIX, *unnamed - 1)
     }
 
     /// `ContainedTypeIDs` of the type table, for typed-pointer bitcode. Each
@@ -2753,11 +2756,7 @@ impl Reader {
                     // type. Use the same placeholder counter as unnamed
                     // non-opaque structs; `assign_numeric_type_names` assigns
                     // the final `%N` spelling.
-                    let name = pending_name.take().unwrap_or_else(|| {
-                        let name = Self::unnamed_struct_name(unnamed_struct);
-                        unnamed_struct += 1;
-                        name
-                    });
+                    let name = Self::struct_key(pending_name.take(), &mut unnamed_struct);
                     let id = self.module.types.define_named_opaque(&name);
                     self.types.push(id);
                     self.module.register_named_type(id);
@@ -2785,11 +2784,7 @@ impl Reader {
                     self.types.push(id);
                 }
                 TYPE_STRUCT_NAMED => {
-                    let name = pending_name.take().unwrap_or_else(|| {
-                        let name = Self::unnamed_struct_name(unnamed_struct);
-                        unnamed_struct += 1;
-                        name
-                    });
+                    let name = Self::struct_key(pending_name.take(), &mut unnamed_struct);
                     let id = self.module.types.named(&name);
                     self.types.push(id);
                     let packed = record.operands.first().copied().unwrap_or(0) != 0;
@@ -5443,7 +5438,7 @@ impl Reader {
         )
     }
 
-    fn read_wide_apint(operands: &[u64], offset: &mut usize) -> Result<u128> {
+    fn read_wide_apint(operands: &[u64], offset: &mut usize) -> Result<DebugInt> {
         let Some(&encoded) = operands.get(*offset) else {
             return Err(Error::bitcode("truncated wide integer"));
         };
@@ -5458,7 +5453,7 @@ impl Reader {
                 u128::from(decode_signed(operands.at(*offset + index)?) as u64) << (64 * index);
         }
         *offset += words;
-        Ok(value)
+        Ok(DebugInt::new(value, encoded as u32))
     }
 
     fn read_debug_subrange_type(&mut self, record: &Record) -> Result<()> {

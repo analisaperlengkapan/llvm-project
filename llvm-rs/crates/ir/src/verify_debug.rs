@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 use llvm_rust_support::{ClearForReuse, Error, FastHashMap, FastHashSet};
 
 use crate::constant::ConstKind;
-use crate::debug::{DebugKind, DebugLocation, DebugRecord, DebugRecordKind};
+use crate::debug::{self, DebugKind, DebugLocation, DebugRecord, DebugRecordKind};
 use crate::function::{BlockId, FuncId, Function};
 use crate::inst::{Attribute, InstId, InstKind, MetadataAttachment, metadata_kind_rank};
 use crate::module::{GlobalKind, Metadata, MetadataId, MetadataOperand, Module};
@@ -66,7 +66,7 @@ const ATE_SIGNED: u32 = 0x05;
 const ATE_SIGNED_CHAR: u32 = 0x06;
 const ATE_UNSIGNED: u32 = 0x07;
 const ATE_UNSIGNED_CHAR: u32 = 0x08;
-const ATE_SIGNED_FIXED: u32 = 0x0d;
+const ATE_SIGNED_FIXED: u32 = debug::DW_ATE_SIGNED_FIXED;
 const ATE_UNSIGNED_FIXED: u32 = 0x0e;
 
 // `DINode::DIFlags` (llvm/include/llvm/IR/DebugInfoFlags.def).
@@ -1602,7 +1602,7 @@ impl<'m> DebugVerifier<'m> {
             self.fail("invalid kind", [node(id)]);
         } else if *fixed_kind == RATIONAL && *factor != 0 {
             self.fail("factor should be 0 for rationals", [node(id)]);
-        } else if *fixed_kind != RATIONAL && (*numerator != 0 || *denominator != 0) {
+        } else if *fixed_kind != RATIONAL && !(numerator.is_zero() && denominator.is_zero()) {
             self.fail(
                 "numerator and denominator should be 0 for non-rationals",
                 [node(id)],

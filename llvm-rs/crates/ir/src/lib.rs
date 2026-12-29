@@ -76,11 +76,11 @@ pub use parser::{
 };
 pub use print::{print_module, print_module_chunks};
 pub use struct_returns::upgrade_struct_returns;
-pub use ty::{FloatKind, Type, TypeId, TypeTable, UNNAMED_TYPE_PREFIX};
+pub use ty::{FloatKind, Type, TypeId, TypeTable, UNNAMED_TYPE_PREFIX, struct_key, struct_name};
 pub use value::{Operand, OperandKind};
 pub use verify::{
     VerifyError, verify_function_errors, verify_functions_errors, verify_module,
-    verify_module_globals, verify_module_tail,
+    verify_module_tables, verify_module_tail,
 };
 pub use verify_attrs::AttributeFilter;
 

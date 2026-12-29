@@ -1,7 +1,7 @@
 //! What text the parser takes, and what it says about other text, as C++
 //! llvm-as does.
 
-use llvm_rust_ir::{parse_module, parse_module_bytes, print_module};
+use llvm_rust_ir::{parse_module, parse_module_bytes, print_module, verify_module};
 
 /// Checks the message for each source, and the text that it points at.
 fn check_errors(cases: &[(&str, &str, &str)]) {
@@ -1022,10 +1022,159 @@ fn text_that_crashes_cxx() {
             "invalid debug location",
             "dbg_label",
         ),
+        // divergence D-0044: C++ fails an assertion.
+        (
+            "declare void @g(metadata)\ndefine void @f() {\na:\n  call void @g(metadata !DIArgList(label %a))\n  ret void\n}\n",
+            "a label cannot be metadata",
+            "label %a",
+        ),
+        (
+            "declare void @g(metadata)\ndefine void @f() {\na:\n  call void @g(metadata label %a)\n  ret void\n}\n",
+            "a label cannot be metadata",
+            "label %a",
+        ),
+        (
+            "define void @f() {\na:\n  #dbg_value(label %a, !0, !DIExpression(), !0)\n  ret void\n}\n!0 = !{}\n",
+            "a label cannot be metadata",
+            "label %a",
+        ),
+        // divergence D-0047: C++ writes the number of another value.
+        (
+            "define void @f(i32 %x) {\na:\n  %y = freeze label %a\n  ret void\n}\n",
+            "basic block used as a value",
+            "%a\n  ret",
+        ),
+        (
+            "define void @f(i1 %c) {\na:\n  %y = select i1 %c, label %a, label %a\n  ret void\n}\n",
+            "basic block used as a value",
+            "%a, label",
+        ),
+        (
+            "define void @f() {\na:\n  br label %b\nb:\n  %y = phi label [ %a, %a ]\n  ret void\n}\n",
+            "basic block used as a value",
+            "%a, %a",
+        ),
+        (
+            "define void @f() personality ptr null {\na:\n  resume label %a\n}\n",
+            "basic block used as a value",
+            "%a\n}",
+        ),
+        // C++ fails an assertion.
+        (
+            "define void @f() personality ptr null {\na:\n  br label %b\nb:\n  %y = cleanuppad within none [label %a]\n  ret void\n}\n",
+            "basic block used as a value",
+            "%a]",
+        ),
     ]);
 }
 
-/// `writeDIFixedPointType` leaves out a factor of zero.
+/// C++ keeps a number of any width here, and this one has 129 bits.
+#[test]
+fn a_factor_of_more_than_128_bits_is_an_error() {
+    let source = "!n = !{!0}\n!0 = !DIFixedPointType(kind: Rational, numerator: -170141183460469231731687303715884105729, denominator: 3)\n";
+    let error = parse_module(source).expect_err(source);
+    assert_eq!(error.message, "debug metadata value is too large");
+}
+
+/// divergence D-0048: C++ visits a constant again for each of its uses.
+#[test]
+fn aliases_and_constants_that_others_share() {
+    let source = |target: &str, top: &str| {
+        let mut source = format!("{target}\n");
+        for level in 1..=60 {
+            let below = level - 1;
+            source.push_str(&format!(
+                "@a{level} = alias i8, getelementptr (i8, ptr @a{below}, i64 ptrtoint (ptr @a{below} to i64))\n"
+            ));
+        }
+        source.push_str(top);
+        source
+    };
+    let errors = |source: &str| -> Vec<String> {
+        let module = parse_module(source).expect(source);
+        let errors = verify_module(&module).err().unwrap_or_default();
+        errors.into_iter().map(|error| error.message).collect()
+    };
+    assert_eq!(errors(&source("@a0 = global i8 0", "")), [""; 0]);
+
+    // The aliases near the target have all their errors, and each one after
+    // that has one.
+    let undefined = errors(&source("@a0 = external global i8", ""));
+    assert!(
+        (60..1 << 21).contains(&undefined.len()),
+        "{}",
+        undefined.len()
+    );
+    assert!(
+        undefined
+            .iter()
+            .all(|error| error == "Alias must point to a definition")
+    );
+
+    // Two aliases of one alias: C++ takes this for a cycle, and so does Rust
+    // while it has steps left.
+    let twice = "@b = alias i8, ptr @a0\n@c = alias i8, ptr @b\n@d = alias i8, ptr @b\n\
+                 @e = alias i8, getelementptr (i8, ptr @c, i64 ptrtoint (ptr @d to i64))\n";
+    assert_eq!(
+        errors(&format!("@a0 = global i8 0\n{twice}")),
+        ["Aliases cannot form a cycle"]
+    );
+    // Each level meets the one below it twice, and all the errors there.
+    let mut levels = String::from("@a0 = global i8 0\n");
+    for level in 1..=1500 {
+        let below = level - 1;
+        levels.push_str(&format!(
+            "@b{level} = alias i8, ptr @a{below}\n@c{level} = alias i8, ptr @a{below}\n\
+             @a{level} = alias i8, getelementptr (i8, ptr @b{level}, i64 ptrtoint (ptr @c{level} to i64))\n"
+        ));
+    }
+    let found = errors(&levels);
+    assert!(
+        found
+            .iter()
+            .all(|error| error == "Aliases cannot form a cycle")
+    );
+    assert!((4400..1 << 20).contains(&found.len()), "{}", found.len());
+    assert_eq!(errors(&(levels + twice)).len(), found.len());
+}
+
+/// divergence D-0042: the text of a type is up to 64 KiB of a message.
+#[test]
+fn long_types_in_messages() {
+    let mut source = String::from("%t0 = type i32\n");
+    for index in 0..60 {
+        let next = index + 1;
+        source.push_str(&format!(
+            "%t{next} = type target(\"t\", %t{index}, %t{index})\n"
+        ));
+    }
+    source.push_str(
+        "define void @f() {\n  %p = freeze %t60 undef\n  call void %p()\n  ret void\n}\n",
+    );
+    let error = parse_module(&source).expect_err("no pointer");
+    assert!(
+        error.message.len() < (1 << 16) + 200,
+        "{}",
+        error.message.len()
+    );
+    assert!(
+        error
+            .message
+            .starts_with("'%p' defined with type 'target(\"t\", ")
+    );
+    assert!(error.message.ends_with("' but expected 'ptr'"));
+}
+
+/// divergence D-0046: C++ llvm-dis writes this, and C++ llvm-as rejects it.
+#[test]
+fn the_address_of_a_numbered_block_of_a_function_above() {
+    let source = "define void @f() {\n  br label %1\n\n1:                                                ; preds = %0\n  ret void\n}\n\ndefine ptr @g() {\n  ret ptr blockaddress(@f, %1)\n}\n";
+    let printed = print_module(&parse_module(source).expect(source));
+    assert!(printed.ends_with(source), "{printed}");
+}
+
+/// `writeDIFixedPointType` leaves out a factor of zero, and reads the numbers
+/// as the encoding says.
 #[test]
 fn fixed_point_types() {
     let node = |rest: &str| {
@@ -1040,6 +1189,16 @@ fn fixed_point_types() {
         (
             "kind: Rational",
             "kind: Rational, numerator: 0, denominator: 0",
+        ),
+        // A number has as few bits as it needs without a sign, and then the
+        // type gives it one.
+        (
+            "kind: Rational, numerator: 1, denominator: 5",
+            "kind: Rational, numerator: -1, denominator: -3",
+        ),
+        (
+            "kind: Rational, numerator: -5, denominator: -9223372036854775809",
+            "kind: Rational, numerator: -5, denominator: -9223372036854775809",
         ),
     ] {
         let source = format!("!n = !{{!0}}\n{}", node(written));

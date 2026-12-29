@@ -830,6 +830,107 @@ needs no test.
 - **Reason:** ADR-0010 exception 1.
 - **Upstream:** not reported yet. Found in the review of the older differences.
 
+## D-0042: a type of over 64 KiB in a message
+
+- **Input:** `llvm-as` on
+  ```llvm
+  %t0 = type i32
+  %t1 = type target("t", %t0, %t0)
+  ; and so on: the text of %tN has over 2^N bytes
+  define void @f() {
+    %p = freeze %t60 undef
+    call void %p()
+    ret void
+  }
+  ```
+- **C++** (oracle at upstream b2a02fa0943d): `getTypeString` spells all of the
+  type, in time and memory that double with each line.
+- **Rust:** the same message, but the type ends after 64 KiB.
+- **Reason:** ADR-0010 exception 3.
+- **Upstream:** not reported yet. Found in the review of the older differences.
+
+## D-0044: a label as metadata
+
+- **Input:** `llvm-as` on `call void @g(metadata !DIArgList(label %a))`, on
+  `call void @g(metadata label %a)` and on `#dbg_value(label %a, ...)`.
+- **C++** (oracle at upstream b2a02fa0943d, assertions on):
+  `ValueAsMetadata::get` fails the assertion `Expected constant or
+  function-local value`.
+- **Rust:** rejects the module: `a label cannot be metadata`.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in the review of the older differences.
+
+## D-0046: the address of a numbered block after its function
+
+- **Input:** `llvm-as` on
+  ```llvm
+  define void @f() {
+    br label %1
+  1:
+    ret void
+  }
+  define ptr @g() {
+    ret ptr blockaddress(@f, %1)
+  }
+  ```
+- **C++** (oracle at upstream b2a02fa0943d): llvm-as rejects the module: `cannot
+  take address of numeric label after the function is defined`. It is what C++
+  llvm-dis prints for the bitcode of the same module, so C++ cannot read its own
+  output.
+- **Rust:** accepts the module.
+- **Reason:** ADR-0010 exception 2.
+- **Upstream:** not reported yet. Found in the review of the older differences.
+
+## D-0047: a label where an instruction takes any value
+
+- **Input:** `llvm-as` on `%y = freeze label %b8`, where `%b8` is the ninth
+  block of the function, and on the same operand of `select`, `phi` and `resume`
+  and in the brackets of `cleanuppad` and `catchpad`.
+- **C++** (oracle at upstream b2a02fa0943d, assertions on): accepts all but the
+  last, and writes the number of the block where that of a value belongs. C++
+  llvm-dis rejects that bitcode, `Never resolved value found in function` or
+  `Invalid phi record`. If a value has the number, it reads that one instead:
+  `%y = freeze i32 %x`, or `resume ptr null`. For `cleanuppad` and `catchpad`
+  the verifier takes the instruction for the end of a block and fails an
+  assertion in `PredIterator`.
+- **Rust:** rejects the module: `basic block used as a value`.
+- **Reason:** ADR-0010 exception 2, and exception 1 for the last.
+- **Upstream:** not reported yet. Found in the review of the older differences.
+
+## D-0048: aliases and constants that others share
+
+- **Input:** `llvm-as` on aliases of which each has the one before it twice:
+  ```llvm
+  @a0 = global i8 0
+  @a1 = alias i8, getelementptr (i8, ptr @a0, i64 ptrtoint (ptr @a0 to i64))
+  @a2 = alias i8, getelementptr (i8, ptr @a1, i64 ptrtoint (ptr @a1 to i64))
+  ```
+  and so on, or an alias of a constant built in this way.
+- **C++** (oracle at upstream b2a02fa0943d): `Verifier::visitAliaseeSubExpr`
+  visits a constant again for each of its uses, which takes 2^n steps for n
+  levels: 13 s for 28 of them. It reports `Aliases cannot form a cycle` where two
+  aliases of one alias meet in a constant, too, although there is no cycle.
+- **Rust:** visits what C++ visits, in its order and with its errors, for up to
+  2^20 steps and 64 more for each alias. For the aliases after that, it looks at
+  each value once. It then reports the first error of an alias only, and accepts
+  two aliases of one alias in a constant.
+- **Reason:** ADR-0010 exception 3.
+- **Upstream:** not reported yet. Found in the review of the older differences.
+
+## D-0049: `cmpxchg` of a type without an alignment
+
+- **Input:** `llvm-as` on `cmpxchg ptr %p, i24 %c, i24 %n seq_cst seq_cst`, whose
+  size is no power of two, or on the same with `[0 x i8]`.
+- **C++** (oracle at upstream b2a02fa0943d, assertions on): `parseCmpXchg` makes an
+  `Align` of the size and fails an assertion: `Alignment is not a power of 2` or
+  `Value must not be 0`. For `[0 x i8]` it does even if the instruction has an
+  alignment.
+- **Rust:** rejects the module: `atomic alignment cannot be inferred for this
+  operand type`. With an alignment, the verifier rejects the type: `cmpxchg
+  operand must have integer or pointer type`.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in the review of the older differences.
+
 ## Closed
 
 None yet.
