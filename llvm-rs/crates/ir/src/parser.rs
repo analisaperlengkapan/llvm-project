@@ -10607,11 +10607,11 @@ impl<'a> Parser<'a> {
                 if debug::is_tag(&name) {
                     let expression_text = if &*name == "DIExpression" && self.at_punct('(') {
                         let source: &'a str = self.lexer.source;
-                        let start = self.peek().span.start as usize;
-                        source[start + 1..]
-                            .find(')')
-                            .map(|offset| &source[start..start + offset + 2])
-                            .filter(|text| !text.contains(';') && !text.contains('"'))
+                        let text = &source[self.peek().span.start as usize..];
+                        // A comment may hide the end of the expression.
+                        text.find([')', ';', '/', '"'])
+                            .map(|end| &text[..=end])
+                            .filter(|text| text.ends_with(')'))
                     } else {
                         None
                     };
