@@ -370,18 +370,6 @@ def constexpr_operands(n):
     return s + "@a = global [%d x ptr] [" % n + ", ".join(f"ptr getelementptr (i8, ptr @base, i64 {k})" for k in range(n)) + "]\n"
 
 
-@shape(4000, rust_only=True)
-def removed_constexpr_per_function(n):
-    # One removed constant expression per small function. Expansion picks a
-    # fresh `constexpr` local in each function; a module-wide dense bitmap
-    # per function makes that n * n.
-    s = "@foo = global i32 0\n"
-    for k in range(n):
-        s += f"define i32 @f{k}() {{\nentry:\n"
-        s += f"  ret i32 or (i32 ptrtoint (ptr @foo to i32), i32 {k + 1})\n}}\n"
-    return s
-
-
 @shape(4000)
 def aliases(n):
     return "@g = global i32 0\n" + "".join(f"@a{k} = alias i32, ptr @g\n" for k in range(n))
@@ -1550,21 +1538,6 @@ def callbr_dests(n):
     return s + "}\n"
 
 
-@shape(4000, rust_only=True)
-def switch_phi_constexprs(n):
-    # One switch edge per target, each phi taking a removed constexpr: the
-    # switch must be rewritten once, not once per edge.
-    s = "@foo = global i32 0\ndefine i32 @f(i32 %x) {\nentry:\n  switch i32 %x, label %c0 ["
-    s += "".join(f" i32 {k}, label %c{k}" for k in range(1, n))
-    s += " ]\n"
-    for k in range(n):
-        s += (
-            f"c{k}:\n  %r{k} = phi i32 [ or (i32 ptrtoint (ptr @foo to i32), i32 {k + 1}), %entry ]\n"
-            f"  ret i32 %r{k}\n"
-        )
-    return s + "}\n"
-
-
 @shape(500)
 def nested_vector_bitcasts(n):
     # n casts of one n-lane vector, back and forth between two types: each
@@ -1583,19 +1556,6 @@ def deeply_nested_vector_bitcasts(n):
     # At 8 * 500 a copy of the vector per level still takes less time than
     # the probe looks at. C++ overflows its stack on this many levels.
     return nested_vector_bitcasts(n)
-
-
-@shape(1000, rust_only=True)
-def phi_removed_constexprs(n):
-    # `or` is no longer a constant expression: C++ rejects the text, while
-    # llvm-as-rust accepts it so the reader's expansion can be tested. Each
-    # operand gets an edge block and an instruction (`or x, 0` would fold).
-    s = "@foo = global i32 0\ndefine i32 @f(i32 %x) {\nentry:\n  switch i32 %x, label %c ["
-    s += "".join(f" i32 {k}, label %p{k}" for k in range(n))
-    s += " ]\n" + "".join(f"p{k}:\n  br label %c\n" for k in range(n))
-    s += "c:\n  %r = phi i32 [ 0, %entry ]"
-    s += "".join(f", [ or (i32 ptrtoint (ptr @foo to i32), i32 {k + 1}), %p{k} ]" for k in range(n))
-    return s + "\n  ret i32 %r\n}\n"
 
 
 # The first CPU this process may use; every tool runs on it alone.
@@ -1656,6 +1616,29 @@ def implicit_section_shared_list(n):
     """N declarations share one attribute list of "implicit-section-name" and
     N string attributes: the reader must strip the section once per list."""
     return rn_typed_bitcode.implicit_section_shared_list(n)
+
+
+@shape(4000)
+def removed_constexpr_per_function(n):
+    """One removed constant expression per small function. Expansion picks a
+    fresh `constexpr` local in each function; a module-wide dense bitmap per
+    function makes that n * n."""
+    return rn_typed_bitcode.removed_constexpr_per_function(n)
+
+
+# C++ looks through the whole switch for each edge.
+@shape(4000, rust_only=True)
+def switch_phi_constexprs(n):
+    """One switch edge per target, each phi taking a removed constexpr: the
+    switch must be rewritten once, not once per edge."""
+    return rn_typed_bitcode.switch_phi_constexprs(n)
+
+
+@shape(1000)
+def phi_removed_constexprs(n):
+    """A phi of N removed constexprs, one per edge: each operand gets an edge
+    block and an instruction."""
+    return rn_typed_bitcode.phi_removed_constexprs(n)
 
 
 @shape(1000)

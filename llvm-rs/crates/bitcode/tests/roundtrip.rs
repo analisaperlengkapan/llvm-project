@@ -3872,15 +3872,19 @@ fn expands_a_wide_phi_of_removed_const_exprs_in_linear_time() {
     let read = read_bitcode(&bytes).expect("read wide phi");
     verify_module(&read).expect("verify wide phi");
     let text = print_module(&read);
+    // Blocks and instructions take their numbers in turn, as in C++.
     for k in 0..N {
-        let block = if k == 0 {
-            "phi.constexpr:".to_string()
-        } else {
-            format!("phi.constexpr{k}:")
+        let (block, value) = match k {
+            0 => ("phi.constexpr:".to_string(), "%constexpr =".to_string()),
+            _ => (
+                format!("phi.constexpr{}:", 2 * k - 1),
+                format!("%constexpr{} =", 2 * k),
+            ),
         };
-        assert!(text.contains(&format!("\n{block}")), "missing {block}");
+        let start = text.find(&format!("\n{block}")).expect(&block);
+        let next = text[start + 1..].lines().nth(1).expect(&block);
+        assert!(next.trim_start().starts_with(&value), "{block} {next}");
     }
-    assert!(text.contains(&format!("%constexpr{} = or i32", N - 1)));
 }
 
 #[test]
@@ -5074,6 +5078,14 @@ fn a_named_struct_is_found_before_its_record() {
     // it was found ("unsupported forward type index"). From
     // `rn_typed_bitcode.py`; the `.ll` file is the C++ oracle's.
     compare_with_cxx_output("typed_pointer_forward_struct_in_signature");
+}
+
+#[test]
+fn removed_constant_expressions_are_expanded_in_order() {
+    // The new blocks and instructions of a function take their numbers from one
+    // counter, in the order of the instructions, the phis among them. From
+    // `rn_typed_bitcode.py`; the `.ll` file is the C++ oracle's.
+    compare_with_cxx_output("typed_pointer_removed_constexprs_in_order");
 }
 
 /// Reads the fixture `name`.bc and expects the text of `name`.ll.

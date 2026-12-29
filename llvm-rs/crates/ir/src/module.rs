@@ -913,20 +913,20 @@ impl<'a> IntoIterator for &'a NamedMetadataList {
 }
 
 /// Names for the blocks and locals that constant-expression expansion adds
-/// to one function: `base`, then `base1`, `base2`, ..., the first one not in
-/// use. Trying each suffix against every block or local of the function
-/// made a phi with N such operands cubic (4,000 took 58 s).
+/// to one function. Trying each suffix against every block or local of the
+/// function made a phi with N such operands cubic (4,000 took 58 s).
 #[derive(Debug)]
 struct ExpansionNames {
     function: FuncId,
-    blocks: Option<UniqueNames>,
-    locals: Option<UniqueNames>,
+    names: Option<UniqueNames>,
 }
 
+/// The names of a function, as in the `ValueSymbolTable` of C++ LLVM: blocks and
+/// locals share it, and a name that is in use gets the next number of the table.
 #[derive(Debug)]
 struct UniqueNames {
     used: FastHashSet<Symbol>,
-    next: FastHashMap<&'static str, u32>,
+    last: u32,
     scratch: String,
 }
 
@@ -934,31 +934,22 @@ impl UniqueNames {
     fn new(used: impl Iterator<Item = Symbol>) -> Self {
         Self {
             used: used.collect(),
-            next: FastHashMap::default(),
+            last: 0,
             scratch: String::new(),
         }
     }
 
     fn pick(&mut self, interner: &mut Interner, base: &'static str) -> Symbol {
-        // Expansion only adds names, so every suffix below the last one
-        // picked for `base` is still in use.
-        let mut index = self.next.get(base).copied().unwrap_or(0);
-        loop {
-            let symbol = if index == 0 {
-                interner.intern(base)
-            } else {
-                let text = &mut self.scratch;
-                text.clear();
-                text.push_str(base);
-                write_u64(text, u64::from(index));
-                interner.intern(text)
-            };
-            index += 1;
-            if self.used.insert(symbol) {
-                self.next.insert(base, index);
-                return symbol;
-            }
+        let mut symbol = interner.intern(base);
+        while !self.used.insert(symbol) {
+            self.last += 1;
+            let text = &mut self.scratch;
+            text.clear();
+            text.push_str(base);
+            write_u64(text, u64::from(self.last));
+            symbol = interner.intern(text);
         }
+        symbol
     }
 }
 
@@ -5497,8 +5488,7 @@ impl Module {
             }
             self.expansion_names = Some(ExpansionNames {
                 function: fid,
-                blocks: None,
-                locals: None,
+                names: None,
             });
             let blocks: Vec<BlockId> = self.functions[fid]
                 .blocks_in_order()
@@ -5509,8 +5499,11 @@ impl Module {
             // output buffer, so a module of many small blocks does not
             // allocate one vector per block.
             let mut reordered = Vec::new();
+            // Edge blocks in the order they are made.
+            let mut edges = Vec::new();
             for block in blocks {
                 let original = std::mem::take(&mut self.functions[fid].blocks[block].insts);
+                self.expand_phi_const_exprs(fid, block, &original, &mut edges);
                 reordered.clear();
                 reordered.reserve(original.len());
                 for &inst in &original {
@@ -5537,136 +5530,132 @@ impl Module {
                 self.functions[fid].blocks[block].insts = std::mem::take(&mut reordered);
                 reordered = original;
             }
-            self.expand_phi_const_exprs(fid);
+            self.connect_phi_edges(fid, &edges);
         }
         self.expansion_names = None;
         self.scalable_types = ScalableTypes::default();
     }
 
-    fn expand_phi_const_exprs(&mut self, fid: FuncId) {
-        let blocks: Vec<BlockId> = self.functions[fid]
-            .blocks_in_order()
-            .map(|(block, _)| block)
-            .collect();
-        // Edge blocks in the order they are made.
-        let mut edges: Vec<((BlockId, BlockId), BlockId)> = Vec::with_capacity(blocks.len());
-        for target in blocks {
-            // A target's phis share one edge per predecessor. Most targets have
-            // one or two, where a linear scan beats a map; use the map after
-            // eight so a target with many predecessors stays linear.
-            let mut edge_of = [(BlockId::from_raw(0), BlockId::from_raw(0)); 8];
-            let mut edge_len = 0;
-            let mut edge_map: FastHashMap<BlockId, BlockId> = FastHashMap::default();
-            let mut edge_large = false;
-            let phis: Vec<InstId> = self.functions[fid].blocks[target]
-                .insts
-                .iter()
-                .copied()
-                .filter(|inst| {
-                    matches!(self.functions[fid].insts[*inst].kind, InstKind::Phi { .. })
-                })
-                .collect();
-            for phi in phis {
-                let (mut incoming, fastmath) = match &mut self.functions[fid].insts[phi].kind {
-                    InstKind::Phi {
-                        incoming, fastmath, ..
-                    } => (std::mem::take(incoming), *fastmath),
-                    _ => continue,
+    /// Expands the operands of the phis in `insts`, those of `target`, in a new
+    /// block for each edge that has one. `connect_phi_edges` puts these blocks
+    /// into the function.
+    fn expand_phi_const_exprs(
+        &mut self,
+        fid: FuncId,
+        target: BlockId,
+        insts: &[InstId],
+        edges: &mut Vec<((BlockId, BlockId), BlockId)>,
+    ) {
+        // A target's phis share one edge per predecessor. Most targets have
+        // one or two, where a linear scan beats a map; use the map after
+        // eight so a target with many predecessors stays linear.
+        let mut edge_of = [(BlockId::from_raw(0), BlockId::from_raw(0)); 8];
+        let mut edge_len = 0;
+        let mut edge_map: FastHashMap<BlockId, BlockId> = FastHashMap::default();
+        let mut edge_large = false;
+        for &phi in insts {
+            let (mut incoming, fastmath) = match &mut self.functions[fid].insts[phi].kind {
+                InstKind::Phi {
+                    incoming, fastmath, ..
+                } => (std::mem::take(incoming), *fastmath),
+                _ => continue,
+            };
+            // Rewrite in place: every incoming value yields at most one
+            // output, so the old buffer is also the new one.
+            let mut write = 0;
+            // The first value from each predecessor. Most phis have one or
+            // two incoming values, where a linear scan beats a hash map;
+            // switch to the map after eight to stay linear for wide phis.
+            let mut seen = [(BlockId::from_raw(0), Operand::local(0, 0)); 8];
+            let mut seen_len = 0;
+            let mut seen_map: FastHashMap<BlockId, Operand> = FastHashMap::default();
+            let mut large = false;
+            for read in 0..incoming.len() {
+                let (operand, pred) = incoming[read];
+                let edge = if edge_large {
+                    edge_map.get(&pred).copied()
+                } else {
+                    edge_of[..edge_len]
+                        .iter()
+                        .find(|(seen, _)| *seen == pred)
+                        .map(|(_, edge)| *edge)
                 };
-                // Rewrite in place: every incoming value yields at most one
-                // output, so the old buffer is also the new one.
-                let mut write = 0;
-                // The first value from each predecessor. Most phis have one or
-                // two incoming values, where a linear scan beats a hash map;
-                // switch to the map after eight to stay linear for wide phis.
-                let mut seen = [(BlockId::from_raw(0), Operand::local(0, 0)); 8];
-                let mut seen_len = 0;
-                let mut seen_map: FastHashMap<BlockId, Operand> = FastHashMap::default();
-                let mut large = false;
-                for read in 0..incoming.len() {
-                    let (operand, pred) = incoming[read];
-                    let edge = if edge_large {
-                        edge_map.get(&pred).copied()
-                    } else {
-                        edge_of[..edge_len]
-                            .iter()
-                            .find(|(seen, _)| *seen == pred)
-                            .map(|(_, edge)| *edge)
-                    };
-                    let previous = if large {
-                        seen_map.get(&pred).copied()
-                    } else {
-                        seen[..seen_len]
-                            .iter()
-                            .find(|(seen, _)| *seen == pred)
-                            .map(|(_, value)| *value)
-                    };
-                    if let Some(previous) = previous {
-                        // LLVM keeps a duplicate incoming only while the edge
-                        // has not been split off into a constexpr block.
-                        if edge.is_none() {
-                            incoming[write] = (previous, pred);
-                            write += 1;
-                        }
-                        continue;
+                let previous = if large {
+                    seen_map.get(&pred).copied()
+                } else {
+                    seen[..seen_len]
+                        .iter()
+                        .find(|(seen, _)| *seen == pred)
+                        .map(|(_, value)| *value)
+                };
+                if let Some(previous) = previous {
+                    // LLVM keeps a duplicate incoming only while the edge
+                    // has not been split off into a constexpr block.
+                    if edge.is_none() {
+                        incoming[write] = (previous, pred);
+                        write += 1;
                     }
-                    let value = if self.operand_has_removed_const_expr(operand) {
-                        let edge = match edge {
-                            Some(edge) => edge,
-                            None => {
-                                let name = self.unique_block_symbol(fid, "phi.constexpr");
-                                let edge = self.functions[fid].add_block(Some(name));
-                                edges.push(((pred, target), edge));
-                                if edge_large {
-                                    edge_map.insert(pred, edge);
-                                } else {
-                                    edge_of[edge_len] = (pred, edge);
-                                    edge_len += 1;
-                                    if edge_len == 8 {
-                                        edge_map.extend(edge_of);
-                                        edge_large = true;
-                                    }
-                                }
-                                edge
-                            }
-                        };
-                        match operand.kind() {
-                            OperandKind::Const(cid) => match &self.constants[cid].kind {
-                                ConstKind::Expr(expr) => {
-                                    let mut pending = Vec::new();
-                                    self.expand_removed_const_expr(
-                                        fid,
-                                        edge,
-                                        operand.ty,
-                                        expr.clone(),
-                                        &mut pending,
-                                    )
-                                    .unwrap_or(operand)
-                                }
-                                _ => operand,
-                            },
-                            _ => operand,
-                        }
-                    } else {
-                        operand
-                    };
-                    if large {
-                        seen_map.insert(pred, value);
-                    } else {
-                        seen[seen_len] = (pred, value);
-                        seen_len += 1;
-                        if seen_len == 8 {
-                            seen_map.extend(seen);
-                            large = true;
-                        }
-                    }
-                    incoming[write] = (value, pred);
-                    write += 1;
+                    continue;
                 }
-                incoming.truncate(write);
-                self.functions[fid].insts[phi].kind = InstKind::Phi { incoming, fastmath };
+                let value = if self.operand_has_removed_const_expr(operand) {
+                    let edge = match edge {
+                        Some(edge) => edge,
+                        None => {
+                            let name = self.unique_value_symbol(fid, "phi.constexpr");
+                            let edge = self.functions[fid].add_block(Some(name));
+                            edges.push(((pred, target), edge));
+                            if edge_large {
+                                edge_map.insert(pred, edge);
+                            } else {
+                                edge_of[edge_len] = (pred, edge);
+                                edge_len += 1;
+                                if edge_len == 8 {
+                                    edge_map.extend(edge_of);
+                                    edge_large = true;
+                                }
+                            }
+                            edge
+                        }
+                    };
+                    match operand.kind() {
+                        OperandKind::Const(cid) => match &self.constants[cid].kind {
+                            ConstKind::Expr(expr) => {
+                                let mut pending = Vec::new();
+                                self.expand_removed_const_expr(
+                                    fid,
+                                    edge,
+                                    operand.ty,
+                                    expr.clone(),
+                                    &mut pending,
+                                )
+                                .unwrap_or(operand)
+                            }
+                            _ => operand,
+                        },
+                        _ => operand,
+                    }
+                } else {
+                    operand
+                };
+                if large {
+                    seen_map.insert(pred, value);
+                } else {
+                    seen[seen_len] = (pred, value);
+                    seen_len += 1;
+                    if seen_len == 8 {
+                        seen_map.extend(seen);
+                        large = true;
+                    }
+                }
+                incoming[write] = (value, pred);
+                write += 1;
             }
+            incoming.truncate(write);
+            self.functions[fid].insts[phi].kind = InstKind::Phi { incoming, fastmath };
         }
+    }
+
+    fn connect_phi_edges(&mut self, fid: FuncId, edges: &[((BlockId, BlockId), BlockId)]) {
         if edges.is_empty() {
             return;
         }
@@ -5675,7 +5664,7 @@ impl Module {
         let mut successor_redirects: FastHashMap<BlockId, FastHashMap<BlockId, BlockId>> =
             FastHashMap::default();
         let mut moves = Vec::with_capacity(edges.len());
-        for &((from, to), edge) in &edges {
+        for &((from, to), edge) in edges {
             self.functions[fid].add_inst(edge, Instruction::new(InstKind::Br { dest: to }));
             successor_redirects
                 .entry(from)
@@ -5828,31 +5817,29 @@ impl Module {
         false
     }
 
-    fn unique_block_symbol(&mut self, fid: FuncId, base: &'static str) -> Symbol {
-        let mut names = self.expansion_names_for(fid);
-        let function = &self.functions[fid];
-        let blocks = names.blocks.get_or_insert_with(|| {
-            UniqueNames::new(
-                function
-                    .blocks_in_order()
-                    .filter_map(|(_, block)| block.name()),
-            )
-        });
-        let symbol = blocks.pick(&mut self.interner, base);
-        self.expansion_names = Some(names);
-        symbol
-    }
-
-    /// The expansion names of `fid`, taken out of the module.
-    fn expansion_names_for(&mut self, fid: FuncId) -> ExpansionNames {
-        self.expansion_names
+    /// A name for a new block or local of `fid`.
+    fn unique_value_symbol(&mut self, fid: FuncId, base: &'static str) -> Symbol {
+        let mut names = self
+            .expansion_names
             .take()
             .filter(|names| names.function == fid)
             .unwrap_or(ExpansionNames {
                 function: fid,
-                blocks: None,
-                locals: None,
-            })
+                names: None,
+            });
+        let function = &self.functions[fid];
+        let used = names.names.get_or_insert_with(|| {
+            let blocks = function.blocks_in_order();
+            let locals = 0..function.locals.len();
+            UniqueNames::new(
+                blocks
+                    .filter_map(|(_, block)| block.name())
+                    .chain(locals.filter_map(|local| function.local_name(local as u32))),
+            )
+        });
+        let symbol = used.pick(&mut self.interner, base);
+        self.expansion_names = Some(names);
+        symbol
     }
 
     fn replace_successors(
@@ -6198,26 +6185,13 @@ impl Module {
         ty: TypeId,
         pending: &mut Vec<InstId>,
     ) -> Operand {
-        let name = self.unique_local_symbol(fid, "constexpr");
+        let name = self.unique_value_symbol(fid, "constexpr");
         let function = &mut self.functions[fid];
         let inst = function.add_inst(block, Instruction::new(kind));
         let local = function.add_local(Some(name), ty, inst);
         function.set_inst_result(inst, Some(local));
         pending.push(inst);
         Operand::local(ty, local)
-    }
-
-    fn unique_local_symbol(&mut self, fid: FuncId, base: &'static str) -> Symbol {
-        let mut names = self.expansion_names_for(fid);
-        let function = &self.functions[fid];
-        let locals = names.locals.get_or_insert_with(|| {
-            UniqueNames::new(
-                (0..function.locals.len()).filter_map(|local| function.local_name(local as u32)),
-            )
-        });
-        let symbol = locals.pick(&mut self.interner, base);
-        self.expansion_names = Some(names);
-        symbol
     }
 
     /// Upgrades the legacy `clang.arc.use` runtime function to its intrinsic
@@ -9484,8 +9458,12 @@ mod tests {
             picked,
             ["constexpr2", "constexpr4", "constexpr5", "constexpr6"]
         );
-        let other = names.pick(&mut interner, "phi.constexpr");
-        assert_eq!(interner.resolve(other), "phi.constexpr");
+        // The number is that of the table, not of the name.
+        let picked = [(); 2].map(|()| {
+            let symbol = names.pick(&mut interner, "phi.constexpr");
+            interner.resolve(symbol).to_string()
+        });
+        assert_eq!(picked, ["phi.constexpr", "phi.constexpr7"]);
     }
 
     #[test]
