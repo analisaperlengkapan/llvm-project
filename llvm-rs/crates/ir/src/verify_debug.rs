@@ -29,7 +29,7 @@ const TAG_ARRAY_TYPE: u32 = 0x01;
 const TAG_CLASS_TYPE: u32 = 0x02;
 const TAG_ENUMERATION_TYPE: u32 = 0x04;
 const TAG_IMPORTED_DECLARATION: u32 = 0x08;
-const TAG_MEMBER: u32 = 0x0d;
+pub(crate) const TAG_MEMBER: u32 = 0x0d;
 const TAG_POINTER_TYPE: u32 = 0x0f;
 const TAG_REFERENCE_TYPE: u32 = 0x10;
 const TAG_STRING_TYPE: u32 = 0x12;
@@ -81,7 +81,7 @@ const FLAG_TYPE_PASS_BY_REFERENCE: u32 = 1 << 23;
 const FLAG_ALL_CALLS_DESCRIBED: u32 = 1 << 29;
 
 /// `DISubprogram::SPFlagDefinition`.
-const SP_FLAG_DEFINITION: u32 = 1 << 3;
+pub(crate) const SP_FLAG_DEFINITION: u32 = 1 << 3;
 
 // DWARF expression operators.
 const OP_LLVM_FRAGMENT: u64 = 0x1000;

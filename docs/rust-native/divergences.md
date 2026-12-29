@@ -979,6 +979,28 @@ needs no test.
 - **Upstream:** not reported yet. Found in the review of the older differences.
 
 
+## D-0050: a member of a type that becomes another one
+
+- **Input:** `llvm-as` on
+  ```llvm
+  !n = !{!0, !1, !2}
+  !0 = !DICompositeType(tag: DW_TAG_structure_type, elements: !3, identifier: "S")
+  !1 = !DIDerivedType(tag: DW_TAG_member, name: "m", scope: !2, baseType: !5)
+  !2 = !DICompositeType(tag: DW_TAG_structure_type, elements: !4, identifier: "S")
+  !3 = !{}
+  !4 = !{}
+  !5 = !DIBasicType(name: "i", size: 32)
+  ```
+  where `!2` turns out to be `!0` only once `!4` is read.
+- **C++** (oracle at upstream b2a02fa0943d): writes the bitcode and crashes in
+  `MetadataTracking::untrack` when it deletes the context, or does so while it
+  reads the module. If there are two members of one name in such a type, it can
+  keep the second one.
+- **Rust:** writes the same bitcode and ends. Of two members of one name, it keeps
+  the first.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in the review of the metadata merges.
+
 ## Closed
 
 None yet.

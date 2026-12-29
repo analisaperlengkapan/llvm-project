@@ -397,6 +397,30 @@ def alias_chain(n):
     return s + "".join(f"@i{k} = ifunc void (), ptr @a{k}\n" for k in range(n))
 
 
+# C++ visits the target of an alias again for each of its uses.
+@shape(4000, rust_only=True)
+def alias_offsets_chain(n):
+    """Each alias is an offset from the one before it, in two operands."""
+    s = "@a0 = global i8 0\n"
+    for k in range(1, n):
+        a = f"ptr @a{k - 1}"
+        s += f"@a{k} = alias i8, getelementptr (i8, {a}, i64 ptrtoint ({a} to i64))\n"
+    return s
+
+
+@shape(4000, rust_only=True)
+def alias_shared_constants(n):
+    """N aliases of one constant of N steps; ifuncs with casts of their own."""
+    s = "@g = global i8 0\ndefine ptr @r() {\n  ret ptr null\n}\n"
+    s += "@b0 = alias i8, ptr @g\n"
+    for k in range(1, n):
+        s += f"@b{k} = alias i8, getelementptr (i8, ptr @b{k - 1}, i64 1)\n"
+    for k in range(n):
+        s += f"@c{k} = alias i8, getelementptr (i8, ptr @b{n - 1}, i64 {k})\n"
+        s += f"@i{k} = ifunc void (), inttoptr (i64 ptrtoint (ptr @r to i64) to ptr)\n"
+    return s
+
+
 @rejected
 @shape(4000, rust_only=True)
 def alias_cycle(n):
@@ -1811,6 +1835,36 @@ def metadata_above_merged_nodes(n):
         )
     s += f"!named = !{{!0, !{n + 1}}}\n"
     s += "!pairs = !{" + ", ".join(f"!{k}" for k in pairs) + "}\n"
+    return s
+
+
+@shape(2000, rust_only=True)
+def metadata_merges_below_wide_tuples(n):
+    """Two chains that merge from the end on, one node at a time, in two tuples
+    that have every node of a chain as an operand."""
+    last = 2 * n
+    s = "!n = !{!0, !1}\n"
+    for first in (0, 1):
+        s += f"!{first} = !{{" + ", ".join(f"!{k + first}" for k in range(2, last, 2)) + "}\n"
+    s += "".join(f"!{k} = !{{!{k + 2}}}\n" for k in range(2, last))
+    return s + f"!{last} = !DIExpression(DW_OP_deref)\n!{last + 1} = !DIExpression( DW_OP_deref)\n"
+
+
+@shape(2000, rust_only=True)
+def debug_equal_types_with_members(n):
+    """Every type has the members of the one before it, too, and each member is
+    there twice."""
+    s = "!llvm.module.flags = !{!0}\n" + '!0 = !{i32 2, !"Debug Info Version", i32 3}\n'
+    s += '!1 = !DIBasicType(name: "i", size: 32)\n'
+    s += "!types = !{" + ", ".join(f"!{4 * k}" for k in range(1, n + 1)) + "}\n"
+    for k in range(4, 4 * n + 4, 4):
+        s += f"!{k} = !DICompositeType(tag: DW_TAG_structure_type, elements: !{k + 1}, "
+        s += f'identifier: "T{k}")\n'
+        others = f", !{k - 2}, !{k - 1}" if k > 4 else ""
+        s += f"!{k + 1} = !{{!{k + 2}, !{k + 3}{others}}}\n"
+        for member, size in ((k + 2, 32), (k + 3, 64)):
+            s += f'!{member} = !DIDerivedType(tag: DW_TAG_member, name: "m", scope: !{k}, '
+            s += f"baseType: !1, size: {size})\n"
     return s
 
 

@@ -8667,6 +8667,7 @@ struct Parser<'a> {
     unnamed_symbols: FastHashMap<u32, Symbol>,
     metadata_slots: MetadataSlots,
     metadata_node_cache: FastHashMap<u64, MetadataId>,
+    metadata_child_scratch: Vec<MetadataId>,
     debug_node_cache: FastHashMap<u64, MetadataId>,
     empty_di_expression: Option<MetadataId>,
     di_expression_cache: FastHashMap<&'a str, MetadataId>,
@@ -8801,6 +8802,7 @@ impl<'a> Parser<'a> {
             unnamed_symbols: FastHashMap::default(),
             metadata_slots: MetadataSlots::default(),
             metadata_node_cache: FastHashMap::default(),
+            metadata_child_scratch: Vec::new(),
             debug_node_cache: FastHashMap::default(),
             empty_di_expression: None,
             di_expression_cache: FastHashMap::default(),
@@ -9761,7 +9763,14 @@ impl<'a> Parser<'a> {
                     };
                     return Ok(());
                 }
-                self.debug_node_cache.entry(hash).or_insert(id);
+                // One that has itself as an operand is distinct from here on.
+                let mut children = std::mem::take(&mut self.metadata_child_scratch);
+                metadata.push_children(&mut children);
+                if !children.contains(&id) {
+                    self.debug_node_cache.entry(hash).or_insert(id);
+                }
+                children.clear();
+                self.metadata_child_scratch = children;
             }
             metadata
         } else {
@@ -12383,10 +12392,8 @@ impl<'a> Parser<'a> {
             }
         }
         dso_local |= visibility.implies_dso_local();
-        if kind.is_alias() {
-            if kind == GlobalKind::IFunc {
-                tls_model = ThreadLocal::None;
-            }
+        if kind == GlobalKind::IFunc {
+            tls_model = ThreadLocal::None;
         }
         if let Some((expected, _)) = self.forward_global_types.remove(&symbol)
             && expected != self.module.types.pointer_in(addrspace)

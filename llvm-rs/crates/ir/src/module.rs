@@ -22,6 +22,7 @@ use crate::ty::{
     ATTRIBUTE_TYPE_KEY, FloatKind, INVALID_TYPE, Type, TypeId, TypeTable, write_attribute_type,
     write_u64,
 };
+use crate::unique_nodes::merge_equal_nodes;
 use crate::value::{Operand, OperandKind};
 
 /// Handle to a global variable.
@@ -313,7 +314,7 @@ pub enum MetadataOperand {
 }
 
 impl MetadataOperand {
-    fn child(&self) -> Option<MetadataId> {
+    pub(crate) fn child(&self) -> Option<MetadataId> {
         match *self {
             Self::Null => None,
             Self::Inline(id) | Self::Node(id) => Some(id),
@@ -350,6 +351,20 @@ pub enum Metadata {
     },
 }
 
+impl Metadata {
+    /// Appends each node, string and value that this entry refers to.
+    pub(crate) fn push_children(&self, children: &mut Vec<MetadataId>) {
+        match self {
+            Self::Node { operands, .. } => {
+                children.extend(operands.iter().filter_map(MetadataOperand::child));
+            }
+            Self::Debug(node) => node.push_metadata_refs(children),
+            Self::Location { location, .. } => location.push_metadata_refs(children),
+            _ => {}
+        }
+    }
+}
+
 /// What [`Module::upgrade_debug_info`] did, for the tool to report as C++
 /// does.
 #[derive(Debug)]
@@ -368,44 +383,6 @@ pub enum DebugInfoUpgrade {
     /// Another version (0 if none): the debug info was stripped, and C++
     /// warns "ignoring debug info with an invalid version".
     InvalidVersion(u32),
-}
-
-/// Whether two debug entries are equal apart from distinctness: what LLVM
-/// compares when it uniques a specialized `MDNode`.
-fn same_debug_content(a: &Metadata, b: &Metadata) -> bool {
-    match (a, b) {
-        (Metadata::Debug(a), Metadata::Debug(b)) => a.kind == b.kind,
-        (Metadata::Location { location: a, .. }, Metadata::Location { location: b, .. }) => a == b,
-        _ => false,
-    }
-}
-
-/// Whether two tuples have the same operands, whichever way they were written.
-fn same_tuple(a: &Metadata, b: &Metadata) -> bool {
-    match (a, b) {
-        (Metadata::Node { operands: a, .. }, Metadata::Node { operands: b, .. }) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.child() == b.child())
-        }
-        _ => false,
-    }
-}
-
-fn hash_metadata_children(operands: &[MetadataOperand], hasher: &mut impl Hasher) {
-    operands.len().hash(hasher);
-    for operand in operands {
-        operand.child().hash(hasher);
-    }
-}
-
-fn push_metadata_children(metadata: &Metadata, children: &mut Vec<MetadataId>) {
-    match metadata {
-        Metadata::Node { operands, .. } => {
-            children.extend(operands.iter().filter_map(|operand| operand.child()));
-        }
-        Metadata::Debug(node) => node.push_metadata_refs(children),
-        Metadata::Location { location, .. } => location.push_metadata_refs(children),
-        _ => {}
-    }
 }
 
 fn remap_metadata_children(metadata: &mut Metadata, map: impl Fn(MetadataId) -> MetadataId + Copy) {
@@ -638,21 +615,6 @@ impl MetadataNodeKey {
                 } else {
                     MetadataOperandKey::Node(child)
                 }
-            }
-        };
-        match operands {
-            [] => Self::Empty,
-            [operand] => Self::One(operand_key(operand)),
-            [first, second] => Self::Two(operand_key(first), operand_key(second)),
-            _ => Self::Many(operands.iter().map(operand_key).collect()),
-        }
-    }
-
-    fn resolved(operands: &[MetadataOperand], canonical: &CanonicalMap) -> Self {
-        let operand_key = |operand: &MetadataOperand| match operand {
-            MetadataOperand::Null => MetadataOperandKey::Null,
-            MetadataOperand::Inline(child) | MetadataOperand::Node(child) => {
-                MetadataOperandKey::Node(resolved_metadata_id(canonical, *child))
             }
         };
         match operands {
@@ -1857,14 +1819,23 @@ impl Module {
         );
         self.canonicalize_metadata(&ids, &mut canonical, &mut nodes, &mut values, &order);
         self.mark_self_referential_metadata_distinct(&canonical);
-        self.uniquify_acyclic_metadata_nodes(&ids, &mut canonical);
-        let merged_debug = self.uniquify_debug_metadata(&ids, &mut canonical);
-        let merged_generic = self.uniquify_generic_debug_metadata(&ids, &mut canonical);
-        if merged_debug || merged_generic {
-            self.uniquify_above_merged_metadata(&ids, &mut canonical);
+        let is_remapped = !canonical.all_identity();
+        let mut left = ids;
+        left.retain(|&id| resolved_metadata_id(&canonical, id) == id);
+        if is_remapped {
+            for &id in &left {
+                remap_metadata_children(self.metadata.get_mut(id), |child| {
+                    resolved_metadata_id(&canonical, child)
+                });
+            }
         }
-        if canonical.all_identity() {
+        let rank = |id: MetadataId| order.get(id).unwrap_or(id.index());
+        let merged = merge_equal_nodes(&mut self.metadata, &left, rank);
+        if merged.is_empty() && !is_remapped {
             return;
+        }
+        for (id, target) in merged {
+            canonical.insert(id, target);
         }
 
         let mut ordered = Vec::with_capacity(self.metadata_nodes.len());
@@ -1879,25 +1850,9 @@ impl Module {
 
         let node_ids: Vec<MetadataId> = self.metadata.iter().map(|(id, _)| id).collect();
         for id in node_ids {
-            match self.metadata.get_mut(id) {
-                Metadata::Node { operands, .. } => {
-                    for operand in operands {
-                        match operand {
-                            MetadataOperand::Inline(child) | MetadataOperand::Node(child) => {
-                                *child = resolved_metadata_id(&canonical, *child);
-                            }
-                            MetadataOperand::Null => {}
-                        }
-                    }
-                }
-                Metadata::Debug(node) => {
-                    node.remap_metadata_refs(|child| resolved_metadata_id(&canonical, child));
-                }
-                Metadata::Location { location, .. } => {
-                    location.remap_metadata_refs(|child| resolved_metadata_id(&canonical, child));
-                }
-                _ => {}
-            }
+            remap_metadata_children(self.metadata.get_mut(id), |child| {
+                resolved_metadata_id(&canonical, child)
+            });
         }
         for roots in self.named_metadata.all_roots_mut() {
             for root in roots {
@@ -1944,562 +1899,6 @@ impl Module {
                 self.globals[global_id].set_metadata(attachments);
             }
         }
-    }
-
-    /// Merges duplicate non-distinct `GenericDINode`s.
-    ///
-    /// Specialized debug nodes are canonicalized one at a time above, so their
-    /// children need a second pass before equal generic nodes can share an
-    /// identity. Empty tuple operands are normalized because LLVM writes `!{}`
-    /// and an equivalent numbered node with the same identity.
-    fn uniquify_generic_debug_metadata(
-        &mut self,
-        ids: &[MetadataId],
-        canonical: &mut CanonicalMap,
-    ) -> bool {
-        let mut merged_any = false;
-        let empty = ids.iter().copied().find(|&id| {
-            matches!(
-                self.metadata(resolved_metadata_id(canonical, id)),
-                Metadata::Node {
-                    distinct: false,
-                    operands,
-                } if operands.is_empty()
-            )
-        });
-        let normalize_child = |module: &Self,
-                               child: MetadataId,
-                               canonical: &CanonicalMap,
-                               empty: Option<MetadataId>| {
-            let child = resolved_metadata_id(canonical, child);
-            match module.metadata(child) {
-                Metadata::Node {
-                    distinct: false,
-                    operands,
-                } if operands.is_empty() => empty.unwrap_or(child),
-                _ => child,
-            }
-        };
-        let mut parents: FastHashMap<MetadataId, Vec<MetadataId>> = FastHashMap::default();
-        for &id in ids {
-            if resolved_metadata_id(canonical, id) != id {
-                continue;
-            }
-            let Metadata::Debug(node) = self.metadata(id) else {
-                continue;
-            };
-            if node.distinct {
-                continue;
-            }
-            let DebugKind::Generic {
-                header, operands, ..
-            } = &node.kind
-            else {
-                continue;
-            };
-            for child in header.iter().chain(operands.iter().flatten()) {
-                let child = normalize_child(self, *child, canonical, empty);
-                parents.entry(child).or_default().push(id);
-            }
-        }
-        let mut candidates: Vec<MetadataId> = ids.to_vec();
-        let mut next_candidates = Vec::new();
-        let mut keys: FastHashMap<MetadataId, (u32, Option<MetadataId>, Vec<Option<MetadataId>>)> =
-            FastHashMap::default();
-        let mut seen: FastHashMap<(u32, Option<MetadataId>, Vec<Option<MetadataId>>), MetadataId> =
-            FastHashMap::default();
-        loop {
-            let mut changed = false;
-            let mut merged_now: Vec<MetadataId> = Vec::new();
-            for &id in &candidates {
-                if resolved_metadata_id(canonical, id) != id {
-                    continue;
-                }
-                let Metadata::Debug(node) = self.metadata(id) else {
-                    continue;
-                };
-                if node.distinct {
-                    continue;
-                }
-                let DebugKind::Generic {
-                    tag,
-                    header,
-                    operands,
-                } = &node.kind
-                else {
-                    continue;
-                };
-                let header = header.map(|child| normalize_child(self, child, canonical, empty));
-                let operands: Vec<Option<MetadataId>> = operands
-                    .iter()
-                    .map(|child| child.map(|child| normalize_child(self, child, canonical, empty)))
-                    .collect();
-                if header == Some(id) || operands.contains(&Some(id)) {
-                    continue;
-                }
-                let key = (*tag, header, operands);
-                if let Some(old_key) = keys.get(&id)
-                    && old_key != &key
-                    && seen.get(old_key) == Some(&id)
-                {
-                    seen.remove(old_key);
-                }
-                if let Some(&existing) = seen.get(&key) {
-                    let existing = resolved_metadata_id(canonical, existing);
-                    if existing != id {
-                        canonical.insert(id, existing);
-                        if let Some(old_key) = keys.remove(&id)
-                            && seen.get(&old_key) == Some(&id)
-                        {
-                            seen.remove(&old_key);
-                        }
-                        merged_now.push(id);
-                        changed = true;
-                        continue;
-                    }
-                }
-                if seen.get(&key).copied() != Some(id) {
-                    seen.insert(key.clone(), id);
-                }
-                keys.insert(id, key);
-            }
-            if !changed {
-                break;
-            }
-            merged_any = true;
-            next_candidates.clear();
-            let mut queued = FastHashSet::default();
-            for &id in &merged_now {
-                let Some(parents) = parents.get(&id) else {
-                    continue;
-                };
-                for &parent in parents {
-                    if resolved_metadata_id(canonical, parent) == parent && queued.insert(parent) {
-                        next_candidates.push(parent);
-                    }
-                }
-            }
-            next_candidates.sort_unstable();
-            if next_candidates.is_empty() {
-                break;
-            }
-            std::mem::swap(&mut candidates, &mut next_candidates);
-        }
-        merged_any
-    }
-
-    fn is_identified_composite(&self, id: MetadataId) -> bool {
-        let Metadata::Debug(node) = self.metadata(id) else {
-            return false;
-        };
-        let DebugKind::CompositeType {
-            identifier: Some(identifier),
-            ..
-        } = &node.kind
-        else {
-            return false;
-        };
-        matches!(self.metadata(*identifier), Metadata::String(text) if !text.is_empty())
-    }
-
-    /// Members of an ODR-identified composite type are uniqued without their
-    /// file and line, so the same field from another translation unit keeps
-    /// one identity.
-    fn odr_member_key(&self, node: &DebugNode, canonical: &CanonicalMap) -> Option<DebugKind> {
-        let scope = match &node.kind {
-            DebugKind::DerivedType { scope, .. } | DebugKind::Subprogram { scope, .. } => (*scope)?,
-            _ => return None,
-        };
-        if !self.is_identified_composite(resolved_metadata_id(canonical, scope)) {
-            return None;
-        }
-        let mut key = node.kind.clone();
-        match &mut key {
-            DebugKind::DerivedType { file, line, .. }
-            | DebugKind::Subprogram { file, line, .. } => {
-                *file = None;
-                *line = 0;
-            }
-            _ => unreachable!("member key kind changed"),
-        }
-        Some(key)
-    }
-
-    /// Merges duplicate non-distinct specialized debug nodes.
-    ///
-    /// LLVM uniquifies every non-distinct `MDNode`, including the specialized
-    /// subclasses. Children are resolved before comparing, and the loop runs to
-    /// a fixed point so a merge can expose two newly equal parents.
-    fn uniquify_debug_metadata(
-        &mut self,
-        ids: &[MetadataId],
-        canonical: &mut CanonicalMap,
-    ) -> bool {
-        let mut merged_any = false;
-        let mut refs = Vec::new();
-        // Built when a round first merges something: most modules have no
-        // duplicate debug node, and never need it. By then the first round
-        // has remapped every node's operands, so the operands as written
-        // are the resolved children this map is keyed by.
-        let mut parents: Option<DebugParents> = None;
-        let mut candidates: Vec<MetadataId> = ids.to_vec();
-        let mut next_candidates = Vec::new();
-        let mut seen: FastHashMap<u64, HashBucket> = FastHashMap::default();
-        // Each node's hash in `seen`, by id; 0 for none (hashes are odd).
-        let mut hash_of = vec![0u64; self.metadata.len()];
-        let mut odr_seen: FastHashMap<crate::debug::DebugKind, MetadataId> = FastHashMap::default();
-        let mut odr_key_of: FastHashMap<MetadataId, crate::debug::DebugKind> =
-            FastHashMap::default();
-        loop {
-            for &id in &candidates {
-                let target = resolved_metadata_id(canonical, id);
-                if target != id {
-                    continue;
-                }
-                match self.metadata.get_mut(target) {
-                    Metadata::Debug(node) => {
-                        node.remap_metadata_refs(|child| resolved_metadata_id(canonical, child));
-                    }
-                    Metadata::Location { location, .. } => {
-                        location
-                            .remap_metadata_refs(|child| resolved_metadata_id(canonical, child));
-                    }
-                    _ => {}
-                }
-            }
-            let mut changed = false;
-            let mut merged_now: Vec<MetadataId> = Vec::new();
-            for &id in &candidates {
-                if resolved_metadata_id(canonical, id) != id {
-                    continue;
-                }
-                let metadata = self.metadata(id);
-                let mut hasher = llvm_rust_support::FastHasher::default();
-                refs.clear();
-                let node = match metadata {
-                    Metadata::Debug(node) if !node.distinct => {
-                        node.push_metadata_refs(&mut refs);
-                        node.kind.hash(&mut hasher);
-                        Some(node)
-                    }
-                    Metadata::Location {
-                        distinct: false,
-                        location,
-                    } => {
-                        location.push_metadata_refs(&mut refs);
-                        location.hash(&mut hasher);
-                        None
-                    }
-                    _ => continue,
-                };
-                if refs.contains(&id) {
-                    continue;
-                }
-                let hash = hasher.finish() | 1;
-                let mut equal = None;
-                if let Some(existing) = seen.get(&hash) {
-                    for &candidate in existing.as_slice() {
-                        let candidate = resolved_metadata_id(canonical, candidate);
-                        if candidate != id && same_debug_content(self.metadata(candidate), metadata)
-                        {
-                            equal = Some(candidate);
-                            break;
-                        }
-                    }
-                }
-                if let Some(existing) = equal {
-                    canonical.insert(id, existing);
-                    remove_hashed_metadata(&mut seen, &mut hash_of, id);
-                    if let Some(key) = odr_key_of.remove(&id)
-                        && odr_seen.get(&key) == Some(&id)
-                    {
-                        odr_seen.remove(&key);
-                    }
-                    merged_now.push(id);
-                    changed = true;
-                    continue;
-                }
-                if hash_of[id.index()] != hash {
-                    remove_hashed_metadata(&mut seen, &mut hash_of, id);
-                    hash_of[id.index()] = hash;
-                    match seen.entry(hash) {
-                        std::collections::hash_map::Entry::Occupied(mut bucket) => {
-                            bucket.get_mut().push(id);
-                        }
-                        std::collections::hash_map::Entry::Vacant(bucket) => {
-                            bucket.insert(HashBucket::One(id));
-                        }
-                    }
-                }
-                let Some(key) = node.and_then(|node| self.odr_member_key(node, canonical)) else {
-                    if let Some(old_key) = odr_key_of.remove(&id)
-                        && odr_seen.get(&old_key) == Some(&id)
-                    {
-                        odr_seen.remove(&old_key);
-                    }
-                    continue;
-                };
-                if let Some(old_key) = odr_key_of.get(&id)
-                    && old_key != &key
-                    && odr_seen.get(old_key) == Some(&id)
-                {
-                    odr_seen.remove(old_key);
-                }
-                odr_key_of.insert(id, key.clone());
-                if let Some(&existing) = odr_seen.get(&key) {
-                    let existing = resolved_metadata_id(canonical, existing);
-                    if existing != id {
-                        canonical.insert(id, existing);
-                        remove_hashed_metadata(&mut seen, &mut hash_of, id);
-                        odr_key_of.remove(&id);
-                        merged_now.push(id);
-                        changed = true;
-                        continue;
-                    }
-                }
-                if odr_seen.get(&key).copied() != Some(id) {
-                    odr_seen.insert(key, id);
-                }
-            }
-            if !changed {
-                break;
-            }
-            merged_any = true;
-            next_candidates.clear();
-            let parents = parents.get_or_insert_with(|| DebugParents::new(self, ids, &mut refs));
-            let mut queued = FastHashSet::default();
-            for &id in &merged_now {
-                for &parent in parents.of(id) {
-                    if resolved_metadata_id(canonical, parent) == parent && queued.insert(parent) {
-                        next_candidates.push(parent);
-                    }
-                }
-            }
-            next_candidates.sort_unstable();
-            if next_candidates.is_empty() {
-                break;
-            }
-            std::mem::swap(&mut candidates, &mut next_candidates);
-        }
-        merged_any
-    }
-
-    /// Merges the equal nodes that are left once debug nodes have been merged:
-    /// a tuple of such nodes, a debug node with such a tuple, and so on. Reads
-    /// each node after the nodes in it, so once is enough. A node in a cycle
-    /// is read before some of those, and keeps its identity if they change.
-    fn uniquify_above_merged_metadata(&mut self, ids: &[MetadataId], canonical: &mut CanonicalMap) {
-        let mut refs = Vec::new();
-        let mut seen: FastHashMap<u64, HashBucket> = FastHashMap::default();
-        let mut visited = vec![false; self.metadata.len()];
-        // Nodes to read, and nodes whose operands have been read.
-        let mut stack: Vec<(MetadataId, bool)> = Vec::new();
-        for &root in ids {
-            stack.push((resolved_metadata_id(canonical, root), false));
-            while let Some((id, operands_done)) = stack.pop() {
-                if !operands_done {
-                    if std::mem::replace(&mut visited[id.index()], true) {
-                        continue;
-                    }
-                    refs.clear();
-                    push_metadata_children(self.metadata(id), &mut refs);
-                    if refs.is_empty() {
-                        // The passes before have merged these.
-                        continue;
-                    }
-                    stack.push((id, true));
-                    for child in refs.drain(..).rev() {
-                        let child = resolved_metadata_id(canonical, child);
-                        if !visited[child.index()] {
-                            stack.push((child, false));
-                        }
-                    }
-                    continue;
-                }
-                let entry = self.metadata.get_mut(id);
-                remap_metadata_children(entry, |child| resolved_metadata_id(canonical, child));
-                let mut hasher = llvm_rust_support::FastHasher::default();
-                match &*entry {
-                    Metadata::Node {
-                        distinct: false,
-                        operands,
-                    } => hash_metadata_children(operands, &mut hasher),
-                    Metadata::Debug(node) if !node.distinct => node.kind.hash(&mut hasher),
-                    Metadata::Location {
-                        distinct: false,
-                        location,
-                    } => location.hash(&mut hasher),
-                    _ => continue,
-                }
-                let bucket = match seen.entry(hasher.finish()) {
-                    std::collections::hash_map::Entry::Occupied(bucket) => bucket.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(bucket) => {
-                        bucket.insert(HashBucket::One(id));
-                        continue;
-                    }
-                };
-                let metadata = self.metadata(id);
-                let equal = bucket.as_slice().iter().copied().find(|&candidate| {
-                    let candidate = self.metadata(candidate);
-                    same_tuple(candidate, metadata) || same_debug_content(candidate, metadata)
-                });
-                match equal {
-                    Some(existing) => {
-                        canonical.insert(id, existing);
-                    }
-                    None => bucket.push(id),
-                }
-            }
-        }
-    }
-
-    /// Merges non-distinct acyclic nodes by their resolved operands.
-    ///
-    /// The first pass keeps forward placeholders apart so cyclic tuples can
-    /// share before substitution. Once children are resolved, tuples that only
-    /// differed by whether an operand was written before or after its
-    /// definition must collapse to one identity.
-    fn uniquify_acyclic_metadata_nodes(
-        &mut self,
-        ids: &[MetadataId],
-        canonical: &mut CanonicalMap,
-    ) {
-        let has_node_children = ids.iter().any(|&id| {
-            let target = resolved_metadata_id(canonical, id);
-            let Metadata::Node { operands, .. } = self.metadata(target) else {
-                return false;
-            };
-            operands.iter().any(|operand| match operand {
-                MetadataOperand::Node(_) => true,
-                MetadataOperand::Inline(child) => matches!(
-                    self.metadata(resolved_metadata_id(canonical, *child)),
-                    Metadata::Node { .. }
-                ),
-                MetadataOperand::Null => false,
-            })
-        });
-        if !has_node_children {
-            return;
-        }
-        // An id's position in `ids`, or its own index when it is not there.
-        let mut rank = vec![u32::MAX; self.metadata.len()];
-        for (index, &id) in ids.iter().enumerate() {
-            let slot = &mut rank[id.index()];
-            if *slot == u32::MAX {
-                *slot = index as u32;
-            }
-        }
-        let rank_of = |id: MetadataId| match rank.get(id.index()) {
-            Some(&position) if position != u32::MAX => position as usize,
-            _ => id.index(),
-        };
-
-        let metadata_len = self.metadata.len();
-        let mut parents: Vec<Vec<MetadataId>> = vec![Vec::new(); metadata_len];
-        let mut queue = Vec::new();
-        let mut queued = vec![false; metadata_len];
-        for &id in ids {
-            let target = resolved_metadata_id(canonical, id);
-            if target != id {
-                continue;
-            }
-            let Metadata::Node {
-                distinct: false,
-                operands,
-            } = self.metadata(target)
-            else {
-                continue;
-            };
-            if !queued[target.index()] {
-                queued[target.index()] = true;
-                queue.push(target);
-            }
-            for operand in operands {
-                let (MetadataOperand::Inline(child) | MetadataOperand::Node(child)) = operand
-                else {
-                    continue;
-                };
-                let child = resolved_metadata_id(canonical, *child);
-                parents[child.index()].push(target);
-            }
-        }
-
-        let mut keys: Vec<Option<MetadataNodeKey>> = vec![None; metadata_len];
-        let mut nodes: FastHashMap<MetadataNodeKey, MetadataId> = FastHashMap::default();
-        let mut cursor = 0;
-        while cursor < queue.len() {
-            let id = queue[cursor];
-            cursor += 1;
-            queued[id.index()] = false;
-            let target = resolved_metadata_id(canonical, id);
-            if target != id {
-                continue;
-            }
-            let Metadata::Node {
-                distinct: false,
-                operands,
-            } = self.metadata(target)
-            else {
-                continue;
-            };
-            let key = MetadataNodeKey::resolved(operands, canonical);
-            if keys[target.index()].as_ref() == Some(&key) && nodes.get(&key) == Some(&target) {
-                continue;
-            }
-            if let Some(old_key) = keys[target.index()].take()
-                && nodes.get(&old_key) == Some(&target)
-            {
-                nodes.remove(&old_key);
-            }
-            let Some(existing) = nodes.get(&key).copied() else {
-                nodes.insert(key.clone(), target);
-                keys[target.index()] = Some(key);
-                continue;
-            };
-            let existing = resolved_metadata_id(canonical, existing);
-            if existing == target {
-                nodes.insert(key.clone(), target);
-                keys[target.index()] = Some(key);
-                continue;
-            }
-            let target_rank = rank_of(target);
-            let existing_rank = rank_of(existing);
-            let (keep, drop) = if target_rank <= existing_rank {
-                (target, existing)
-            } else {
-                (existing, target)
-            };
-            canonical.insert(drop, keep);
-            for id in [drop, keep] {
-                if let Some(old_key) = keys[id.index()].take()
-                    && nodes.get(&old_key) == Some(&id)
-                {
-                    nodes.remove(&old_key);
-                }
-            }
-            nodes.insert(key.clone(), keep);
-            keys[keep.index()] = Some(key);
-            let moving = std::mem::take(&mut parents[drop.index()]);
-            if !moving.is_empty() {
-                parents[keep.index()].extend(moving);
-                for &parent in &parents[keep.index()] {
-                    let parent = resolved_metadata_id(canonical, parent);
-                    if !queued[parent.index()] {
-                        queued[parent.index()] = true;
-                        queue.push(parent);
-                    }
-                }
-            }
-        }
-        debug_assert!(
-            nodes
-                .iter()
-                .all(|(key, target)| { keys[target.index()].as_ref() == Some(key) })
-        );
-        debug_assert!(keys.iter().enumerate().all(|(index, key)| {
-            key.as_ref()
-                .is_none_or(|key| nodes.get(key).is_some_and(|target| target.index() == index))
-        }));
     }
 
     /// LLVM makes a tuple distinct as soon as substitution creates a self
@@ -11107,111 +10506,6 @@ fn fallback_candidates(
         }
     }
     (candidate_raw, candidates_by_child)
-}
-
-/// The debug nodes and locations that refer to each metadata entry, in
-/// `ids` order, as one flat list with an offset per entry: two passes and
-/// no allocation per child.
-struct DebugParents {
-    offsets: Vec<u32>,
-    parents: Vec<MetadataId>,
-}
-
-impl DebugParents {
-    fn new(module: &Module, ids: &[MetadataId], refs: &mut Vec<MetadataId>) -> Self {
-        let mut for_each_ref = |each: &mut dyn FnMut(MetadataId, MetadataId)| {
-            for &id in ids {
-                refs.clear();
-                match module.metadata(id) {
-                    Metadata::Debug(node) => node.push_metadata_refs(refs),
-                    Metadata::Location { location, .. } => location.push_metadata_refs(refs),
-                    _ => continue,
-                }
-                for &child in refs.iter() {
-                    each(id, child);
-                }
-            }
-        };
-        let mut offsets = vec![0u32; module.metadata.len() + 1];
-        for_each_ref(&mut |_, child| {
-            if let Some(count) = offsets.get_mut(child.index() + 1) {
-                *count += 1;
-            }
-        });
-        for index in 1..offsets.len() {
-            offsets[index] += offsets[index - 1];
-        }
-        let total = offsets.last().copied().unwrap_or(0) as usize;
-        let mut next = offsets.clone();
-        let mut parents = vec![MetadataId::from_raw(0); total];
-        for_each_ref(&mut |id, child| {
-            if let Some(slot) = next.get_mut(child.index()) {
-                parents[*slot as usize] = id;
-                *slot += 1;
-            }
-        });
-        Self { offsets, parents }
-    }
-
-    fn of(&self, child: MetadataId) -> &[MetadataId] {
-        let index = child.index();
-        match (self.offsets.get(index), self.offsets.get(index + 1)) {
-            (Some(&start), Some(&end)) => &self.parents[start as usize..end as usize],
-            _ => &[],
-        }
-    }
-}
-
-/// The debug nodes that share one hash in `uniquify_debug_metadata`:
-/// nearly always one, which needs no allocation.
-enum HashBucket {
-    One(MetadataId),
-    Many(Vec<MetadataId>),
-}
-
-impl HashBucket {
-    fn as_slice(&self) -> &[MetadataId] {
-        match self {
-            Self::One(id) => core::slice::from_ref(id),
-            Self::Many(ids) => ids,
-        }
-    }
-
-    fn push(&mut self, id: MetadataId) {
-        match self {
-            Self::One(first) => *self = Self::Many(vec![*first, id]),
-            Self::Many(ids) => ids.push(id),
-        }
-    }
-
-    /// Removes `id`, and returns whether the bucket is now empty.
-    fn remove(&mut self, id: MetadataId) -> bool {
-        match self {
-            Self::One(first) => *first == id,
-            Self::Many(ids) => {
-                if let Some(index) = ids.iter().position(|&entry| entry == id) {
-                    ids.swap_remove(index);
-                }
-                ids.is_empty()
-            }
-        }
-    }
-}
-
-fn remove_hashed_metadata(
-    seen: &mut FastHashMap<u64, HashBucket>,
-    hash_of: &mut [u64],
-    id: MetadataId,
-) {
-    let hash = core::mem::take(&mut hash_of[id.index()]);
-    if hash == 0 {
-        return;
-    }
-    if let Some(bucket) = seen.get_mut(&hash)
-        && bucket.remove(id)
-    {
-        seen.remove(&hash);
-    }
 }
 
 fn resolved_metadata_id<M: MetadataLookup + ?Sized>(

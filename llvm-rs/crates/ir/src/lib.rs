@@ -30,6 +30,7 @@ mod struct_returns;
 pub mod summary;
 mod sve;
 pub mod ty;
+mod unique_nodes;
 pub mod value;
 pub mod verify;
 mod verify_attrs;
