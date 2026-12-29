@@ -289,3 +289,37 @@ fn dump_assembly_starts_with_the_module_id() {
     );
     std::fs::remove_file(input_path).unwrap();
 }
+
+#[test]
+fn a_function_without_a_summary_ends_the_assembler() {
+    // reportFatalUsageError in ModuleBitcodeWriterBase::writePerModuleGlobalValueSummary.
+    let source = b"define void @f() {\n  ret void\n}\n^0 = gv: (name: \"f\")\n";
+    let output = run_with_stdin(
+        env!("CARGO_BIN_EXE_llvm-as-rust"),
+        &["-", "-o", "-"],
+        source,
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "LLVM ERROR: expected function definition f to have an associated value info.\n"
+    );
+}
+
+#[test]
+fn a_fatal_error_leaves_no_output_of_an_earlier_run() {
+    let directory = std::env::temp_dir().join(format!("llvm-as-fatal-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let output_path = directory.join("out.bc");
+    std::fs::write(&output_path, b"old").unwrap();
+    let path = output_path.to_str().unwrap();
+    let source = b"define void @f() {\n  ret void\n}\n^0 = gv: (name: \"f\")\n";
+    let output = run_with_stdin(
+        env!("CARGO_BIN_EXE_llvm-as-rust"),
+        &["-", "-o", path],
+        source,
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+    std::fs::remove_dir(&directory).unwrap();
+}

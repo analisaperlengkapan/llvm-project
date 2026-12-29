@@ -8,15 +8,18 @@ use llvm_rust_ir::summary::{
 };
 use llvm_rust_ir::ty::write_type;
 use llvm_rust_ir::{
-    Attribute, BinOp, BlockId, CallData, CastOp, CmpXchgData, ConstExpr, ConstId, ConstKind,
-    DEBUG_LOC_KIND, FastMath, FcmpPred, FuncId, Function, GepExpr, GlobalId, GlobalKind, IcmpPred,
-    InlineAsmData, InsertValueData, InstId, InstKind, Instruction, IntFlags, Linkage, Metadata,
-    MetadataAttachment, MetadataId, MetadataOperand, Module, Operand, OperandKind, TailKind, Type,
-    TypeId, UseListOrder, UseListTarget, Visibility,
+    AliaseeObject, Attribute, BinOp, BlockId, CallData, CastOp, CmpXchgData, ConstExpr, ConstId,
+    ConstKind, DEBUG_LOC_KIND, FastMath, FcmpPred, FuncId, Function, GepExpr, GlobalId, GlobalKind,
+    IcmpPred, InlineAsmData, InsertValueData, InstId, InstKind, Instruction, IntFlags, Linkage,
+    Metadata, MetadataAttachment, MetadataId, MetadataOperand, Module, Operand, OperandKind,
+    TailKind, Type, TypeId, UseListOrder, UseListTarget, Visibility,
 };
 use llvm_rust_support::{
     ClearForReuse, Error, FastHashMap, FastHashSet, FastHasher, Result, Symbol,
 };
+
+/// See `Writer::summaries_of_globals`.
+type GlobalSummaries<'s> = (Vec<(u32, &'s ValueSummary)>, Vec<(u32, u64, u32)>);
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -138,6 +141,12 @@ const FS_COMBINED_CALLSITE_INFO: u32 = 28;
 const FS_COMBINED_ALLOC_INFO_NO_CONTEXT: u32 = 33;
 const FS_STACK_IDS: u32 = 30;
 const SUMMARY_VERSION: u64 = 14;
+
+/// The error for a function without a name in a module with a summary.
+pub const ANONYMOUS_FUNCTION: &str = "Unexpected anonymous function when writing summary";
+
+/// How the error for a defined function that the summary leaves out ends.
+pub const NO_VALUE_INFO: &str = "to have an associated value info.";
 
 const TYPE_NUMENTRY: u32 = 1;
 const TYPE_VOID: u32 = 2;
@@ -1004,11 +1013,9 @@ impl<'a> Writer<'a> {
         self.write_sync_scope_names();
         self.write_bodies()?;
         if let Some(summary) = self.module.summary.clone() {
-            let has_content = summary.combined
-                || !summary.entries.is_empty()
-                || summary.flags != 0
-                || !summary.type_ids.is_empty()
-                || !summary.type_id_vtables.is_empty();
+            // As llvm-as passes it to the writer: without an entry or a flag
+            // there is none. The flag 4 is reserved, and the index drops it.
+            let has_content = !summary.entries.is_empty() || summary.flags & !4 != 0;
             if has_content {
                 if summary.combined {
                     self.write_module_strtab(&summary);
@@ -4606,8 +4613,18 @@ impl<'a> Writer<'a> {
             .ok_or_else(|| Error::bitcode("type missing from bitcode type table"))
     }
 
-    fn summary_strtab(&mut self, text: &str) -> u32 {
-        intern_shared(&mut self.strtab, &mut self.str_offsets, Arc::from(text))
+    /// Where the bytes of a name start in the string table, and how many
+    /// there are.
+    fn summary_strtab(&mut self, name: &str) -> [u64; 2] {
+        let size = llvm_rust_ir::encode_name_bytes(name).len() as u64;
+        // Other characters are bytes here, and text in the names of globals.
+        let offsets = if name.is_ascii() {
+            &mut self.str_offsets
+        } else {
+            &mut self.partition_offsets
+        };
+        let offset = intern_shared_bytes(&mut self.strtab, offsets, Arc::from(name));
+        [u64::from(offset), size]
     }
 
     fn summary_module_value_id(&self, entry: &GlobalSummary) -> Option<u32> {
@@ -4729,154 +4746,194 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// The number that stands for each GUID in the records: that of the global
+    /// that the entry names. An entry with only a GUID gets a number of its
+    /// own, which the second list gives with the GUID (`FS_VALUE_GUID`).
+    fn summary_value_ids(&self, summary: &ModuleSummary) -> (FastHashMap<u64, u32>, Vec<[u64; 3]>) {
+        let mut ids: FastHashMap<u64, u32> = FastHashMap::default();
+        for entry in &summary.entries {
+            if let Some(id) = self.summary_module_value_id(entry) {
+                ids.insert(entry.guid, id);
+            }
+        }
+        let mut own = Vec::new();
+        let mut number = |guid: u64| {
+            ids.entry(guid).or_insert_with(|| {
+                let id = self.base_local + own.len() as u32 + 1;
+                own.push([u64::from(id), guid >> 32, guid & 0xffff_ffff]);
+                id
+            });
+        };
+        for value in summary.entries.iter().flat_map(|entry| &entry.summaries) {
+            value.value_guids().for_each(&mut number);
+        }
+        for table in &summary.type_id_vtables {
+            table.entries.iter().for_each(|&(_, guid)| number(guid));
+        }
+        own.sort_unstable_by_key(|&[_, high, low]| (high, low));
+        (ids, own)
+    }
+
+    /// The summary of each function and variable that has one, by its number,
+    /// then the number, the flags and the aliasee's number for each alias. C++
+    /// finds the entry of a global by its GUID, which others may share (`f` and
+    /// `\01f`), and takes the first summary of the entry. It takes the aliasee
+    /// from the module, and leaves an alias of an ifunc or a nameless global
+    /// out, as those have no entry.
+    fn summaries_of_globals<'s>(&self, summary: &'s ModuleSummary) -> Result<GlobalSummaries<'s>> {
+        let module = &*self.module;
+        let mut by_name: FastHashMap<Symbol, &GlobalSummary> = FastHashMap::default();
+        let mut by_guid: FastHashMap<u64, &GlobalSummary> = FastHashMap::default();
+        for entry in &summary.entries {
+            by_guid.insert(entry.guid, entry);
+            if let Some(name) = entry.name {
+                by_name.insert(name, entry);
+            }
+        }
+        let summary_of = |name: Symbol, guid: &dyn Fn() -> u64| {
+            let entry = by_name.get(&name).or_else(|| by_guid.get(&guid()))?;
+            entry.summaries.first()
+        };
+        let mut found = Vec::with_capacity(summary.entries.len());
+        for &id in &self.function_ids {
+            if module.is_unnamed_function(id) {
+                return Err(Error::fatal_usage(ANONYMOUS_FUNCTION));
+            }
+            let function = &module.functions[id];
+            match summary_of(function.name, &|| module.function_guid(id)) {
+                Some(value) => found.push((self.functions[id.index()], value)),
+                None if function.is_declaration => {}
+                None => {
+                    return Err(Error::fatal_usage(format!(
+                        "expected function definition {} {NO_VALUE_INFO}",
+                        module.name(function.name)
+                    )));
+                }
+            }
+        }
+        let summary_of_global = |id: GlobalId| {
+            let name = module.globals[id].name;
+            summary_of(name, &|| module.global_guid(id))
+        };
+        for &id in &self.global_ids {
+            if let Some(value) = summary_of_global(id) {
+                found.push((self.globals[id.index()], value));
+            }
+        }
+        let objects = module.aliasee_objects(&self.alias_ids);
+        let mut aliases = Vec::with_capacity(self.alias_ids.len());
+        for (&id, object) in self.alias_ids.iter().zip(objects) {
+            let aliasee = match object {
+                Some(AliaseeObject::Function(id)) if !module.is_unnamed_function(id) => {
+                    self.functions[id.index()]
+                }
+                Some(AliaseeObject::Global(id))
+                    if !module.is_unnamed_global(id)
+                        && module.globals[id].kind != GlobalKind::IFunc =>
+                {
+                    self.globals[id.index()]
+                }
+                _ => continue,
+            };
+            if let Some(value) = summary_of_global(id) {
+                let flags = encode_summary_flags(value.flags);
+                aliases.push((self.globals[id.index()], flags, aliasee));
+            }
+        }
+        Ok((found, aliases))
+    }
+
+    /// ModuleBitcodeWriterBase::writePerModuleGlobalValueSummary.
     fn write_per_module_summary(&mut self, summary: &ModuleSummary) -> Result<()> {
         self.stream.enter_subblock(GLOBALVAL_SUMMARY_BLOCK, 4);
         self.stream.emit_record(FS_VERSION, &[SUMMARY_VERSION]);
-        self.stream.emit_record(FS_FLAGS, &[summary.flags]);
-
-        let mut guid_values: FastHashMap<u64, u32> = FastHashMap::default();
-        for entry in &summary.entries {
-            if let Some(value_id) = self.summary_module_value_id(entry) {
-                guid_values.insert(entry.guid, value_id);
-            }
+        // enableSplitLTOUnit and hasUnifiedLTO: the others are for a combined index.
+        self.stream
+            .emit_record(FS_FLAGS, &[summary.flags & (0x8 | 0x200)]);
+        if summary.entries.is_empty() {
+            self.stream.exit_block();
+            return Ok(());
         }
 
-        let mut aliases: Vec<[u64; 3]> = Vec::new();
-        for entry in &summary.entries {
-            let Some(value_id) = self.summary_module_value_id(entry) else {
-                continue;
-            };
-            for value in &entry.summaries {
-                match &value.kind {
-                    SummaryKind::Function { insts } => {
-                        self.write_type_metadata(value);
-                        let mut record = vec![
-                            u64::from(value_id),
-                            encode_summary_flags(value.flags),
-                            *insts,
-                            value.func_flags,
-                            0,
-                            0,
-                            0,
-                        ];
-                        let mut refs: Vec<u64> = Vec::new();
-                        for kind in [RefKind::Normal, RefKind::ReadOnly, RefKind::WriteOnly] {
-                            let mut group: Vec<u64> = value
-                                .refs
-                                .iter()
-                                .filter(|reference| {
-                                    reference.kind == kind
-                                        && guid_values.contains_key(&reference.guid)
-                                })
-                                .filter_map(|reference| guid_values.get(&reference.guid).copied())
-                                .map(u64::from)
-                                .collect();
-                            group.sort_unstable();
-                            refs.extend(group);
-                        }
-                        let ro = value
-                            .refs
-                            .iter()
-                            .filter(|reference| {
-                                reference.kind == RefKind::ReadOnly
-                                    && guid_values.contains_key(&reference.guid)
-                            })
-                            .count();
-                        let wo = value
-                            .refs
-                            .iter()
-                            .filter(|reference| {
-                                reference.kind == RefKind::WriteOnly
-                                    && guid_values.contains_key(&reference.guid)
-                            })
-                            .count();
-                        record[4] = refs.len() as u64;
-                        record[5] = ro as u64;
-                        record[6] = wo as u64;
-                        record.extend(refs);
-                        for call in &value.calls {
-                            let Some(callee) = guid_values.get(&call.guid) else {
-                                continue;
-                            };
-                            record.push(u64::from(*callee));
-                            record.push(u64::from(call.hotness) | (u64::from(call.tail) << 3));
-                        }
-                        self.stream.emit_record(FS_PERMODULE_PROFILE, &record);
+        let (ids, own_ids) = self.summary_value_ids(summary);
+        for record in &own_ids {
+            self.stream.emit_record(FS_VALUE_GUID, record);
+        }
+        let (values, aliases) = self.summaries_of_globals(summary)?;
+        for (value_id, value) in values {
+            let mut record = vec![u64::from(value_id), encode_summary_flags(value.flags)];
+            match &value.kind {
+                SummaryKind::Function { insts } => {
+                    self.write_type_metadata(value);
+                    let count = |kind| {
+                        let same = value.refs.iter().filter(|to| to.kind == kind);
+                        same.count() as u64
+                    };
+                    record.extend([
+                        *insts,
+                        value.func_flags,
+                        value.refs.len() as u64,
+                        count(RefKind::ReadOnly),
+                        count(RefKind::WriteOnly),
+                    ]);
+                    // In the order of the index, unlike those of a variable.
+                    for kind in [RefKind::Normal, RefKind::ReadOnly, RefKind::WriteOnly] {
+                        let group = value.refs.iter().filter(|to| to.kind == kind);
+                        record.extend(group.map(|to| u64::from(ids[&to.guid])));
                     }
-                    SummaryKind::Variable {
-                        readonly,
-                        writeonly,
-                        constant,
-                        vcall_visibility,
-                        vtable_funcs,
-                    } => {
-                        let mut record = vec![
-                            u64::from(value_id),
-                            encode_summary_flags(value.flags),
-                            u64::from(*readonly)
-                                | (u64::from(*writeonly) << 1)
-                                | (u64::from(*constant) << 2)
-                                | (u64::from(*vcall_visibility) << 3),
-                        ];
-                        let mut refs: Vec<u64> = value
-                            .refs
-                            .iter()
-                            .filter_map(|reference| guid_values.get(&reference.guid).copied())
-                            .map(u64::from)
-                            .collect();
-                        refs.sort_unstable();
-                        if vtable_funcs.is_empty() {
-                            record.extend(refs);
-                            self.stream
-                                .emit_record(FS_PERMODULE_GLOBALVAR_INIT_REFS, &record);
-                        } else {
-                            record.push(refs.len() as u64);
-                            record.extend(refs);
-                            for (guid, offset) in vtable_funcs {
-                                let Some(func) = guid_values.get(guid) else {
-                                    continue;
-                                };
-                                record.push(u64::from(*func));
-                                record.push(*offset);
-                            }
-                            self.stream
-                                .emit_record(FS_PERMODULE_VTABLE_GLOBALVAR_INIT_REFS, &record);
-                        }
+                    for call in &value.calls {
+                        record.push(u64::from(ids[&call.guid]));
+                        record.push(u64::from(call.hotness) | (u64::from(call.tail) << 3));
                     }
-                    SummaryKind::Alias { aliasee } => {
-                        let aliasee = aliasee
-                            .and_then(|guid| guid_values.get(&guid).copied())
-                            .unwrap_or(0);
-                        aliases.push([
-                            u64::from(value_id),
-                            encode_summary_flags(value.flags),
-                            u64::from(aliasee),
-                        ]);
-                    }
+                    self.stream.emit_record(FS_PERMODULE_PROFILE, &record);
                 }
+                SummaryKind::Variable {
+                    readonly,
+                    writeonly,
+                    constant,
+                    vcall_visibility,
+                    vtable_funcs,
+                } => {
+                    record.push(
+                        u64::from(*readonly)
+                            | (u64::from(*writeonly) << 1)
+                            | (u64::from(*constant) << 2)
+                            | (u64::from(*vcall_visibility) << 3),
+                    );
+                    if !vtable_funcs.is_empty() {
+                        record.push(value.refs.len() as u64);
+                    }
+                    let refs = record.len();
+                    record.extend(value.refs.iter().map(|to| u64::from(ids[&to.guid])));
+                    record[refs..].sort_unstable();
+                    for (guid, offset) in vtable_funcs {
+                        record.extend([u64::from(ids[guid]), *offset]);
+                    }
+                    let code = if vtable_funcs.is_empty() {
+                        FS_PERMODULE_GLOBALVAR_INIT_REFS
+                    } else {
+                        FS_PERMODULE_VTABLE_GLOBALVAR_INIT_REFS
+                    };
+                    self.stream.emit_record(code, &record);
+                }
+                // `summaries_of_globals` gives those of aliases a list of
+                // their own.
+                SummaryKind::Alias { .. } => {}
             }
         }
         // The reader resolves alias summaries in order, so they must follow
         // the summaries they can reference.
-        for record in aliases {
+        for (alias, flags, aliasee) in aliases {
+            let record = [u64::from(alias), flags, u64::from(aliasee)];
             self.stream.emit_record(FS_ALIAS, &record);
         }
 
         for table in &summary.type_id_vtables {
-            let offset = self.summary_strtab(&table.name);
-            let mut record = vec![u64::from(offset), table.name.len() as u64];
+            let mut record = self.summary_strtab(&table.name).to_vec();
             for (address, guid) in &table.entries {
-                let Some(value_id) = guid_values.get(guid) else {
-                    continue;
-                };
-                record.push(*address);
-                record.push(u64::from(*value_id));
+                record.extend([*address, u64::from(ids[guid])]);
             }
             self.stream.emit_record(FS_TYPE_ID_METADATA, &record);
-        }
-        for type_id in &summary.type_ids {
-            let record = self.type_id_record(type_id);
-            self.stream.emit_record(FS_TYPE_ID, &record);
         }
 
         if summary.block_count != 0 {
@@ -4888,34 +4945,19 @@ impl<'a> Writer<'a> {
     }
 
     fn write_combined_summary(&mut self, summary: &ModuleSummary) -> Result<()> {
+        // A value without a summary has no number: C++ leaves the calls and
+        // references that name it out, but for the callee of a callsite that
+        // was made up for a missing tail call.
         let mut guids: Vec<u64> = Vec::new();
         for entry in &summary.entries {
-            guids.push(entry.guid);
-            for value in &entry.summaries {
-                for reference in &value.refs {
-                    guids.push(reference.guid);
-                }
-                for call in &value.calls {
-                    guids.push(call.guid);
-                }
-                if let SummaryKind::Alias {
-                    aliasee: Some(aliasee),
-                } = &value.kind
-                {
-                    guids.push(*aliasee);
-                }
-                if let SummaryKind::Variable { vtable_funcs, .. } = &value.kind {
-                    guids.extend(vtable_funcs.iter().map(|(guid, _)| *guid));
-                }
-                for site in &value.callsites {
-                    if let Some(callee) = site.callee {
-                        guids.push(callee);
-                    }
+            if !entry.summaries.is_empty() {
+                guids.push(entry.guid);
+            }
+            for site in entry.summaries.iter().flat_map(|value| &value.callsites) {
+                if site.stack_ids.is_empty() {
+                    guids.extend(site.callee);
                 }
             }
-        }
-        for table in &summary.type_id_vtables {
-            guids.extend(table.entries.iter().map(|(_, guid)| *guid));
         }
         guids.sort_unstable();
         guids.dedup();
@@ -4948,8 +4990,8 @@ impl<'a> Writer<'a> {
         self.stream.enter_subblock(GLOBALVAL_SUMMARY_BLOCK, 4);
         self.stream.emit_record(FS_VERSION, &[SUMMARY_VERSION]);
         self.stream.emit_record(FS_FLAGS, &[summary.flags]);
-        for (guid, value_id) in &ids {
-            let record = [u64::from(*value_id), *guid >> 32, *guid & 0xffff_ffff];
+        for (value_id, guid) in (1..).zip(&guids) {
+            let record = [value_id, *guid >> 32, *guid & 0xffff_ffff];
             self.stream.emit_record(FS_VALUE_GUID, &record);
         }
         if !stack_ids.is_empty() {
@@ -4963,7 +5005,7 @@ impl<'a> Writer<'a> {
 
         let mut aliases: Vec<[u64; 4]> = Vec::new();
         for entry in &summary.entries {
-            let value_id = ids[&entry.guid];
+            let value_id = ids.get(&entry.guid).copied().unwrap_or(0);
             for value in &entry.summaries {
                 let module = u64::from(value.module);
                 match &value.kind {
@@ -5079,7 +5121,16 @@ impl<'a> Writer<'a> {
         for record in aliases {
             self.stream.emit_record(FS_COMBINED_ALIAS, &record);
         }
-        for type_id in &summary.type_ids {
+        // Only the types that a function names, as in C++.
+        let functions = summary.entries.iter().flat_map(|entry| &entry.summaries);
+        let referenced: FastHashSet<u64> = functions.flat_map(ValueSummary::type_guids).collect();
+        let mut type_ids: Vec<&TypeIdSummary> = summary
+            .type_ids
+            .iter()
+            .filter(|type_id| referenced.contains(&type_id.guid))
+            .collect();
+        type_ids.sort_by_key(|type_id| type_id.guid);
+        for type_id in type_ids {
             let record = self.type_id_record(type_id);
             self.stream.emit_record(FS_TYPE_ID, &record);
         }
@@ -5092,10 +5143,10 @@ impl<'a> Writer<'a> {
     }
 
     fn type_id_record(&mut self, type_id: &TypeIdSummary) -> Vec<u64> {
-        let offset = self.summary_strtab(&type_id.name);
+        let [offset, size] = self.summary_strtab(&type_id.name);
         let mut record = vec![
-            u64::from(offset),
-            type_id.name.len() as u64,
+            offset,
+            size,
             u64::from(type_id.kind),
             type_id.size_m1_bit_width,
             type_id.align_log2,
@@ -5107,8 +5158,7 @@ impl<'a> Writer<'a> {
             record.push(wpd.offset);
             record.push(u64::from(wpd.kind));
             let name = wpd.single_impl_name.as_deref().unwrap_or("");
-            record.push(u64::from(self.summary_strtab(name)));
-            record.push(name.len() as u64);
+            record.extend(self.summary_strtab(name));
             record.push(wpd.by_arg.len() as u64);
             for by_arg in &wpd.by_arg {
                 record.push(by_arg.args.len() as u64);

@@ -6821,7 +6821,6 @@ fn validates_thinlto_summary_entries() {
         "^0 = ()\n",
         "^0 = gv: )(\n",
         "^0 = gv: (name: \"missing\")\n",
-        "define void @foo() {\n  ret void\n}\n^1 = gv: (name: \"foo\")\n",
         "^1 = gv: (name: \"foo\"\n",
         "^0 = module: (path: \"x\", hash: (0, 0, 0, 0, 0))\n^1 = typeidCompatibleVTable: (name: \"_ZTS1A\", summary: ((offset: 16, ^0)))\n",
     ] {
@@ -6833,6 +6832,8 @@ fn validates_thinlto_summary_entries() {
     for source in [
         "^0 = flags: 2\n",
         "^0 = blockcount: 1234\n",
+        // Only the bitcode writer needs the summary of a definition.
+        "define void @foo() {\n  ret void\n}\n^1 = gv: (name: \"foo\")\n",
         "^0 = module: (path: \"x\", hash: (0, 0, 0, 0, 0))\n",
         "declare void @foo()\n^0 = gv: (name: \"foo\")\n^1 = typeidCompatibleVTable: (name: \"_ZTS1A\", summary: ((offset: 16, ^0)))\n",
         "define void @foo() {\n  ret void\n}\n^0 = gv: (name: \"foo\", summaries: (function: (module: ^1, insts: 1)))\n^1 = module: (path: \"x\", hash: (0, 0, 0, 0, 0))\n",
