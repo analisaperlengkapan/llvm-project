@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 285,
-   "PASS": 1039,
+   "FAIL": 283,
+   "PASS": 1041,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 281,
-   "PASS": 859,
+   "FAIL": 279,
+   "PASS": 861,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -3171,7 +3171,7 @@
    "rust": false
   },
   "Bitcode/thinlto-function-summary-callgraph-profile-summary.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Bitcode/thinlto-function-summary-callgraph-relbf.ll": {
@@ -3235,7 +3235,7 @@
    "rust": false
   },
   "Bitcode/thinlto-type-tests.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Bitcode/thinlto-type-vcalls.ll": {
