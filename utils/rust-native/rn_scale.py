@@ -473,6 +473,22 @@ def metadata_nodes(n):
     return s + "".join(f"!{k} = !{{i32 {k}}}\n" for k in range(n))
 
 
+@shape(4000)
+def metadata_on_one_line(n):
+    # A reader that looks for the end of the line at each definition reads
+    # all those after it.
+    s = "!n = !{" + ", ".join(f"!{k}" for k in range(n)) + "} "
+    return s + " ".join(f"!{k} = !{{i32 {k}}}" for k in range(n)) + "\n"
+
+
+@shape(4000)
+def metadata_lines_end_with_carriage_returns(n):
+    # As above, when it takes only a line feed for the end of a line. Every
+    # other definition is equal to the one before it.
+    s = "!n = !{" + ", ".join(f"!{k}" for k in range(n)) + "}\r"
+    return s + "".join(f"!{k} = !{{i32 {k // 2}}}\r" for k in range(n)) + "\n"
+
+
 @shape(2000)
 def self_referential_metadata(n):
     # Every node points at itself. The canonicalizer must not look for an

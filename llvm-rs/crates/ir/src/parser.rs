@@ -8927,8 +8927,7 @@ impl<'a> Parser<'a> {
                 return Ok(());
             }
             self.parse_metadata_definition(number)?;
-            if let Some((suffix, line_end)) = line
-                && self.metadata_line_ends_at(line_end)
+            if let Some((suffix, _)) = line
                 && let Some(id) = self.metadata_slots.get(number)
                 && self.is_metadata_resolved(id)
                 && matches!(
@@ -8958,55 +8957,58 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// The rest of the line at `start` and where it ends, when the line holds
-    /// a whole definition that ends with it: its brackets are closed, and
-    /// the last one ends it.
+    /// The rest of the line at `start` and where it ends, when it is `=`, one
+    /// whole tuple that is not distinct, and at most a line comment.
+    ///
+    /// Reads no further than those: a line can have any number of definitions,
+    /// and may end only with the source.
     fn metadata_line_suffix(&self, start: usize) -> Option<(&'a str, usize)> {
         let source = self.lexer.source;
-        let line_end = start + source[start..].find('\n')?;
-        let suffix = &source[start..line_end];
-        let body = suffix.trim_start().strip_prefix('=')?.trim_start();
-        if body.is_empty() {
+        let bytes = source.as_bytes();
+        let mut pos = start;
+        for &expected in b"=!" {
+            while matches!(bytes.get(pos), Some(b' ' | b'\t')) {
+                pos += 1;
+            }
+            if *bytes.get(pos)? != expected {
+                return None;
+            }
+            pos += 1;
+        }
+        if *bytes.get(pos)? != b'{' {
             return None;
         }
-        if suffix
-            .split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '$' | '-')))
-            .any(|word| word == "distinct")
-        {
-            return None;
-        }
-        let mut depth = 0i32;
+        let mut depth = 0u32;
         let mut in_string = false;
-        let mut in_comment = false;
-        for byte in suffix.bytes() {
-            if in_comment {
-                continue;
-            }
-            if in_string {
-                in_string = byte != b'"';
-                continue;
-            }
-            match byte {
-                b';' => in_comment = true,
-                b'"' => in_string = true,
-                b'{' | b'(' => depth += 1,
-                b'}' | b')' => {
+        loop {
+            match *bytes.get(pos)? {
+                b'\n' | b'\r' => return None,
+                b'"' => in_string = !in_string,
+                _ if in_string => {}
+                // A comment may hide the end of the tuple.
+                b';' | b'/' => return None,
+                b'{' => depth += 1,
+                b'}' => {
                     depth -= 1;
-                    if depth < 0 {
-                        return None;
+                    if depth == 0 {
+                        break;
                     }
                 }
                 _ => {}
             }
+            pos += 1;
         }
-        if in_string || depth != 0 {
-            return None;
+        let mut in_comment = false;
+        loop {
+            pos += 1;
+            match *bytes.get(pos)? {
+                b'\n' | b'\r' => return Some((&source[start..pos], pos)),
+                b';' => in_comment = true,
+                b' ' | b'\t' => {}
+                _ if in_comment => {}
+                _ => return None,
+            }
         }
-        Some((suffix, line_end))
-    }
-
-    fn metadata_line_ends_at(&self, line_end: usize) -> bool {
-        self.peek().span.start >= line_end as u32
     }
 
     fn reset_to_line_end(&mut self, line_end: usize) {
@@ -9025,29 +9027,27 @@ impl<'a> Parser<'a> {
         mut cursor: usize,
         cached: MetadataId,
     ) -> Result<usize> {
-        let source = self.lexer.source;
+        let source = self.lexer.source.as_bytes();
+        let is_line_end = |byte: &u8| matches!(byte, b'\n' | b'\r');
         let mut last_line_end = cursor - 1;
-        while cursor < source.len() {
-            let Some(relative) = source[cursor..].find('\n') else {
+        loop {
+            while source.get(cursor).is_some_and(is_line_end) {
+                cursor += 1;
+            }
+            let Some(rest) = source[cursor..].strip_prefix(b"!") else {
                 break;
             };
-            let line_end = cursor + relative;
-            let Some(rest) = source[cursor..line_end].strip_prefix('!') else {
-                break;
-            };
-            let digits = rest
-                .bytes()
-                .take_while(|byte| byte.is_ascii_digit())
-                .count();
-            if digits == 0 {
+            let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
+            let line_end = cursor + 1 + digits + suffix.len();
+            if !rest[digits..].starts_with(suffix.as_bytes())
+                || !source.get(line_end).is_some_and(is_line_end)
+            {
                 break;
             }
-            let Ok(number) = rest[..digits].parse::<u32>() else {
+            let Ok(number) = self.lexer.source[cursor + 1..cursor + 1 + digits].parse::<u32>()
+            else {
                 break;
             };
-            if &rest[digits..] != suffix {
-                break;
-            }
             if self.metadata_is_defined(number) {
                 self.reset_to_line_end(line_end);
                 return Err(self.metadata_redefinition());

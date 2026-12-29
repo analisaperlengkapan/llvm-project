@@ -159,3 +159,55 @@ fn errors_after_a_line_break_are_at_the_next_token() {
         assert_eq!(source[..start].matches('\n').count() + 1, line, "{source}");
     }
 }
+
+/// Equal lines of metadata are parsed once. A line counts only when it holds
+/// one whole definition.
+#[test]
+fn definitions_do_not_end_with_their_line() {
+    let print = |source| print_module(&parse_module(source).expect(source));
+    for (source, same) in [
+        // The tuple starts or ends on another line.
+        (
+            "!0 = ; c\n!{i32 1}\n!1 = ; c\n!{i32 2}\n!n = !{!0, !1}\n",
+            "!0 = !{i32 1}\n!1 = !{i32 2}\n!n = !{!0, !1}\n",
+        ),
+        (
+            "!0 = ; c\r!{i32 1\n}\n!1 = ; c\r!{i32 1\n, i32 2}\n!n = !{!0, !1}\n",
+            "!0 = !{i32 1}\n!1 = !{i32 1, i32 2}\n!n = !{!0, !1}\n",
+        ),
+        (
+            "!0 = ! /*\n*/ {i32 1}\n!1 = ! /*\n*/ {i32 2}\n!n = !{!0, !1}\n",
+            "!0 = !{i32 1}\n!1 = !{i32 2}\n!n = !{!0, !1}\n",
+        ),
+        // A comment hides the bracket that seems to end the tuple.
+        (
+            "!0 = !{i32 1 ; }\n, i32 2}\n!1 = !{i32 1 ; }\n, i32 3}\n!n = !{!0, !1}\n",
+            "!0 = !{i32 1, i32 2}\n!1 = !{i32 1, i32 3}\n!n = !{!0, !1}\n",
+        ),
+        (
+            "!0 = !{i32 1 /* } ;\n*/, i32 2}\n!1 = !{i32 1 /* } ;\n*/, i32 3}\n!n = !{!0, !1}\n",
+            "!0 = !{i32 1, i32 2}\n!1 = !{i32 1, i32 3}\n!n = !{!0, !1}\n",
+        ),
+        // More than one on a line, and each kind of line end.
+        (
+            "!0 = !{i32 1} !1 = !{i32 2}\n!2 = !{i32 1} !3 = !{i32 2}\n!n = !{!0, !1, !2, !3}\n",
+            "!0 = !{i32 1}\n!1 = !{i32 2}\n!n = !{!0, !1, !0, !1}\n",
+        ),
+        (
+            "!0 = !{i32 1}\r!1 = !{i32 1}\r\n!2 = !{i32 1}\r\n!3 = !{i32 1} ; d\n!4 = !{i32 1} ; d\r!5 = !{i32 2}\r!n = !{!0, !1, !2, !3, !4, !5}",
+            "!0 = !{i32 1}\n!1 = !{i32 2}\n!n = !{!0, !0, !0, !0, !0, !1}\n",
+        ),
+    ] {
+        assert_eq!(print(source), print(same), "{source}");
+    }
+    // `!2` is in a comment.
+    let source = "\
+!0 = !{i32 1} /*
+ */
+!1 = !{i32 1} /*
+!2 = !{i32 3} ; */
+!n = !{!2}
+";
+    let error = parse_module(source).expect_err("!2 is not defined");
+    assert!(error.message.contains("`!2`"), "{}", error.message);
+}
