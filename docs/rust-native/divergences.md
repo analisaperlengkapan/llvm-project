@@ -1049,8 +1049,9 @@ needs no test.
 - **Rust:** writes up to 1024 bytes of text for each byte that the module was read
   from, and up to 256 for each in one line or function header, but 256 MiB of
   both in any case. A longer text is an error, `the text of the module is too
-  large`, and leaves no output file. Values after the messages of the verifier
-  have up to 256 MiB in all.
+  large`, and leaves no output file. The named types, the attribute groups and
+  the summary count as one line each. The values and types after the messages of
+  the verifier have up to 256 MiB in all, and the rest of them is left out.
 - **Reason:** ADR-0010 exception 3. C++ can write 256 MiB in a few seconds, so
   this also concerns modules between that and what C++ cannot finish: a constant
   of 1 MiB that 300 variables share is enough, if the file has less than 300 KiB.

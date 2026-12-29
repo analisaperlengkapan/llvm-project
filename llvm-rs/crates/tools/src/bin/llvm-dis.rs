@@ -141,7 +141,7 @@ fn disassemble(argv0: &str, input: &str, output: &str, dont_print: bool) -> Resu
     {
         // As with any fatal error, no output stays behind.
         drop(writer);
-        if fs::metadata(&path).is_ok_and(|file| file.is_file()) {
+        if path != "-" && fs::metadata(&path).is_ok_and(|file| file.is_file()) {
             let _ = fs::remove_file(&path);
         }
         return Err(format!("{argv0}: error: {TEXT_TOO_LARGE}\n"));

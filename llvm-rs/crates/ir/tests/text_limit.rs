@@ -163,3 +163,60 @@ fn types_of_attributes_count() {
     let module = parse_module(&source).unwrap();
     assert!(print_module_within(&module, source.len()).is_err());
 }
+
+/// divergence D-0053: a list that repeats one type.
+#[test]
+fn lists_of_a_long_type_are_an_error() {
+    let list = |item: &str| [item; 200].join(", ");
+    let sources = [
+        format!("declare void @f({})\n", list("%t")),
+        format!(
+            "declare void @g(...)\ndefine void @f(%t %a) {{\n  call void (...) @g({})\n  ret void\n}}\n",
+            list("%t %a")
+        ),
+        format!(
+            "declare void @g()\ndefine void @f(%t %a) {{\n  call void @g() [ \"x\"({}) ]\n  ret void\n}}\n",
+            list("%t %a")
+        ),
+    ];
+    for source in sources {
+        // One of the types has 80 MB.
+        let module = parse_module(&target_types(11, &source)).unwrap();
+        let error = print_module_within(&module, 50_000).expect_err("too large");
+        assert_eq!(error.to_string(), TEXT_TOO_LARGE);
+    }
+}
+
+/// The header of the function is no part of the message.
+#[test]
+fn a_long_header_leaves_the_message_as_it_is() {
+    let parameters = "%t, ".repeat(5_000);
+    let store = "store atomic i24 0, ptr %p seq_cst, align 4";
+    let source = target_types(
+        40,
+        &format!("define void @f({parameters}ptr %p) {{\n  {store}\n  {store}\n  ret void\n}}\n"),
+    );
+    let errors = verify_module(&parse_module(&source).unwrap()).expect_err("no atomic size");
+    let text = format!("{errors:?}");
+    assert_eq!(text.matches(&format!(" i24  {store}")).count(), 2, "{text}");
+}
+
+/// divergence D-0053: the values after all messages share one limit.
+#[test]
+fn values_that_messages_share_are_bounded() {
+    let arguments = ["%t %a"; 1_000].join(", ");
+    let calls = "  call void @h(ptr swifterror %x)\n".repeat(20);
+    let shared = format!(
+        "declare ptr @g(...)\ndeclare void @h(ptr swifterror)\ndefine void @f(%t %a) {{\n  %x = call ptr (...) @g({arguments})\n{calls}  ret void\n}}\n"
+    );
+    let loads: String = (0..5_000)
+        .map(|index| format!("  %x{index} = load atomic %t, ptr %p seq_cst, align 8\n"))
+        .collect();
+    let types = format!("define void @f(ptr %p) {{\n{loads}  ret void\n}}\n");
+    for source in [shared, types] {
+        let source = target_types(60, &source);
+        let errors = verify_module(&parse_module(&source).unwrap()).expect_err("invalid");
+        let length: usize = format!("{errors:?}").len();
+        assert!((200 << 20..300 << 20).contains(&length), "{length}");
+    }
+}

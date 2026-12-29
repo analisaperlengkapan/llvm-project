@@ -357,6 +357,16 @@ fn a_text_without_end_is_not_written() {
         String::from_utf8_lossy(&output.stderr),
         format!("{program}: error: the text of the module is too large\n")
     );
+    // Standard output is not a file of that name.
+    let dash = directory.join("-");
+    std::fs::write(&dash, b"old").unwrap();
+    let output = Command::new(program)
+        .current_dir(&directory)
+        .args(["in.bc", "-o", "-"])
+        .output()
+        .expect("run llvm-dis");
+    assert_eq!(output.status.code(), Some(1));
+    std::fs::remove_file(&dash).expect("the file is still there");
     std::fs::remove_file(&bitcode).unwrap();
     // Nothing else is left.
     std::fs::remove_dir(&directory).unwrap();
