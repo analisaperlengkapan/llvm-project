@@ -1,0 +1,544 @@
+>>> undef-fn
+@a = global ptr blockaddress(@f, %x)
+<<<
+1:30: error: expected function name in blockaddress
+@a = global ptr blockaddress(@f, %x)
+                             ^
+>>> undef-2
+@a = global ptr blockaddress(@g, %x)
+@b = global ptr blockaddress(@f, %y)
+<<<
+2:30: error: expected function name in blockaddress
+@b = global ptr blockaddress(@f, %y)
+                             ^
+>>> decl
+declare void @f()
+@a = global ptr blockaddress(@f, %x)
+<<<
+2:30: error: cannot take blockaddress inside a declaration
+@a = global ptr blockaddress(@f, %x)
+                             ^
+>>> decl-later
+@a = global ptr blockaddress(@f, %x)
+declare void @f()
+<<<
+1:30: error: cannot take blockaddress inside a declaration
+@a = global ptr blockaddress(@f, %x)
+                             ^
+>>> var
+@f = global i32 0
+@a = global ptr blockaddress(@f, %x)
+<<<
+2:30: error: expected function name in blockaddress
+@a = global ptr blockaddress(@f, %x)
+                             ^
+>>> var-later
+@a = global ptr blockaddress(@f, %x)
+@f = global i32 0
+<<<
+1:30: error: expected function name in blockaddress
+@a = global ptr blockaddress(@f, %x)
+                             ^
+>>> after-ok
+define void @f() {
+x:
+  ret void
+}
+@a = global ptr blockaddress(@f, %x)
+<<<
+assembly parsed, but does not verify as correct!
+blockaddress may not be used with the entry block!
+label %x
+>>> after-undef
+define void @f() {
+x:
+  ret void
+}
+@a = global ptr blockaddress(@f, %y)
+<<<
+5:34: error: referenced value is not a basic block
+@a = global ptr blockaddress(@f, %y)
+                                 ^
+>>> after-value
+define void @f(i32 %y) {
+x:
+  ret void
+}
+@a = global ptr blockaddress(@f, %y)
+<<<
+5:34: error: referenced value is not a basic block
+@a = global ptr blockaddress(@f, %y)
+                                 ^
+>>> before-undef
+@a = global ptr blockaddress(@f, %y)
+define void @f() {
+x:
+  ret void
+}
+<<<
+1:34: error: use of undefined value '%y'
+@a = global ptr blockaddress(@f, %y)
+                                 ^
+>>> before-undef2
+@a = global ptr blockaddress(@f, %y)
+@b = global ptr blockaddress(@f, %w)
+define void @f() {
+x:
+  ret void
+}
+<<<
+2:34: error: use of undefined value '%w'
+@b = global ptr blockaddress(@f, %w)
+                                 ^
+>>> before-undef-mix
+@a = global ptr blockaddress(@f, %y)
+define void @f() {
+x:
+  %v = add i32 %b, 1
+  br label %zz
+}
+<<<
+4:16: error: use of undefined value '%b'
+  %v = add i32 %b, 1
+               ^
+>>> before-value
+@a = global ptr blockaddress(@f, %y)
+define void @f(i32 %y) {
+x:
+  ret void
+}
+<<<
+1:34: error: referenced value is not a basic block
+@a = global ptr blockaddress(@f, %y)
+                                 ^
+>>> before-value2
+@a = global ptr blockaddress(@f, %y)
+define void @f() {
+x:
+  %y = add i32 1, 2
+  ret void
+}
+<<<
+4:3: error: instruction forward referenced with type 'label'
+  %y = add i32 1, 2
+  ^
+>>> before-as
+@a = global ptr addrspace(1) blockaddress(@f, %x)
+define void @f() {
+x:
+  ret void
+}
+<<<
+1:47: error: 'x' defined with type 'ptr' but expected 'ptr addrspace(1)'
+@a = global ptr addrspace(1) blockaddress(@f, %x)
+                                              ^
+>>> before-as-ok
+@a = global ptr addrspace(1) blockaddress(@f, %x)
+define void @f() addrspace(1) {
+x:
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+blockaddress may not be used with the entry block!
+label %x
+>>> before-as-2use
+@a = global ptr addrspace(1) blockaddress(@f, %x)
+@b = global ptr blockaddress(@f, %x)
+define void @f() {
+x:
+  ret void
+}
+<<<
+2:17: error: constant expression type mismatch: got type 'ptr addrspace(1)' but expected 'ptr'
+@b = global ptr blockaddress(@f, %x)
+                ^
+>>> before-int-2use
+@a = global ptr blockaddress(@f, %x)
+@b = global i32 blockaddress(@f, %x)
+define void @f() {
+x:
+  ret void
+}
+<<<
+2:17: error: constant expression type mismatch: got type 'ptr' but expected 'i32'
+@b = global i32 blockaddress(@f, %x)
+                ^
+>>> before-as-bodyerr
+@a = global ptr addrspace(1) blockaddress(@f, %x)
+define void @f() {
+x:
+  ret foo
+}
+<<<
+1:47: error: 'x' defined with type 'ptr' but expected 'ptr addrspace(1)'
+@a = global ptr addrspace(1) blockaddress(@f, %x)
+                                              ^
+>>> before-as-2lab
+@a = global ptr addrspace(1) blockaddress(@f, %x)
+@b = global ptr addrspace(1) blockaddress(@f, %b)
+define void @f() {
+x:
+  ret void
+}
+<<<
+2:47: error: 'b' defined with type 'ptr' but expected 'ptr addrspace(1)'
+@b = global ptr addrspace(1) blockaddress(@f, %b)
+                                              ^
+>>> after-as
+define void @f() {
+x:
+  ret void
+}
+@a = global ptr addrspace(1) blockaddress(@f, %x)
+<<<
+5:30: error: constant expression type mismatch: got type 'ptr' but expected 'ptr addrspace(1)'
+@a = global ptr addrspace(1) blockaddress(@f, %x)
+                             ^
+>>> after-as-ok
+define void @f() addrspace(1) {
+x:
+  ret void
+}
+@a = global ptr addrspace(1) blockaddress(@f, %x)
+<<<
+assembly parsed, but does not verify as correct!
+blockaddress may not be used with the entry block!
+label %x
+>>> after-int
+define void @f() {
+x:
+  ret void
+}
+@a = global i32 blockaddress(@f, %x)
+<<<
+5:17: error: constant expression type mismatch: got type 'ptr' but expected 'i32'
+@a = global i32 blockaddress(@f, %x)
+                ^
+>>> before-num
+@a = global ptr blockaddress(@f, %1)
+define void @f() {
+  br label %1
+1:
+  ret void
+}
+<<<
+ok
+>>> before-num-undef
+@a = global ptr blockaddress(@f, %7)
+define void @f() {
+  br label %1
+1:
+  ret void
+}
+<<<
+1:34: error: use of undefined value '%7'
+@a = global ptr blockaddress(@f, %7)
+                                 ^
+>>> before-num-value
+@a = global ptr blockaddress(@f, %1)
+define void @f() {
+  %1 = add i32 1, 2
+  br label %2
+2:
+  ret void
+}
+<<<
+3:3: error: instruction forward referenced with type 'label'
+  %1 = add i32 1, 2
+  ^
+>>> inside
+define ptr @f() {
+  br label %x
+x:
+  ret ptr blockaddress(@f, %x)
+}
+<<<
+ok
+>>> inside-fwd
+define ptr @f() {
+  br label %x
+x:
+  store ptr blockaddress(@f, %y), ptr null
+  br label %y
+y:
+  ret ptr null
+}
+<<<
+ok
+>>> inside-undef
+define ptr @f() {
+x:
+  ret ptr blockaddress(@f, %y)
+}
+<<<
+3:28: error: use of undefined value '%y'
+  ret ptr blockaddress(@f, %y)
+                           ^
+>>> inside-undef2
+define ptr @f() {
+x:
+  store ptr %c, ptr null
+  ret ptr blockaddress(@f, %b)
+}
+<<<
+4:28: error: use of undefined value '%b'
+  ret ptr blockaddress(@f, %b)
+                           ^
+>>> inside-value
+define ptr @f(i32 %y) {
+x:
+  ret ptr blockaddress(@f, %y)
+}
+<<<
+3:28: error: referenced value is not a basic block
+  ret ptr blockaddress(@f, %y)
+                           ^
+>>> inside-value2
+define ptr @f() {
+x:
+  store ptr blockaddress(@f, %y), ptr null
+  %y = add i32 1, 2
+  ret ptr null
+}
+<<<
+4:3: error: instruction forward referenced with type 'label'
+  %y = add i32 1, 2
+  ^
+>>> inside-as
+define ptr @f() {
+  br label %x
+x:
+  store ptr addrspace(1) blockaddress(@f, %x), ptr null
+  ret ptr null
+}
+<<<
+4:26: error: constant expression type mismatch: got type 'ptr' but expected 'ptr addrspace(1)'
+  store ptr addrspace(1) blockaddress(@f, %x), ptr null
+                         ^
+>>> inside-int
+define i32 @f() {
+  br label %x
+x:
+  ret i32 blockaddress(@f, %x)
+}
+<<<
+4:11: error: constant expression type mismatch: got type 'ptr' but expected 'i32'
+  ret i32 blockaddress(@f, %x)
+          ^
+>>> inside-num
+define ptr @f() {
+  br label %1
+1:
+  ret ptr blockaddress(@f, %1)
+}
+<<<
+ok
+>>> inside-num-value
+define ptr @f() {
+  %1 = add i32 1, 2
+  br label %2
+2:
+  ret ptr blockaddress(@f, %1)
+}
+<<<
+5:28: error: referenced value is not a basic block
+  ret ptr blockaddress(@f, %1)
+                           ^
+>>> inside-first
+define ptr @f() {
+  store ptr blockaddress(@f, %x), ptr null
+  br label %x
+x:
+  ret ptr null
+}
+<<<
+ok
+>>> inside-other
+define ptr @g() {
+  ret ptr blockaddress(@f, %x)
+}
+define void @f() {
+x:
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+blockaddress may not be used with the entry block!
+label %x
+>>> inside-other-after
+define void @f() {
+x:
+  ret void
+}
+define ptr @g() {
+  ret ptr blockaddress(@f, %x)
+}
+<<<
+assembly parsed, but does not verify as correct!
+blockaddress may not be used with the entry block!
+label %x
+>>> prefix-self
+define void @f() prefix ptr blockaddress(@f, %x) {
+  br label %x
+x:
+  ret void
+}
+<<<
+ok
+>>> prefix-self-undef
+define void @f() prefix ptr blockaddress(@f, %y) {
+  br label %x
+x:
+  ret void
+}
+<<<
+1:46: error: use of undefined value '%y'
+define void @f() prefix ptr blockaddress(@f, %y) {
+                                             ^
+>>> global-num-fn
+@a = global ptr blockaddress(@0, %x)
+define void @0() {
+  br label %x
+x:
+  ret void
+}
+<<<
+ok
+>>> global-num-fn-undef
+@0 = global i32 1
+@a = global ptr blockaddress(@1, %x)
+<<<
+2:30: error: expected function name in blockaddress
+@a = global ptr blockaddress(@1, %x)
+                             ^
+>>> num-var
+@0 = global i32 1
+@a = global ptr blockaddress(@0, %x)
+<<<
+2:30: error: expected function name in blockaddress
+@a = global ptr blockaddress(@0, %x)
+                             ^
+>>> alias
+define void @f() {
+x:
+  ret void
+}
+@g = alias void (), ptr @f
+@a = global ptr blockaddress(@g, %x)
+<<<
+6:30: error: expected function name in blockaddress
+@a = global ptr blockaddress(@g, %x)
+                             ^
+>>> local-fn
+@a = global ptr blockaddress(%f, %x)
+<<<
+1:30: error: expected function name in blockaddress
+@a = global ptr blockaddress(%f, %x)
+                             ^
+>>> glob-label
+@a = global ptr blockaddress(@f, @x)
+<<<
+1:34: error: expected basic block name in blockaddress
+@a = global ptr blockaddress(@f, @x)
+                                 ^
+>>> label-kw
+@a = global ptr blockaddress(@f, label %x)
+<<<
+1:34: error: expected value token
+@a = global ptr blockaddress(@f, label %x)
+                                 ^
+>>> fwd-ref-fn
+@b = global ptr @f
+@a = global ptr blockaddress(@f, %x)
+define void @f() {
+x:
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+blockaddress may not be used with the entry block!
+label %x
+>>> fwd-ref-fn-undef
+@b = global ptr @f
+@a = global ptr blockaddress(@f, %x)
+<<<
+2:30: error: expected function name in blockaddress
+@a = global ptr blockaddress(@f, %x)
+                             ^
+>>> called-undef
+define void @g() {
+  call void @f()
+  ret void
+}
+@a = global ptr blockaddress(@f, %x)
+<<<
+5:30: error: expected function name in blockaddress
+@a = global ptr blockaddress(@f, %x)
+                             ^
+>>> noparen
+@a = global ptr blockaddress @f, %x
+<<<
+1:30: error: expected '(' in block address expression
+@a = global ptr blockaddress @f, %x
+                             ^
+>>> nocomma
+@a = global ptr blockaddress(@f %x)
+<<<
+1:33: error: expected comma in block address expression
+@a = global ptr blockaddress(@f %x)
+                                ^
+>>> noclose
+@a = global ptr blockaddress(@f, %x
+define void @f() {
+x:
+  ret void
+}
+<<<
+2:1: error: expected ')' in block address expression
+define void @f() {
+^
+>>> gep
+@a = global ptr getelementptr (i8, ptr blockaddress(@f, %x), i32 1)
+define void @f() {
+x:
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+blockaddress may not be used with the entry block!
+label %x
+>>> md
+define void @f() {
+  br label %x
+x:
+  ret void, !m !{ptr blockaddress(@f, %x)}
+}
+<<<
+ok
+>>> inst-as-default
+define void @f() {
+  br label %x
+x:
+  %a = ptrtoint ptr blockaddress(@g, %x) to i64
+  ret void
+}
+define void @g() {
+  br label %x
+x:
+  ret void
+}
+<<<
+ok
+>>> entry-label
+@a = global ptr blockaddress(@f, %x)
+define void @f() {
+x:
+  br label %y
+y:
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+blockaddress may not be used with the entry block!
+label %x

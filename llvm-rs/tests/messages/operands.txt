@@ -1,0 +1,4147 @@
+>>> add i32
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = add i32 %x, %x
+  ret void
+}
+<<<
+ok
+>>> add float
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = add float %z, %z
+  ret void
+}
+<<<
+5:12: error: invalid operand type for instruction
+  %y = add float %z, %z
+           ^
+>>> add ptr
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = add ptr %p, %p
+  ret void
+}
+<<<
+5:12: error: invalid operand type for instruction
+  %y = add ptr %p, %p
+           ^
+>>> add <2 x i32>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = add <2 x i32> %v, %v
+  ret void
+}
+<<<
+ok
+>>> add <2 x float>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = add <2 x float> undef, undef
+  ret void
+}
+<<<
+5:12: error: invalid operand type for instruction
+  %y = add <2 x float> undef, undef
+           ^
+>>> add <2 x ptr>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = add <2 x ptr> undef, undef
+  ret void
+}
+<<<
+5:12: error: invalid operand type for instruction
+  %y = add <2 x ptr> undef, undef
+           ^
+>>> add { i32 }
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = add { i32 } undef, undef
+  ret void
+}
+<<<
+5:12: error: invalid operand type for instruction
+  %y = add { i32 } undef, undef
+           ^
+>>> add [2 x i32]
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = add [2 x i32] undef, undef
+  ret void
+}
+<<<
+5:12: error: invalid operand type for instruction
+  %y = add [2 x i32] undef, undef
+           ^
+>>> add token
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = add token undef, undef
+  ret void
+}
+<<<
+5:12: error: invalid operand type for instruction
+  %y = add token undef, undef
+           ^
+>>> add label
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = add label %a, %a
+  ret void
+}
+<<<
+5:12: error: invalid operand type for instruction
+  %y = add label %a, %a
+           ^
+>>> add metadata
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = add metadata !0, !0
+  ret void
+}
+<<<
+5:21: error: expected value token
+  %y = add metadata !0, !0
+                    ^
+>>> add void
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = add void undef, undef
+  ret void
+}
+<<<
+5:12: error: void type only allowed for function results
+  %y = add void undef, undef
+           ^
+>>> add b8
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = add b8 undef, undef
+  ret void
+}
+<<<
+5:12: error: invalid operand type for instruction
+  %y = add b8 undef, undef
+           ^
+>>> add <2 x b8>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = add <2 x b8> undef, undef
+  ret void
+}
+<<<
+5:12: error: invalid operand type for instruction
+  %y = add <2 x b8> undef, undef
+           ^
+>>> add void ()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = add void () undef, undef
+  ret void
+}
+<<<
+5:20: error: functions are not values, refer to them as pointers
+  %y = add void () undef, undef
+                   ^
+>>> add target("spirv.X")
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = add target("spirv.X") undef, undef
+  ret void
+}
+<<<
+5:12: error: invalid operand type for instruction
+  %y = add target("spirv.X") undef, undef
+           ^
+>>> add <vscale x 2 x i8>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = add <vscale x 2 x i8> undef, undef
+  ret void
+}
+<<<
+ok
+>>> add <vscale x 2 x half>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = add <vscale x 2 x half> undef, undef
+  ret void
+}
+<<<
+5:12: error: invalid operand type for instruction
+  %y = add <vscale x 2 x half> undef, undef
+           ^
+>>> fadd i32
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fadd i32 %x, %x
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = fadd i32 %x, %x
+            ^
+>>> fadd float
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fadd float %z, %z
+  ret void
+}
+<<<
+ok
+>>> fadd ptr
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fadd ptr %p, %p
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = fadd ptr %p, %p
+            ^
+>>> fadd <2 x i32>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fadd <2 x i32> %v, %v
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = fadd <2 x i32> %v, %v
+            ^
+>>> fadd <2 x float>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fadd <2 x float> undef, undef
+  ret void
+}
+<<<
+ok
+>>> fadd <2 x ptr>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fadd <2 x ptr> undef, undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = fadd <2 x ptr> undef, undef
+            ^
+>>> fadd { i32 }
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fadd { i32 } undef, undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = fadd { i32 } undef, undef
+            ^
+>>> fadd [2 x i32]
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fadd [2 x i32] undef, undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = fadd [2 x i32] undef, undef
+            ^
+>>> fadd token
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fadd token undef, undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = fadd token undef, undef
+            ^
+>>> fadd label
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fadd label %a, %a
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = fadd label %a, %a
+            ^
+>>> fadd metadata
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fadd metadata !0, !0
+  ret void
+}
+<<<
+5:22: error: expected value token
+  %y = fadd metadata !0, !0
+                     ^
+>>> fadd void
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fadd void undef, undef
+  ret void
+}
+<<<
+5:13: error: void type only allowed for function results
+  %y = fadd void undef, undef
+            ^
+>>> fadd b8
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fadd b8 undef, undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = fadd b8 undef, undef
+            ^
+>>> fadd <2 x b8>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fadd <2 x b8> undef, undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = fadd <2 x b8> undef, undef
+            ^
+>>> fadd void ()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fadd void () undef, undef
+  ret void
+}
+<<<
+5:21: error: functions are not values, refer to them as pointers
+  %y = fadd void () undef, undef
+                    ^
+>>> fadd target("spirv.X")
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fadd target("spirv.X") undef, undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = fadd target("spirv.X") undef, undef
+            ^
+>>> fadd <vscale x 2 x i8>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fadd <vscale x 2 x i8> undef, undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = fadd <vscale x 2 x i8> undef, undef
+            ^
+>>> fadd <vscale x 2 x half>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fadd <vscale x 2 x half> undef, undef
+  ret void
+}
+<<<
+ok
+>>> shl i32
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = shl i32 %x, %x
+  ret void
+}
+<<<
+ok
+>>> shl float
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = shl float %z, %z
+  ret void
+}
+<<<
+5:12: error: invalid operand type for instruction
+  %y = shl float %z, %z
+           ^
+>>> shl ptr
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = shl ptr %p, %p
+  ret void
+}
+<<<
+5:12: error: invalid operand type for instruction
+  %y = shl ptr %p, %p
+           ^
+>>> shl <2 x i32>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = shl <2 x i32> %v, %v
+  ret void
+}
+<<<
+ok
+>>> shl <2 x float>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = shl <2 x float> undef, undef
+  ret void
+}
+<<<
+5:12: error: invalid operand type for instruction
+  %y = shl <2 x float> undef, undef
+           ^
+>>> shl <2 x ptr>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = shl <2 x ptr> undef, undef
+  ret void
+}
+<<<
+5:12: error: invalid operand type for instruction
+  %y = shl <2 x ptr> undef, undef
+           ^
+>>> shl { i32 }
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = shl { i32 } undef, undef
+  ret void
+}
+<<<
+5:12: error: invalid operand type for instruction
+  %y = shl { i32 } undef, undef
+           ^
+>>> shl [2 x i32]
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = shl [2 x i32] undef, undef
+  ret void
+}
+<<<
+5:12: error: invalid operand type for instruction
+  %y = shl [2 x i32] undef, undef
+           ^
+>>> shl token
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = shl token undef, undef
+  ret void
+}
+<<<
+5:12: error: invalid operand type for instruction
+  %y = shl token undef, undef
+           ^
+>>> shl label
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = shl label %a, %a
+  ret void
+}
+<<<
+5:12: error: invalid operand type for instruction
+  %y = shl label %a, %a
+           ^
+>>> shl metadata
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = shl metadata !0, !0
+  ret void
+}
+<<<
+5:21: error: expected value token
+  %y = shl metadata !0, !0
+                    ^
+>>> shl void
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = shl void undef, undef
+  ret void
+}
+<<<
+5:12: error: void type only allowed for function results
+  %y = shl void undef, undef
+           ^
+>>> shl b8
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = shl b8 undef, undef
+  ret void
+}
+<<<
+5:12: error: invalid operand type for instruction
+  %y = shl b8 undef, undef
+           ^
+>>> shl <2 x b8>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = shl <2 x b8> undef, undef
+  ret void
+}
+<<<
+5:12: error: invalid operand type for instruction
+  %y = shl <2 x b8> undef, undef
+           ^
+>>> shl void ()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = shl void () undef, undef
+  ret void
+}
+<<<
+5:20: error: functions are not values, refer to them as pointers
+  %y = shl void () undef, undef
+                   ^
+>>> shl target("spirv.X")
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = shl target("spirv.X") undef, undef
+  ret void
+}
+<<<
+5:12: error: invalid operand type for instruction
+  %y = shl target("spirv.X") undef, undef
+           ^
+>>> shl <vscale x 2 x i8>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = shl <vscale x 2 x i8> undef, undef
+  ret void
+}
+<<<
+ok
+>>> shl <vscale x 2 x half>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = shl <vscale x 2 x half> undef, undef
+  ret void
+}
+<<<
+5:12: error: invalid operand type for instruction
+  %y = shl <vscale x 2 x half> undef, undef
+           ^
+>>> and i32
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = and i32 %x, %x
+  ret void
+}
+<<<
+ok
+>>> and float
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = and float %z, %z
+  ret void
+}
+<<<
+5:12: error: instruction requires integer or integer vector operands
+  %y = and float %z, %z
+           ^
+>>> and ptr
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = and ptr %p, %p
+  ret void
+}
+<<<
+5:12: error: instruction requires integer or integer vector operands
+  %y = and ptr %p, %p
+           ^
+>>> and <2 x i32>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = and <2 x i32> %v, %v
+  ret void
+}
+<<<
+ok
+>>> and <2 x float>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = and <2 x float> undef, undef
+  ret void
+}
+<<<
+5:12: error: instruction requires integer or integer vector operands
+  %y = and <2 x float> undef, undef
+           ^
+>>> and <2 x ptr>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = and <2 x ptr> undef, undef
+  ret void
+}
+<<<
+5:12: error: instruction requires integer or integer vector operands
+  %y = and <2 x ptr> undef, undef
+           ^
+>>> and { i32 }
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = and { i32 } undef, undef
+  ret void
+}
+<<<
+5:12: error: instruction requires integer or integer vector operands
+  %y = and { i32 } undef, undef
+           ^
+>>> and [2 x i32]
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = and [2 x i32] undef, undef
+  ret void
+}
+<<<
+5:12: error: instruction requires integer or integer vector operands
+  %y = and [2 x i32] undef, undef
+           ^
+>>> and token
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = and token undef, undef
+  ret void
+}
+<<<
+5:12: error: instruction requires integer or integer vector operands
+  %y = and token undef, undef
+           ^
+>>> and label
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = and label %a, %a
+  ret void
+}
+<<<
+5:12: error: instruction requires integer or integer vector operands
+  %y = and label %a, %a
+           ^
+>>> and metadata
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = and metadata !0, !0
+  ret void
+}
+<<<
+5:21: error: expected value token
+  %y = and metadata !0, !0
+                    ^
+>>> and void
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = and void undef, undef
+  ret void
+}
+<<<
+5:12: error: void type only allowed for function results
+  %y = and void undef, undef
+           ^
+>>> and b8
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = and b8 undef, undef
+  ret void
+}
+<<<
+5:12: error: instruction requires integer or integer vector operands
+  %y = and b8 undef, undef
+           ^
+>>> and <2 x b8>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = and <2 x b8> undef, undef
+  ret void
+}
+<<<
+5:12: error: instruction requires integer or integer vector operands
+  %y = and <2 x b8> undef, undef
+           ^
+>>> and void ()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = and void () undef, undef
+  ret void
+}
+<<<
+5:20: error: functions are not values, refer to them as pointers
+  %y = and void () undef, undef
+                   ^
+>>> and target("spirv.X")
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = and target("spirv.X") undef, undef
+  ret void
+}
+<<<
+5:12: error: instruction requires integer or integer vector operands
+  %y = and target("spirv.X") undef, undef
+           ^
+>>> and <vscale x 2 x i8>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = and <vscale x 2 x i8> undef, undef
+  ret void
+}
+<<<
+ok
+>>> and <vscale x 2 x half>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = and <vscale x 2 x half> undef, undef
+  ret void
+}
+<<<
+5:12: error: instruction requires integer or integer vector operands
+  %y = and <vscale x 2 x half> undef, undef
+           ^
+>>> or i32
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = or i32 %x, %x
+  ret void
+}
+<<<
+ok
+>>> or float
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = or float %z, %z
+  ret void
+}
+<<<
+5:11: error: instruction requires integer or integer vector operands
+  %y = or float %z, %z
+          ^
+>>> or ptr
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = or ptr %p, %p
+  ret void
+}
+<<<
+5:11: error: instruction requires integer or integer vector operands
+  %y = or ptr %p, %p
+          ^
+>>> or <2 x i32>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = or <2 x i32> %v, %v
+  ret void
+}
+<<<
+ok
+>>> or <2 x float>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = or <2 x float> undef, undef
+  ret void
+}
+<<<
+5:11: error: instruction requires integer or integer vector operands
+  %y = or <2 x float> undef, undef
+          ^
+>>> or <2 x ptr>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = or <2 x ptr> undef, undef
+  ret void
+}
+<<<
+5:11: error: instruction requires integer or integer vector operands
+  %y = or <2 x ptr> undef, undef
+          ^
+>>> or { i32 }
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = or { i32 } undef, undef
+  ret void
+}
+<<<
+5:11: error: instruction requires integer or integer vector operands
+  %y = or { i32 } undef, undef
+          ^
+>>> or [2 x i32]
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = or [2 x i32] undef, undef
+  ret void
+}
+<<<
+5:11: error: instruction requires integer or integer vector operands
+  %y = or [2 x i32] undef, undef
+          ^
+>>> or token
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = or token undef, undef
+  ret void
+}
+<<<
+5:11: error: instruction requires integer or integer vector operands
+  %y = or token undef, undef
+          ^
+>>> or label
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = or label %a, %a
+  ret void
+}
+<<<
+5:11: error: instruction requires integer or integer vector operands
+  %y = or label %a, %a
+          ^
+>>> or metadata
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = or metadata !0, !0
+  ret void
+}
+<<<
+5:20: error: expected value token
+  %y = or metadata !0, !0
+                   ^
+>>> or void
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = or void undef, undef
+  ret void
+}
+<<<
+5:11: error: void type only allowed for function results
+  %y = or void undef, undef
+          ^
+>>> or b8
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = or b8 undef, undef
+  ret void
+}
+<<<
+5:11: error: instruction requires integer or integer vector operands
+  %y = or b8 undef, undef
+          ^
+>>> or <2 x b8>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = or <2 x b8> undef, undef
+  ret void
+}
+<<<
+5:11: error: instruction requires integer or integer vector operands
+  %y = or <2 x b8> undef, undef
+          ^
+>>> or void ()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = or void () undef, undef
+  ret void
+}
+<<<
+5:19: error: functions are not values, refer to them as pointers
+  %y = or void () undef, undef
+                  ^
+>>> or target("spirv.X")
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = or target("spirv.X") undef, undef
+  ret void
+}
+<<<
+5:11: error: instruction requires integer or integer vector operands
+  %y = or target("spirv.X") undef, undef
+          ^
+>>> or <vscale x 2 x i8>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = or <vscale x 2 x i8> undef, undef
+  ret void
+}
+<<<
+ok
+>>> or <vscale x 2 x half>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = or <vscale x 2 x half> undef, undef
+  ret void
+}
+<<<
+5:11: error: instruction requires integer or integer vector operands
+  %y = or <vscale x 2 x half> undef, undef
+          ^
+>>> xor i32
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = xor i32 %x, %x
+  ret void
+}
+<<<
+ok
+>>> xor float
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = xor float %z, %z
+  ret void
+}
+<<<
+5:12: error: instruction requires integer or integer vector operands
+  %y = xor float %z, %z
+           ^
+>>> xor ptr
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = xor ptr %p, %p
+  ret void
+}
+<<<
+5:12: error: instruction requires integer or integer vector operands
+  %y = xor ptr %p, %p
+           ^
+>>> xor <2 x i32>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = xor <2 x i32> %v, %v
+  ret void
+}
+<<<
+ok
+>>> xor <2 x float>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = xor <2 x float> undef, undef
+  ret void
+}
+<<<
+5:12: error: instruction requires integer or integer vector operands
+  %y = xor <2 x float> undef, undef
+           ^
+>>> xor <2 x ptr>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = xor <2 x ptr> undef, undef
+  ret void
+}
+<<<
+5:12: error: instruction requires integer or integer vector operands
+  %y = xor <2 x ptr> undef, undef
+           ^
+>>> xor { i32 }
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = xor { i32 } undef, undef
+  ret void
+}
+<<<
+5:12: error: instruction requires integer or integer vector operands
+  %y = xor { i32 } undef, undef
+           ^
+>>> xor [2 x i32]
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = xor [2 x i32] undef, undef
+  ret void
+}
+<<<
+5:12: error: instruction requires integer or integer vector operands
+  %y = xor [2 x i32] undef, undef
+           ^
+>>> xor token
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = xor token undef, undef
+  ret void
+}
+<<<
+5:12: error: instruction requires integer or integer vector operands
+  %y = xor token undef, undef
+           ^
+>>> xor label
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = xor label %a, %a
+  ret void
+}
+<<<
+5:12: error: instruction requires integer or integer vector operands
+  %y = xor label %a, %a
+           ^
+>>> xor metadata
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = xor metadata !0, !0
+  ret void
+}
+<<<
+5:21: error: expected value token
+  %y = xor metadata !0, !0
+                    ^
+>>> xor void
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = xor void undef, undef
+  ret void
+}
+<<<
+5:12: error: void type only allowed for function results
+  %y = xor void undef, undef
+           ^
+>>> xor b8
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = xor b8 undef, undef
+  ret void
+}
+<<<
+5:12: error: instruction requires integer or integer vector operands
+  %y = xor b8 undef, undef
+           ^
+>>> xor <2 x b8>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = xor <2 x b8> undef, undef
+  ret void
+}
+<<<
+5:12: error: instruction requires integer or integer vector operands
+  %y = xor <2 x b8> undef, undef
+           ^
+>>> xor void ()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = xor void () undef, undef
+  ret void
+}
+<<<
+5:20: error: functions are not values, refer to them as pointers
+  %y = xor void () undef, undef
+                   ^
+>>> xor target("spirv.X")
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = xor target("spirv.X") undef, undef
+  ret void
+}
+<<<
+5:12: error: instruction requires integer or integer vector operands
+  %y = xor target("spirv.X") undef, undef
+           ^
+>>> xor <vscale x 2 x i8>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = xor <vscale x 2 x i8> undef, undef
+  ret void
+}
+<<<
+ok
+>>> xor <vscale x 2 x half>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = xor <vscale x 2 x half> undef, undef
+  ret void
+}
+<<<
+5:12: error: instruction requires integer or integer vector operands
+  %y = xor <vscale x 2 x half> undef, undef
+           ^
+>>> udiv i32
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = udiv i32 %x, %x
+  ret void
+}
+<<<
+ok
+>>> udiv float
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = udiv float %z, %z
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = udiv float %z, %z
+            ^
+>>> udiv ptr
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = udiv ptr %p, %p
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = udiv ptr %p, %p
+            ^
+>>> udiv <2 x i32>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = udiv <2 x i32> %v, %v
+  ret void
+}
+<<<
+ok
+>>> udiv <2 x float>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = udiv <2 x float> undef, undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = udiv <2 x float> undef, undef
+            ^
+>>> udiv <2 x ptr>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = udiv <2 x ptr> undef, undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = udiv <2 x ptr> undef, undef
+            ^
+>>> udiv { i32 }
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = udiv { i32 } undef, undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = udiv { i32 } undef, undef
+            ^
+>>> udiv [2 x i32]
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = udiv [2 x i32] undef, undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = udiv [2 x i32] undef, undef
+            ^
+>>> udiv token
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = udiv token undef, undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = udiv token undef, undef
+            ^
+>>> udiv label
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = udiv label %a, %a
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = udiv label %a, %a
+            ^
+>>> udiv metadata
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = udiv metadata !0, !0
+  ret void
+}
+<<<
+5:22: error: expected value token
+  %y = udiv metadata !0, !0
+                     ^
+>>> udiv void
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = udiv void undef, undef
+  ret void
+}
+<<<
+5:13: error: void type only allowed for function results
+  %y = udiv void undef, undef
+            ^
+>>> udiv b8
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = udiv b8 undef, undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = udiv b8 undef, undef
+            ^
+>>> udiv <2 x b8>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = udiv <2 x b8> undef, undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = udiv <2 x b8> undef, undef
+            ^
+>>> udiv void ()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = udiv void () undef, undef
+  ret void
+}
+<<<
+5:21: error: functions are not values, refer to them as pointers
+  %y = udiv void () undef, undef
+                    ^
+>>> udiv target("spirv.X")
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = udiv target("spirv.X") undef, undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = udiv target("spirv.X") undef, undef
+            ^
+>>> udiv <vscale x 2 x i8>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = udiv <vscale x 2 x i8> undef, undef
+  ret void
+}
+<<<
+ok
+>>> udiv <vscale x 2 x half>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = udiv <vscale x 2 x half> undef, undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = udiv <vscale x 2 x half> undef, undef
+            ^
+>>> frem i32
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = frem i32 %x, %x
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = frem i32 %x, %x
+            ^
+>>> frem float
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = frem float %z, %z
+  ret void
+}
+<<<
+ok
+>>> frem ptr
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = frem ptr %p, %p
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = frem ptr %p, %p
+            ^
+>>> frem <2 x i32>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = frem <2 x i32> %v, %v
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = frem <2 x i32> %v, %v
+            ^
+>>> frem <2 x float>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = frem <2 x float> undef, undef
+  ret void
+}
+<<<
+ok
+>>> frem <2 x ptr>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = frem <2 x ptr> undef, undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = frem <2 x ptr> undef, undef
+            ^
+>>> frem { i32 }
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = frem { i32 } undef, undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = frem { i32 } undef, undef
+            ^
+>>> frem [2 x i32]
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = frem [2 x i32] undef, undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = frem [2 x i32] undef, undef
+            ^
+>>> frem token
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = frem token undef, undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = frem token undef, undef
+            ^
+>>> frem label
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = frem label %a, %a
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = frem label %a, %a
+            ^
+>>> frem metadata
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = frem metadata !0, !0
+  ret void
+}
+<<<
+5:22: error: expected value token
+  %y = frem metadata !0, !0
+                     ^
+>>> frem void
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = frem void undef, undef
+  ret void
+}
+<<<
+5:13: error: void type only allowed for function results
+  %y = frem void undef, undef
+            ^
+>>> frem b8
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = frem b8 undef, undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = frem b8 undef, undef
+            ^
+>>> frem <2 x b8>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = frem <2 x b8> undef, undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = frem <2 x b8> undef, undef
+            ^
+>>> frem void ()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = frem void () undef, undef
+  ret void
+}
+<<<
+5:21: error: functions are not values, refer to them as pointers
+  %y = frem void () undef, undef
+                    ^
+>>> frem target("spirv.X")
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = frem target("spirv.X") undef, undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = frem target("spirv.X") undef, undef
+            ^
+>>> frem <vscale x 2 x i8>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = frem <vscale x 2 x i8> undef, undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = frem <vscale x 2 x i8> undef, undef
+            ^
+>>> frem <vscale x 2 x half>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = frem <vscale x 2 x half> undef, undef
+  ret void
+}
+<<<
+ok
+>>> fneg i32
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fneg i32 %x
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = fneg i32 %x
+            ^
+>>> fneg float
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fneg float %z
+  ret void
+}
+<<<
+ok
+>>> fneg ptr
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fneg ptr %p
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = fneg ptr %p
+            ^
+>>> fneg <2 x i32>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fneg <2 x i32> %v
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = fneg <2 x i32> %v
+            ^
+>>> fneg <2 x float>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fneg <2 x float> undef
+  ret void
+}
+<<<
+ok
+>>> fneg <2 x ptr>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fneg <2 x ptr> undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = fneg <2 x ptr> undef
+            ^
+>>> fneg { i32 }
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fneg { i32 } undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = fneg { i32 } undef
+            ^
+>>> fneg [2 x i32]
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fneg [2 x i32] undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = fneg [2 x i32] undef
+            ^
+>>> fneg token
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fneg token undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = fneg token undef
+            ^
+>>> fneg label
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fneg label %a
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = fneg label %a
+            ^
+>>> fneg metadata
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fneg metadata !0
+  ret void
+}
+<<<
+5:22: error: expected value token
+  %y = fneg metadata !0
+                     ^
+>>> fneg void
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fneg void undef
+  ret void
+}
+<<<
+5:13: error: void type only allowed for function results
+  %y = fneg void undef
+            ^
+>>> fneg b8
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fneg b8 undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = fneg b8 undef
+            ^
+>>> fneg <2 x b8>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fneg <2 x b8> undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = fneg <2 x b8> undef
+            ^
+>>> fneg void ()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fneg void () undef
+  ret void
+}
+<<<
+5:21: error: functions are not values, refer to them as pointers
+  %y = fneg void () undef
+                    ^
+>>> fneg target("spirv.X")
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fneg target("spirv.X") undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = fneg target("spirv.X") undef
+            ^
+>>> fneg <vscale x 2 x i8>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fneg <vscale x 2 x i8> undef
+  ret void
+}
+<<<
+5:13: error: invalid operand type for instruction
+  %y = fneg <vscale x 2 x i8> undef
+            ^
+>>> fneg <vscale x 2 x half>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fneg <vscale x 2 x half> undef
+  ret void
+}
+<<<
+ok
+>>> icmp eq i32
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = icmp eq i32 %x, %x
+  ret void
+}
+<<<
+ok
+>>> icmp eq float
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = icmp eq float %z, %z
+  ret void
+}
+<<<
+5:16: error: icmp requires integer operands
+  %y = icmp eq float %z, %z
+               ^
+>>> icmp eq ptr
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = icmp eq ptr %p, %p
+  ret void
+}
+<<<
+ok
+>>> icmp eq <2 x i32>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = icmp eq <2 x i32> %v, %v
+  ret void
+}
+<<<
+ok
+>>> icmp eq <2 x float>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = icmp eq <2 x float> undef, undef
+  ret void
+}
+<<<
+5:16: error: icmp requires integer operands
+  %y = icmp eq <2 x float> undef, undef
+               ^
+>>> icmp eq <2 x ptr>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = icmp eq <2 x ptr> undef, undef
+  ret void
+}
+<<<
+ok
+>>> icmp eq { i32 }
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = icmp eq { i32 } undef, undef
+  ret void
+}
+<<<
+5:16: error: icmp requires integer operands
+  %y = icmp eq { i32 } undef, undef
+               ^
+>>> icmp eq [2 x i32]
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = icmp eq [2 x i32] undef, undef
+  ret void
+}
+<<<
+5:16: error: icmp requires integer operands
+  %y = icmp eq [2 x i32] undef, undef
+               ^
+>>> icmp eq token
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = icmp eq token undef, undef
+  ret void
+}
+<<<
+5:16: error: icmp requires integer operands
+  %y = icmp eq token undef, undef
+               ^
+>>> icmp eq label
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = icmp eq label %a, %a
+  ret void
+}
+<<<
+5:16: error: icmp requires integer operands
+  %y = icmp eq label %a, %a
+               ^
+>>> icmp eq metadata
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = icmp eq metadata !0, !0
+  ret void
+}
+<<<
+5:25: error: expected value token
+  %y = icmp eq metadata !0, !0
+                        ^
+>>> icmp eq void
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = icmp eq void undef, undef
+  ret void
+}
+<<<
+5:16: error: void type only allowed for function results
+  %y = icmp eq void undef, undef
+               ^
+>>> icmp eq b8
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = icmp eq b8 undef, undef
+  ret void
+}
+<<<
+5:16: error: icmp requires integer operands
+  %y = icmp eq b8 undef, undef
+               ^
+>>> icmp eq <2 x b8>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = icmp eq <2 x b8> undef, undef
+  ret void
+}
+<<<
+5:16: error: icmp requires integer operands
+  %y = icmp eq <2 x b8> undef, undef
+               ^
+>>> icmp eq void ()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = icmp eq void () undef, undef
+  ret void
+}
+<<<
+5:24: error: functions are not values, refer to them as pointers
+  %y = icmp eq void () undef, undef
+                       ^
+>>> icmp eq target("spirv.X")
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = icmp eq target("spirv.X") undef, undef
+  ret void
+}
+<<<
+5:16: error: icmp requires integer operands
+  %y = icmp eq target("spirv.X") undef, undef
+               ^
+>>> icmp eq <vscale x 2 x i8>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = icmp eq <vscale x 2 x i8> undef, undef
+  ret void
+}
+<<<
+ok
+>>> icmp eq <vscale x 2 x half>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = icmp eq <vscale x 2 x half> undef, undef
+  ret void
+}
+<<<
+5:16: error: icmp requires integer operands
+  %y = icmp eq <vscale x 2 x half> undef, undef
+               ^
+>>> fcmp oeq i32
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fcmp oeq i32 %x, %x
+  ret void
+}
+<<<
+5:17: error: fcmp requires floating point operands
+  %y = fcmp oeq i32 %x, %x
+                ^
+>>> fcmp oeq float
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fcmp oeq float %z, %z
+  ret void
+}
+<<<
+ok
+>>> fcmp oeq ptr
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fcmp oeq ptr %p, %p
+  ret void
+}
+<<<
+5:17: error: fcmp requires floating point operands
+  %y = fcmp oeq ptr %p, %p
+                ^
+>>> fcmp oeq <2 x i32>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fcmp oeq <2 x i32> %v, %v
+  ret void
+}
+<<<
+5:17: error: fcmp requires floating point operands
+  %y = fcmp oeq <2 x i32> %v, %v
+                ^
+>>> fcmp oeq <2 x float>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fcmp oeq <2 x float> undef, undef
+  ret void
+}
+<<<
+ok
+>>> fcmp oeq <2 x ptr>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fcmp oeq <2 x ptr> undef, undef
+  ret void
+}
+<<<
+5:17: error: fcmp requires floating point operands
+  %y = fcmp oeq <2 x ptr> undef, undef
+                ^
+>>> fcmp oeq { i32 }
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fcmp oeq { i32 } undef, undef
+  ret void
+}
+<<<
+5:17: error: fcmp requires floating point operands
+  %y = fcmp oeq { i32 } undef, undef
+                ^
+>>> fcmp oeq [2 x i32]
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fcmp oeq [2 x i32] undef, undef
+  ret void
+}
+<<<
+5:17: error: fcmp requires floating point operands
+  %y = fcmp oeq [2 x i32] undef, undef
+                ^
+>>> fcmp oeq token
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fcmp oeq token undef, undef
+  ret void
+}
+<<<
+5:17: error: fcmp requires floating point operands
+  %y = fcmp oeq token undef, undef
+                ^
+>>> fcmp oeq label
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fcmp oeq label %a, %a
+  ret void
+}
+<<<
+5:17: error: fcmp requires floating point operands
+  %y = fcmp oeq label %a, %a
+                ^
+>>> fcmp oeq metadata
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fcmp oeq metadata !0, !0
+  ret void
+}
+<<<
+5:26: error: expected value token
+  %y = fcmp oeq metadata !0, !0
+                         ^
+>>> fcmp oeq void
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fcmp oeq void undef, undef
+  ret void
+}
+<<<
+5:17: error: void type only allowed for function results
+  %y = fcmp oeq void undef, undef
+                ^
+>>> fcmp oeq b8
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fcmp oeq b8 undef, undef
+  ret void
+}
+<<<
+5:17: error: fcmp requires floating point operands
+  %y = fcmp oeq b8 undef, undef
+                ^
+>>> fcmp oeq <2 x b8>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fcmp oeq <2 x b8> undef, undef
+  ret void
+}
+<<<
+5:17: error: fcmp requires floating point operands
+  %y = fcmp oeq <2 x b8> undef, undef
+                ^
+>>> fcmp oeq void ()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fcmp oeq void () undef, undef
+  ret void
+}
+<<<
+5:25: error: functions are not values, refer to them as pointers
+  %y = fcmp oeq void () undef, undef
+                        ^
+>>> fcmp oeq target("spirv.X")
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fcmp oeq target("spirv.X") undef, undef
+  ret void
+}
+<<<
+5:17: error: fcmp requires floating point operands
+  %y = fcmp oeq target("spirv.X") undef, undef
+                ^
+>>> fcmp oeq <vscale x 2 x i8>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fcmp oeq <vscale x 2 x i8> undef, undef
+  ret void
+}
+<<<
+5:17: error: fcmp requires floating point operands
+  %y = fcmp oeq <vscale x 2 x i8> undef, undef
+                ^
+>>> fcmp oeq <vscale x 2 x half>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = fcmp oeq <vscale x 2 x half> undef, undef
+  ret void
+}
+<<<
+ok
+>>> freeze i32
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = freeze i32 %x
+  ret void
+}
+<<<
+ok
+>>> freeze float
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = freeze float %z
+  ret void
+}
+<<<
+ok
+>>> freeze ptr
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = freeze ptr %p
+  ret void
+}
+<<<
+ok
+>>> freeze <2 x i32>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = freeze <2 x i32> %v
+  ret void
+}
+<<<
+ok
+>>> freeze <2 x float>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = freeze <2 x float> undef
+  ret void
+}
+<<<
+ok
+>>> freeze <2 x ptr>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = freeze <2 x ptr> undef
+  ret void
+}
+<<<
+ok
+>>> freeze { i32 }
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = freeze { i32 } undef
+  ret void
+}
+<<<
+ok
+>>> freeze [2 x i32]
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = freeze [2 x i32] undef
+  ret void
+}
+<<<
+ok
+>>> freeze token
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = freeze token undef
+  ret void
+}
+<<<
+ok
+>>> freeze metadata
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = freeze metadata !0
+  ret void
+}
+<<<
+5:24: error: expected value token
+  %y = freeze metadata !0
+                       ^
+>>> freeze void
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = freeze void undef
+  ret void
+}
+<<<
+5:15: error: void type only allowed for function results
+  %y = freeze void undef
+              ^
+>>> freeze b8
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = freeze b8 undef
+  ret void
+}
+<<<
+ok
+>>> freeze <2 x b8>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = freeze <2 x b8> undef
+  ret void
+}
+<<<
+ok
+>>> freeze void ()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = freeze void () undef
+  ret void
+}
+<<<
+5:23: error: functions are not values, refer to them as pointers
+  %y = freeze void () undef
+                      ^
+>>> freeze target("spirv.X")
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = freeze target("spirv.X") undef
+  ret void
+}
+<<<
+ok
+>>> freeze <vscale x 2 x i8>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = freeze <vscale x 2 x i8> undef
+  ret void
+}
+<<<
+ok
+>>> freeze <vscale x 2 x half>
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = freeze <vscale x 2 x half> undef
+  ret void
+}
+<<<
+ok
+>>> v0
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = alloca void
+  ret void
+}
+<<<
+7:15: error: void type only allowed for function results
+  %y = alloca void
+              ^
+>>> v1
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = alloca i32, void undef
+  ret void
+}
+<<<
+7:20: error: void type only allowed for function results
+  %y = alloca i32, void undef
+                   ^
+>>> v2
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = load void, ptr %p
+  ret void
+}
+<<<
+7:13: error: void type only allowed for function results
+  %y = load void, ptr %p
+            ^
+>>> v3
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = load i32, void undef
+  ret void
+}
+<<<
+7:18: error: void type only allowed for function results
+  %y = load i32, void undef
+                 ^
+>>> v4
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  store void undef, ptr %p
+  ret void
+}
+<<<
+7:9: error: void type only allowed for function results
+  store void undef, ptr %p
+        ^
+>>> v5
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  store i32 %x, void undef
+  ret void
+}
+<<<
+7:17: error: void type only allowed for function results
+  store i32 %x, void undef
+                ^
+>>> v6
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = atomicrmw add void undef, i32 1 monotonic
+  ret void
+}
+<<<
+7:22: error: void type only allowed for function results
+  %y = atomicrmw add void undef, i32 1 monotonic
+                     ^
+>>> v7
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = atomicrmw add ptr %p, void undef monotonic
+  ret void
+}
+<<<
+7:30: error: void type only allowed for function results
+  %y = atomicrmw add ptr %p, void undef monotonic
+                             ^
+>>> v8
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = cmpxchg void undef, i32 1, i32 1 monotonic monotonic
+  ret void
+}
+<<<
+7:16: error: void type only allowed for function results
+  %y = cmpxchg void undef, i32 1, i32 1 monotonic monotonic
+               ^
+>>> v9
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = cmpxchg ptr %p, void 1, i32 1 monotonic monotonic
+  ret void
+}
+<<<
+7:24: error: void type only allowed for function results
+  %y = cmpxchg ptr %p, void 1, i32 1 monotonic monotonic
+                       ^
+>>> v10
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = cmpxchg ptr %p, i32 1, void 1 monotonic monotonic
+  ret void
+}
+<<<
+7:31: error: void type only allowed for function results
+  %y = cmpxchg ptr %p, i32 1, void 1 monotonic monotonic
+                              ^
+>>> v11
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = getelementptr void, ptr %p, i32 1
+  ret void
+}
+<<<
+7:22: error: void type only allowed for function results
+  %y = getelementptr void, ptr %p, i32 1
+                     ^
+>>> v12
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = getelementptr i32, void undef, i32 1
+  ret void
+}
+<<<
+7:27: error: void type only allowed for function results
+  %y = getelementptr i32, void undef, i32 1
+                          ^
+>>> v13
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = getelementptr i32, ptr %p, void undef
+  ret void
+}
+<<<
+7:35: error: void type only allowed for function results
+  %y = getelementptr i32, ptr %p, void undef
+                                  ^
+>>> v14
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  resume void undef
+  ret void
+}
+<<<
+7:10: error: void type only allowed for function results
+  resume void undef
+         ^
+>>> v15
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = phi void [ undef, %entry ]
+  ret void
+}
+<<<
+7:12: error: void type only allowed for function results
+  %y = phi void [ undef, %entry ]
+           ^
+>>> v16
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = select void undef, i32 1, i32 1
+  ret void
+}
+<<<
+7:15: error: void type only allowed for function results
+  %y = select void undef, i32 1, i32 1
+              ^
+>>> v17
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = select i1 %c, void undef, void undef
+  ret void
+}
+<<<
+7:22: error: void type only allowed for function results
+  %y = select i1 %c, void undef, void undef
+                     ^
+>>> v18
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = select i1 %c, i32 1, void undef
+  ret void
+}
+<<<
+7:29: error: void type only allowed for function results
+  %y = select i1 %c, i32 1, void undef
+                            ^
+>>> v19
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  switch void undef, label %a [ ]
+  ret void
+}
+<<<
+7:10: error: void type only allowed for function results
+  switch void undef, label %a [ ]
+         ^
+>>> v20
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  switch i32 1, void %a [ ]
+  ret void
+}
+<<<
+7:17: error: void type only allowed for function results
+  switch i32 1, void %a [ ]
+                ^
+>>> v21
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  switch i32 1, label %a [ void 1, label %a ]
+  ret void
+}
+<<<
+7:28: error: void type only allowed for function results
+  switch i32 1, label %a [ void 1, label %a ]
+                           ^
+>>> v22
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  switch i32 1, label %a [ i32 1, void %a ]
+  ret void
+}
+<<<
+7:35: error: void type only allowed for function results
+  switch i32 1, label %a [ i32 1, void %a ]
+                                  ^
+>>> v23
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = extractvalue void undef, 0
+  ret void
+}
+<<<
+7:21: error: void type only allowed for function results
+  %y = extractvalue void undef, 0
+                    ^
+>>> v24
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = insertvalue void undef, i32 1, 0
+  ret void
+}
+<<<
+7:20: error: void type only allowed for function results
+  %y = insertvalue void undef, i32 1, 0
+                   ^
+>>> v25
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = insertvalue { i32 } undef, void undef, 0
+  ret void
+}
+<<<
+7:35: error: void type only allowed for function results
+  %y = insertvalue { i32 } undef, void undef, 0
+                                  ^
+>>> v26
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = extractelement void undef, i32 0
+  ret void
+}
+<<<
+7:23: error: void type only allowed for function results
+  %y = extractelement void undef, i32 0
+                      ^
+>>> v27
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = extractelement <2 x i32> %v, void undef
+  ret void
+}
+<<<
+7:37: error: void type only allowed for function results
+  %y = extractelement <2 x i32> %v, void undef
+                                    ^
+>>> v28
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = insertelement void undef, i32 1, i32 0
+  ret void
+}
+<<<
+7:22: error: void type only allowed for function results
+  %y = insertelement void undef, i32 1, i32 0
+                     ^
+>>> v29
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = insertelement <2 x i32> %v, void undef, i32 0
+  ret void
+}
+<<<
+7:36: error: void type only allowed for function results
+  %y = insertelement <2 x i32> %v, void undef, i32 0
+                                   ^
+>>> v30
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = insertelement <2 x i32> %v, i32 1, void undef
+  ret void
+}
+<<<
+7:43: error: void type only allowed for function results
+  %y = insertelement <2 x i32> %v, i32 1, void undef
+                                          ^
+>>> v31
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = shufflevector void undef, <2 x i32> %v, <2 x i32> zeroinitializer
+  ret void
+}
+<<<
+7:22: error: void type only allowed for function results
+  %y = shufflevector void undef, <2 x i32> %v, <2 x i32> zeroinitializer
+                     ^
+>>> v32
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = shufflevector <2 x i32> %v, void undef, <2 x i32> zeroinitializer
+  ret void
+}
+<<<
+7:36: error: void type only allowed for function results
+  %y = shufflevector <2 x i32> %v, void undef, <2 x i32> zeroinitializer
+                                   ^
+>>> v33
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = shufflevector <2 x i32> %v, <2 x i32> %v, void undef
+  ret void
+}
+<<<
+7:50: error: void type only allowed for function results
+  %y = shufflevector <2 x i32> %v, <2 x i32> %v, void undef
+                                                 ^
+>>> v34
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = freeze void undef
+  ret void
+}
+<<<
+7:15: error: void type only allowed for function results
+  %y = freeze void undef
+              ^
+>>> v35
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = va_arg void undef, i32
+  ret void
+}
+<<<
+7:15: error: void type only allowed for function results
+  %y = va_arg void undef, i32
+              ^
+>>> v36
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = va_arg ptr %p, void
+  ret void
+}
+<<<
+7:23: error: void type only allowed for function results
+  %y = va_arg ptr %p, void
+                      ^
+>>> v37
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  indirectbr void undef, [ label %a ]
+  ret void
+}
+<<<
+7:14: error: void type only allowed for function results
+  indirectbr void undef, [ label %a ]
+             ^
+>>> v38
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  indirectbr ptr %p, [ void %a ]
+  ret void
+}
+<<<
+7:24: error: void type only allowed for function results
+  indirectbr ptr %p, [ void %a ]
+                       ^
+>>> v39
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = bitcast void undef to i32
+  ret void
+}
+<<<
+7:16: error: void type only allowed for function results
+  %y = bitcast void undef to i32
+               ^
+>>> v40
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = bitcast i32 %x to void
+  ret void
+}
+<<<
+7:26: error: void type only allowed for function results
+  %y = bitcast i32 %x to void
+                         ^
+>>> v41
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = landingpad void cleanup
+  ret void
+}
+<<<
+7:19: error: void type only allowed for function results
+  %y = landingpad void cleanup
+                  ^
+>>> v42
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = landingpad i32 catch void undef
+  ret void
+}
+<<<
+7:29: error: void type only allowed for function results
+  %y = landingpad i32 catch void undef
+                            ^
+>>> v43
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = cleanuppad within none [void undef]
+  ret void
+}
+<<<
+7:32: error: void type only allowed for function results
+  %y = cleanuppad within none [void undef]
+                               ^
+>>> v44
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = call void undef()
+  ret void
+}
+<<<
+7:3: error: instructions returning void cannot have a name
+  %y = call void undef()
+  ^
+>>> v45
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = call i32 %p(void undef)
+  ret void
+}
+<<<
+7:20: error: void type only allowed for function results
+  %y = call i32 %p(void undef)
+                   ^
+>>> v46
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  call void %p(void undef)
+  ret void
+}
+<<<
+7:16: error: void type only allowed for function results
+  call void %p(void undef)
+               ^
+>>> v47
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  call void %p() [ "x"(void undef) ]
+  ret void
+}
+<<<
+7:24: error: void type only allowed for function results
+  call void %p() [ "x"(void undef) ]
+                       ^
+>>> v48
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  call void @g(metadata void undef)
+  ret void
+}
+<<<
+7:25: error: void type only allowed for function results
+  call void @g(metadata void undef)
+                        ^
+>>> v49
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  ret void undef
+  ret void
+}
+<<<
+7:12: error: expected instruction opcode
+  ret void undef
+           ^
+>>> v50
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  br void undef, label %a, label %a
+  ret void
+}
+<<<
+7:6: error: void type only allowed for function results
+  br void undef, label %a, label %a
+     ^
+>>> v51
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  br i1 %c, void %a, label %a
+  ret void
+}
+<<<
+7:13: error: void type only allowed for function results
+  br i1 %c, void %a, label %a
+            ^
+>>> v52
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  call void %p(ptr byval(void) %p)
+  ret void
+}
+<<<
+7:26: error: void type only allowed for function results
+  call void %p(ptr byval(void) %p)
+                         ^
+>>> v53
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  call void %p(ptr elementtype(void) %p)
+  ret void
+}
+<<<
+7:32: error: void type only allowed for function results
+  call void %p(ptr elementtype(void) %p)
+                               ^
+>>> v54
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  call void %p(i32 range(void 0, 1) %x)
+  ret void
+}
+<<<
+7:26: error: void type only allowed for function results
+  call void %p(i32 range(void 0, 1) %x)
+                         ^
+>>> v55
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = call void (void) %p()
+  ret void
+}
+<<<
+7:19: error: void type only allowed for function results
+  %y = call void (void) %p()
+                  ^
+>>> v56
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = call void (i32, void) %p()
+  ret void
+}
+<<<
+7:24: error: void type only allowed for function results
+  %y = call void (i32, void) %p()
+                       ^
+>>> v57
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = call void () %p()
+  ret void
+}
+<<<
+7:3: error: instructions returning void cannot have a name
+  %y = call void () %p()
+  ^
+>>> v58
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = call void @h()
+  ret void
+}
+<<<
+7:3: error: instructions returning void cannot have a name
+  %y = call void @h()
+  ^
+>>> v59
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  invoke void %p() to label %a unwind void %a
+  ret void
+}
+<<<
+7:39: error: void type only allowed for function results
+  invoke void %p() to label %a unwind void %a
+                                      ^
+>>> v60
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  callbr void %p() to void %a []
+  ret void
+}
+<<<
+7:23: error: void type only allowed for function results
+  callbr void %p() to void %a []
+                      ^
+>>> v61
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = add i32 void, 1
+  ret void
+}
+<<<
+7:16: error: expected value token
+  %y = add i32 void, 1
+               ^
+>>> v62
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = inttoptr void 1 to ptr
+  ret void
+}
+<<<
+7:17: error: void type only allowed for function results
+  %y = inttoptr void 1 to ptr
+                ^
+>>> v63
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  fence void
+  ret void
+}
+<<<
+7:9: error: Expected ordering on atomic instruction
+  fence void
+        ^
+>>> v64
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = bitcast [2 x void] undef to i32
+  ret void
+}
+<<<
+7:21: error: void type only allowed for function results
+  %y = bitcast [2 x void] undef to i32
+                    ^
+>>> v65
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = alloca { void }
+  ret void
+}
+<<<
+7:17: error: void type only allowed for function results
+  %y = alloca { void }
+                ^
+>>> v66
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = alloca <{ void }>
+  ret void
+}
+<<<
+7:18: error: void type only allowed for function results
+  %y = alloca <{ void }>
+                 ^
+>>> v67
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = alloca <2 x void>
+  ret void
+}
+<<<
+7:20: error: void type only allowed for function results
+  %y = alloca <2 x void>
+                   ^
+>>> v68
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = alloca void ()
+  ret void
+}
+<<<
+7:15: error: invalid type for alloca
+  %y = alloca void ()
+              ^
+>>> v69
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = alloca label
+  ret void
+}
+<<<
+7:15: error: invalid type for alloca
+  %y = alloca label
+              ^
+>>> v70
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = alloca metadata
+  ret void
+}
+<<<
+7:15: error: invalid type for alloca
+  %y = alloca metadata
+              ^
+>>> v71
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = alloca token
+  ret void
+}
+<<<
+7:15: error: invalid type for alloca
+  %y = alloca token
+              ^
+>>> v72
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = alloca [2 x token]
+  ret void
+}
+<<<
+7:20: error: invalid array element type
+  %y = alloca [2 x token]
+                   ^
+>>> v73
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = alloca void (i32)*
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+Function takes metadata but isn't an intrinsic
+metadata %0
+ptr @g
+>>> v74
+declare void @g(metadata)
+declare void @h()
+define void @f(i32 %x, i1 %c, ptr %p, float %z, <2 x i32> %v) {
+entry:
+  br label %a
+a:
+  %y = alloca void*
+  ret void
+}
+<<<
+7:19: error: pointers to void are invalid - use i8* instead
+  %y = alloca void*
+                  ^
+>>> @a = global void undef
+@a = global void undef
+<<<
+1:13: error: void type only allowed for function results
+@a = global void undef
+            ^
+>>> @a = external global void
+@a = external global void
+<<<
+1:22: error: void type only allowed for function results
+@a = external global void
+                     ^
+>>> @a = global label undef
+@a = global label undef
+<<<
+1:19: error: invalid type for undef constant
+@a = global label undef
+                  ^
+>>> @a = external global label
+@a = external global label
+<<<
+1:22: error: invalid type for global variable
+@a = external global label
+                     ^
+>>> @a = global metadata undef
+@a = global metadata undef
+<<<
+1:13: error: invalid type for global variable
+@a = global metadata undef
+            ^
+>>> @a = external global metadata
+@a = external global metadata
+<<<
+1:22: error: invalid type for global variable
+@a = external global metadata
+                     ^
+>>> @a = external global token
+@a = external global token
+<<<
+1:22: error: invalid type for global variable
+@a = external global token
+                     ^
+>>> @a = global token undef
+@a = global token undef
+<<<
+1:13: error: invalid type for global variable
+@a = global token undef
+            ^
+>>> @a = external global void ()
+@a = external global void ()
+<<<
+1:22: error: invalid type for global variable
+@a = external global void ()
+                     ^
+>>> @a = global void () undef
+@a = global void () undef
+<<<
+1:21: error: functions are not values, refer to them as pointers
+@a = global void () undef
+                    ^
+>>> @a = global void () { i32 1 }
+@a = global void () { i32 1 }
+<<<
+1:21: error: functions are not values, refer to them as pointers
+@a = global void () { i32 1 }
+                    ^
+>>> @a = global void () [i32 1]
+@a = global void () [i32 1]
+<<<
+1:21: error: functions are not values, refer to them as pointers
+@a = global void () [i32 1]
+                    ^
+>>> @a = global void () <i32 1>
+@a = global void () <i32 1>
+<<<
+1:21: error: functions are not values, refer to them as pointers
+@a = global void () <i32 1>
+                    ^
+>>> @a = global void () {}
+@a = global void () {}
+<<<
+1:21: error: functions are not values, refer to them as pointers
+@a = global void () {}
+                    ^
+>>> @a = global void () []
+@a = global void () []
+<<<
+1:21: error: functions are not values, refer to them as pointers
+@a = global void () []
+                    ^
+>>> @a = global void () null
+@a = global void () null
+<<<
+1:21: error: functions are not values, refer to them as pointers
+@a = global void () null
+                    ^
+>>> @a = global void () true
+@a = global void () true
+<<<
+1:21: error: functions are not values, refer to them as pointers
+@a = global void () true
+                    ^
+>>> @a = global void () 5
+@a = global void () 5
+<<<
+1:21: error: functions are not values, refer to them as pointers
+@a = global void () 5
+                    ^
+>>> @a = global void () 5.0
+@a = global void () 5.0
+<<<
+1:21: error: floating-point constant invalid for type
+@a = global void () 5.0
+                    ^
+>>> @a = global void () asm "", ""
+@a = global void () asm "", ""
+<<<
+1:21: error: functions are not values, refer to them as pointers
+@a = global void () asm "", ""
+                    ^
+>>> @a = global i32 asm "", ""
+@a = global i32 asm "", ""
+<<<
+1:17: error: invalid type for inline asm constraint string
+@a = global i32 asm "", ""
+                ^
+>>> @a = global i32 asm sideeffect "", ""
+@a = global i32 asm sideeffect "", ""
+<<<
+1:17: error: invalid type for inline asm constraint string
+@a = global i32 asm sideeffect "", ""
+                ^
+>>> @a = global i32 asm ""
+@a = global i32 asm ""
+<<<
+2:1: error: expected comma in inline asm expression
+
+^
+>>> @a = global i32 asm
+@a = global i32 asm
+<<<
+2:1: error: expected string constant
+
+^
+>>> @a = global ptr asm "", ""
+@a = global ptr asm "", ""
+<<<
+1:17: error: invalid type for inline asm constraint string
+@a = global ptr asm "", ""
+                ^
+>>> @a = global i32 splat (i32 1)
+@a = global i32 splat (i32 1)
+<<<
+1:17: error: vector constant must have vector type
+@a = global i32 splat (i32 1)
+                ^
+>>> @a = global <2 x i32> splat (i64 1)
+@a = global <2 x i32> splat (i64 1)
+<<<
+1:23: error: constant expression type mismatch: got type 'i64' but expected 'i32'
+@a = global <2 x i32> splat (i64 1)
+                      ^
+>>> @a = global void () splat (i32 1)
+@a = global void () splat (i32 1)
+<<<
+1:21: error: functions are not values, refer to them as pointers
+@a = global void () splat (i32 1)
+                    ^
+>>> @a = global void () @a
+@a = global void () @a
+<<<
+1:21: error: functions are not values, refer to them as pointers
+@a = global void () @a
+                    ^
+>>> @a = global i32 @a
+@a = global i32 @a
+<<<
+1:17: error: global variable reference must have pointer type
+@a = global i32 @a
+                ^
+>>> @a = global void () inttoptr (i32 1 to ptr)
+@a = global void () inttoptr (i32 1 to ptr)
+<<<
+1:21: error: functions are not values, refer to them as pointers
+@a = global void () inttoptr (i32 1 to ptr)
+                    ^
+>>> @a = global i32 inttoptr (i32 1 to ptr)
+@a = global i32 inttoptr (i32 1 to ptr)
+<<<
+1:17: error: constant expression type mismatch: got type 'ptr' but expected 'i32'
+@a = global i32 inttoptr (i32 1 to ptr)
+                ^
+>>> @a = global i32 getelementptr (i8, ptr null, i32 1)
+@a = global i32 getelementptr (i8, ptr null, i32 1)
+<<<
+1:17: error: constant expression type mismatch: got type 'ptr' but expected 'i32'
+@a = global i32 getelementptr (i8, ptr null, i32 1)
+                ^
+>>> @a = global i32 getelementptr (i8, i32 1, i32 1)
+@a = global i32 getelementptr (i8, i32 1, i32 1)
+<<<
+1:17: error: base of getelementptr must be a pointer
+@a = global i32 getelementptr (i8, i32 1, i32 1)
+                ^
+>>> @a = global ptr getelementptr (void, ptr null, i32 1)
+@a = global ptr getelementptr (void, ptr null, i32 1)
+<<<
+1:32: error: void type only allowed for function results
+@a = global ptr getelementptr (void, ptr null, i32 1)
+                               ^
+>>> @a = global ptr getelementptr (i8, void undef, i32 1)
+@a = global ptr getelementptr (i8, void undef, i32 1)
+<<<
+1:36: error: void type only allowed for function results
+@a = global ptr getelementptr (i8, void undef, i32 1)
+                                   ^
+>>> @a = global i32 ptrtoint (void undef to i32)
+@a = global i32 ptrtoint (void undef to i32)
+<<<
+1:27: error: void type only allowed for function results
+@a = global i32 ptrtoint (void undef to i32)
+                          ^
+>>> @a = global i32 ptrtoint (ptr null to void)
+@a = global i32 ptrtoint (ptr null to void)
+<<<
+1:39: error: void type only allowed for function results
+@a = global i32 ptrtoint (ptr null to void)
+                                      ^
+>>> @a = global i32 add (void 1, i32 1)
+@a = global i32 add (void 1, i32 1)
+<<<
+1:22: error: void type only allowed for function results
+@a = global i32 add (void 1, i32 1)
+                     ^
+>>> @a = global { i32, void } undef
+@a = global { i32, void } undef
+<<<
+1:20: error: void type only allowed for function results
+@a = global { i32, void } undef
+                   ^
+>>> @a = global { i32 } { void undef }
+@a = global { i32 } { void undef }
+<<<
+1:23: error: void type only allowed for function results
+@a = global { i32 } { void undef }
+                      ^
+>>> @a = global [1 x i32] [void undef]
+@a = global [1 x i32] [void undef]
+<<<
+1:24: error: void type only allowed for function results
+@a = global [1 x i32] [void undef]
+                       ^
+>>> @a = global i32 blockaddress(@f, %x)
+@a = global i32 blockaddress(@f, %x)
+<<<
+1:17: error: type of blockaddress must be a pointer and not 'i32'
+@a = global i32 blockaddress(@f, %x)
+                ^
+>>> @a = global void () blockaddress(@f, %x)
+@a = global void () blockaddress(@f, %x)
+<<<
+1:21: error: type of blockaddress must be a pointer and not 'void ()'
+@a = global void () blockaddress(@f, %x)
+                    ^
+>>> @a = alias void, ptr null
+@a = alias void, ptr null
+<<<
+1:12: error: void type only allowed for function results
+@a = alias void, ptr null
+           ^
+>>> @a = alias void, void undef
+@a = alias void, void undef
+<<<
+1:12: error: void type only allowed for function results
+@a = alias void, void undef
+           ^
+>>> @a = alias i32, void undef
+@a = alias i32, void undef
+<<<
+1:17: error: void type only allowed for function results
+@a = alias i32, void undef
+                ^
+>>> @a = alias label, ptr null
+@a = alias label, ptr null
+<<<
+assembly parsed, but does not verify as correct!
+Aliasee should be either GlobalValue or ConstantExpr
+ptr @a
+>>> @a = alias i32, i32 5
+@a = alias i32, i32 5
+<<<
+1:17: error: An alias or ifunc must have pointer type
+@a = alias i32, i32 5
+                ^
+>>> @a = ifunc void, ptr null
+@a = ifunc void, ptr null
+<<<
+1:12: error: void type only allowed for function results
+@a = ifunc void, ptr null
+           ^
+>>> declare void @f(void)
+declare void @f(void)
+<<<
+1:17: error: void type only allowed for function results
+declare void @f(void)
+                ^
+>>> declare void @f(i32, void)
+declare void @f(i32, void)
+<<<
+1:22: error: void type only allowed for function results
+declare void @f(i32, void)
+                     ^
+>>> declare label @f()
+declare label @f()
+<<<
+1:9: error: invalid function return type
+declare label @f()
+        ^
+>>> declare token @f()
+declare token @f()
+<<<
+assembly parsed, but does not verify as correct!
+Function returns a token but isn't an intrinsic
+ptr @f
+>>> declare metadata @f()
+declare metadata @f()
+<<<
+1:9: error: invalid function return type
+declare metadata @f()
+        ^
+>>> declare void @f(label)
+declare void @f(label)
+<<<
+1:17: error: invalid type for function argument
+declare void @f(label)
+                ^
+>>> declare void @f(token)
+declare void @f(token)
+<<<
+assembly parsed, but does not verify as correct!
+Function takes token but isn't an intrinsic
+token %0
+ptr @f
+>>> declare void @f(void ())
+declare void @f(void ())
+<<<
+1:17: error: invalid type for function argument
+declare void @f(void ())
+                ^
+>>> declare void @f(...)
+declare void @f(...)
+<<<
+ok
+>>> declare void () @f()
+declare void () @f()
+<<<
+1:9: error: invalid function return type
+declare void () @f()
+        ^
+>>> define void @f() { ret void } @a = global i32 blockaddress(@f, %x)
+define void @f() { ret void }
+@a = global i32 blockaddress(@f, %x)
+<<<
+2:34: error: referenced value is not a basic block
+@a = global i32 blockaddress(@f, %x)
+                                 ^
+>>> define void @f() { x:  ret void } @a = global i32 blockaddress(@f, %x)
+define void @f() {
+x:
+ ret void }
+@a = global i32 blockaddress(@f, %x)
+<<<
+4:17: error: constant expression type mismatch: got type 'ptr' but expected 'i32'
+@a = global i32 blockaddress(@f, %x)
+                ^
+>>> define void @f() { x:  ret void } @a = global ptr addrspace(1) blockad
+define void @f() {
+x:
+ ret void }
+@a = global ptr addrspace(1) blockaddress(@f, %x)
+<<<
+4:30: error: constant expression type mismatch: got type 'ptr' but expected 'ptr addrspace(1)'
+@a = global ptr addrspace(1) blockaddress(@f, %x)
+                             ^
+>>> !0 = !{void}
+!0 = !{void}
+<<<
+1:8: error: void type only allowed for function results
+!0 = !{void}
+       ^
+>>> !0 = !{void undef}
+!0 = !{void undef}
+<<<
+1:8: error: void type only allowed for function results
+!0 = !{void undef}
+       ^
+>>> !0 = !{label undef}
+!0 = !{label undef}
+<<<
+1:14: error: invalid type for undef constant
+!0 = !{label undef}
+             ^
+>>> !0 = !{void () undef}
+!0 = !{void () undef}
+<<<
+1:16: error: functions are not values, refer to them as pointers
+!0 = !{void () undef}
+               ^
+>>> !0 = !{void () @f}
+!0 = !{void () @f}
+<<<
+1:16: error: functions are not values, refer to them as pointers
+!0 = !{void () @f}
+               ^
+>>> !0 = !{i32}
+!0 = !{i32}
+<<<
+1:11: error: expected value token
+!0 = !{i32}
+          ^
+>>> !0 = !{i32 "a"}
+!0 = !{i32 "a"}
+<<<
+1:12: error: expected value token
+!0 = !{i32 "a"}
+           ^
+>>> !0 = !{5}
+!0 = !{5}
+<<<
+1:8: error: expected metadata operand
+!0 = !{5}
+       ^
+>>> !0 = !DITemplateValueParameter(value: void)
+!0 = !DITemplateValueParameter(value: void)
+<<<
+1:39: error: void type only allowed for function results
+!0 = !DITemplateValueParameter(value: void)
+                                      ^
+>>> !0 = !DITemplateValueParameter(value: void undef)
+!0 = !DITemplateValueParameter(value: void undef)
+<<<
+1:39: error: void type only allowed for function results
+!0 = !DITemplateValueParameter(value: void undef)
+                                      ^
+>>> !0 = !DITemplateValueParameter(value: 5)
+!0 = !DITemplateValueParameter(value: 5)
+<<<
+1:39: error: expected metadata operand
+!0 = !DITemplateValueParameter(value: 5)
+                                      ^
+>>> !named = !{void}
+!named = !{void}
+<<<
+1:12: error: Expected '!' here
+!named = !{void}
+           ^
+>>> %a = type void
+%a = type void
+<<<
+1:11: error: void type only allowed for function results
+%a = type void
+          ^
+>>> %a = type void ()
+%a = type void ()
+<<<
+ok
+>>> %a = type [2 x void]
+%a = type [2 x void]
+<<<
+1:16: error: void type only allowed for function results
+%a = type [2 x void]
+               ^
+>>> %a = type { void }
+%a = type { void }
+<<<
+1:13: error: void type only allowed for function results
+%a = type { void }
+            ^
+>>> %a = type label
+%a = type label
+<<<
+ok
+>>> %a = type token
+%a = type token
+<<<
+ok
+>>> %a = type { token }
+%a = type { token }
+<<<
+1:13: error: invalid element type for struct
+%a = type { token }
+            ^
+>>> %a = type { label }
+%a = type { label }
+<<<
+1:13: error: invalid element type for struct
+%a = type { label }
+            ^
+>>> %a = type { metadata }
+%a = type { metadata }
+<<<
+1:13: error: invalid element type for struct
+%a = type { metadata }
+            ^
+>>> %a = type [2 x label]
+%a = type [2 x label]
+<<<
+1:16: error: invalid array element type
+%a = type [2 x label]
+               ^
+>>> %a = type <2 x token>
+%a = type <2 x token>
+<<<
+1:16: error: invalid vector element type
+%a = type <2 x token>
+               ^
+>>> %a = type void (void)
+%a = type void (void)
+<<<
+1:17: error: void type only allowed for function results
+%a = type void (void)
+                ^
+>>> %a = type label ()
+%a = type label ()
+<<<
+1:17: error: invalid function return type
+%a = type label ()
+                ^
+>>> %a = type void (label)
+%a = type void (label)
+<<<
+1:17: error: invalid type for function argument
+%a = type void (label)
+                ^
+>>> %a = type void (metadata)
+%a = type void (metadata)
+<<<
+ok
+>>> %a = type void (token)
+%a = type void (token)
+<<<
+ok
+>>> %a = type void (void ())
+%a = type void (void ())
+<<<
+1:17: error: invalid type for function argument
+%a = type void (void ())
+                ^
+>>> %a = type target("x", void)
+%a = type target("x", void)
+<<<
+ok
+>>> %a = type target("x", void, 1)
+%a = type target("x", void, 1)
+<<<
+ok
+>>> attributes #0 = { byval(void) }
+attributes #0 = { byval(void) }
+<<<
+1:25: error: void type only allowed for function results
+attributes #0 = { byval(void) }
+                        ^
+>>> attributes #0 = { sret(void) }
+attributes #0 = { sret(void) }
+<<<
+1:24: error: void type only allowed for function results
+attributes #0 = { sret(void) }
+                       ^
+>>> attributes #0 = { preallocated(void) }
+attributes #0 = { preallocated(void) }
+<<<
+1:32: error: void type only allowed for function results
+attributes #0 = { preallocated(void) }
+                               ^
+>>> attributes #0 = { inalloca(void) }
+attributes #0 = { inalloca(void) }
+<<<
+1:28: error: void type only allowed for function results
+attributes #0 = { inalloca(void) }
+                           ^
+>>> declare void @f(ptr byval(void))
+declare void @f(ptr byval(void))
+<<<
+1:27: error: void type only allowed for function results
+declare void @f(ptr byval(void))
+                          ^
+>>> declare void @f(ptr byval(label))
+declare void @f(ptr byval(label))
+<<<
+assembly parsed, but does not verify as correct!
+Attribute 'byval' does not support unsized types!
+ptr @f
+>>> declare void @f(ptr byval(token))
+declare void @f(ptr byval(token))
+<<<
+assembly parsed, but does not verify as correct!
+Attribute 'byval' does not support unsized types!
+ptr @f
+>>> declare void @f(ptr sret(void ()))
+declare void @f(ptr sret(void ()))
+<<<
+ok
+>>> declare void @f(i32 range(void 0, 1))
+declare void @f(i32 range(void 0, 1))
+<<<
+1:27: error: void type only allowed for function results
+declare void @f(i32 range(void 0, 1))
+                          ^
+>>> declare void @f(i32 initializes((0, void)))
+declare void @f(i32 initializes((0, void)))
+<<<
+1:37: error: expected integer
+declare void @f(i32 initializes((0, void)))
+                                    ^

@@ -1,0 +1,581 @@
+>>> val then block
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  %a = add i32 %x, 1
+  br label %a
+a:
+  ret void
+}
+<<<
+4:12: error: '%a' is not a basic block
+  br label %a
+           ^
+>>> param then block
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %b
+b:
+  br label %x
+x:
+  ret void
+}
+<<<
+5:12: error: '%x' is not a basic block
+  br label %x
+           ^
+>>> param then label
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %b
+x:
+  ret void
+b:
+  ret void
+}
+<<<
+4:1: error: unable to create block named 'x'
+x:
+^
+>>> param then label2
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  ret void
+x:
+  ret void
+}
+<<<
+4:1: error: unable to create block named 'x'
+x:
+^
+>>> block then val
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  %a = add i32 %x, 1
+  ret void
+}
+<<<
+5:3: error: multiple definition of local value named 'a'
+  %a = add i32 %x, 1
+  ^
+>>> fwd block then val
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br i1 %c, label %a, label %b
+b:
+  %a = add i32 %x, 1
+  ret void
+a:
+  ret void
+}
+<<<
+5:3: error: instruction forward referenced with type 'label'
+  %a = add i32 %x, 1
+  ^
+>>> fwd val then block
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %b
+b:
+  %z = phi i32 [ %a, %b ], [ 0, %entry ]
+  br i1 %c, label %a, label %b
+a:
+  ret void
+}
+<<<
+6:19: error: '%a' is not a basic block
+  br i1 %c, label %a, label %b
+                  ^
+>>> block used as val
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  %z = add i32 %a, 1
+  ret void
+}
+<<<
+5:16: error: '%a' defined with type 'label' but expected 'i32'
+  %z = add i32 %a, 1
+               ^
+>>> fwd block used as val
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br i1 %c, label %a, label %b
+b:
+  %z = add i32 %a, 1
+  ret void
+a:
+  ret void
+}
+<<<
+5:16: error: '%a' defined with type 'label' but expected 'i32'
+  %z = add i32 %a, 1
+               ^
+>>> num block used
+define void @f(i32 %0) {
+  br label %2
+2:
+  %3 = add i32 %2, 1
+  ret void
+}
+<<<
+4:16: error: '%2' defined with type 'label' but expected 'i32'
+  %3 = add i32 %2, 1
+               ^
+>>> num val then block
+define void @f(i32 %0) {
+  br label %2
+2:
+  %3 = add i32 %0, 1
+  br label %3
+}
+<<<
+5:12: error: '%3' is not a basic block
+  br label %3
+           ^
+>>> num arg block
+define void @f(i32 %0) {
+  br label %0
+}
+<<<
+2:12: error: '%0' is not a basic block
+  br label %0
+           ^
+>>> phi block is val
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  %z = phi i32 [ 0, %x ]
+  ret void
+}
+<<<
+5:21: error: '%x' is not a basic block
+  %z = phi i32 [ 0, %x ]
+                    ^
+>>> phi block is new val
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  %z = phi i32 [ 0, %q ]
+  %q = add i32 %x, 1
+  ret void
+}
+<<<
+6:3: error: instruction forward referenced with type 'label'
+  %q = add i32 %x, 1
+  ^
+>>> entry used
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  %entry = add i32 %x, 1
+  ret void
+}
+<<<
+3:3: error: multiple definition of local value named 'entry'
+  %entry = add i32 %x, 1
+  ^
+>>> blockaddress
+@g = global ptr blockaddress(@f, %x)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  ret void
+}
+<<<
+1:34: error: referenced value is not a basic block
+@g = global ptr blockaddress(@f, %x)
+                                 ^
+>>> blockaddress2
+@g = global ptr blockaddress(@f, %q)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  %q = add i32 %x, 1
+  ret void
+}
+<<<
+4:3: error: instruction forward referenced with type 'label'
+  %q = add i32 %x, 1
+  ^
+>>> blockaddress3
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  ret void
+}
+@g = global ptr blockaddress(@f, %x)
+<<<
+5:34: error: referenced value is not a basic block
+@g = global ptr blockaddress(@f, %x)
+                                 ^
+>>> label def twice
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br label %b
+a:
+  ret void
+b:
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+Terminator found in the middle of a basic block!
+label %a
+>>> void val same as block
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  call void @g()
+  br label %a
+a:
+  ret void
+}
+declare void @g()
+<<<
+ok
+>>> 007 local
+define i32 @f(i32 %0) {
+  %002 = add i32 %00, 1
+  ret i32 %2
+}
+<<<
+ok
+>>> 007 global
+@007 = global i32 0
+@g = global ptr @7
+<<<
+ok
+>>> 007 md
+!0 = !{}
+!x = !{!00}
+<<<
+ok
+>>> 007 group
+define void @f() #00 {
+  ret void
+}
+attributes #0 = { nounwind }
+<<<
+ok
+>>> 007 label
+define void @f(i32 %0) {
+  br label %02
+02:
+  ret void
+}
+<<<
+ok
+>>> big local
+define void @f(i32 %4294967296) {
+  ret void
+}
+<<<
+ok
+>>> big type
+@a = external global %4294967296
+%4294967296 = type { i32 }
+<<<
+ok
+>>> big global
+@4294967296 = global i32 0
+<<<
+ok
+>>> max type
+@a = external global %4294967295
+%4294967295 = type { i32 }
+<<<
+ok
+>>> undef fwd struct
+@a = global %T undef
+%T = type { i32 }
+<<<
+1:16: error: invalid type for undef constant
+@a = global %T undef
+               ^
+>>> zero fwd struct
+@a = global %T zeroinitializer
+%T = type { i32 }
+<<<
+1:16: error: invalid type for null constant
+@a = global %T zeroinitializer
+               ^
+>>> poison fwd struct
+@a = global %T poison
+%T = type { i32 }
+<<<
+1:16: error: invalid type for poison constant
+@a = global %T poison
+               ^
+>>> undef opaque
+%T = type opaque
+@a = global %T undef
+<<<
+2:16: error: invalid type for undef constant
+@a = global %T undef
+               ^
+>>> ptr null fwd
+@a = global i32 null
+<<<
+1:17: error: null must be a pointer type
+@a = global i32 null
+                ^
+>>> g none
+@a = global i32 none
+<<<
+1:17: error: invalid type for none constant
+@a = global i32 none
+                ^
+>>> g token
+@a = global token none
+<<<
+1:13: error: invalid type for global variable
+@a = global token none
+            ^
+>>> g ptr none
+@a = global ptr none
+<<<
+1:17: error: invalid type for none constant
+@a = global ptr none
+                ^
+>>> g vec null
+@a = global <2 x ptr> null
+<<<
+1:23: error: null must be a pointer type
+@a = global <2 x ptr> null
+                      ^
+>>> tgt zero
+@a = global target("spirv.Event") zeroinitializer
+<<<
+ok
+>>> tgt zero2
+@a = global target("spirv.Image", void, 0, 0, 0, 0, 0, 0, 0) zeroinitializer
+<<<
+1:62: error: invalid type for null constant
+@a = global target("spirv.Image", void, 0, 0, 0, 0, 0, 0, 0) zeroinitializer
+                                                             ^
+>>> tgt undef
+@a = global target("foo") undef
+<<<
+assembly parsed, but does not verify as correct!
+Global variable initializer must be sized
+ptr @a
+>>> tgt zero3
+@a = global target("foo") zeroinitializer
+<<<
+1:27: error: invalid type for null constant
+@a = global target("foo") zeroinitializer
+                          ^
+>>> md undef
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  call void @g(metadata undef)
+  ret void
+}
+<<<
+4:25: error: expected metadata operand
+  call void @g(metadata undef)
+                        ^
+>>> ret void in i32
+define i32 @f() {
+  ret void
+}
+<<<
+2:7: error: value doesn't match function result type 'i32'
+  ret void
+      ^
+>>> ret i64 in i32
+define i32 @f() {
+  ret i64 0
+}
+<<<
+2:7: error: value doesn't match function result type 'i32'
+  ret i64 0
+      ^
+>>> ret i32 in void
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  ret i32 0
+}
+<<<
+3:7: error: value doesn't match function result type 'void'
+  ret i32 0
+      ^
+>>> ret i32 in void bad
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  ret i32 null
+}
+<<<
+3:11: error: null must be a pointer type
+  ret i32 null
+          ^
+>>> ret struct
+%T = type { i32 }
+define %T @f() {
+  ret { i32 } undef
+}
+<<<
+3:7: error: value doesn't match function result type '%T = type { i32 }'
+  ret { i32 } undef
+      ^
+>>> ret void ()
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  ret void () @f
+}
+<<<
+3:15: error: functions are not values, refer to them as pointers
+  ret void () @f
+              ^
+>>> ret void loc
+define i32 @f() {
+  ret   void
+}
+<<<
+2:9: error: value doesn't match function result type 'i32'
+  ret   void
+        ^
+>>> fn arg type
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  call void @f(void () %q, i1 %c, ptr %p)
+  ret void
+}
+<<<
+3:16: error: invalid type for function argument
+  call void @f(void () %q, i1 %c, ptr %p)
+               ^
+>>> fwd fn
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  store void () %q, ptr %p
+  ret void
+}
+<<<
+3:17: error: functions are not values, refer to them as pointers
+  store void () %q, ptr %p
+                ^
+>>> fwd opaque
+%T = type opaque
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  store %T %q, ptr %p
+  ret void
+}
+<<<
+4:12: error: invalid use of a non-first-class type
+  store %T %q, ptr %p
+           ^
+>>> fwd opq2
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  store %T %q, ptr %p
+  ret void
+}
+%T = type { i32 }
+<<<
+3:12: error: invalid use of a non-first-class type
+  store %T %q, ptr %p
+           ^
+>>> empty array
+@a = global [0 x i32] []
+@b = global i32 []
+<<<
+2:17: error: invalid empty array initializer
+@b = global i32 []
+                ^
+>>> empty array2
+@b = global [1 x i32] []
+<<<
+1:23: error: invalid empty array initializer
+@b = global [1 x i32] []
+                      ^
+>>> gep null
+@a = global ptr getelementptr (i8, i32 null, i64 0)
+<<<
+1:40: error: null must be a pointer type
+@a = global ptr getelementptr (i8, i32 null, i64 0)
+                                       ^
+>>> agg null
+@a = global { i32 } { i32 null }
+<<<
+1:27: error: null must be a pointer type
+@a = global { i32 } { i32 null }
+                          ^
+>>> agg none
+@a = global [1 x i32] [ i32 none ]
+<<<
+1:29: error: invalid type for none constant
+@a = global [1 x i32] [ i32 none ]
+                            ^
+>>> splat scal
+@a = global i32 splat (i32 1)
+<<<
+1:17: error: vector constant must have vector type
+@a = global i32 splat (i32 1)
+                ^
+>>> splat scal2
+@a = global i32 splat (i32 null)
+<<<
+1:28: error: null must be a pointer type
+@a = global i32 splat (i32 null)
+                           ^
+>>> float void
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  ret void 1.0
+}
+<<<
+3:12: error: expected instruction opcode
+  ret void 1.0
+           ^
+>>> true i32
+@a = global i32 true
+<<<
+1:17: error: constant expression type mismatch: got type 'i1' but expected 'i32'
+@a = global i32 true
+                ^
+>>> select null
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  %z = select i1 %c, i32 null, i32 0
+  ret void
+}
+<<<
+3:26: error: null must be a pointer type
+  %z = select i1 %c, i32 null, i32 0
+                         ^
+>>> icmp null
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  %z = icmp eq i32 %x, null
+  ret void
+}
+<<<
+3:24: error: null must be a pointer type
+  %z = icmp eq i32 %x, null
+                       ^
+>>> icmp none
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  %z = icmp eq i32 none, %x
+  ret void
+}
+<<<
+3:20: error: invalid type for none constant
+  %z = icmp eq i32 none, %x
+                   ^
+>>> call arg null
+declare void @g(i32)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  call void @g(i32 null)
+  ret void
+}
+<<<
+4:20: error: null must be a pointer type
+  call void @g(i32 null)
+                   ^

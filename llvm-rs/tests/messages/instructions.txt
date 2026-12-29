@@ -1,0 +1,2810 @@
+>>> load i32 ptr
+define void @f(i32 %x) {
+  %y = load i32, i32 %x
+  ret void
+}
+<<<
+2:18: error: load operand must be a pointer to a first class type
+  %y = load i32, i32 %x
+                 ^
+>>> load atomic no align
+define void @f(ptr %x) {
+  %y = load atomic i32, ptr %x seq_cst
+  ret void
+}
+<<<
+2:25: error: atomic load must have explicit non-zero alignment
+  %y = load atomic i32, ptr %x seq_cst
+                        ^
+>>> load atomic release
+define void @f(ptr %x) {
+  %y = load atomic i32, ptr %x release, align 4
+  ret void
+}
+<<<
+2:25: error: atomic load cannot use Release ordering
+  %y = load atomic i32, ptr %x release, align 4
+                        ^
+>>> load atomic acq_rel no align
+define void @f(ptr %x) {
+  %y = load atomic i32, ptr %x acq_rel
+  ret void
+}
+<<<
+2:25: error: atomic load must have explicit non-zero alignment
+  %y = load atomic i32, ptr %x acq_rel
+                        ^
+>>> load atomic no ordering
+define void @f(ptr %x) {
+  %y = load atomic i32, ptr %x, align 4
+  ret void
+}
+<<<
+2:31: error: Expected ordering on atomic instruction
+  %y = load atomic i32, ptr %x, align 4
+                              ^
+>>> load void
+define void @f(ptr %x) {
+  %y = load void, ptr %x
+  ret void
+}
+<<<
+2:13: error: void type only allowed for function results
+  %y = load void, ptr %x
+            ^
+>>> load fn
+define void @f(ptr %x) {
+  %y = load void (), ptr %x
+  ret void
+}
+<<<
+2:22: error: load operand must be a pointer to a first class type
+  %y = load void (), ptr %x
+                     ^
+>>> load missing comma
+define void @f(ptr %x) {
+  %y = load i32 ptr %x
+  ret void
+}
+<<<
+2:17: error: expected comma after load's type
+  %y = load i32 ptr %x
+                ^
+>>> store to int
+define void @f(i32 %x) {
+  store i32 1, i32 %x
+  ret void
+}
+<<<
+2:16: error: store operand must be a pointer
+  store i32 1, i32 %x
+               ^
+>>> store missing comma
+define void @f(ptr %x) {
+  store i32 1 ptr %x
+  ret void
+}
+<<<
+2:15: error: expected ',' after store operand
+  store i32 1 ptr %x
+              ^
+>>> store atomic no align
+define void @f(ptr %x) {
+  store atomic i32 1, ptr %x seq_cst
+  ret void
+}
+<<<
+2:16: error: atomic store must have explicit non-zero alignment
+  store atomic i32 1, ptr %x seq_cst
+               ^
+>>> store atomic acquire
+define void @f(ptr %x) {
+  store atomic i32 1, ptr %x acquire, align 4
+  ret void
+}
+<<<
+2:16: error: atomic store cannot use Acquire ordering
+  store atomic i32 1, ptr %x acquire, align 4
+               ^
+>>> store label align
+define void @f(ptr %x) {
+  br label %a
+a:
+  store label %a, ptr %x
+  ret void
+}
+<<<
+4:9: error: storing unsized types is not allowed
+  store label %a, ptr %x
+        ^
+>>> store opaque
+%T = type opaque
+define void @f(ptr %x) {
+  store %T undef, ptr %x
+  ret void
+}
+<<<
+3:12: error: invalid type for undef constant
+  store %T undef, ptr %x
+           ^
+>>> syncscope a
+define void @f(ptr %x) {
+  store atomic i32 1, ptr %x syncscope "a" acquire, align 4
+  ret void
+}
+<<<
+2:40: error: Expected '(' in syncscope
+  store atomic i32 1, ptr %x syncscope "a" acquire, align 4
+                                       ^
+>>> syncscope b
+define void @f(ptr %x) {
+  store atomic i32 1, ptr %x syncscope(a) acquire, align 4
+  ret void
+}
+<<<
+2:40: error: Expected synchronization scope name
+  store atomic i32 1, ptr %x syncscope(a) acquire, align 4
+                                       ^
+>>> syncscope c
+define void @f(ptr %x) {
+  store atomic i32 1, ptr %x syncscope("a" acquire, align 4
+  ret void
+}
+<<<
+2:44: error: Expected ')' in syncscope
+  store atomic i32 1, ptr %x syncscope("a" acquire, align 4
+                                           ^
+>>> syncscope d
+define void @f(ptr %x) {
+  store atomic i32 1, ptr %x syncscope("a") , align 4
+  ret void
+}
+<<<
+2:45: error: Expected ordering on atomic instruction
+  store atomic i32 1, ptr %x syncscope("a") , align 4
+                                            ^
+>>> rmw op
+define void @f(ptr %x) {
+  %y = atomicrmw foo ptr %x, i32 1 seq_cst
+  ret void
+}
+<<<
+2:18: error: expected binary operation in atomicrmw
+  %y = atomicrmw foo ptr %x, i32 1 seq_cst
+                 ^
+>>> rmw ptr
+define void @f(i32 %x) {
+  %y = atomicrmw add i32 %x, i32 1 seq_cst
+  ret void
+}
+<<<
+2:22: error: atomicrmw operand must be a pointer
+  %y = atomicrmw add i32 %x, i32 1 seq_cst
+                     ^
+>>> rmw comma
+define void @f(ptr %x) {
+  %y = atomicrmw add ptr %x i32 1 seq_cst
+  ret void
+}
+<<<
+2:29: error: expected ',' after atomicrmw address
+  %y = atomicrmw add ptr %x i32 1 seq_cst
+                            ^
+>>> rmw unordered
+define void @f(ptr %x) {
+  %y = atomicrmw add ptr %x, i32 1 unordered
+  ret void
+}
+<<<
+3:3: error: atomicrmw cannot be unordered
+  ret void
+  ^
+>>> rmw unordered align
+define void @f(ptr %x) {
+  %y = atomicrmw add ptr %x, i32 1 unordered, align 4
+  ret void
+}
+<<<
+3:3: error: atomicrmw cannot be unordered
+  ret void
+  ^
+>>> rmw float add
+define void @f(ptr %x) {
+  %y = atomicrmw add ptr %x, float 1.0 seq_cst
+  ret void
+}
+<<<
+2:30: error: atomicrmw add operand must be an integer or fixed vector of integer type
+  %y = atomicrmw add ptr %x, float 1.0 seq_cst
+                             ^
+>>> rmw int fadd
+define void @f(ptr %x) {
+  %y = atomicrmw fadd ptr %x, i32 1 seq_cst
+  ret void
+}
+<<<
+2:31: error: atomicrmw fadd operand must be a floating point or fixed vector of floating point type
+  %y = atomicrmw fadd ptr %x, i32 1 seq_cst
+                              ^
+>>> rmw xchg struct
+define void @f(ptr %x) {
+  %y = atomicrmw xchg ptr %x, {i32} zeroinitializer seq_cst
+  ret void
+}
+<<<
+2:31: error: atomicrmw xchg operand must be an integer type, a floating-point type, a pointer type, or a fixed vector of any of these types
+  %y = atomicrmw xchg ptr %x, {i32} zeroinitializer seq_cst
+                              ^
+>>> rmw xchg label
+define void @f(ptr %x) {
+  br label %a
+a:
+  %y = atomicrmw xchg ptr %x, label %a seq_cst
+  ret void
+}
+<<<
+4:31: error: atomicrmw xchg operand must be an integer type, a floating-point type, a pointer type, or a fixed vector of any of these types
+  %y = atomicrmw xchg ptr %x, label %a seq_cst
+                              ^
+>>> rmw i7
+define void @f(ptr %x) {
+  %y = atomicrmw add ptr %x, i7 1 seq_cst
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+atomic memory access' size must be byte-sized
+ i7  %y = atomicrmw add ptr %x, i7 1 seq_cst, align 1
+>>> rmw i24
+define void @f(ptr %x) {
+  %y = atomicrmw add ptr %x, i24 1 seq_cst
+  ret void
+}
+<<<
+2:30: error: atomicrmw operand must have a power-of-two byte size
+  %y = atomicrmw add ptr %x, i24 1 seq_cst
+                             ^
+>>> rmw i1
+define void @f(ptr %x) {
+  %y = atomicrmw add ptr %x, i1 1 seq_cst
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+atomic memory access' size must be byte-sized
+ i1  %y = atomicrmw add ptr %x, i1 true seq_cst, align 1
+>>> rmw vec
+define void @f(ptr %x) {
+  %y = atomicrmw add ptr %x, <4 x i32> zeroinitializer seq_cst
+  ret void
+}
+<<<
+ok
+>>> rmw vec 3
+define void @f(ptr %x) {
+  %y = atomicrmw add ptr %x, <3 x i32> zeroinitializer seq_cst
+  ret void
+}
+<<<
+2:30: error: atomicrmw operand must have a power-of-two byte size
+  %y = atomicrmw add ptr %x, <3 x i32> zeroinitializer seq_cst
+                             ^
+>>> rmw scalable
+define void @f(ptr %x) {
+  %y = atomicrmw add ptr %x, <vscale x 4 x i32> zeroinitializer seq_cst
+  ret void
+}
+<<<
+2:30: error: atomicrmw operand may not be scalable
+  %y = atomicrmw add ptr %x, <vscale x 4 x i32> zeroinitializer seq_cst
+                             ^
+>>> rmw elementwise scalar
+define void @f(ptr %x) {
+  %y = atomicrmw elementwise add ptr %x, i32 1 monotonic
+  ret void
+}
+<<<
+2:42: error: atomicrmw elementwise operand must be a fixed vector type
+  %y = atomicrmw elementwise add ptr %x, i32 1 monotonic
+                                         ^
+>>> rmw elementwise seq
+define void @f(ptr %x) {
+  %y = atomicrmw elementwise add ptr %x, <4 x i32> zeroinitializer seq_cst
+  ret void
+}
+<<<
+3:3: error: atomicrmw elementwise cannot be sequentially consistent
+  ret void
+  ^
+>>> rmw x86
+define void @f(ptr %x) {
+  %y = atomicrmw fadd ptr %x, x86_fp80 0xK00000000000000000000 seq_cst
+  ret void
+}
+<<<
+2:31: error: atomicrmw operand must have a power-of-two byte size
+  %y = atomicrmw fadd ptr %x, x86_fp80 0xK00000000000000000000 seq_cst
+                              ^
+>>> cx ptr
+define void @f(i32 %x) {
+  %y = cmpxchg i32 %x, i32 1, i32 2 seq_cst seq_cst
+  ret void
+}
+<<<
+2:16: error: cmpxchg operand must be a pointer
+  %y = cmpxchg i32 %x, i32 1, i32 2 seq_cst seq_cst
+               ^
+>>> cx comma1
+define void @f(ptr %x) {
+  %y = cmpxchg ptr %x i32 1, i32 2 seq_cst seq_cst
+  ret void
+}
+<<<
+2:23: error: expected ',' after cmpxchg address
+  %y = cmpxchg ptr %x i32 1, i32 2 seq_cst seq_cst
+                      ^
+>>> cx comma2
+define void @f(ptr %x) {
+  %y = cmpxchg ptr %x, i32 1 i32 2 seq_cst seq_cst
+  ret void
+}
+<<<
+2:30: error: expected ',' after cmpxchg cmp operand
+  %y = cmpxchg ptr %x, i32 1 i32 2 seq_cst seq_cst
+                             ^
+>>> cx types
+define void @f(ptr %x) {
+  %y = cmpxchg ptr %x, i32 1, i64 2 seq_cst seq_cst
+  ret void
+}
+<<<
+2:31: error: compare value and new value type do not match
+  %y = cmpxchg ptr %x, i32 1, i64 2 seq_cst seq_cst
+                              ^
+>>> cx order1
+define void @f(ptr %x) {
+  %y = cmpxchg ptr %x, i32 1, i32 2 unordered seq_cst
+  ret void
+}
+<<<
+3:3: error: invalid cmpxchg success ordering
+  ret void
+  ^
+>>> cx order2
+define void @f(ptr %x) {
+  %y = cmpxchg ptr %x, i32 1, i32 2 seq_cst release, align 4
+  ret void
+}
+<<<
+3:3: error: invalid cmpxchg failure ordering
+  ret void
+  ^
+>>> cx order3
+define void @f(ptr %x) {
+  %y = cmpxchg ptr %x, i32 1, i32 2 seq_cst
+  ret void
+}
+<<<
+3:3: error: Expected ordering on atomic instruction
+  ret void
+  ^
+>>> cx struct
+define void @f(ptr %x) {
+  %y = cmpxchg ptr %x, {i32} zeroinitializer, {i32} zeroinitializer seq_cst seq_cst
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+cmpxchg operand must have integer or pointer type
+ { i32 }  %y = cmpxchg ptr %x, { i32 } zeroinitializer, { i32 } zeroinitializer seq_cst seq_cst, align 4
+>>> cx float
+define void @f(ptr %x) {
+  %y = cmpxchg ptr %x, float 1.0, float 2.0 seq_cst seq_cst
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+cmpxchg operand must have integer or pointer type
+ float  %y = cmpxchg ptr %x, float 1.000000e+00, float 2.000000e+00 seq_cst seq_cst, align 4
+>>> cx i7
+define void @f(ptr %x) {
+  %y = cmpxchg ptr %x, i7 1, i7 2 seq_cst seq_cst
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+atomic memory access' size must be byte-sized
+ i7  %y = cmpxchg ptr %x, i7 1, i7 2 seq_cst seq_cst, align 1
+>>> cx void
+define void @f(ptr %x) {
+  %y = cmpxchg ptr %x, void, i32 2 seq_cst seq_cst
+  ret void
+}
+<<<
+2:24: error: void type only allowed for function results
+  %y = cmpxchg ptr %x, void, i32 2 seq_cst seq_cst
+                       ^
+>>> select types
+define void @f(i1 %c) {
+  %y = select i1 %c, i32 1, i64 2
+  ret void
+}
+<<<
+2:15: error: both values to select must have same type
+  %y = select i1 %c, i32 1, i64 2
+              ^
+>>> select cond
+define void @f(i32 %c) {
+  %y = select i32 %c, i32 1, i32 2
+  ret void
+}
+<<<
+2:15: error: select condition must be i1 or <n x i1>
+  %y = select i32 %c, i32 1, i32 2
+              ^
+>>> select vec cond
+define void @f(<2 x i1> %c) {
+  %y = select <2 x i1> %c, i32 1, i32 2
+  ret void
+}
+<<<
+2:15: error: selected values for vector select must be vectors
+  %y = select <2 x i1> %c, i32 1, i32 2
+              ^
+>>> select vec len
+define void @f(<2 x i1> %c) {
+  %y = select <2 x i1> %c, <3 x i32> zeroinitializer, <3 x i32> zeroinitializer
+  ret void
+}
+<<<
+2:15: error: vector select requires selected vectors to have the same vector length as select condition
+  %y = select <2 x i1> %c, <3 x i32> zeroinitializer, <3 x i32> zeroinitializer
+              ^
+>>> select vec elem
+define void @f(<2 x i32> %c) {
+  %y = select <2 x i32> %c, <2 x i32> zeroinitializer, <2 x i32> zeroinitializer
+  ret void
+}
+<<<
+2:15: error: vector select condition element type must be i1
+  %y = select <2 x i32> %c, <2 x i32> zeroinitializer, <2 x i32> zeroinitializer
+              ^
+>>> select token
+define void @f(i1 %c) {
+  %y = select i1 %c, token none, token none
+  ret void
+}
+<<<
+2:15: error: select values cannot have token type
+  %y = select i1 %c, token none, token none
+              ^
+>>> select comma
+define void @f(i1 %c) {
+  %y = select i1 %c i32 1, i32 2
+  ret void
+}
+<<<
+2:21: error: expected ',' after select condition
+  %y = select i1 %c i32 1, i32 2
+                    ^
+>>> select comma2
+define void @f(i1 %c) {
+  %y = select i1 %c, i32 1 i32 2
+  ret void
+}
+<<<
+2:28: error: expected ',' after select value
+  %y = select i1 %c, i32 1 i32 2
+                           ^
+>>> phi void
+define void @f(i1 %c) {
+  %y = phi void
+  ret void
+}
+<<<
+2:12: error: void type only allowed for function results
+  %y = phi void
+           ^
+>>> phi parts
+define void @f(i1 %c) {
+  br label %a
+a:
+  %y = phi i32 [ 1 %0 ]
+  ret void
+}
+<<<
+4:20: error: expected ',' after insertelement value
+  %y = phi i32 [ 1 %0 ]
+                   ^
+>>> phi parts 2
+define void @f(i1 %c) {
+  br label %a
+a:
+  %y = phi i32 [ 1, %0 
+  ret void
+}
+<<<
+5:3: error: expected ']' in phi value list
+  ret void
+  ^
+>>> phi parts 3
+define void @f(i1 %c) {
+  br label %a
+a:
+  %y = phi i32 [ 1, %0 ], 
+  ret void
+}
+<<<
+5:3: error: expected '[' in phi value list
+  ret void
+  ^
+>>> phi none
+define void @f(i1 %c) {
+  br label %a
+a:
+  %y = phi i32
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+PHINode should have one entry for each predecessor of its parent basic block!
+  %y = phi i32 
+>>> switch cond
+define void @f(ptr %x) {
+  switch ptr %x, label %a [ ]
+a:
+  ret void
+}
+<<<
+2:10: error: switch condition must have integer type
+  switch ptr %x, label %a [ ]
+         ^
+>>> switch comma
+define void @f(i32 %x) {
+  switch i32 %x label %a [ ]
+a:
+  ret void
+}
+<<<
+2:17: error: expected ',' after switch condition
+  switch i32 %x label %a [ ]
+                ^
+>>> switch bracket
+define void @f(i32 %x) {
+  switch i32 %x, label %a ( )
+a:
+  ret void
+}
+<<<
+2:27: error: expected '[' with switch table
+  switch i32 %x, label %a ( )
+                          ^
+>>> switch case comma
+define void @f(i32 %x) {
+  switch i32 %x, label %a [ i32 1 label %a ]
+a:
+  ret void
+}
+<<<
+2:35: error: expected ',' after case value
+  switch i32 %x, label %a [ i32 1 label %a ]
+                                  ^
+>>> switch end
+define void @f(i32 %x) {
+  switch i32 %x, label %a [ i32 1, label %a, i32 2, label %a ]
+a:
+  ret void
+}
+<<<
+2:44: error: expected type
+  switch i32 %x, label %a [ i32 1, label %a, i32 2, label %a ]
+                                           ^
+>>> switch undef
+define void @f(i32 %x) {
+  switch i32 %x, label %a [ i32 undef, label %a ]
+a:
+  ret void
+}
+<<<
+2:29: error: case value is not a constant integer
+  switch i32 %x, label %a [ i32 undef, label %a ]
+                            ^
+>>> switch dup undef
+define void @f(i32 %x) {
+  switch i32 %x, label %a [ i32 1, label %a 
+  i32 1, label %a ]
+a:
+  ret void
+}
+<<<
+3:3: error: duplicate case value in switch
+  i32 1, label %a ]
+  ^
+>>> switch other width
+define void @f(i32 %x) {
+  switch i32 %x, label %a [ i32 1, label %a 
+  i64 1, label %a ]
+a:
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+Switch constants must all be same type as switch value!
+  switch i32 %x, label %a [
+    i32 1, label %a
+    i64 1, label %a
+  ]
+>>> ev
+define void @f(i32 %x) {
+  %y = extractelement i32 %x, i32 0
+  ret void
+}
+<<<
+2:23: error: invalid extractelement operands
+  %y = extractelement i32 %x, i32 0
+                      ^
+>>> ev comma
+define void @f(<2 x i32> %x) {
+  %y = extractelement <2 x i32> %x i32 0
+  ret void
+}
+<<<
+2:36: error: expected ',' after extract value
+  %y = extractelement <2 x i32> %x i32 0
+                                   ^
+>>> ev idx
+define void @f(<2 x i32> %x) {
+  %y = extractelement <2 x i32> %x, ptr null
+  ret void
+}
+<<<
+2:23: error: invalid extractelement operands
+  %y = extractelement <2 x i32> %x, ptr null
+                      ^
+>>> iv
+define void @f(<2 x i32> %x) {
+  %y = insertelement <2 x i32> %x, i64 1, i32 0
+  ret void
+}
+<<<
+2:22: error: invalid insertelement operands
+  %y = insertelement <2 x i32> %x, i64 1, i32 0
+                     ^
+>>> iv comma
+define void @f(<2 x i32> %x) {
+  %y = insertelement <2 x i32> %x i32 1, i32 0
+  ret void
+}
+<<<
+2:35: error: expected ',' after insertelement value
+  %y = insertelement <2 x i32> %x i32 1, i32 0
+                                  ^
+>>> iv comma2
+define void @f(<2 x i32> %x) {
+  %y = insertelement <2 x i32> %x, i32 1 i32 0
+  ret void
+}
+<<<
+2:42: error: expected ',' after insertelement value
+  %y = insertelement <2 x i32> %x, i32 1 i32 0
+                                         ^
+>>> iv idx
+define void @f(<2 x i32> %x) {
+  %y = insertelement <2 x i32> %x, i32 1, float 0.0
+  ret void
+}
+<<<
+2:22: error: invalid insertelement operands
+  %y = insertelement <2 x i32> %x, i32 1, float 0.0
+                     ^
+>>> sv types
+define void @f(<2 x i32> %x) {
+  %y = shufflevector <2 x i32> %x, <3 x i32> zeroinitializer, <2 x i32> zeroinitializer
+  ret void
+}
+<<<
+2:22: error: invalid shufflevector operands
+  %y = shufflevector <2 x i32> %x, <3 x i32> zeroinitializer, <2 x i32> zeroinitializer
+                     ^
+>>> sv mask
+define void @f(<2 x i32> %x, <2 x i32> %m) {
+  %y = shufflevector <2 x i32> %x, <2 x i32> zeroinitializer, <2 x i32> %m
+  ret void
+}
+<<<
+2:22: error: invalid shufflevector operands
+  %y = shufflevector <2 x i32> %x, <2 x i32> zeroinitializer, <2 x i32> %m
+                     ^
+>>> sv mask big
+define void @f(<2 x i32> %x) {
+  %y = shufflevector <2 x i32> %x, <2 x i32> zeroinitializer, <2 x i32> <i32 0, i32 4>
+  ret void
+}
+<<<
+2:22: error: invalid shufflevector operands
+  %y = shufflevector <2 x i32> %x, <2 x i32> zeroinitializer, <2 x i32> <i32 0, i32 4>
+                     ^
+>>> sv mask i64
+define void @f(<2 x i32> %x) {
+  %y = shufflevector <2 x i32> %x, <2 x i32> zeroinitializer, <2 x i64> zeroinitializer
+  ret void
+}
+<<<
+2:22: error: invalid shufflevector operands
+  %y = shufflevector <2 x i32> %x, <2 x i32> zeroinitializer, <2 x i64> zeroinitializer
+                     ^
+>>> sv scalable
+define void @f(<vscale x 2 x i32> %x) {
+  %y = shufflevector <vscale x 2 x i32> %x, <vscale x 2 x i32> zeroinitializer, <vscale x 2 x i32> splat (i32 1)
+  ret void
+}
+<<<
+2:22: error: invalid shufflevector operands
+  %y = shufflevector <vscale x 2 x i32> %x, <vscale x 2 x i32> zeroinitializer, <vscale x 2 x i32> splat (i32 1)
+                     ^
+>>> sv scalable ok
+define void @f(<vscale x 2 x i32> %x) {
+  %y = shufflevector <vscale x 2 x i32> %x, <vscale x 2 x i32> zeroinitializer, <vscale x 2 x i32> splat (i32 0)
+  %z = shufflevector <vscale x 2 x i32> %x, <vscale x 2 x i32> zeroinitializer, <vscale x 2 x i32> undef
+  %w = shufflevector <vscale x 2 x i32> %x, <vscale x 2 x i32> zeroinitializer, <vscale x 4 x i32> zeroinitializer
+  ret void
+}
+<<<
+ok
+>>> sv mixed scalable
+define void @f(<vscale x 2 x i32> %x) {
+  %y = shufflevector <vscale x 2 x i32> %x, <vscale x 2 x i32> zeroinitializer, <2 x i32> zeroinitializer
+  ret void
+}
+<<<
+2:22: error: invalid shufflevector operands
+  %y = shufflevector <vscale x 2 x i32> %x, <vscale x 2 x i32> zeroinitializer, <2 x i32> zeroinitializer
+                     ^
+>>> sv comma
+define void @f(<2 x i32> %x) {
+  %y = shufflevector <2 x i32> %x <3 x i32> zeroinitializer, <2 x i32> zeroinitializer
+  ret void
+}
+<<<
+2:35: error: expected ',' after shuffle mask
+  %y = shufflevector <2 x i32> %x <3 x i32> zeroinitializer, <2 x i32> zeroinitializer
+                                  ^
+>>> sv comma2
+define void @f(<2 x i32> %x) {
+  %y = shufflevector <2 x i32> %x, <3 x i32> zeroinitializer <2 x i32> zeroinitializer
+  ret void
+}
+<<<
+2:62: error: expected ',' after shuffle value
+  %y = shufflevector <2 x i32> %x, <3 x i32> zeroinitializer <2 x i32> zeroinitializer
+                                                             ^
+>>> sv undef elements
+define void @f(<2 x i32> %x) {
+  %y = shufflevector <2 x i32> %x, <2 x i32> zeroinitializer, <3 x i32> <i32 undef, i32 1, i32 poison>
+  %z = shufflevector <2 x i32> %x, <2 x i32> zeroinitializer, <3 x i32> splat (i32 3)
+  ret void
+}
+<<<
+ok
+>>> sv constexpr mask
+define void @f(<2 x i32> %x) {
+  %y = shufflevector <2 x i32> %x, <2 x i32> zeroinitializer, <1 x i32> <i32 ptrtoint (ptr @f to i32)>
+  ret void
+}
+<<<
+2:22: error: invalid shufflevector operands
+  %y = shufflevector <2 x i32> %x, <2 x i32> zeroinitializer, <1 x i32> <i32 ptrtoint (ptr @f to i32)>
+                     ^
+>>> fence a
+define void @f() {
+  fence unordered
+  ret void
+}
+<<<
+3:3: error: fence cannot be unordered
+  ret void
+  ^
+>>> fence b
+define void @f() {
+  fence monotonic
+  ret void
+}
+<<<
+3:3: error: fence cannot be monotonic
+  ret void
+  ^
+>>> fence c
+define void @f() {
+  fence
+  ret void
+}
+<<<
+3:3: error: Expected ordering on atomic instruction
+  ret void
+  ^
+>>> va int
+define void @f(i32 %x) {
+  %y = va_arg i32 %x, i32
+  ret void
+}
+<<<
+ok
+>>> va void
+define void @f(ptr %x) {
+  %y = va_arg ptr %x, void ()
+  ret void
+}
+<<<
+2:23: error: va_arg requires operand with first class type
+  %y = va_arg ptr %x, void ()
+                      ^
+>>> va comma
+define void @f(ptr %x) {
+  %y = va_arg ptr %x i32
+  ret void
+}
+<<<
+2:22: error: expected ',' after vaarg operand
+  %y = va_arg ptr %x i32
+                     ^
+>>> ib ptr
+define void @f(i32 %x) {
+  indirectbr i32 %x, [label %a]
+a:
+  ret void
+}
+<<<
+2:14: error: indirectbr address must have pointer type
+  indirectbr i32 %x, [label %a]
+             ^
+>>> ib comma
+define void @f(ptr %x) {
+  indirectbr ptr %x [label %a]
+a:
+  ret void
+}
+<<<
+2:21: error: expected ',' after indirectbr address
+  indirectbr ptr %x [label %a]
+                    ^
+>>> ib bracket
+define void @f(ptr %x) {
+  indirectbr ptr %x, label %a]
+a:
+  ret void
+}
+<<<
+2:22: error: expected '[' with indirectbr
+  indirectbr ptr %x, label %a]
+                     ^
+>>> ib end
+define void @f(ptr %x) {
+  indirectbr ptr %x, [label %a
+a:
+  ret void
+}
+<<<
+3:1: error: expected ']' at end of block list
+a:
+^
+>>> cast to
+define void @f(ptr %x) {
+  %y = ptrtoint ptr %x, i32
+  ret void
+}
+<<<
+2:23: error: expected 'to' after cast value
+  %y = ptrtoint ptr %x, i32
+                      ^
+>>> binary comma
+define void @f(i32 %x) {
+  %y = add i32 %x i32 1
+  ret void
+}
+<<<
+2:19: error: expected ',' in arithmetic operation
+  %y = add i32 %x i32 1
+                  ^
+>>> logical comma
+define void @f(i32 %x) {
+  %y = and i32 %x i32 1
+  ret void
+}
+<<<
+2:19: error: expected ',' in logical operation
+  %y = and i32 %x i32 1
+                  ^
+>>> icmp pred
+define void @f(i32 %x) {
+  %y = icmp foo i32 %x, 1
+  ret void
+}
+<<<
+2:13: error: expected icmp predicate (e.g. 'eq')
+  %y = icmp foo i32 %x, 1
+            ^
+>>> icmp pred2
+define void @f(i32 %x) {
+  %y = icmp i32 %x, 1
+  ret void
+}
+<<<
+2:13: error: expected icmp predicate (e.g. 'eq')
+  %y = icmp i32 %x, 1
+            ^
+>>> icmp samesign
+define void @f(i32 %x) {
+  %y = icmp samesign i32 %x, 1
+  ret void
+}
+<<<
+2:22: error: expected icmp predicate (e.g. 'eq')
+  %y = icmp samesign i32 %x, 1
+                     ^
+>>> fcmp pred
+define void @f(float %x) {
+  %y = fcmp eq float %x, 1.0
+  ret void
+}
+<<<
+2:13: error: expected fcmp predicate (e.g. 'oeq')
+  %y = fcmp eq float %x, 1.0
+            ^
+>>> cmp comma
+define void @f(i32 %x) {
+  %y = icmp eq i32 %x 1
+  ret void
+}
+<<<
+2:23: error: expected ',' after compare value
+  %y = icmp eq i32 %x 1
+                      ^
+>>> fcmp comma
+define void @f(float %x) {
+  %y = fcmp fast oeq float %x 1.0
+  ret void
+}
+<<<
+2:31: error: expected ',' after compare value
+  %y = fcmp fast oeq float %x 1.0
+                              ^
+>>> invoke to
+define void @f() personality ptr null {
+  invoke void @g() label %a unwind label %b
+a:
+  ret void
+b:
+  ret void
+}
+<<<
+2:20: error: expected 'to' in invoke
+  invoke void @g() label %a unwind label %b
+                   ^
+>>> invoke unwind
+define void @f() personality ptr null {
+  invoke void @g() to label %a label %b
+a:
+  ret void
+b:
+  ret void
+}
+<<<
+2:32: error: expected 'unwind' in invoke
+  invoke void @g() to label %a label %b
+                               ^
+>>> callbr parts
+define void @f() {
+  callbr void asm "", ""() label %a []
+a:
+  ret void
+}
+<<<
+2:28: error: expected 'to' in callbr
+  callbr void asm "", ""() label %a []
+                           ^
+>>> callbr parts 2
+define void @f() {
+  callbr void asm "", ""() to label %a label %b
+a:
+  ret void
+}
+<<<
+2:40: error: expected '[' in callbr
+  callbr void asm "", ""() to label %a label %b
+                                       ^
+>>> callbr parts 3
+define void @f() {
+  callbr void asm "", ""() to label %a [label %b
+a:
+  ret void
+}
+<<<
+3:1: error: expected ']' at end of block list
+a:
+^
+>>> pads a
+define void @f() personality ptr null {
+  %x = catchswitch none [label %b] unwind to caller
+}
+<<<
+2:20: error: expected 'within' after catchswitch
+  %x = catchswitch none [label %b] unwind to caller
+                   ^
+>>> pads b
+define void @f() personality ptr null {
+  %x = catchswitch within 5 [label %b] unwind to caller
+}
+<<<
+2:27: error: expected scope value for catchswitch
+  %x = catchswitch within 5 [label %b] unwind to caller
+                          ^
+>>> pads c
+define void @f() personality ptr null {
+  %x = catchswitch within none label %b] unwind to caller
+}
+<<<
+2:32: error: expected '[' with catchswitch labels
+  %x = catchswitch within none label %b] unwind to caller
+                               ^
+>>> pads d
+define void @f() personality ptr null {
+  %x = catchswitch within none [label %b unwind to caller
+}
+<<<
+2:42: error: expected ']' after catchswitch labels
+  %x = catchswitch within none [label %b unwind to caller
+                                         ^
+>>> pads e
+define void @f() personality ptr null {
+  %x = catchswitch within none [label %b] to caller
+}
+<<<
+2:43: error: expected 'unwind' after catchswitch scope
+  %x = catchswitch within none [label %b] to caller
+                                          ^
+>>> pads f
+define void @f() personality ptr null {
+  %x = catchswitch within none [label %b] unwind to
+}
+<<<
+3:1: error: expected 'caller' in catchswitch
+}
+^
+>>> pads g
+define void @f() personality ptr null {
+  %x = catchswitch within none [] unwind to caller
+}
+<<<
+2:33: error: expected type
+  %x = catchswitch within none [] unwind to caller
+                                ^
+>>> pads h
+define void @f() personality ptr null {
+  %x = catchpad within none [] 
+}
+<<<
+2:24: error: expected scope value for catchpad
+  %x = catchpad within none [] 
+                       ^
+>>> pads i
+define void @f() personality ptr null {
+  %x = catchpad %y [] 
+}
+<<<
+2:17: error: expected 'within' after catchpad
+  %x = catchpad %y [] 
+                ^
+>>> pads j
+define void @f() personality ptr null {
+  %x = cleanuppad within none i32 1] 
+}
+<<<
+2:31: error: expected '[' in catchpad/cleanuppad
+  %x = cleanuppad within none i32 1] 
+                              ^
+>>> pads k
+define void @f() personality ptr null {
+  %x = cleanuppad within none [i32 1 i32 2] 
+}
+<<<
+2:38: error: expected ',' in argument list
+  %x = cleanuppad within none [i32 1 i32 2] 
+                                     ^
+>>> pads l
+define void @f() personality ptr null {
+  %x = cleanuppad within none [i32 1, ] 
+}
+<<<
+2:39: error: expected type
+  %x = cleanuppad within none [i32 1, ] 
+                                      ^
+>>> pads m
+define void @f() personality ptr null {
+  %x = cleanuppad within none [] 
+  cleanupret %x unwind to caller
+}
+<<<
+3:14: error: expected 'from' after cleanupret
+  cleanupret %x unwind to caller
+             ^
+>>> pads n
+define void @f() personality ptr null {
+  %x = cleanuppad within none [] 
+  cleanupret from %x to caller
+}
+<<<
+3:22: error: expected 'unwind' in cleanupret
+  cleanupret from %x to caller
+                     ^
+>>> pads o
+define void @f() personality ptr null {
+  %x = cleanuppad within none [] 
+  cleanupret from %x unwind to label %b
+}
+<<<
+3:32: error: expected 'caller' in cleanupret
+  cleanupret from %x unwind to label %b
+                               ^
+>>> pads p
+define void @f() personality ptr null {
+  %x = cleanuppad within none [] 
+  catchret %x to label %b
+}
+<<<
+3:12: error: expected 'from' after catchret
+  catchret %x to label %b
+           ^
+>>> pads q
+define void @f() personality ptr null {
+  %x = cleanuppad within none [] 
+  catchret from %x label %b
+}
+<<<
+3:20: error: expected 'to' in catchret
+  catchret from %x label %b
+                   ^
+>>> lp a
+define void @f() personality ptr null {
+  %x = landingpad i32 catch [1 x i32] zeroinitializer
+}
+<<<
+2:29: error: 'catch' clause has an invalid type
+  %x = landingpad i32 catch [1 x i32] zeroinitializer
+                            ^
+>>> lp b
+define void @f() personality ptr null {
+  %x = landingpad i32 filter i32 1
+}
+<<<
+2:30: error: 'filter' clause has an invalid type
+  %x = landingpad i32 filter i32 1
+                             ^
+>>> lp c
+define void @f(ptr %y) personality ptr null {
+  %x = landingpad i32 catch ptr %y
+}
+<<<
+2:29: error: clause argument must be a constant
+  %x = landingpad i32 catch ptr %y
+                            ^
+>>> lp d
+define void @f(ptr %y) personality ptr null {
+  %x = landingpad i32 catch ptr %z
+}
+<<<
+2:29: error: clause argument must be a constant
+  %x = landingpad i32 catch ptr %z
+                            ^
+>>> lp e
+define void @f(ptr %y) personality ptr null {
+  %x = landingpad i32 catch label %z
+}
+<<<
+2:29: error: clause argument must be a constant
+  %x = landingpad i32 catch label %z
+                            ^
+>>> bundles a
+define void @f() {
+  call void @g() []
+  ret void
+}
+<<<
+2:18: error: operand bundle set must not be empty
+  call void @g() []
+                 ^
+>>> bundles b
+define void @f() {
+  call void @g() ["a"]
+  ret void
+}
+<<<
+2:22: error: expected '(' in operand bundle
+  call void @g() ["a"]
+                     ^
+>>> bundles c
+define void @f() {
+  call void @g() ["a"(i32 1 i32 2)]
+  ret void
+}
+<<<
+2:29: error: expected ',' in input list
+  call void @g() ["a"(i32 1 i32 2)]
+                            ^
+>>> bundles d
+define void @f() {
+  call void @g() ["a"(i32 1) "b"()]
+  ret void
+}
+<<<
+2:30: error: expected ',' in input list
+  call void @g() ["a"(i32 1) "b"()]
+                             ^
+>>> bundles e
+define void @f() {
+  call void @g() [a()]
+  ret void
+}
+<<<
+2:19: error: expected string constant
+  call void @g() [a()]
+                  ^
+>>> bundles f
+define void @f() {
+  call void @g() ["a"(),]
+  ret void
+}
+<<<
+2:25: error: expected string constant
+  call void @g() ["a"(),]
+                        ^
+>>> insertvalue comma
+define void @f({i32} %x) {
+  %y = insertvalue {i32} %x i32 1, 0
+  ret void
+}
+<<<
+2:29: error: expected comma after insertvalue operand
+  %y = insertvalue {i32} %x i32 1, 0
+                            ^
+>>> ext value comma
+define void @f({i32} %x) {
+  %y = extractvalue {i32} %x 0
+  ret void
+}
+<<<
+2:30: error: expected ',' as start of index list
+  %y = extractvalue {i32} %x 0
+                             ^
+>>> callee consts
+define void @f({i32} %x) {
+  call void inttoptr (i32 12345678 to ptr)()
+  call void null()
+  call void undef()
+  %y = call i32 inttoptr (i32 12345678 to ptr)(i32 1)
+  call void addrspacecast (ptr addrspace(1) null to ptr)()
+  ret void
+}
+<<<
+ok
+>>> callee int
+define void @f({i32} %x) {
+  call void 5()
+  ret void
+}
+<<<
+2:13: error: integer/byte constant must have integer/byte type
+  call void 5()
+            ^
+>>> callee float
+define void @f({i32} %x) {
+  call void 1.5()
+  ret void
+}
+<<<
+2:13: error: unexpected floating-point literal
+  call void 1.5()
+            ^
+>>> callee hexfloat
+define void @f({i32} %x) {
+  call void 0x1234()
+  ret void
+}
+<<<
+2:13: error: floating point constant invalid for type
+  call void 0x1234()
+            ^
+>>> callee zero
+define void @f({i32} %x) {
+  call void zeroinitializer()
+  ret void
+}
+<<<
+ok
+>>> callee paren
+define void @f({i32} %x) {
+  call void @g
+  ret void
+}
+<<<
+3:3: error: expected '(' in call
+  ret void
+  ^
+>>> callee keyword label
+define void @f({i32} %x) {
+  call void
+undef:
+  ret void
+}
+<<<
+3:1: error: expected value token
+undef:
+^
+>>> callee true
+define void @f({i32} %x) {
+  call void true()
+  ret void
+}
+<<<
+2:13: error: constant expression type mismatch: got type 'i1' but expected 'ptr'
+  call void true()
+            ^
+>>> va_arg
+define void @f(ptr %c) {
+  %y = va_arg ptr %c, label
+  ret void
+}
+<<<
+ok
+>>> ret
+define void @f(ptr %c) {
+  br label %a
+a:
+  ret label %a
+}
+<<<
+4:7: error: value doesn't match function result type 'void'
+  ret label %a
+      ^
+>>> call arg
+declare void @g(...)
+define void @f(ptr %c) {
+  br label %a
+a:
+  call void (...) @g(label %a)
+  ret void
+}
+<<<
+5:22: error: invalid type for function argument
+  call void (...) @g(label %a)
+                     ^
+>>> insertvalue
+define void @f(ptr %c) {
+  br label %a
+a:
+  %x = insertvalue {ptr} undef, label %a, 0
+  ret void
+}
+<<<
+4:33: error: insertvalue operand and field disagree in type: 'label' instead of 'ptr'
+  %x = insertvalue {ptr} undef, label %a, 0
+                                ^
+>>> icmp
+define void @f(ptr %c) {
+  br label %a
+a:
+  %x = icmp eq label %a, %a
+  ret void
+}
+<<<
+4:16: error: icmp requires integer operands
+  %x = icmp eq label %a, %a
+               ^
+>>> cast
+define void @f(ptr %c) {
+  br label %a
+a:
+  %x = ptrtoint label %a to i32
+  ret void
+}
+<<<
+4:17: error: invalid cast opcode for cast from 'label' to 'i32'
+  %x = ptrtoint label %a to i32
+                ^
+>>> gep
+define void @f(ptr %c) {
+  br label %a
+a:
+  %x = getelementptr i8, label %a, i32 0
+  ret void
+}
+<<<
+4:26: error: base of getelementptr must be a pointer
+  %x = getelementptr i8, label %a, i32 0
+                         ^
+>>> asm arg
+define void @f(ptr %c) {
+  br label %a
+a:
+  call void asm "", "i"(label %a)
+  ret void
+}
+<<<
+4:25: error: invalid type for function argument
+  call void asm "", "i"(label %a)
+                        ^
+>>> alloca count
+define void @f(ptr %c) {
+  br label %a
+a:
+  %x = alloca i32, label %a
+  ret void
+}
+<<<
+4:20: error: element count must have integer type
+  %x = alloca i32, label %a
+                   ^
+>>> landingpad
+define void @f(ptr %c) personality ptr null {
+  br label %a
+a:
+  %x = landingpad i32 catch label %a
+  ret void
+}
+<<<
+4:29: error: clause argument must be a constant
+  %x = landingpad i32 catch label %a
+                            ^
+>>> br cond
+define void @f(ptr %c) personality ptr null {
+  br label %a
+a:
+  br label %a, label %a, label %a
+}
+<<<
+4:16: error: expected metadata after comma
+  br label %a, label %a, label %a
+               ^
+>>> switch cond 2
+define void @f(ptr %c) personality ptr null {
+  br label %a
+a:
+  switch label %a, label %a []
+}
+<<<
+4:10: error: switch condition must have integer type
+  switch label %a, label %a []
+         ^
+>>> rmw struct
+define void @rmw(ptr %p) {
+entry:
+  %a = atomicrmw xchg ptr %p, { i32 } zeroinitializer seq_cst, align 4
+  ret void
+}
+<<<
+3:31: error: atomicrmw xchg operand must be an integer type, a floating-point type, a pointer type, or a fixed vector of any of these types
+  %a = atomicrmw xchg ptr %p, { i32 } zeroinitializer seq_cst, align 4
+                              ^
+>>> cmpxchg struct
+define void @cmpxchg_fn(ptr %p) {
+entry:
+  %r = cmpxchg ptr %p, { i32 } zeroinitializer, { i32 } zeroinitializer seq_cst seq_cst, align 4
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+cmpxchg operand must have integer or pointer type
+ { i32 }  %r = cmpxchg ptr %p, { i32 } zeroinitializer, { i32 } zeroinitializer seq_cst seq_cst, align 4
+>>> rmw zero array
+define void @f(ptr %p) {
+entry:
+  atomicrmw xchg ptr %p, [0 x i8] zeroinitializer seq_cst
+  ret void
+}
+<<<
+3:26: error: atomicrmw xchg operand must be an integer type, a floating-point type, a pointer type, or a fixed vector of any of these types
+  atomicrmw xchg ptr %p, [0 x i8] zeroinitializer seq_cst
+                         ^
+>>> mixed shuffle
+define <vscale x 4 x i32> @bad(<vscale x 4 x i32> %a, <vscale x 4 x i32> %b) {
+entry:
+  %r = shufflevector <vscale x 4 x i32> %a, <vscale x 4 x i32> %b, <4 x i32> zeroinitializer
+  ret <vscale x 4 x i32> %r
+}
+<<<
+3:22: error: invalid shufflevector operands
+  %r = shufflevector <vscale x 4 x i32> %a, <vscale x 4 x i32> %b, <4 x i32> zeroinitializer
+                     ^
+>>> i24 rmw
+define void @bad(ptr %p, i24 %v) {
+entry:
+  %a = atomicrmw xchg ptr %p, i24 %v seq_cst
+  ret void
+}
+<<<
+3:31: error: atomicrmw operand must have a power-of-two byte size
+  %a = atomicrmw xchg ptr %p, i24 %v seq_cst
+                              ^
+>>> i1 cmpxchg
+define { i1, i1 } @bad(ptr %p, i1 %c, i1 %n) {
+entry:
+  %r = cmpxchg ptr %p, i1 %c, i1 %n seq_cst seq_cst, align 8
+  ret { i1, i1 } %r
+}
+<<<
+assembly parsed, but does not verify as correct!
+atomic memory access' size must be byte-sized
+ i1  %r = cmpxchg ptr %p, i1 %c, i1 %n seq_cst seq_cst, align 8
+>>> i15 cmpxchg
+define { i15, i1 } @bad(ptr %p, i15 %c, i15 %n) {
+entry:
+  %r = cmpxchg ptr %p, i15 %c, i15 %n seq_cst seq_cst, align 8
+  ret { i15, i1 } %r
+}
+<<<
+assembly parsed, but does not verify as correct!
+atomic memory access' operand must have a power-of-two size
+ i15  %r = cmpxchg ptr %p, i15 %c, i15 %n seq_cst seq_cst, align 8
+>>> i1 rmw
+define void @bad(ptr %p, i1 %v) {
+entry:
+  %a = atomicrmw xchg ptr %p, i1 %v seq_cst, align 8
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+atomic memory access' size must be byte-sized
+ i1  %a = atomicrmw xchg ptr %p, i1 %v seq_cst, align 8
+>>> i15 rmw
+define void @bad(ptr %p, i15 %v) {
+entry:
+  %a = atomicrmw xchg ptr %p, i15 %v seq_cst, align 8
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+atomic memory access' operand must have a power-of-two size
+ i15  %a = atomicrmw xchg ptr %p, i15 %v seq_cst, align 8
+>>> mask edges
+@a = global i32 extractelement (<2 x i32> zeroinitializer, i32 0)
+@b = global i32 extractelement (<2 x i32> zeroinitializer, i32 2)
+@c = global <2 x i32> insertelement (<2 x i32> zeroinitializer, i32 0, i32 0)
+@d = global <2 x i32> insertelement (<2 x i32> zeroinitializer, i32 0, i32 2)
+@e = global <2 x i32> shufflevector (<2 x i32> <i32 1, i32 2>, <2 x i32> <i32 3, i32 4>, <2 x i32> <i32 undef, i32 1>)
+<<<
+ok
+>>> insertelement type
+define i32 @insertelement_type(<2 x i32> %v) {
+entry:
+  %x = insertelement <2 x i32> %v, i64 1, i32 0
+  ret i32 0
+}
+<<<
+3:22: error: invalid insertelement operands
+  %x = insertelement <2 x i32> %v, i64 1, i32 0
+                     ^
+>>> va_arg i32
+define void @f(i32 %not_a_pointer) {
+entry:
+  %v = va_arg i32 %not_a_pointer, i32
+  ret void
+}
+<<<
+ok
+>>> comdat
+@g = global i32 0, comdat($missing)
+<<<
+1:27: error: use of undefined comdat '$missing'
+@g = global i32 0, comdat($missing)
+                          ^
+>>> spirv
+define void @f(ptr %p) {
+entry:
+  %v = load target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0), ptr %p, align 8
+  %a = load atomic target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0), ptr %p monotonic, align 8
+  store atomic target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0) %v, ptr %p monotonic, align 8
+  %c = cmpxchg ptr %p, target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0) %v, target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0) %v monotonic monotonic, align 8
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+atomic load operand must have integer, byte, pointer, floating point, or vector type!
+ target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0)  %a = load atomic target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0), ptr %p monotonic, align 8
+atomic store operand must have integer, byte, pointer, floating point, or vector type!
+ target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0)  store atomic target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0) %v, ptr %p monotonic, align 8
+cmpxchg operand must have integer or pointer type
+ target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0)  %c = cmpxchg ptr %p, target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0) %v, target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0) %v monotonic monotonic, align 8
+>>> spirv rmw
+define void @f(ptr %p) {
+entry:
+  %v = load target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0), ptr %p, align 8
+  %r = atomicrmw xchg ptr %p, target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0) %v monotonic, align 8
+  ret void
+}
+<<<
+4:31: error: atomicrmw xchg operand must be an integer type, a floating-point type, a pointer type, or a fixed vector of any of these types
+  %r = atomicrmw xchg ptr %p, target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0) %v monotonic, align 8
+                              ^
+>>> rmw late
+%w = type { %late }
+%late = type { i8 }
+define void @f(ptr %p) {
+  atomicrmw xchg ptr %p, %w zeroinitializer seq_cst
+  ret void
+}
+<<<
+4:26: error: atomicrmw xchg operand must be an integer type, a floating-point type, a pointer type, or a fixed vector of any of these types
+  atomicrmw xchg ptr %p, %w zeroinitializer seq_cst
+                         ^
+>>> rmw opaque
+%w = type { %late }
+define void @f(ptr %p) {
+  atomicrmw xchg ptr %p, %w zeroinitializer seq_cst
+  ret void
+}
+%late = type opaque
+<<<
+3:26: error: atomicrmw xchg operand must be an integer type, a floating-point type, a pointer type, or a fixed vector of any of these types
+  atomicrmw xchg ptr %p, %w zeroinitializer seq_cst
+                         ^
+>>> forward callee
+define void @caller() {
+entry:
+  br label %def
+call:
+  call void %fp(i32 %fp)
+  ret void
+def:
+  %fp = load ptr, ptr null
+  br label %call
+}
+<<<
+5:13: error: '%fp' defined with type 'i32' but expected 'ptr'
+  call void %fp(i32 %fp)
+            ^
+>>> forward callee 2
+define void @caller() {
+entry:
+  br label %def
+call:
+  call void %fp(i32 %q, i64 %q)
+  ret void
+def:
+  %fp = load ptr, ptr null
+  br label %call
+}
+<<<
+5:29: error: '%q' defined with type 'i32' but expected 'i64'
+  call void %fp(i32 %q, i64 %q)
+                            ^
+>>> callee label bad arg
+define void @f() {
+e:
+  call void %e(i64 bad)
+  ret void
+}
+<<<
+3:20: error: expected value token
+  call void %e(i64 bad)
+                   ^
+>>> callee int value bad arg
+define void @f(i32 %e) {
+  call void %e(i64 bad)
+  ret void
+}
+<<<
+2:20: error: expected value token
+  call void %e(i64 bad)
+                   ^
+>>> callee label arg type error
+define void @f(i32 %x) {
+e:
+  call void %e(i64 %x)
+  ret void
+}
+<<<
+3:20: error: '%x' defined with type 'i32' but expected 'i64'
+  call void %e(i64 %x)
+                   ^
+>>> callee label missing paren
+define void @f() {
+e:
+  call void %e(
+  ret void
+}
+<<<
+4:3: error: expected type
+  ret void
+  ^
+>>> invoke callee label bad arg
+define void @f() personality ptr null {
+e:
+  invoke void %e(i64 bad) to label %a unwind label %a
+a:
+  ret void
+}
+<<<
+3:22: error: expected value token
+  invoke void %e(i64 bad) to label %a unwind label %a
+                     ^
+>>> alias fn order minimal
+@h = external global i32
+@q = alias i32, ptr @h
+define void @f() {
+e:
+  br label %e
+}
+<<<
+assembly parsed, but does not verify as correct!
+Entry block to function must not have predecessors!
+label %e
+Alias must point to a definition
+ptr @q
+>>> variable fn alias order
+@h = external global i32
+@q = alias i32, ptr @h
+@v = common global i32 1
+<<<
+assembly parsed, but does not verify as correct!
+'common' global must have a zero initializer!
+ptr @v
+Alias must point to a definition
+ptr @q
+>>> phi minimal
+define void @f(i32 %v) {
+e:
+  br label %b
+b:
+  %p = phi void () [ %v, %e ]
+  ret void
+}
+<<<
+5:12: error: phi node must have first class type
+  %p = phi void () [ %v, %e ]
+           ^
+>>> phi opaque with value
+define void @f(i32 %v) {
+e:
+  br label %b
+b:
+  %p = phi %T [ %v, %e ]
+  ret void
+}
+%T = type opaque
+<<<
+5:12: error: phi node must have first class type
+  %p = phi %T [ %v, %e ]
+           ^
+>>> phi fn forward
+define void @f(i32 %v) {
+e:
+  br label %b
+b:
+  %p = phi void () [ %q, %e ]
+  ret void
+}
+<<<
+5:12: error: phi node must have first class type
+  %p = phi void () [ %q, %e ]
+           ^
+>>> phi opaque forward
+%T = type opaque
+define void @f(i32 %v) {
+e:
+  br label %b
+b:
+  %p = phi %T [ %q, %e ]
+  ret void
+}
+<<<
+6:12: error: phi node must have first class type
+  %p = phi %T [ %q, %e ]
+           ^
+>>> phi type mismatch
+define void @f(i32 %v) {
+e:
+  br label %b
+b:
+  %p = phi i64 [ %v, %e ]
+  ret void
+}
+<<<
+5:18: error: '%v' defined with type 'i32' but expected 'i64'
+  %p = phi i64 [ %v, %e ]
+                 ^
+>>> phi int block
+define void @f(i32 %v) {
+e:
+  br label %b
+b:
+  %p = phi i64 [ 0, 0 ]
+  ret void
+}
+<<<
+5:21: error: integer/byte constant must have integer/byte type
+  %p = phi i64 [ 0, 0 ]
+                    ^
+>>> alias after ifunc errors
+@g = global i32 0
+@x = ifunc i32, ptr @g
+@h = external global i32
+@q = alias i32, ptr @h
+<<<
+assembly parsed, but does not verify as correct!
+Alias must point to a definition
+ptr @q
+IFunc must have a Function resolver
+ptr @x
+>>> alias before ifunc errors
+@g = global i32 0
+@h = external global i32
+@q = alias i32, ptr @h
+@x = ifunc i32, ptr @g
+<<<
+assembly parsed, but does not verify as correct!
+Alias must point to a definition
+ptr @q
+IFunc must have a Function resolver
+ptr @x
+>>> alias error and variable error
+@h = external global i32
+@q = alias i32, ptr @h
+%O = type opaque
+@v = global %O undef
+<<<
+4:16: error: invalid type for undef constant
+@v = global %O undef
+               ^
+>>> variable error and alias and function
+define void @f() {
+e:
+  br label %e
+}
+%O = type opaque
+@v = global %O undef
+@h = external global i32
+@q = alias i32, ptr @h
+<<<
+6:16: error: invalid type for undef constant
+@v = global %O undef
+               ^
+>>> two function errors entry
+define void @f() {
+e:
+  br label %e
+}
+define void @g() {
+e:
+  br label %e
+}
+<<<
+assembly parsed, but does not verify as correct!
+Entry block to function must not have predecessors!
+label %e
+Entry block to function must not have predecessors!
+label %e
+>>> entry pred and term
+define void @f() {
+e:
+  br label %a
+a:
+  br label %e
+}
+<<<
+assembly parsed, but does not verify as correct!
+Entry block to function must not have predecessors!
+label %e
+>>> entry blockaddress and attachment
+define void @f() !dbg !0 {
+e:
+  ret void
+}
+@a = global ptr blockaddress(@f, %e)
+!0 = !{}
+<<<
+warning: ignoring debug info with an invalid version (0) in case.ll
+assembly parsed, but does not verify as correct!
+blockaddress may not be used with the entry block!
+label %e
+>>> terminator middle twice
+define void @f() {
+e:
+  ret void
+a:
+  ret void
+  ret void
+}
+<<<
+ok
+>>> gv unsized and ty
+%O = type opaque
+@v = global [2 x { i32, %O }] zeroinitializer
+<<<
+assembly parsed, but does not verify as correct!
+Global variable initializer must be sized
+ptr @v
+>>> gv unsized attached
+%O = type opaque
+@v = global %O zeroinitializer, align 8, section "x"
+<<<
+2:16: error: invalid type for null constant
+@v = global %O zeroinitializer, align 8, section "x"
+               ^
+>>> callee label and bad arg
+define void @f() {
+e:
+  call void %e(i32 %q, i64 bad)
+  ret void
+}
+<<<
+3:28: error: expected value token
+  call void %e(i32 %q, i64 bad)
+                           ^
+>>> callee value and bad arg
+define void @f(i32 %e) {
+  call void %e(i32 %q, i64 bad)
+  ret void
+}
+<<<
+2:28: error: expected value token
+  call void %e(i32 %q, i64 bad)
+                           ^
+>>> callee fwd then int
+define void @f() {
+  call void %q()
+  %q = add i32 1, 2
+  ret void
+}
+<<<
+3:3: error: instruction forward referenced with type 'ptr'
+  %q = add i32 1, 2
+  ^
+>>> callee fwd then block
+define void @f() {
+  call void %q()
+  br label %q
+q:
+  ret void
+}
+<<<
+3:12: error: '%q' is not a basic block
+  br label %q
+           ^
+>>> fwd two types
+define void @f() {
+  %a = add i32 %q, 1
+  %b = add i64 %q, 1
+  ret void
+}
+<<<
+3:16: error: '%q' defined with type 'i32' but expected 'i64'
+  %b = add i64 %q, 1
+               ^
+>>> fwd mismatch def
+define void @f() {
+  %a = add i32 %q, 1
+  %q = add i64 1, 1
+  ret void
+}
+<<<
+3:3: error: instruction forward referenced with type 'i32'
+  %q = add i64 1, 1
+  ^
+>>> fwd mismatch def num
+define void @f() {
+  %a = add i32 %1, 1
+  %1 = add i64 1, 1
+  ret void
+}
+<<<
+3:3: error: instruction forward referenced with type 'i32'
+  %1 = add i64 1, 1
+  ^
+>>> order undefined names
+define void @f() {
+  %a = add i32 %z, %b
+  %c = add i32 %10, %9
+  br label %a1
+}
+<<<
+4:12: error: use of undefined value '%a1'
+  br label %a1
+           ^
+>>> order undefined numbers
+define void @f() {
+  %a = add i32 %10, %9
+  br label %11
+}
+<<<
+2:21: error: use of undefined value '%9'
+  %a = add i32 %10, %9
+                    ^
+>>> order names bytes
+define void @f() {
+  %a = add i32 %Z, %a1
+  %b = add i32 %"é", %_x
+  ret void
+}
+<<<
+2:16: error: use of undefined value '%Z'
+  %a = add i32 %Z, %a1
+               ^
+>>> undefined name with space
+define void @f() {
+  %a = add i32 %"a b", 1
+  ret void
+}
+<<<
+2:16: error: use of undefined value '%a b'
+  %a = add i32 %"a b", 1
+               ^
+>>> undefined quoted number
+define void @f() {
+  %a = add i32 %"7", 1
+  ret void
+}
+<<<
+2:16: error: use of undefined value '%7'
+  %a = add i32 %"7", 1
+               ^
+>>> undefined quoted number and number
+define void @f() {
+  %a = add i32 %"7", %3
+  ret void
+}
+<<<
+2:16: error: use of undefined value '%7'
+  %a = add i32 %"7", %3
+               ^
+>>> undefined in unreachable
+define void @f() {
+  ret void
+b:
+  %a = add i32 %q, 1
+  ret void
+}
+<<<
+4:16: error: use of undefined value '%q'
+  %a = add i32 %q, 1
+               ^
+>>> undefined metadata local
+declare void @g(metadata)
+define void @f() {
+  call void @g(metadata i32 %q)
+  ret void
+}
+<<<
+3:29: error: use of undefined value '%q'
+  call void @g(metadata i32 %q)
+                            ^
+>>> undefined md arglist
+declare void @g(metadata)
+define void @f() {
+  call void @g(metadata !DIArgList(i32 %q))
+  ret void
+}
+<<<
+3:40: error: use of undefined value '%q'
+  call void @g(metadata !DIArgList(i32 %q))
+                                       ^
+>>> undefined dbg record
+define void @f() {
+    #dbg_value(i32 %q, !1, !DIExpression(), !2)
+  ret void
+}
+!1 = !{}
+!2 = !{}
+<<<
+2:20: error: use of undefined value '%q'
+    #dbg_value(i32 %q, !1, !DIExpression(), !2)
+                   ^
+>>> md block as i32
+declare void @g(metadata)
+define void @f() {
+a:
+  call void @g(metadata i32 %a)
+  ret void
+}
+<<<
+4:29: error: '%a' defined with type 'label' but expected 'i32'
+  call void @g(metadata i32 %a)
+                            ^
+>>> md fwd then block
+declare void @g(metadata)
+define void @f() {
+e:
+  call void @g(metadata i32 %a)
+  br label %a
+a:
+  ret void
+}
+<<<
+5:12: error: '%a' is not a basic block
+  br label %a
+           ^
+>>> ba fn is int
+@a = global ptr blockaddress(0, %x)
+<<<
+1:30: error: expected function name in blockaddress
+@a = global ptr blockaddress(0, %x)
+                             ^
+>>> ba fn is null
+@a = global ptr blockaddress(null, %x)
+<<<
+1:30: error: expected function name in blockaddress
+@a = global ptr blockaddress(null, %x)
+                             ^
+>>> ba label is int
+@a = global ptr blockaddress(@f, 0)
+<<<
+1:34: error: expected basic block name in blockaddress
+@a = global ptr blockaddress(@f, 0)
+                                 ^
+>>> ba label is null
+@a = global ptr blockaddress(@f, null)
+<<<
+1:34: error: expected basic block name in blockaddress
+@a = global ptr blockaddress(@f, null)
+                                 ^
+>>> ba fn is typed
+@a = global ptr blockaddress(ptr @f, %x)
+<<<
+1:30: error: expected value token
+@a = global ptr blockaddress(ptr @f, %x)
+                             ^
+>>> ba local fn no comma
+@a = global ptr blockaddress(%f %x)
+<<<
+1:33: error: expected comma in block address expression
+@a = global ptr blockaddress(%f %x)
+                                ^
+>>> ba global label no close
+@a = global ptr blockaddress(@f, @x
+<<<
+2:1: error: expected ')' in block address expression
+
+^
+>>> ba undefined arg vs label
+define void @f(i1 %c, ptr %p) {
+e:
+  store ptr blockaddress(@f, %p), ptr %p
+  ret void
+}
+<<<
+3:30: error: referenced value is not a basic block
+  store ptr blockaddress(@f, %p), ptr %p
+                             ^
+>>> ba own value defined later
+define void @f(i1 %c, ptr %p) {
+e:
+  store ptr blockaddress(@f, %q), ptr %p
+  %q = add i32 1, 2
+  ret void
+}
+<<<
+4:3: error: instruction forward referenced with type 'label'
+  %q = add i32 1, 2
+  ^
+>>> ba own value then block in one inst
+define void @f(ptr %p) {
+e:
+  %q = add i32 1, 2
+  store ptr blockaddress(@f, %q), ptr %p
+  ret void
+}
+<<<
+4:30: error: referenced value is not a basic block
+  store ptr blockaddress(@f, %q), ptr %p
+                             ^
+>>> ba own value plus later error in instruction
+define void @f(ptr %p) {
+e:
+  %q = add i32 1, 2
+  store ptr blockaddress(@f, %q), ptr %p foo
+  ret void
+}
+<<<
+4:30: error: referenced value is not a basic block
+  store ptr blockaddress(@f, %q), ptr %p foo
+                             ^
+>>> ba own label used as value in same inst
+define void @f(ptr %p) {
+e:
+  call void (...) @v(ptr blockaddress(@f, %q), i32 %q)
+  ret void
+}
+declare void @v(...)
+<<<
+3:52: error: '%q' defined with type 'label' but expected 'i32'
+  call void (...) @v(ptr blockaddress(@f, %q), i32 %q)
+                                                   ^
+>>> ba own label value order in same inst
+define void @f(ptr %p) {
+e:
+  call void (...) @v(i32 %q, ptr blockaddress(@f, %q))
+  ret void
+}
+declare void @v(...)
+<<<
+3:51: error: referenced value is not a basic block
+  call void (...) @v(i32 %q, ptr blockaddress(@f, %q))
+                                                  ^
+>>> ba self result name
+define void @f(ptr %p) {
+e:
+  %q = getelementptr i8, ptr blockaddress(@f, %q), i64 1
+  ret void
+}
+<<<
+3:3: error: instruction forward referenced with type 'label'
+  %q = getelementptr i8, ptr blockaddress(@f, %q), i64 1
+  ^
+>>> ba self result name ptrtoint
+define void @f(ptr %p) {
+e:
+  %q = ptrtoint ptr blockaddress(@f, %q) to i64
+  br label %q
+q:
+  ret void
+}
+<<<
+3:3: error: instruction forward referenced with type 'label'
+  %q = ptrtoint ptr blockaddress(@f, %q) to i64
+  ^
+>>> no_cfi label
+@a = global ptr no_cfi 5
+<<<
+1:24: error: expected global value name in no_cfi
+@a = global ptr no_cfi 5
+                       ^
+>>> no_cfi asm
+@a = global ptr no_cfi null
+<<<
+1:24: error: expected global value name in no_cfi
+@a = global ptr no_cfi null
+                       ^
+>>> dso local
+@a = global ptr dso_local_equivalent %x
+<<<
+1:38: error: expected global value name in dso_local_equivalent
+@a = global ptr dso_local_equivalent %x
+                                     ^
+>>> dso null
+@a = global ptr dso_local_equivalent null
+<<<
+1:38: error: expected global value name in dso_local_equivalent
+@a = global ptr dso_local_equivalent null
+                                     ^
+>>> dso_local_equivalent var
+@v = global i32 0
+@a = global ptr dso_local_equivalent @v
+<<<
+2:38: error: expected a function, alias to function, or ifunc in dso_local_equivalent
+@a = global ptr dso_local_equivalent @v
+                                     ^
+>>> ptrauth non ptr
+@a = global ptr ptrauth (i32 0, i32 0)
+<<<
+1:17: error: constant ptrauth base pointer must be a pointer
+@a = global ptr ptrauth (i32 0, i32 0)
+                ^
+>>> cast result type
+@a = global i64 ptrtoint (ptr null to i32)
+<<<
+1:17: error: constant expression type mismatch: got type 'i32' but expected 'i64'
+@a = global i64 ptrtoint (ptr null to i32)
+                ^
+>>> cast bad
+@a = global i64 trunc (i32 0 to i64)
+<<<
+1:17: error: invalid cast opcode for cast from 'i32' to 'i64'
+@a = global i64 trunc (i32 0 to i64)
+                ^
+>>> cast result fn
+@a = global void () bitcast (i32 0 to float)
+<<<
+1:21: error: functions are not values, refer to them as pointers
+@a = global void () bitcast (i32 0 to float)
+                    ^
+>>> add result type
+@a = global i64 add (i32 1, i32 2)
+<<<
+1:17: error: constant expression type mismatch: got type 'i32' but expected 'i64'
+@a = global i64 add (i32 1, i32 2)
+                ^
+>>> add mismatch
+@a = global i64 add (i32 1, i64 2)
+<<<
+1:17: error: operands of constexpr must have same type
+@a = global i64 add (i32 1, i64 2)
+                ^
+>>> add float
+@a = global float add (float 1.0, float 2.0)
+<<<
+1:19: error: constexpr requires integer or integer vector operands
+@a = global float add (float 1.0, float 2.0)
+                  ^
+>>> gep result
+@a = global i64 getelementptr (i8, ptr null, i64 1)
+<<<
+1:17: error: constant expression type mismatch: got type 'ptr' but expected 'i64'
+@a = global i64 getelementptr (i8, ptr null, i64 1)
+                ^
+>>> gep idx ptr
+@a = global ptr getelementptr (i8, ptr null, ptr null)
+<<<
+1:17: error: getelementptr index must be an integer
+@a = global ptr getelementptr (i8, ptr null, ptr null)
+                ^
+>>> gep opaque
+%O = type opaque
+@a = global ptr getelementptr (%O, ptr null, i32 0)
+<<<
+2:17: error: base element of getelementptr must be sized
+@a = global ptr getelementptr (%O, ptr null, i32 0)
+                ^
+>>> gep vec result
+@a = global ptr getelementptr (i8, <2 x ptr> zeroinitializer, i32 0)
+<<<
+1:17: error: constant expression type mismatch: got type '<2 x ptr>' but expected 'ptr'
+@a = global ptr getelementptr (i8, <2 x ptr> zeroinitializer, i32 0)
+                ^
+>>> gep vec null
+@a = global <2 x ptr> getelementptr (i8, <2 x ptr> null, i32 0)
+<<<
+1:52: error: null must be a pointer type
+@a = global <2 x ptr> getelementptr (i8, <2 x ptr> null, i32 0)
+                                                   ^
+>>> gep struct idx
+@a = global ptr getelementptr ({ i32, i64 }, ptr null, i32 0, i32 2)
+<<<
+1:17: error: invalid getelementptr indices
+@a = global ptr getelementptr ({ i32, i64 }, ptr null, i32 0, i32 2)
+                ^
+>>> splat ok
+@a = global <2 x i32> splat (i32 1)
+<<<
+ok
+>>> splat array
+@a = global [2 x i32] splat (i32 1)
+<<<
+1:23: error: vector constant must have vector type
+@a = global [2 x i32] splat (i32 1)
+                      ^
+>>> splat of vec
+@a = global <2 x <2 x i32>> splat (<2 x i32> zeroinitializer)
+<<<
+1:18: error: invalid vector element type
+@a = global <2 x <2 x i32>> splat (<2 x i32> zeroinitializer)
+                 ^
+>>> arr elt mismatch
+@a = global [2 x i32] [i32 1, i64 2]
+<<<
+1:24: error: array element #1 is not of type 'i32
+@a = global [2 x i32] [i32 1, i64 2]
+                       ^
+>>> arr elt type
+@a = global [2 x i32] [i64 1, i64 2]
+<<<
+1:23: error: constant expression type mismatch: got type '[2 x i64]' but expected '[2 x i32]'
+@a = global [2 x i32] [i64 1, i64 2]
+                      ^
+>>> arr cnt
+@a = global [2 x i32] [i32 1]
+<<<
+1:23: error: constant expression type mismatch: got type '[1 x i32]' but expected '[2 x i32]'
+@a = global [2 x i32] [i32 1]
+                      ^
+>>> arr void ()
+@a = global [1 x ptr] [void () @f]
+<<<
+1:32: error: functions are not values, refer to them as pointers
+@a = global [1 x ptr] [void () @f]
+                               ^
+>>> vec elt
+@a = global <1 x i32> <i32 1, i32 2>
+<<<
+1:23: error: constant expression type mismatch: got type '<2 x i32>' but expected '<1 x i32>'
+@a = global <1 x i32> <i32 1, i32 2>
+                      ^
+>>> vec elt struct
+@a = global <1 x i32> <{ i32 } { i32 2 }>
+<<<
+1:30: error: expected value token
+@a = global <1 x i32> <{ i32 } { i32 2 }>
+                             ^
+>>> vec as arr
+@a = global [2 x i32] <i32 1, i32 2>
+<<<
+1:23: error: constant expression type mismatch: got type '<2 x i32>' but expected '[2 x i32]'
+@a = global [2 x i32] <i32 1, i32 2>
+                      ^
+>>> struct cnt
+@a = global { i32, i32 } { i32 1 }
+<<<
+1:26: error: initializer with struct type has wrong # elements
+@a = global { i32, i32 } { i32 1 }
+                         ^
+>>> struct elt
+@a = global { i32, i32 } { i32 1, i64 1 }
+<<<
+1:26: error: element 1 of struct initializer doesn't match struct element type
+@a = global { i32, i32 } { i32 1, i64 1 }
+                         ^
+>>> struct packed
+@a = global { i32 } <{ i32 1 }>
+<<<
+1:21: error: packed'ness of initializer and type don't match
+@a = global { i32 } <{ i32 1 }>
+                    ^
+>>> struct for int
+@a = global i32 { i32 1 }
+<<<
+1:17: error: constant expression type mismatch
+@a = global i32 { i32 1 }
+                ^
+>>> string wrong len
+@a = global [2 x i8] c"abc"
+<<<
+1:22: error: constant expression type mismatch: got type '[3 x i8]' but expected '[2 x i8]'
+@a = global [2 x i8] c"abc"
+                     ^
+>>> string i16
+@a = global [3 x i16] c"abc"
+<<<
+1:23: error: constant expression type mismatch: got type '[3 x i8]' but expected '[3 x i16]'
+@a = global [3 x i16] c"abc"
+                      ^
+>>> true vec
+@a = global <2 x i1> true
+<<<
+1:22: error: constant expression type mismatch: got type 'i1' but expected '<2 x i1>'
+@a = global <2 x i1> true
+                     ^
+>>> zero label
+@a = global label zeroinitializer
+<<<
+1:19: error: invalid type for null constant
+@a = global label zeroinitializer
+                  ^
+>>> zero token
+@a = global token zeroinitializer
+<<<
+1:13: error: invalid type for global variable
+@a = global token zeroinitializer
+            ^
+>>> zero void
+@a = global void zeroinitializer
+<<<
+1:13: error: void type only allowed for function results
+@a = global void zeroinitializer
+            ^
+>>> undef metadata arg
+declare void @g(metadata)
+define void @f() {
+  call void @g(metadata undef)
+  ret void
+}
+<<<
+3:25: error: expected metadata operand
+  call void @g(metadata undef)
+                        ^
+>>> float for int
+@a = global i32 1.0
+<<<
+1:17: error: floating-point constant invalid for type
+@a = global i32 1.0
+                ^
+>>> int for float
+@a = global float 1
+<<<
+1:19: error: integer/byte constant must have integer/byte type
+@a = global float 1
+                  ^
+>>> hex float for half
+@a = global half 0xH3C00
+<<<
+ok
+>>> hex for double fn
+@a = global void () 1.0
+<<<
+1:21: error: floating-point constant invalid for type
+@a = global void () 1.0
+                    ^
+>>> float literal inexact
+@a = global float 0.1
+<<<
+ok
+>>> extractvalue const
+@a = global i32 extractvalue ({ i32 } undef, 0)
+<<<
+1:17: error: extractvalue constexprs are no longer supported
+@a = global i32 extractvalue ({ i32 } undef, 0)
+                ^
+>>> target zero
+@a = global target("aarch64.svcount") zeroinitializer
+<<<
+assembly parsed, but does not verify as correct!
+Globals cannot contain scalable types
+ptr @a
+>>> target spirv zero
+define void @f() {
+  %a = freeze target("spirv.Image", void, 0, 0) zeroinitializer
+  %b = freeze target("spirv.Sampler") zeroinitializer
+  %c = freeze target("spirv.") zeroinitializer
+  %d = freeze target("dx.RawBuffer", i32, 0, 0) zeroinitializer
+  ret void
+}
+<<<
+2:49: error: invalid type for null constant
+  %a = freeze target("spirv.Image", void, 0, 0) zeroinitializer
+                                                ^
+>>> target spirv zero2
+define void @f() {
+  %b = freeze target("spirv.Sampler") zeroinitializer
+  %c = freeze target("spirv.") zeroinitializer
+  ret void
+}
+<<<
+ok
+>>> target amdgcn zero
+define void @f() {
+  %b = freeze target("amdgcn.named.barrier", 0) zeroinitializer
+  ret void
+}
+<<<
+2:49: error: invalid type for null constant
+  %b = freeze target("amdgcn.named.barrier", 0) zeroinitializer
+                                                ^
+>>> target dx zero
+define void @f() {
+  %b = freeze target("dx.Layout", { i32 }, 4, 0) zeroinitializer
+  ret void
+}
+<<<
+2:50: error: invalid type for null constant
+  %b = freeze target("dx.Layout", { i32 }, 4, 0) zeroinitializer
+                                                 ^
+>>> target dx pad
+define void @f() {
+  %b = freeze target("dx.Padding", 4) zeroinitializer
+  ret void
+}
+<<<
+2:39: error: invalid type for null constant
+  %b = freeze target("dx.Padding", 4) zeroinitializer
+                                      ^
+>>> target spirv vulkan
+define void @f() {
+  %b = freeze target("spirv.VulkanBuffer", [0 x i32], 12, 1) zeroinitializer
+  %c = freeze target("spirv.Layout", { i32 }, 4, 0) zeroinitializer
+  ret void
+}
+<<<
+ok
+>>> target spirv signed
+define void @f() {
+  %b = freeze target("spirv.SignedImage", i32, 0, 0) zeroinitializer
+  ret void
+}
+<<<
+2:54: error: invalid type for null constant
+  %b = freeze target("spirv.SignedImage", i32, 0, 0) zeroinitializer
+                                                     ^
+>>> target riscv
+define void @f() {
+  %b = freeze target("riscv.vector.tuple", <vscale x 8 x i8>, 2) zeroinitializer
+  ret void
+}
+<<<
+ok
+>>> target wasm
+define void @f() {
+  %b = freeze target("wasm.externref") zeroinitializer
+  ret void
+}
+<<<
+ok
+>>> 1a no_cfi alias
+define void @f() {
+  ret void
+}
+@a = alias void (), ptr no_cfi @f
+<<<
+assembly parsed, but does not verify as correct!
+Aliasee should be either GlobalValue or ConstantExpr
+ptr @a
+>>> 1b dso alias
+define void @f() {
+  ret void
+}
+@a = alias void (), ptr dso_local_equivalent @f
+<<<
+assembly parsed, but does not verify as correct!
+Aliasee should be either GlobalValue or ConstantExpr
+ptr @a
+>>> 1c ptrauth alias
+define void @f() {
+  ret void
+}
+@a = alias void (), ptr ptrauth (ptr @f, i32 0)
+<<<
+assembly parsed, but does not verify as correct!
+Aliasee should be either GlobalValue or ConstantExpr
+ptr @a
+>>> 3 cycle cached
+@g = global i32 0
+@e = alias i32, ptr @g
+@d1 = alias i32, ptr @e
+@d2 = alias i32, ptr @e
+@c1 = alias i32, ptr @d1
+@c2 = alias i32, ptr @d2
+@x1 = alias i32, ptr @c1
+@x2 = alias i32, ptr @c2
+@a = alias i32, inttoptr (i64 sub (i64 ptrtoint (ptr @x1 to i64), i64 ptrtoint (ptr @x2 to i64)) to ptr)
+<<<
+assembly parsed, but does not verify as correct!
+Aliases cannot form a cycle
+ptr @a
+>>> 4 two errors
+@d1 = external global i32
+@d2 = external global i32
+@a = alias i32, inttoptr (i64 sub (i64 ptrtoint (ptr @d1 to i64), i64 ptrtoint (ptr @d2 to i64)) to ptr)
+<<<
+assembly parsed, but does not verify as correct!
+Alias must point to a definition
+ptr @a
+Alias must point to a definition
+ptr @a
+>>> 5a store label
+define void @f() {
+e:
+  br label %a
+a:
+  store i32 1, label %a
+  ret void
+}
+<<<
+5:16: error: store operand must be a pointer
+  store i32 1, label %a
+               ^
+>>> 5b select label mismatch
+define void @f(i1 %c) {
+e:
+  br label %a
+a:
+  %y = select i1 %c, label %a, i32 1
+  ret void
+}
+<<<
+5:15: error: both values to select must have same type
+  %y = select i1 %c, label %a, i32 1
+              ^
+>>> 6a c label
+define void @f() {
+e:
+  br label
+c:
+  ret void
+}
+<<<
+4:1: error: expected value token
+c:
+^
+>>> 6b null label
+define void @f() {
+e:
+  br label
+null:
+  ret void
+}
+<<<
+4:1: error: expected value token
+null:
+^
+>>> 6c add label
+define void @f() {
+e:
+  br label
+add:
+  ret void
+}
+<<<
+4:1: error: expected value token
+add:
+^
+>>> 7 fixed hex
+!n = !{!0}
+!0 = !DIFixedPointType(name: "a", size: 32, encoding: DW_ATE_unsigned_fixed, kind: Rational, numerator: s0xF, denominator: 3)
+<<<
+ok
+>>> 9 ba arg
+define void @f(ptr %p) {
+  store ptr blockaddress(@f, %p), ptr %p
+  ret void
+}
+<<<
+2:30: error: referenced value is not a basic block
+  store ptr blockaddress(@f, %p), ptr %p
+                             ^
+>>> 10 hash order
+define void @f() {
+  %a = alloca %zeta
+  %b = alloca %alpha
+  ret void
+}
+<<<
+2:15: error: Cannot allocate unsized type
+  %a = alloca %zeta
+              ^
+>>> 11a case local
+define void @f(i32 %x) {
+e:
+  switch i32 %x, label %a [ i32 %x label %a ]
+a:
+  ret void
+}
+<<<
+3:36: error: expected ',' after case value
+  switch i32 %x, label %a [ i32 %x label %a ]
+                                   ^
+>>> 11b case local not block
+define void @f(i32 %x) {
+e:
+  switch i32 %x, label %a [ i32 %x, i32 5 ]
+a:
+  ret void
+}
+<<<
+3:37: error: expected a basic block
+  switch i32 %x, label %a [ i32 %x, i32 5 ]
+                                    ^
+>>> 12a ba number none
+define void @f() {
+  br label %1
+1:
+  ret void
+}
+@a = global ptr blockaddress(@f, %7)
+<<<
+6:34: error: cannot take address of numeric label after the function is defined
+@a = global ptr blockaddress(@f, %7)
+                                 ^
+>>> 13a no_cfi local
+@a = global ptr no_cfi %T
+<<<
+1:24: error: expected global value name in no_cfi
+@a = global ptr no_cfi %T
+                       ^
+>>> 13b call void void
+declare void @f()
+define void @h() {
+  call void void @f()
+  ret void
+}
+<<<
+3:13: error: expected value token
+  call void void @f()
+            ^
+>>> 14 cleanuppad label
+define void @f() personality ptr null {
+e:
+  br label %a
+a:
+  %p = cleanuppad within label %a []
+  ret void
+}
+<<<
+5:26: error: expected scope value for cleanuppad
+  %p = cleanuppad within label %a []
+                         ^
+>>> 12b ba number entry
+define void @f() {
+  br label %1
+1:
+  ret void
+}
+@a = global ptr blockaddress(@f, %0)
+<<<
+6:34: error: cannot take address of numeric label after the function is defined
+@a = global ptr blockaddress(@f, %0)
+                                 ^

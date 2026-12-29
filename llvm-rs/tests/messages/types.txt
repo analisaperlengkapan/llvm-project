@@ -1,0 +1,1323 @@
+>>> num-alias
+%0 = type i32
+%"0" = type i64
+@a = global %0 0
+@b = global %"0" 0
+<<<
+ok
+>>> num-struct
+%0 = type { i32 }
+%"0" = type { i64 }
+@a = global %0 zeroinitializer
+@b = global %"0" zeroinitializer
+<<<
+ok
+>>> num-struct2
+%"0" = type { i64 }
+%0 = type { i32 }
+@b = global %"0" zeroinitializer
+@a = global %0 zeroinitializer
+<<<
+ok
+>>> num-fwd
+@b = global ptr null, align 8
+@a = external global %"0"
+%0 = type { i32 }
+<<<
+2:22: error: use of undefined type named '0'
+@a = external global %"0"
+                     ^
+>>> num-fwd2
+@a = external global %0
+%"0" = type { i32 }
+<<<
+1:22: error: use of undefined type '%0'
+@a = external global %0
+                     ^
+>>> num-fwd3
+@a = external global %0
+@b = external global %"0"
+%"0" = type { i32 }
+%0 = type { i64 }
+<<<
+ok
+>>> num-quoted
+%"0" = type { i32 }
+@a = external global %"0"
+<<<
+ok
+>>> num-007
+%007 = type { i32 }
+@a = external global %7
+<<<
+ok
+>>> num-foo
+%0 = foo
+<<<
+1:6: error: expected 'type' after '='
+%0 = foo
+     ^
+>>> name-foo
+%a = foo
+<<<
+1:6: error: expected 'type' after name
+%a = foo
+     ^
+>>> q-foo
+%"0" = foo
+<<<
+1:8: error: expected 'type' after name
+%"0" = foo
+       ^
+>>> num-order
+%1 = type { i32 }
+@a = external global %1
+<<<
+ok
+>>> num-order2
+%1 = type { i32 }
+%0 = type { i64 }
+@a = external global %1
+@b = external global %0
+<<<
+ok
+>>> lab-alias
+%L = type label
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br i1 %c, %L %a, label %a
+}
+<<<
+ok
+>>> lab-alias2
+%L = type label
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br %L %a
+}
+<<<
+ok
+>>> lab-alias3
+%L = type label
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  switch i32 %x, %L %a [ i32 1, %L %a ]
+}
+<<<
+ok
+>>> lab-alias4
+%L = type label
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  indirectbr ptr %p, [ %L %a ]
+}
+<<<
+ok
+>>> lab-alias5
+%L = type label
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br %L 5
+}
+<<<
+6:9: error: integer/byte constant must have integer/byte type
+  br %L 5
+        ^
+>>> br i1 %c, i32 %a, label %b
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br i1 %c, i32 %a, label %b
+}
+<<<
+5:17: error: '%a' defined with type 'label' but expected 'i32'
+  br i1 %c, i32 %a, label %b
+                ^
+>>> br void () undef, label %a, label %a
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br void () undef, label %a, label %a
+}
+<<<
+5:14: error: functions are not values, refer to them as pointers
+  br void () undef, label %a, label %a
+             ^
+>>> br i1 %c, void () %a, label %a
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br i1 %c, void () %a, label %a
+}
+<<<
+5:21: error: functions are not values, refer to them as pointers
+  br i1 %c, void () %a, label %a
+                    ^
+>>> br i1 %c, void () undef, label %a
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br i1 %c, void () undef, label %a
+}
+<<<
+5:21: error: functions are not values, refer to them as pointers
+  br i1 %c, void () undef, label %a
+                    ^
+>>> br void () %x, label %a, label %a
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br void () %x, label %a, label %a
+}
+<<<
+5:14: error: functions are not values, refer to them as pointers
+  br void () %x, label %a, label %a
+             ^
+>>> br label undef
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br label undef
+}
+<<<
+5:12: error: invalid type for undef constant
+  br label undef
+           ^
+>>> br label poison
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br label poison
+}
+<<<
+5:12: error: invalid type for poison constant
+  br label poison
+           ^
+>>> br label @a
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br label @a
+}
+<<<
+5:12: error: global variable reference must have pointer type
+  br label @a
+           ^
+>>> br i1 %c, label null, label %a
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br i1 %c, label null, label %a
+}
+<<<
+5:19: error: null must be a pointer type
+  br i1 %c, label null, label %a
+                  ^
+>>> br label* %a
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br label* %a
+}
+<<<
+5:11: error: basic block pointers are invalid
+  br label* %a
+          ^
+>>> br label zeroinitializer
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br label zeroinitializer
+}
+<<<
+5:12: error: invalid type for null constant
+  br label zeroinitializer
+           ^
+>>> br label none
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br label none
+}
+<<<
+5:12: error: invalid type for none constant
+  br label none
+           ^
+>>> br label true
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br label true
+}
+<<<
+5:12: error: constant expression type mismatch: got type 'i1' but expected 'label'
+  br label true
+           ^
+>>> br label 1.0
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br label 1.0
+}
+<<<
+5:12: error: floating-point constant invalid for type
+  br label 1.0
+           ^
+>>> br label {}
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br label {}
+}
+<<<
+5:12: error: constant expression type mismatch
+  br label {}
+           ^
+>>> br label blockaddress(@f, %a)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br label blockaddress(@f, %a)
+}
+<<<
+5:12: error: constant expression type mismatch: got type 'ptr' but expected 'label'
+  br label blockaddress(@f, %a)
+           ^
+>>> br label asm "", ""
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br label asm "", ""
+}
+<<<
+5:12: error: invalid type for inline asm constraint string
+  br label asm "", ""
+           ^
+>>> br label inttoptr (i32 1 to ptr)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br label inttoptr (i32 1 to ptr)
+}
+<<<
+5:12: error: constant expression type mismatch: got type 'ptr' but expected 'label'
+  br label inttoptr (i32 1 to ptr)
+           ^
+>>> br label [ i32 1 ]
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br label [ i32 1 ]
+}
+<<<
+5:12: error: constant expression type mismatch: got type '[1 x i32]' but expected 'label'
+  br label [ i32 1 ]
+           ^
+>>> br label ()* %a
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br label ()* %a
+}
+<<<
+5:12: error: invalid function return type
+  br label ()* %a
+           ^
+>>> br label () %a
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br label () %a
+}
+<<<
+5:12: error: invalid function return type
+  br label () %a
+           ^
+>>> br label
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br label
+}
+<<<
+6:1: error: expected value token
+}
+^
+>>> br label <2>
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br label <2>
+}
+<<<
+5:13: error: expected type
+  br label <2>
+            ^
+>>> br label < i32 1 >
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br label < i32 1 >
+}
+<<<
+5:12: error: constant expression type mismatch: got type '<1 x i32>' but expected 'label'
+  br label < i32 1 >
+           ^
+>>> br label "a"
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br label "a"
+}
+<<<
+5:12: error: expected value token
+  br label "a"
+           ^
+>>> br label foo
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br label foo
+}
+<<<
+5:12: error: expected value token
+  br label foo
+           ^
+>>> br label !0
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br label !0
+}
+<<<
+5:12: error: expected value token
+  br label !0
+           ^
+>>> br label i32
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br label i32
+}
+<<<
+5:12: error: expected value token
+  br label i32
+           ^
+>>> br i1 %c, i32 %nn, label %b
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br i1 %c, i32 %nn, label %b
+}
+<<<
+5:13: error: expected a basic block
+  br i1 %c, i32 %nn, label %b
+            ^
+>>> br i32 %a, label %a, label %a
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br i32 %a, label %a, label %a
+}
+<<<
+5:10: error: '%a' defined with type 'label' but expected 'i32'
+  br i32 %a, label %a, label %a
+         ^
+>>> %y = add i32 %a, 1
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  %y = add i32 %a, 1
+}
+<<<
+5:16: error: '%a' defined with type 'label' but expected 'i32'
+  %y = add i32 %a, 1
+               ^
+>>> %y = add i32 %x, undef   br label %x
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  %y = add i32 %x, undef
+  br label %x
+}
+<<<
+6:12: error: '%x' is not a basic block
+  br label %x
+           ^
+>>> %y = add void () undef, undef
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  %y = add void () undef, undef
+}
+<<<
+5:20: error: functions are not values, refer to them as pointers
+  %y = add void () undef, undef
+                   ^
+>>> ret void () undef
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  ret void () undef
+}
+<<<
+5:15: error: functions are not values, refer to them as pointers
+  ret void () undef
+              ^
+>>> ret label undef
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  ret label undef
+}
+<<<
+5:13: error: invalid type for undef constant
+  ret label undef
+            ^
+>>> ret label null
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  ret label null
+}
+<<<
+5:13: error: null must be a pointer type
+  ret label null
+            ^
+>>> %y = add label %a, %a
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  %y = add label %a, %a
+}
+<<<
+5:12: error: invalid operand type for instruction
+  %y = add label %a, %a
+           ^
+>>> store i32 %a, ptr %p
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  store i32 %a, ptr %p
+}
+<<<
+5:13: error: '%a' defined with type 'label' but expected 'i32'
+  store i32 %a, ptr %p
+            ^
+>>> br i1 %c, i32 %x, label %b
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br i1 %c, i32 %x, label %b
+}
+<<<
+5:13: error: expected a basic block
+  br i1 %c, i32 %x, label %b
+            ^
+>>> br i1 %c, void %x, label %b
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br i1 %c, void %x, label %b
+}
+<<<
+5:13: error: void type only allowed for function results
+  br i1 %c, void %x, label %b
+            ^
+>>> br i1 %c, i32 7, label %b
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br i1 %c, i32 7, label %b
+}
+<<<
+5:13: error: expected a basic block
+  br i1 %c, i32 7, label %b
+            ^
+>>> br i1 %c, metadata %x, label %b
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br i1 %c, metadata %x, label %b
+}
+<<<
+5:22: error: '%x' defined with type 'i32' but expected 'metadata'
+  br i1 %c, metadata %x, label %b
+                     ^
+>>> br i1 %c, metadata !0, label %b
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br i1 %c, metadata !0, label %b
+}
+<<<
+5:22: error: expected value token
+  br i1 %c, metadata !0, label %b
+                     ^
+>>> br metadata !0
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br metadata !0
+}
+<<<
+5:15: error: expected value token
+  br metadata !0
+              ^
+>>> ret metadata !0
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  ret metadata !0
+}
+<<<
+5:16: error: expected value token
+  ret metadata !0
+               ^
+>>> br token none
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  br token none
+}
+<<<
+5:6: error: branch condition must have 'i1' type
+  br token none
+     ^
+>>> %y = add token undef, undef
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  %y = add token undef, undef
+}
+<<<
+5:12: error: invalid operand type for instruction
+  %y = add token undef, undef
+           ^
+>>> %y = add label zeroinitializer, undef
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  %y = add label zeroinitializer, undef
+}
+<<<
+5:18: error: invalid type for null constant
+  %y = add label zeroinitializer, undef
+                 ^
+>>> ret void ()* null
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  ret void ()* null
+}
+<<<
+5:7: error: value doesn't match function result type 'void'
+  ret void ()* null
+      ^
+>>> %y = select i1 %c, void () @f, void () @f
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  %y = select i1 %c, void () @f, void () @f
+}
+<<<
+5:30: error: functions are not values, refer to them as pointers
+  %y = select i1 %c, void () @f, void () @f
+                             ^
+>>> ret i32 null
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  ret i32 null
+}
+<<<
+5:11: error: null must be a pointer type
+  ret i32 null
+          ^
+>>> ret float null
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  ret float null
+}
+<<<
+5:13: error: null must be a pointer type
+  ret float null
+            ^
+>>> ret i32 none
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  ret i32 none
+}
+<<<
+5:11: error: invalid type for none constant
+  ret i32 none
+          ^
+>>> ret i32 { i32 1 }
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  ret i32 { i32 1 }
+}
+<<<
+5:11: error: constant expression type mismatch
+  ret i32 { i32 1 }
+          ^
+>>> ret ptr 5
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  ret ptr 5
+}
+<<<
+5:11: error: integer/byte constant must have integer/byte type
+  ret ptr 5
+          ^
+>>> ret { i32 } undef
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  ret { i32 } undef
+}
+<<<
+5:7: error: value doesn't match function result type 'void'
+  ret { i32 } undef
+      ^
+>>> ret void () { i32 1 }
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  ret void () { i32 1 }
+}
+<<<
+5:15: error: functions are not values, refer to them as pointers
+  ret void () { i32 1 }
+              ^
+>>> call void @f(void () undef)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @f(void () undef)
+}
+<<<
+5:16: error: invalid type for function argument
+  call void @f(void () undef)
+               ^
+>>> ret label dso_local_equivalent @f
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  ret label dso_local_equivalent @f
+}
+<<<
+5:13: error: constant expression type mismatch: got type 'ptr' but expected 'label'
+  ret label dso_local_equivalent @f
+            ^
+>>> ret i32 @f
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  ret i32 @f
+}
+<<<
+5:11: error: global variable reference must have pointer type
+  ret i32 @f
+          ^
+>>> ret label splat (i32 1)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  ret label splat (i32 1)
+}
+<<<
+5:13: error: vector constant must have vector type
+  ret label splat (i32 1)
+            ^
+>>> ret void () @f
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  ret void () @f
+}
+<<<
+5:15: error: functions are not values, refer to them as pointers
+  ret void () @f
+              ^
+>>> ret void () 5
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  ret void () 5
+}
+<<<
+5:15: error: functions are not values, refer to them as pointers
+  ret void () 5
+              ^
+>>> ret void () asm "", ""
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  ret void () asm "", ""
+}
+<<<
+5:15: error: functions are not values, refer to them as pointers
+  ret void () asm "", ""
+              ^
+>>> switch label %a, label %a []
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  switch label %a, label %a []
+}
+<<<
+5:10: error: switch condition must have integer type
+  switch label %a, label %a []
+         ^
+>>> switch void () %x, label %a []
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  switch void () %x, label %a []
+}
+<<<
+5:18: error: functions are not values, refer to them as pointers
+  switch void () %x, label %a []
+                 ^
+>>> arg 5
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @g(metadata !DIArgList(5))
+  ret void
+}
+<<<
+6:36: error: expected value-as-metadata operand
+  call void @g(metadata !DIArgList(5))
+                                   ^
+>>> arg "a"
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @g(metadata !DIArgList("a"))
+  ret void
+}
+<<<
+6:36: error: expected value-as-metadata operand
+  call void @g(metadata !DIArgList("a"))
+                                   ^
+>>> arg c"a"
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @g(metadata !DIArgList(c"a"))
+  ret void
+}
+<<<
+6:36: error: expected value-as-metadata operand
+  call void @g(metadata !DIArgList(c"a"))
+                                   ^
+>>> arg none
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @g(metadata !DIArgList(none))
+  ret void
+}
+<<<
+6:36: error: expected value-as-metadata operand
+  call void @g(metadata !DIArgList(none))
+                                   ^
+>>> arg zeroinitializer
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @g(metadata !DIArgList(zeroinitializer))
+  ret void
+}
+<<<
+6:36: error: expected value-as-metadata operand
+  call void @g(metadata !DIArgList(zeroinitializer))
+                                   ^
+>>> arg distinct !{}
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @g(metadata !DIArgList(distinct !{}))
+  ret void
+}
+<<<
+6:36: error: expected value-as-metadata operand
+  call void @g(metadata !DIArgList(distinct !{}))
+                                   ^
+>>> arg undef
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @g(metadata !DIArgList(undef))
+  ret void
+}
+<<<
+6:36: error: expected value-as-metadata operand
+  call void @g(metadata !DIArgList(undef))
+                                   ^
+>>> arg null
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @g(metadata !DIArgList(null))
+  ret void
+}
+<<<
+6:36: error: expected value-as-metadata operand
+  call void @g(metadata !DIArgList(null))
+                                   ^
+>>> arg !0
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @g(metadata !DIArgList(!0))
+  ret void
+}
+<<<
+6:36: error: expected value-as-metadata operand
+  call void @g(metadata !DIArgList(!0))
+                                   ^
+>>> arg i32 5
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @g(metadata !DIArgList(i32 5))
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+Function takes metadata but isn't an intrinsic
+metadata %0
+ptr @g
+Function has metadata parameter but isn't an intrinsic
+  call void @g(metadata !DIArgList(i32 5))
+>>> arg i32 %x, 5
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @g(metadata !DIArgList(i32 %x, 5))
+  ret void
+}
+<<<
+6:44: error: expected value-as-metadata operand
+  call void @g(metadata !DIArgList(i32 %x, 5))
+                                           ^
+>>> arg i32 %x,
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @g(metadata !DIArgList(i32 %x,))
+  ret void
+}
+<<<
+6:43: error: expected value-as-metadata operand
+  call void @g(metadata !DIArgList(i32 %x,))
+                                          ^
+>>> arg
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @g(metadata !DIArgList())
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+Function takes metadata but isn't an intrinsic
+metadata %0
+ptr @g
+Function has metadata parameter but isn't an intrinsic
+  call void @g(metadata !DIArgList())
+>>> arg asm "", ""
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @g(metadata !DIArgList(asm "", ""))
+  ret void
+}
+<<<
+6:36: error: expected value-as-metadata operand
+  call void @g(metadata !DIArgList(asm "", ""))
+                                   ^
+>>> arg @f
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @g(metadata !DIArgList(@f))
+  ret void
+}
+<<<
+6:36: error: expected value-as-metadata operand
+  call void @g(metadata !DIArgList(@f))
+                                   ^
+>>> arg %x
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @g(metadata !DIArgList(%x))
+  ret void
+}
+<<<
+6:38: error: expected value token
+  call void @g(metadata !DIArgList(%x))
+                                     ^
+>>> arg {
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @g(metadata !DIArgList({))
+  ret void
+}
+<<<
+6:37: error: expected type
+  call void @g(metadata !DIArgList({))
+                                    ^
+>>> arg true
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @g(metadata !DIArgList(true))
+  ret void
+}
+<<<
+6:36: error: expected value-as-metadata operand
+  call void @g(metadata !DIArgList(true))
+                                   ^
+>>> arg 1.0
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @g(metadata !DIArgList(1.0))
+  ret void
+}
+<<<
+6:36: error: expected value-as-metadata operand
+  call void @g(metadata !DIArgList(1.0))
+                                   ^
+>>> arg i32 %x !0
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @g(metadata !DIArgList(i32 %x !0))
+  ret void
+}
+<<<
+6:43: error: expected ')' here
+  call void @g(metadata !DIArgList(i32 %x !0))
+                                          ^
+>>> arg metadata i32 5
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @g(metadata !DIArgList(metadata i32 5))
+  ret void
+}
+<<<
+6:36: error: invalid metadata-value-metadata roundtrip
+  call void @g(metadata !DIArgList(metadata i32 5))
+                                   ^
+>>> arg void
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @g(metadata !DIArgList(void))
+  ret void
+}
+<<<
+6:36: error: void type only allowed for function results
+  call void @g(metadata !DIArgList(void))
+                                   ^
+>>> arg ptr @f, ptr null
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @g(metadata !DIArgList(ptr @f, ptr null))
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+Function takes metadata but isn't an intrinsic
+metadata %0
+ptr @g
+Function has metadata parameter but isn't an intrinsic
+  call void @g(metadata !DIArgList(ptr @f, ptr null))
+>>> arg }
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @g(metadata !DIArgList(}))
+  ret void
+}
+<<<
+6:36: error: expected value-as-metadata operand
+  call void @g(metadata !DIArgList(}))
+                                   ^
+>>> arg =
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @g(metadata !DIArgList(=))
+  ret void
+}
+<<<
+6:36: error: expected value-as-metadata operand
+  call void @g(metadata !DIArgList(=))
+                                   ^
+>>> arg blockaddress(@f, %a)
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @g(metadata !DIArgList(blockaddress(@f, %a)))
+  ret void
+}
+<<<
+6:36: error: expected value-as-metadata operand
+  call void @g(metadata !DIArgList(blockaddress(@f, %a)))
+                                   ^
+>>> arg %T 5
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @g(metadata !DIArgList(%T 5))
+  ret void
+}
+<<<
+6:39: error: integer/byte constant must have integer/byte type
+  call void @g(metadata !DIArgList(%T 5))
+                                      ^
+>>> arg x
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @g(metadata !DIArgList(x))
+  ret void
+}
+<<<
+6:36: error: expected value-as-metadata operand
+  call void @g(metadata !DIArgList(x))
+                                   ^
+>>> arg global
+declare void @g(metadata)
+define void @f(i32 %x, i1 %c, ptr %p) {
+entry:
+  br label %a
+a:
+  call void @g(metadata !DIArgList(global))
+  ret void
+}
+<<<
+6:36: error: expected value-as-metadata operand
+  call void @g(metadata !DIArgList(global))
+                                   ^
+>>> deep62
+define void @f({ { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { i32 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } %p) {
+  call void %p()
+  ret void
+}
+<<<
+2:13: error: '%p' defined with type '{ { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { i32 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }' but expected 'ptr'
+  call void %p()
+            ^
+>>> deep63
+define void @f({ { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { i32 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } %p) {
+  call void %p()
+  ret void
+}
+<<<
+2:13: error: '%p' defined with type '{ { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { i32 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }' but expected 'ptr'
+  call void %p()
+            ^
+>>> deep64
+define void @f({ { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { i32 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } %p) {
+  call void %p()
+  ret void
+}
+<<<
+2:13: error: '%p' defined with type '{ { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { i32 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }' but expected 'ptr'
+  call void %p()
+            ^
+>>> deep65
+define void @f({ { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { i32 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } %p) {
+  call void %p()
+  ret void
+}
+<<<
+2:13: error: '%p' defined with type '{ { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { i32 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }' but expected 'ptr'
+  call void %p()
+            ^
+>>> deep200
+define void @f({ { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { i32 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } %p) {
+  call void %p()
+  ret void
+}
+<<<
+2:13: error: '%p' defined with type '{ { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { { i32 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }' but expected 'ptr'
+  call void %p()
+            ^
+>>> c-label
+@g = constant [2 x i8] c "ab":
+<<<
+1:26: error: expected string
+@g = constant [2 x i8] c "ab":
+                         ^
+>>> c-label2
+@g = constant [2 x i8] c"ab":
+<<<
+1:25: error: expected string
+@g = constant [2 x i8] c"ab":
+                        ^
+>>> c-space
+@g = constant [2 x i8] c "ab"
+<<<
+ok
+>>> c-space2
+@g = constant [2 x i8] c ; x
+ "ab"
+<<<
+ok
+>>> w256z
+@g = global i256 0
+@h = global i256 u0x00000000000000000000000000000000000000000000000000000
+<<<
+ok
+>>> w128
+@g = global i128 340282366920938463463374607431768211456
+<<<
+ok
