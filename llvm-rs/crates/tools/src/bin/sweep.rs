@@ -11,7 +11,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use llvm_rust_bitcode::{read_bitcode, write_bitcode};
 use llvm_rust_ir::{parse_module_without_debug_info_upgrade, print_module};
-use llvm_rust_tools::diag::render_source_error;
+use llvm_rust_support::ErrorKind;
+use llvm_rust_tools::diag::{render_fatal_usage, render_source_error};
 use llvm_rust_tools::verify::{Verdict, upgrade_and_verify};
 
 /// The tool name in messages: the sweep compares them with C++ llvm-as's.
@@ -30,7 +31,10 @@ fn round_trip(path: &str) -> Result<String, String> {
         Verdict::Valid(_) => {}
         Verdict::Invalid(message) | Verdict::Broken(message) => return Err(message),
     }
-    let bitcode = write_bitcode(&mut module).map_err(|error| format!("{error}\n"))?;
+    let bitcode = write_bitcode(&mut module).map_err(|error| match error.kind {
+        ErrorKind::FatalUsage => render_fatal_usage(&error),
+        _ => format!("{error}\n"),
+    })?;
     let module = read_bitcode(&bitcode).map_err(|error| format!("{error}\n"))?;
     Ok(print_module(&module))
 }

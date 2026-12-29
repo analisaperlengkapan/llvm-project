@@ -1,8 +1,9 @@
 //! ThinLTO module summary read from bitcode.
 
-use llvm_rust_support::Symbol;
+use llvm_rust_support::{FastHashMap, Symbol};
 
 use crate::linkage::{Linkage, Visibility};
+use crate::names::encode_name_bytes;
 
 /// One module summary index.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -14,7 +15,10 @@ pub struct ModuleSummary {
     pub flags: u64,
     pub block_count: u64,
     pub entries: Vec<GlobalSummary>,
+    /// One for each name. A name may hold any byte, which
+    /// [`crate::names::decode_name_bytes`] makes a character.
     pub type_ids: Vec<TypeIdSummary>,
+    /// One for each name.
     pub type_id_vtables: Vec<TypeIdCompatibleVtable>,
     pub combined: bool,
 }
@@ -63,6 +67,41 @@ pub struct ValueSummary {
     pub type_checked_load_const_vcalls: Vec<(u64, u64, Vec<u64>)>,
     pub allocs: Vec<AllocInfo>,
     pub callsites: Vec<CallsiteInfo>,
+}
+
+impl ValueSummary {
+    /// The values that a per-module summary refers to, by GUID.
+    pub fn value_guids(&self) -> impl Iterator<Item = u64> + '_ {
+        let (vtable_funcs, aliasee) = match &self.kind {
+            SummaryKind::Function { .. } => (&[][..], None),
+            SummaryKind::Variable { vtable_funcs, .. } => (&vtable_funcs[..], None),
+            SummaryKind::Alias { aliasee } => (&[][..], *aliasee),
+        };
+        let calls = self.calls.iter().map(|call| call.guid);
+        calls
+            .chain(self.refs.iter().map(|to| to.guid))
+            .chain(vtable_funcs.iter().map(|&(guid, _)| guid))
+            .chain(aliasee)
+    }
+
+    /// The types that the summary names, by GUID.
+    pub fn type_guids(&self) -> impl Iterator<Item = u64> + '_ {
+        let calls = [
+            &self.type_test_assume_vcalls,
+            &self.type_checked_load_vcalls,
+        ];
+        let constant_calls = [
+            &self.type_test_assume_const_vcalls,
+            &self.type_checked_load_const_vcalls,
+        ];
+        let calls = calls.into_iter().flatten().map(|call| call.0);
+        let constant_calls = constant_calls.into_iter().flatten().map(|call| call.0);
+        self.type_tests
+            .iter()
+            .copied()
+            .chain(calls)
+            .chain(constant_calls)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -117,6 +156,79 @@ pub struct TypeIdSummary {
     pub bit_mask: u64,
     pub inline_bits: u64,
     pub wpd: Vec<WpdResolution>,
+}
+
+/// The GUID of a type, whose name here is one that
+/// [`crate::names::decode_name_bytes`] made.
+pub fn type_id_guid(name: &str) -> u64 {
+    guid(&encode_name_bytes(name))
+}
+
+/// Finds the entry of a name among entries that each have a different one, by
+/// its GUID, which they hold already.
+#[derive(Clone, Debug, Default)]
+pub struct TypeNameIndex {
+    entries: FastHashMap<u64, usize>,
+}
+
+impl TypeNameIndex {
+    /// The entry whose name has `guid` and is the one that `is_name` accepts,
+    /// or `Err` after `new` was made the entry of that name. Names that share
+    /// a GUID take the next free keys.
+    pub fn find(
+        &mut self,
+        guid: u64,
+        new: usize,
+        is_name: impl Fn(usize) -> bool,
+    ) -> core::result::Result<usize, usize> {
+        use std::collections::hash_map::Entry;
+        let mut key = guid;
+        loop {
+            match self.entries.entry(key) {
+                Entry::Vacant(entry) => {
+                    entry.insert(new);
+                    return Err(new);
+                }
+                Entry::Occupied(entry) if is_name(*entry.get()) => return Ok(*entry.get()),
+                Entry::Occupied(_) => key = key.wrapping_add(1),
+            }
+        }
+    }
+}
+
+impl TypeIdSummary {
+    /// Puts the resolutions in the order of C++'s maps: by offset, and by
+    /// their arguments. Of two with one key, the last stays.
+    pub fn sort_resolutions(&mut self) {
+        self.wpd.reverse();
+        self.wpd.sort_by_key(|wpd| wpd.offset);
+        self.wpd.dedup_by_key(|wpd| wpd.offset);
+        self.sort_arguments();
+    }
+
+    /// [`Self::sort_resolutions`] for bitcode, where a resolution adds its
+    /// arguments to those that an earlier one for its offset has.
+    pub fn merge_resolutions(&mut self) {
+        self.wpd.sort_by_key(|wpd| wpd.offset);
+        self.wpd.dedup_by(|wpd, kept| {
+            let same = wpd.offset == kept.offset;
+            if same {
+                kept.kind = wpd.kind;
+                kept.single_impl_name = wpd.single_impl_name.take();
+                kept.by_arg.append(&mut wpd.by_arg);
+            }
+            same
+        });
+        self.sort_arguments();
+    }
+
+    fn sort_arguments(&mut self) {
+        for wpd in &mut self.wpd {
+            wpd.by_arg.reverse();
+            wpd.by_arg.sort_by(|a, b| a.args.cmp(&b.args));
+            wpd.by_arg.dedup_by(|a, b| a.args == b.args);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -203,9 +315,9 @@ pub fn global_guid(name: &str, linkage: Linkage, source_filename: Option<&str>) 
             .filter(|file| !file.is_empty())
             .unwrap_or("<unknown>");
         // GlobalIdentifierDelimiter (llvm/IR/GlobalValue.h).
-        guid(&format!("{file};{name}"))
+        guid(format!("{file};{name}").as_bytes())
     } else {
-        guid(name)
+        guid(name.as_bytes())
     }
 }
 
@@ -276,8 +388,8 @@ impl ImportType {
 }
 
 /// Returns the LLVM global-value GUID: the low 64 bits of the MD5 digest.
-pub fn guid(name: &str) -> u64 {
-    let digest = md5(name.as_bytes());
+pub fn guid(name: &[u8]) -> u64 {
+    let digest = md5(name);
     u64::from_le_bytes(digest[..8].try_into().expect("eight-byte slice"))
 }
 
@@ -387,20 +499,20 @@ mod tests {
         );
         assert_eq!(
             global_guid("\u{1}foo", Linkage::External, Some("x.c")),
-            guid("foo")
+            guid(b"foo")
         );
         for file in [None, Some("")] {
             assert_eq!(
                 global_guid("helper", Linkage::Internal, file),
-                guid("<unknown>;helper")
+                guid(b"<unknown>;helper")
             );
         }
     }
 
     #[test]
     fn guids_match_llvm() {
-        assert_eq!(guid("foo"), 6699318081062747564);
-        assert_eq!(guid("bar"), 16434608426314478903);
-        assert_eq!(guid("baz"), 7546896869197086323);
+        assert_eq!(guid(b"foo"), 6699318081062747564);
+        assert_eq!(guid(b"bar"), 16434608426314478903);
+        assert_eq!(guid(b"baz"), 7546896869197086323);
     }
 }

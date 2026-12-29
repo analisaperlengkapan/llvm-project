@@ -6,9 +6,9 @@ use std::process::exit;
 
 use llvm_rust_bitcode::{write_bitcode, write_bitcode_to_file};
 use llvm_rust_ir::{Module, parse_module_without_debug_info_upgrade, print_module_chunks};
-use llvm_rust_support::{Error, Result};
+use llvm_rust_support::{Error, ErrorKind, Result};
 use llvm_rust_tools::cli::{self, Spec};
-use llvm_rust_tools::diag;
+use llvm_rust_tools::diag::{self, render_fatal_usage};
 use llvm_rust_tools::mmap_source::MappedSource;
 use llvm_rust_tools::parallel::parse_module_parallel_without_debug_info_upgrade;
 use llvm_rust_tools::verify::{Verdict, upgrade_and_verify};
@@ -53,6 +53,9 @@ fn io_message(error: &io::Error) -> String {
 
 /// An output-side failure, printed like `errs() << EC.message()`.
 fn output_failure(error: Error) -> String {
+    if error.kind == ErrorKind::FatalUsage {
+        return render_fatal_usage(&error);
+    }
     let message = error.message;
     let message = match message.find(" (os error ") {
         Some(index) => message[..index].to_string(),
@@ -121,6 +124,14 @@ fn encode_output(module: &mut Module) -> Result<Vec<u8>> {
     write_bitcode(module)
 }
 
+/// C++ opens the output before it encodes the module, and a fatal error takes
+/// the file away: no output of an earlier run stays behind.
+fn discard_output(path: &Path, error: &Error) {
+    if error.kind == ErrorKind::FatalUsage && fs::metadata(path).is_ok_and(|file| file.is_file()) {
+        let _ = fs::remove_file(path);
+    }
+}
+
 fn write_atomic_output(
     path: &Path,
     temporary: PathBuf,
@@ -149,8 +160,9 @@ fn write_atomic_output(
         fs::rename(&temporary, path)?;
         Ok(())
     });
-    if result.is_err() {
+    if let Err(error) = &result {
         let _ = fs::remove_file(&temporary);
+        discard_output(path, error);
     }
     result
 }
@@ -166,7 +178,7 @@ fn write_output(path: &Path, module: &mut Module, stream_output: bool) -> Result
             .as_ref()
             .is_some_and(|metadata| !metadata.is_file() || has_multiple_links(metadata));
     if preserve_inode {
-        let bytes = encode_output(module)?;
+        let bytes = encode_output(module).inspect_err(|error| discard_output(path, error))?;
         return write_through_existing(path, &bytes);
     }
     if metadata.as_ref().is_some_and(fs::Metadata::is_file) {
@@ -186,7 +198,8 @@ fn write_output(path: &Path, module: &mut Module, stream_output: bool) -> Result
         ),
         Err(staging_error) => {
             if metadata.as_ref().is_some_and(fs::Metadata::is_file) {
-                let bytes = encode_output(module)?;
+                let bytes =
+                    encode_output(module).inspect_err(|error| discard_output(path, error))?;
                 write_through_existing(path, &bytes)
             } else {
                 Err(staging_error)

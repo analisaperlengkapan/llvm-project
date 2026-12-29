@@ -990,3 +990,397 @@ fn a_variadic_intrinsic_call_needs_its_fixed_parameters() {
     .expect("parses");
     verify_module(&module).expect("an extra argument is allowed");
 }
+
+const SUMMARY_FLAGS: &str = "flags: (linkage: external, visibility: default, \
+     notEligibleToImport: 0, live: 0, dsoLocal: 0, canAutoHide: 0, importType: definition, \
+     noRenameOnPromotion: 0)";
+
+const VAR_FLAGS: &str = "varFlags: (readonly: 0, writeonly: 0, constant: 0)";
+
+/// The lines of the summary index of a module, printed after it was parsed
+/// from the text of `globals` and `entries`.
+fn summary_lines(globals: &str, entries: &str) -> Vec<String> {
+    let entries = entries
+        .replace(
+            "VAR",
+            &format!("variable: (module: ^0, {SUMMARY_FLAGS}, {VAR_FLAGS}"),
+        )
+        .replace(
+            "FUNC",
+            &format!("function: (module: ^0, {SUMMARY_FLAGS}, insts: 1"),
+        );
+    let text = format!(
+        "{globals}\n^0 = module: (path: \"m.o\", hash: (0, 0, 0, 0, 0))\n{entries}^9 = blockcount: 0\n"
+    );
+    let printed = print_module(&parse_module(&text).expect("parses"));
+    let again = print_module(&parse_module(&printed).expect("the printed text parses"));
+    assert_eq!(again, printed);
+    printed
+        .lines()
+        .filter(|line| line.starts_with('^') && !line.contains(" = module: "))
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn summary_entries_with_one_number_stay_apart() {
+    // LLParser takes a number twice. Each entry is about what it names.
+    let globals = "@v = global i32 0\n@w = global i32 0\n@x = global i32 0\n";
+    let lines = summary_lines(
+        globals,
+        "^1 = gv: (name: \"v\", summaries: (VAR)))\n\
+         ^2 = gv: (name: \"w\", summaries: (VAR)))\n\
+         ^4 = typeidCompatibleVTable: (name: \"A\", summary: ((offset: 16, ^1)))\n\
+         ^4 = typeidCompatibleVTable: (name: \"B\", summary: ((offset: 16, ^2)))\n",
+    );
+    assert_eq!(
+        lines[2..],
+        [
+            "^3 = typeidCompatibleVTable: (name: \"A\", summary: ((offset: 16, ^2))) ; guid = 12110082535487358335",
+            "^4 = typeidCompatibleVTable: (name: \"B\", summary: ((offset: 16, ^1))) ; guid = 14608648041743670941",
+            "^5 = blockcount: 0",
+        ]
+    );
+    // A reference means the last entry before it with that number, or the
+    // next one if there is none.
+    let lines = summary_lines(
+        globals,
+        "^1 = gv: (name: \"v\", summaries: (VAR, refs: (^1))))\n\
+         ^1 = gv: (name: \"w\", summaries: (VAR, refs: (^1))))\n\
+         ^1 = gv: (name: \"x\", summaries: (VAR, refs: (^1))))\n",
+    );
+    let number = |name: &str| {
+        let line = lines
+            .iter()
+            .find(|line| line.contains(&format!("(name: \"{name}\"")))
+            .expect("the global has an entry");
+        (
+            line.split(' ').next().expect("a number").to_string(),
+            line.split("refs: (").nth(1).expect("a reference")[..2].to_string(),
+        )
+    };
+    assert_eq!(number("v").1, number("v").0);
+    assert_eq!(number("w").1, number("v").0);
+    assert_eq!(number("x").1, number("w").0);
+}
+
+#[test]
+fn summary_entries_with_one_name_are_one() {
+    // ModuleSummaryIndex::getOrInsertTypeIdSummary and its counterpart for
+    // vtables; the maps of the resolutions are ordered.
+    let lines = summary_lines(
+        "@v = global i32 0\n",
+        "^1 = gv: (name: \"v\", summaries: (VAR)))\n\
+         ^2 = typeidCompatibleVTable: (name: \"A\", summary: ((offset: 16, ^1)))\n\
+         ^3 = typeidCompatibleVTable: (name: \"A\", summary: ((offset: 8, ^1)))\n\
+         ^4 = typeid: (name: \"T\", summary: (typeTestRes: (kind: single, sizeM1BitWidth: 3, alignLog2: 4), \
+         wpdResolutions: ((offset: 8, wpdRes: (kind: branchFunnel)), (offset: 0, wpdRes: (kind: indir)))))\n\
+         ^5 = typeid: (name: \"T\", summary: (typeTestRes: (kind: unknown, sizeM1BitWidth: 7), \
+         wpdResolutions: ((offset: 8, wpdRes: (kind: indir)))))\n",
+    );
+    assert_eq!(
+        lines[1..],
+        [
+            "^3 = typeid: (name: \"T\", summary: (typeTestRes: (kind: unknown, sizeM1BitWidth: 7, alignLog2: 4), \
+             wpdResolutions: ((offset: 0, wpdRes: (kind: indir)), (offset: 8, wpdRes: (kind: indir))))) ; guid = 18085060366066379961",
+            "^2 = typeidCompatibleVTable: (name: \"A\", summary: ((offset: 16, ^1), (offset: 8, ^1))) ; guid = 12110082535487358335",
+            "^4 = blockcount: 0",
+        ]
+    );
+}
+
+#[test]
+fn a_summary_names_a_type_without_an_entry_by_its_guid() {
+    let lines = summary_lines(
+        "define void @f() {\n  ret void\n}\n",
+        "^1 = gv: (name: \"f\", summaries: (FUNC, typeIdInfo: (typeTests: (^2, 5), \
+         typeTestAssumeVCalls: (vFuncId: (^2, offset: 16), vFuncId: (guid: 7, offset: 8))))))\n\
+         ^2 = typeidCompatibleVTable: (name: \"A\", summary: ((offset: 16, ^1)))\n",
+    );
+    assert!(
+        lines[0].contains(
+            "typeTests: (12110082535487358335, 5), typeTestAssumeVCalls: \
+             (vFuncId: (guid: 12110082535487358335, offset: 16), vFuncId: (guid: 7, offset: 8))"
+        ),
+        "{}",
+        lines[0]
+    );
+}
+
+#[test]
+fn the_names_of_types_in_a_summary_hold_any_byte() {
+    let lines = summary_lines(
+        "@v = global i32 0\n",
+        "^1 = gv: (name: \"v\", summaries: (VAR)))\n\
+         ^2 = typeidCompatibleVTable: (name: \"\\C3\\A9\\FF\\22\", summary: ((offset: 16, ^1)))\n\
+         ^3 = typeid: (name: \"T\\22\", summary: (typeTestRes: (kind: unsat, sizeM1BitWidth: 7), \
+         wpdResolutions: ((offset: 0, wpdRes: (kind: singleImpl, singleImplName: \"\\22\\FF\")))))\n",
+    );
+    assert!(
+        lines[2].contains("(name: \"\\C3\\A9\\FF\\22\", ")
+            && lines[2].ends_with(" ; guid = 6315781131506405576"),
+        "{}",
+        lines[2]
+    );
+    assert!(
+        lines[1].starts_with("^3 = typeid: (name: \"T\\22\", ")
+            && lines[1].contains("singleImplName: \"\\22\\FF\"")
+            && lines[1].ends_with(" ; guid = 14713580764813601904"),
+        "{}",
+        lines[1]
+    );
+}
+
+#[test]
+fn a_summary_of_a_global_that_is_not_there_is_an_error() {
+    // Also if a later entry has the same number and names another one.
+    let error = parse_error(
+        "@v = global i32 0\n\
+         ^0 = module: (path: \"m.o\", hash: (0, 0, 0, 0, 0))\n\
+         ^1 = gv: (name: \"missing\")\n\
+         ^1 = gv: (name: \"v\")\n",
+    );
+    assert!(
+        error.ends_with("Reference to undefined global \"missing\""),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_error_in_the_name_of_a_summary_entry_is_at_its_first_summary() {
+    let source = format!(
+        "^0 = module: (path: \"m.o\", hash: (0, 0, 0, 0, 0))\n\
+         ^1 = gv: (name: \"zz\", summaries: (variable: (module: ^0, {SUMMARY_FLAGS}, {VAR_FLAGS})))\n"
+    );
+    let error = parse_module(&source).expect_err("is an error");
+    assert_eq!(error.message, "Reference to undefined global \"zz\"");
+    let span = error.span.expect("a position");
+    assert!(source[span.start as usize..].starts_with("variable: "));
+}
+
+/// The error for a module with the summary `entries`, and the text where it is.
+fn summary_error(globals: &str, entries: &str) -> (String, String) {
+    let entries = entries
+        .replace(
+            "VAR",
+            &format!("variable: (module: ^0, {SUMMARY_FLAGS}, {VAR_FLAGS}"),
+        )
+        .replace(
+            "FUNC",
+            &format!("function: (module: ^0, {SUMMARY_FLAGS}, insts: 1"),
+        );
+    let source = format!("{globals}^0 = module: (path: \"m.o\", hash: (0, 0, 0, 0, 0))\n{entries}");
+    let error = parse_module(&source).expect_err("is an error");
+    let start = error.span.expect("a position").start as usize;
+    (error.message, source[start..].to_string())
+}
+
+#[test]
+fn a_number_that_a_summary_does_not_define_is_an_error_where_it_is_used() {
+    let function = "define void @f() {\n  ret void\n}\n";
+    let gv = |fields: &str| format!("^1 = gv: (name: \"f\", summaries: (FUNC, {fields})))\n");
+    let calls = "typeIdInfo: (typeTestAssumeVCalls: (vFuncId: (^9, offset: 0)), typeTests: (^9))";
+    let vtable = "^2 = typeidCompatibleVTable: (name: \"A\", summary: ((offset: 0, ^77)))\n";
+    let undefined = |slot: u32| format!("use of undefined summary '^{slot}'");
+    let undefined_type = "use of undefined type id summary '^9'".to_string();
+    for (entries, message, at) in [
+        (gv("refs: (^88, ^77, ^77)"), undefined(77), "^77, ^77)"),
+        (gv("refs: (readonly ^77)"), undefined(77), "readonly ^77)"),
+        (gv("calls: ((callee: ^77))"), undefined(77), "^77)"),
+        // The first use of a type, wherever it is.
+        (gv(calls), undefined_type, "^9, offset: 0)"),
+        // The other numbers come before those of types.
+        (gv(calls) + vtable, undefined(77), "^77)))"),
+        (
+            vtable.replace("77", "78")
+                + "^3 = gv: (name: \"f\", summaries: (alias: (module: ^0, FLAGS, aliasee: ^5)))\n",
+            undefined(78),
+            "^78)))",
+        ),
+        (
+            "^3 = gv: (name: \"f\", summaries: (alias: (module: ^0, FLAGS, aliasee: ^5)))\n"
+                .to_string(),
+            undefined(5),
+            "alias: (",
+        ),
+    ] {
+        let (found, text) = summary_error(function, &entries.replace("FLAGS", SUMMARY_FLAGS));
+        assert_eq!(found, message, "{entries}");
+        assert!(text.starts_with(at), "{entries}{text}");
+    }
+}
+
+#[test]
+fn a_name_of_a_summary_is_checked_after_its_first_summary() {
+    let entry = "^1 = gv: (name: \"zz\", summaries: (FUNC), FUNC, oops: 1)))\n";
+    let (message, at) = summary_error("", entry);
+    assert_eq!(message, "Reference to undefined global \"zz\"");
+    assert!(at.starts_with("function: "), "{at}");
+    // The name that `@0` has here is none.
+    let (message, _) = summary_error("@0 = global i32 0\n", "^1 = gv: (name: \"\\00unnamed0\")\n");
+    assert_eq!(message, "Reference to undefined global \"\0unnamed0\"");
+}
+
+#[test]
+fn the_plain_references_of_a_summary_come_first() {
+    let entry = "^1 = gv: (name: \"f\", summaries: (FUNC, refs: (readonly ^77, ^77))))\n";
+    let (message, at) = summary_error("define void @f() {\n  ret void\n}\n", entry);
+    assert_eq!(message, "use of undefined summary '^77'");
+    assert!(at.starts_with("^77)"), "{at}");
+}
+
+#[test]
+fn the_lists_of_a_summary_are_not_empty() {
+    let function = "define void @f() {\n  ret void\n}\n";
+    for (fields, at) in [
+        ("refs: ()", ")))"),
+        ("refs: (^1,)", ")))"),
+        ("calls: ()", ")))"),
+        ("calls: ((callee: ^1),)", ")))"),
+        ("typeIdInfo: ()", ")))"),
+        ("callsites: ()", ")))"),
+        ("allocs: ()", ")))"),
+    ] {
+        let entry = format!("^1 = gv: (name: \"f\", summaries: (FUNC, {fields})))\n");
+        let (message, text) = summary_error(function, &entry);
+        assert!(text.starts_with(at), "{fields}: {message} at {text}");
+    }
+    let entries = "^1 = gv: (name: \"f\", summaries: (FUNC)))\n\
+                   ^2 = typeidCompatibleVTable: (name: \"A\", summary: ())\n";
+    let (message, text) = summary_error(function, entries);
+    assert!(text.starts_with("))\n"), "{message} at {text}");
+}
+
+#[test]
+fn a_summary_entry_is_about_a_global_above_it() {
+    let (message, at) = summary_error(
+        "",
+        "^1 = gv: (name: \"w\", summaries: (VAR)))\n@w = global i32 0\n)",
+    );
+    assert_eq!(message, "Reference to undefined global \"w\"");
+    assert!(at.starts_with("variable: "), "{at}");
+    // A use does not define it.
+    let (message, _) = summary_error("@v = global ptr @w\n", "^1 = gv: (name: \"w\")\n");
+    assert_eq!(message, "Reference to undefined global \"w\"");
+}
+
+#[test]
+fn a_summary_entry_has_a_name_or_a_guid_and_then_summaries() {
+    let globals = "@v = global i32 0\n";
+    for (entry, message, at) in [
+        ("gv: ()", "expected name or guid tag", ")"),
+        (
+            "gv: (summaries: (VAR)))",
+            "expected name or guid tag",
+            "sum",
+        ),
+        ("gv: (name: \"v\", )", "expected 'summaries' here", ")"),
+        (
+            "gv: (name: \"v\", guid: 1)",
+            "expected 'summaries' here",
+            "guid",
+        ),
+        ("gv: (guid: 1, summaries: ())", "expected summary type", ")"),
+        (
+            "gv: (guid: 1, summaries: (VAR), ))",
+            "expected summary type",
+            ")",
+        ),
+    ] {
+        let (found, text) = summary_error(globals, &format!("^1 = {entry}\n"));
+        assert_eq!(found, message, "{entry}");
+        assert!(text.starts_with(at), "{entry}: {text}");
+    }
+}
+
+#[test]
+fn a_type_number_in_a_summary_is_that_of_the_next_entry() {
+    // LLParser::parseTypeTests takes every number for a forward reference.
+    let function = "define void @f() {\n  ret void\n}\n";
+    let entry = "^1 = gv: (name: \"f\", summaries: (FUNC, typeIdInfo: (typeTests: (^2)))))\n";
+    let a = "^2 = typeidCompatibleVTable: (name: \"A\", summary: ((offset: 0, ^1)))\n";
+    let b = "^2 = typeidCompatibleVTable: (name: \"B\", summary: ((offset: 0, ^1)))\n";
+    let lines = summary_lines(function, &format!("{a}{entry}{b}"));
+    assert!(
+        lines[0].contains("typeTests: (14608648041743670941)"),
+        "{}",
+        lines[0]
+    );
+    let entry = entry.replace(
+        "FUNC",
+        &format!("function: (module: ^0, {SUMMARY_FLAGS}, insts: 1"),
+    );
+    let source =
+        format!("{function}^0 = module: (path: \"m.o\", hash: (0, 0, 0, 0, 0))\n{a}{entry}");
+    let error = parse_module(&source).expect_err("is an error");
+    assert_eq!(error.message, "use of undefined type id summary '^2'");
+    let span = error.span.expect("a position");
+    assert!(source[span.start as usize..].starts_with("^2))))"));
+}
+
+#[test]
+fn a_summary_that_llparser_asserts_on_is_read() {
+    // divergence D-0043: the entries of the globals follow those of one type.
+    let lines = summary_lines(
+        "@v = global i32 0\n",
+        "^3 = typeidCompatibleVTable: (name: \"A\", summary: ((offset: 16, ^1)))\n\
+         ^4 = typeidCompatibleVTable: (name: \"A\", summary: ((offset: 8, ^1)))\n\
+         ^1 = gv: (name: \"v\", summaries: (VAR)))\n",
+    );
+    assert!(
+        lines[1].contains("summary: ((offset: 16, ^1), (offset: 8, ^1))"),
+        "{}",
+        lines[1]
+    );
+    // One number twice for a type, and the GUID 0.
+    let lines = summary_lines(
+        "define void @f() {\n  ret void\n}\n",
+        "^1 = gv: (guid: 0)\n\
+         ^2 = gv: (name: \"f\", summaries: (FUNC, typeIdInfo: (typeTests: (^3), typeTests: (^3)))))\n\
+         ^3 = typeidCompatibleVTable: (name: \"A\", summary: ((offset: 16, ^2)))\n",
+    );
+    assert_eq!(lines[0], "^1 = gv: (guid: 0)");
+    assert!(lines[1].contains("typeTests: ("), "{}", lines[1]);
+}
+
+#[test]
+fn a_second_line_of_summary_flags_adds_to_the_first() {
+    let lines = summary_lines("@v = global i32 0\n", "^1 = flags: 8\n^2 = flags: 5\n");
+    assert_eq!(lines, ["^1 = flags: 9", "^2 = blockcount: 0"]);
+}
+
+#[test]
+fn many_references_of_one_kind_keep_their_order() {
+    // divergence D-0045: std::sort moves equal elements when there are more than 16.
+    let globals: String = (0..20)
+        .map(|number| format!("@v{number} = global i32 0\n"))
+        .collect();
+    let entries: String = (0..20)
+        .map(|number| {
+            format!(
+                "^{} = gv: (name: \"v{number}\", summaries: (VAR)))\n",
+                number + 1
+            )
+        })
+        .collect();
+    let refs: Vec<String> = (1..=20).map(|slot| format!("^{slot}")).collect();
+    let refs = refs.join(", ");
+    let lines = summary_lines(
+        &format!("{globals}define void @f() {{\n  ret void\n}}\n"),
+        &format!("{entries}^21 = gv: (name: \"f\", summaries: (FUNC, refs: ({refs}))))\n"),
+    );
+    let printed: Vec<&str> = lines
+        .iter()
+        .find_map(|line| line.split_once("refs: (")?.1.split_once(')'))
+        .map(|(refs, _)| refs.split(", ").collect())
+        .expect("references");
+    let name = |slot: &str| {
+        let start = format!("{slot} = gv: (name: \"");
+        let line = lines.iter().find(|line| line.starts_with(&start));
+        let rest = line.expect("an entry")[start.len()..].split_once('"');
+        rest.expect("a name").0.to_string()
+    };
+    let names: Vec<String> = printed.into_iter().map(name).collect();
+    let expected: Vec<String> = (0..20).map(|number| format!("v{number}")).collect();
+    assert_eq!(names, expected);
+}

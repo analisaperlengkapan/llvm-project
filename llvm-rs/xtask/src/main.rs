@@ -878,6 +878,16 @@ fn fuzz(args: &[OsString]) -> Result {
                 campaign.findings,
                 campaign.dir.display()
             );
+            show_findings(&campaign.dir, |input| {
+                let mut command = cargo_fuzz();
+                command
+                    .args(["run", "-s", "none", "--target-dir"])
+                    .arg(&target_dir)
+                    .arg(target)
+                    .arg(input)
+                    .args(["--", "-timeout=10", "-rss_limit_mb=2048"]);
+                command
+            });
         }
         if campaign.counted > campaign.findings as u64 {
             eprintln!(
@@ -1011,6 +1021,63 @@ fn run_campaign(command: &mut Command, artifacts: &Path) -> Result<Campaign> {
         counted,
         status,
     })
+}
+
+/// How many findings of a campaign are shown, and how much of each.
+const SHOWN_FINDINGS: usize = 5;
+const SHOWN_BYTES: usize = 16 * 1024;
+
+/// Prints the inputs in `dir`, and what the command that `run_one` returns for
+/// each says about it. Fork mode does not show why a child died, and the log
+/// can be read where the uploaded files cannot.
+fn show_findings(dir: &Path, run_one: impl Fn(&Path) -> Command) {
+    let mut inputs: Vec<PathBuf> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    inputs.sort();
+    for input in inputs.iter().take(SHOWN_FINDINGS) {
+        let name = input.file_name().unwrap_or_default().to_string_lossy();
+        match fs::read(input) {
+            Ok(bytes) if bytes.len() <= SHOWN_BYTES => {
+                eprintln!("xtask fuzz: {name} in base64: {}", base64(&bytes));
+            }
+            Ok(bytes) => eprintln!("xtask fuzz: {name} has {} bytes", bytes.len()),
+            Err(error) => eprintln!("xtask fuzz: {}: {error}", input.display()),
+        }
+        match run_one(input).stdin(Stdio::null()).output() {
+            Ok(output) => {
+                let shown = output.stderr.len().min(SHOWN_BYTES);
+                for line in String::from_utf8_lossy(&output.stderr[..shown]).lines() {
+                    // The mark keeps CI from reading a line as a command.
+                    eprintln!("| {line}");
+                }
+            }
+            Err(error) => eprintln!("xtask fuzz: cannot run {name} again: {error}"),
+        }
+    }
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for group in bytes.chunks(3) {
+        let bits = group
+            .iter()
+            .chain([0; 2].iter())
+            .take(3)
+            .fold(0usize, |bits, byte| bits << 8 | usize::from(*byte));
+        for digit in 0..4 {
+            text.push(if digit <= group.len() {
+                char::from(DIGITS[bits >> (18 - 6 * digit) & 63])
+            } else {
+                '='
+            });
+        }
+    }
+    text
 }
 
 /// Runs a libFuzzer command, passing its standard error through, and
@@ -1151,6 +1218,37 @@ mod tests {
         assert!(campaign.failed());
         assert!(earlier.join("crash-abc").is_file(), "earlier findings stay");
         let _ = fs::remove_dir_all(&artifacts);
+    }
+
+    #[test]
+    fn base64_pads_the_last_group() {
+        for (bytes, text) in [
+            (&b""[..], ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"\xff\xfe\xfd\x00", "//79AA=="),
+        ] {
+            assert_eq!(base64(bytes), text);
+        }
+    }
+
+    #[test]
+    fn findings_run_again_one_by_one() {
+        let dir = scratch("show");
+        fs::create_dir_all(&dir).expect("directory");
+        for index in 0..SHOWN_FINDINGS + 2 {
+            fs::write(dir.join(format!("crash-{index}")), b"x").expect("finding");
+        }
+        let shown = std::cell::RefCell::new(Vec::new());
+        show_findings(&dir, |input| {
+            shown.borrow_mut().push(input.to_path_buf());
+            Command::new("true")
+        });
+        let shown = shown.into_inner();
+        assert_eq!(shown.len(), SHOWN_FINDINGS);
+        assert_eq!(shown[0], dir.join("crash-0"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
