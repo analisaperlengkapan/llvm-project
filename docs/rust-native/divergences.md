@@ -788,6 +788,48 @@ needs no test.
 - **Reason:** ADR-0010 exception 1.
 - **Upstream:** not reported yet. Found in the review of the older differences.
 
+## D-0038: a floating-point literal without the digits that it needs
+
+- **Input:** `llvm-as` on `@g = global double 0x1.8p` or
+  `@g = global float -nan(0x)`.
+- **C++** (oracle at upstream b2a02fa0943d): the lexer takes both and gives them
+  to `APFloat`, whose error is `Invalid float strings should be caught by the
+  lexer`, an `llvm_unreachable`.
+- **Rust:** rejects the module at the literal: `invalid floating-point literal`.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in the review of the older differences.
+
+## D-0039: `!DIArgList` in a node
+
+- **Input:** `llvm-as` on `!0 = !{!DIArgList()}`.
+- **C++** (oracle at upstream b2a02fa0943d, assertions on):
+  `LLParser::parseDIArgList` fails the assertion `Expected valid function
+  state`.
+- **Rust:** rejects the module: `DIArgList is only valid in function-local
+  metadata`.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in the review of the older differences.
+
+## D-0040: a string constant whose type is no array
+
+- **Input:** `llvm-as` on `@g = global i32 c "ab"`.
+- **C++** (oracle at upstream b2a02fa0943d, assertions on): LLParser casts the
+  type to `ArrayType`, and the assertion fails.
+- **Rust:** reports what C++ reports for an array of another type: `constant
+  expression type mismatch: got type '[2 x i8]' but expected 'i32'`.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in the review of the older differences.
+
+## D-0041: `#dbg_label` whose label is another node
+
+- **Input:** `llvm-as` on `#dbg_label(!{}, !0)` in a function.
+- **C++** (oracle at upstream b2a02fa0943d, assertions on): the constructor of
+  `DbgLabelRecord` fails the assertion `Label type must be or resolve to a
+  DILabel`.
+- **Rust:** rejects the module: `invalid debug location`.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in the review of the older differences.
+
 ## Closed
 
 None yet.

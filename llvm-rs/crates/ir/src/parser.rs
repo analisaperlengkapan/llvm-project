@@ -18,7 +18,9 @@ use llvm_rust_support::{
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr, InlineAsmData};
 use crate::debug::{self, DebugKind, DebugNode, DebugRecord, DebugRecordKind};
 use crate::debug_fields::{self, Field, FieldType, NamedField};
-use crate::function::{BlockId, FuncId, Function, LocalId, empty_attributes, into_attributes};
+use crate::function::{
+    BlockId, FuncId, Function, LOCAL_SLOT_PREFIX, LocalId, empty_attributes, into_attributes,
+};
 use crate::inst::{
     Alignment, AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CallData, CastOp, CmpXchgData,
     FastMath, FcmpPred, GepIndex, IcmpPred, InsertValueData, InstKind, Instruction, IntFlags,
@@ -1027,27 +1029,11 @@ fn combine_attribute_list(
     Ok(())
 }
 
-/// LLParser's getTypeString: the type's spelling, except that a named
-/// struct at the top prints with its body, `%T = type { i32 }`.
+/// LLParser's `getTypeString`, for the message of the error that ends the
+/// parse. Types can hold each other in ways that make the text exponential, so
+/// a very long one is cut.
 fn llparser_type_string(types: &crate::ty::TypeTable, ty: TypeId) -> String {
-    let name = types.display(ty).to_string();
-    if !types.is_named(ty) {
-        return name;
-    }
-    if types.is_opaque(ty) || !types.is_defined(ty) {
-        return format!("{name} = type opaque");
-    }
-    let (fields, packed) = types.struct_body(ty).unwrap_or((&[], false));
-    let mut body = String::from(if packed { "<{" } else { "{" });
-    for (index, field) in fields.iter().enumerate() {
-        body.push_str(if index == 0 { " " } else { ", " });
-        body.push_str(&types.display(*field).to_string());
-    }
-    if !fields.is_empty() {
-        body.push(' ');
-    }
-    body.push_str(if packed { "}>" } else { "}" });
-    format!("{name} = type {body}")
+    types.display_bounded(ty, 1 << 16).to_string()
 }
 
 pub fn mangle_type(types: &crate::ty::TypeTable, ty: TypeId) -> String {
@@ -1679,11 +1665,7 @@ impl<'a> Lexer<'a> {
                     // A number may go on, as in `!0x1`: it is read apart.
                     if name.is_empty() || is_number && self.peek_byte().is_some_and(is_ident_char) {
                         self.pos = start + 1;
-                        let kind = match self.read_string_apart() {
-                            Some(bytes) => TokenKind::MetaStr(bytes),
-                            None => TokenKind::Punct('!'),
-                        };
-                        return Ok(Some(self.token(kind, start)));
+                        return Ok(Some(self.token(TokenKind::Punct('!'), start)));
                     }
                     return Ok(Some(self.meta_token(Cow::Borrowed(name), start)));
                 }
@@ -1929,34 +1911,6 @@ impl<'a> Lexer<'a> {
         ))
     }
 
-    /// The string that belongs to the `!` or the `c` just read, which are
-    /// tokens of their own in C++: white space may be between them. `None` if
-    /// something else follows, or a string without an end.
-    #[cold]
-    fn read_string_apart(&mut self) -> Option<Cow<'a, [u8]>> {
-        let end = self.pos;
-        while let Some(byte) = self.peek_byte() {
-            match byte {
-                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
-                b';' => self.read_bytes_while(|byte| byte != b'\n'),
-                b'/' if self.peek_byte_at(1) == Some(b'*') => {
-                    let start = self.pos;
-                    self.pos += 2;
-                    if self.skip_block_comment(start).is_err() {
-                        break;
-                    }
-                }
-                b'"' => match self.read_quoted(self.pos, "string constant") {
-                    Ok(bytes) => return Some(bytes),
-                    Err(_) => break,
-                },
-                _ => break,
-            }
-        }
-        self.pos = end;
-        None
-    }
-
     /// `LLLexer::LexIdentifier`: a label takes every [`is_ident_char`], but
     /// another word ends where it can: `i32-1` is `i32` and `-1`.
     #[inline(always)]
@@ -1977,11 +1931,6 @@ impl<'a> Lexer<'a> {
                         let mut token = self.token(kind, start);
                         token.negative = first == b's';
                         return Ok(token);
-                    }
-                }
-                [b'c'] => {
-                    if let Some(bytes) = self.read_string_apart() {
-                        return Ok(self.token(TokenKind::CStr(bytes), start));
                     }
                 }
                 // `cc10` is `cc` and `10`.
@@ -7965,12 +7914,6 @@ fn slot_index(name: &str) -> Option<usize> {
     (value < SLOT_LOCAL_LIMIT).then_some(value)
 }
 
-struct PendingLocalCalleeAddrspace {
-    local: LocalId,
-    addrspace: Option<u32>,
-    span: Span,
-}
-
 /// Two-token lookahead without a heap allocation.
 ///
 /// The parser only ever needs the current token and one token after it, so a
@@ -8480,15 +8423,19 @@ enum TypeStart {
 enum OpenType {
     Array {
         len: u64,
+        element_span: Span,
     },
     Vector {
         size: u64,
         size_span: Span,
         scalable: bool,
+        element_span: Span,
     },
     Struct {
         fields: Vec<TypeId>,
         packed: bool,
+        /// Where the field being read starts.
+        field_span: Span,
     },
     Function {
         return_type: TypeId,
@@ -8578,7 +8525,6 @@ struct Parser<'a> {
     function_shape: Option<(usize, usize, usize, usize)>,
     current_function: Option<FuncId>,
     explicit_function_addrspaces: FastHashSet<Symbol>,
-    pending_local_callee_addrspaces: Vec<PendingLocalCalleeAddrspace>,
     pending_block_addresses: Vec<(ConstId, FuncId, Symbol)>,
     pending_deref_expressions: Vec<(MetadataId, MetadataId)>,
     deref_expressions: FastHashMap<MetadataId, MetadataId>,
@@ -8694,7 +8640,6 @@ impl<'a> Parser<'a> {
             function_shape: None,
             current_function: None,
             explicit_function_addrspaces: FastHashSet::default(),
-            pending_local_callee_addrspaces: Vec::new(),
             pending_block_addresses: Vec::new(),
             pending_deref_expressions: Vec::new(),
             deref_expressions: FastHashMap::default(),
@@ -9092,8 +9037,8 @@ impl<'a> Parser<'a> {
             if actual_ty != ty && matches!(key, Some(UseKey::Local { .. })) {
                 return Err(self.error(format!(
                     "uselistorder type '{}' does not match the value type '{}'",
-                    self.module.types.display_bounded(ty, 512),
-                    self.module.types.display_bounded(actual_ty, 512)
+                    llparser_type_string(&self.module.types, ty),
+                    llparser_type_string(&self.module.types, actual_ty)
                 )));
             }
             key
@@ -9356,7 +9301,7 @@ impl<'a> Parser<'a> {
         if token.numeric {
             let number = name
                 .parse::<u32>()
-                .map_err(|_| Error::parse_at("invalid metadata number", token.span))?;
+                .map_err(|_| metadata_number_error(token.span))?;
             if let Some((suffix, line_end)) = line
                 && let Some(&cached) = self.metadata_line_cache.get(suffix)
             {
@@ -9998,6 +9943,10 @@ impl<'a> Parser<'a> {
         }
         let TokenKind::Ident(name) = self.take().kind else {
             unreachable!("the label's name was just seen");
+        };
+        let span = Span {
+            end: self.peek().span.end,
+            ..span
         };
         self.advance();
         Ok((name, span))
@@ -10933,11 +10882,12 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         loop {
-            operands.push(self.parse_metadata_operand(None)?);
+            operands.push(if self.eat_ident("null") {
+                MetadataOperand::Null
+            } else {
+                self.parse_metadata_operand(None)?
+            });
             if self.eat_metadata_comma() {
-                if self.at_punct('}') {
-                    return Err(self.error("expected a metadata operand after ','"));
-                }
                 continue;
             }
             self.expect_token('}', "expected end of metadata node")?;
@@ -10959,16 +10909,49 @@ impl<'a> Parser<'a> {
                     self.expect_token('}', "expected end of metadata node")?;
                     return Ok(None);
                 }
-                if self.at_punct('}') {
-                    return Err(self.error("expected a metadata operand after ','"));
-                }
                 *after = false;
+            }
+            if self.eat_ident("null") {
+                operands.push(MetadataOperand::Null);
+                *after = true;
+                continue;
             }
             match self.start_metadata_operand(None)? {
                 OperandStart::Operand(operand) => operands.push(operand),
                 OperandStart::Open(nested) => return Ok(Some(nested)),
             }
             *after = true;
+        }
+    }
+
+    /// `LLParser::parseMDNode`: a node, or the number of one.
+    fn parse_node(&mut self) -> Result<MetadataId> {
+        let token = self.peek();
+        let span = token.span;
+        let after_bang = Span {
+            start: span.start + 1,
+            end: span.end,
+        };
+        let (message, span) = match &token.kind {
+            TokenKind::Meta(name) if token.numeric || &**name != "DIArgList" => {
+                return self.parse_metadata(None);
+            }
+            TokenKind::Meta(_) => ("expected metadata type", span),
+            TokenKind::MetaStr(_) => ("expected integer", after_bang),
+            TokenKind::Punct('!') => match self.peek_kind_at(1) {
+                TokenKind::Str(_) => ("expected integer", self.tokens.get(1).span),
+                _ => return self.parse_metadata(None),
+            },
+            _ => ("expected '!' here", span),
+        };
+        Err(Error::parse_at(message, span))
+    }
+
+    /// `LLParser::parseMetadata`.
+    fn parse_metadata(&mut self, function: Option<&mut Function>) -> Result<MetadataId> {
+        match self.parse_metadata_operand(function)? {
+            MetadataOperand::Inline(id) | MetadataOperand::Node(id) => Ok(id),
+            MetadataOperand::Null => Err(self.error("expected metadata operand")),
         }
     }
 
@@ -10993,14 +10976,24 @@ impl<'a> Parser<'a> {
         &mut self,
         mut function: Option<&mut Function>,
     ) -> Result<OperandStart<'a>> {
-        if self.eat_ident("null") {
-            return Ok(OperandStart::Operand(MetadataOperand::Null));
-        }
-        if matches!(self.peek_kind(), TokenKind::MetaStr(_)) {
+        // C++ reads `!` apart from its string: `! "a"` is one, too.
+        let is_apart = self.at_punct('!') && matches!(self.peek_kind_at(1), TokenKind::Str(_));
+        if is_apart || matches!(self.peek_kind(), TokenKind::MetaStr(_)) {
+            if is_apart {
+                self.advance();
+            }
             let token = self.take();
-            let TokenKind::MetaStr(bytes) = token.kind else {
+            let (TokenKind::MetaStr(bytes) | TokenKind::Str(bytes)) = token.kind else {
                 unreachable!("metadata string token changed");
             };
+            // With a `:` right after it, the string is a label to LLLexer.
+            if self.at_punct(':') && self.peek().span.start == token.span.end {
+                let quote = Span {
+                    start: token.span.start + u32::from(!is_apart),
+                    end: token.span.end,
+                };
+                return Err(Error::parse_at("expected integer", quote));
+            }
             let id = match self.module.metadata_string_id(bytes.as_ref()) {
                 Some(id) => id,
                 None => self.module.add_metadata_string(bytes.into_owned()),
@@ -11084,7 +11077,7 @@ impl<'a> Parser<'a> {
             }
             let number = name
                 .parse::<u32>()
-                .map_err(|_| Error::parse_at("invalid metadata number", span))?;
+                .map_err(|_| metadata_number_error(span))?;
             let id = self.metadata_ref(number)?;
             return Ok(OperandStart::Operand(MetadataOperand::Node(id)));
         }
@@ -11170,11 +11163,7 @@ impl<'a> Parser<'a> {
             if no_type {
                 return Err(self.error("expected value-as-metadata operand"));
             }
-            let operand = self.parse_metadata_operand(function.as_deref_mut())?;
-            let (MetadataOperand::Inline(id) | MetadataOperand::Node(id)) = operand else {
-                return Err(self.error("expected value-as-metadata operand"));
-            };
-            values.push(id);
+            values.push(self.parse_metadata(function.as_deref_mut())?);
             if !self.eat_metadata_comma() {
                 break;
             }
@@ -11447,54 +11436,29 @@ impl<'a> Parser<'a> {
             ));
         };
         let mut record = DebugRecord::new(kind);
-        self.expect_punct('(')?;
+        self.expect_token('(', "Expected '(' here")?;
         if kind == DebugRecordKind::Label {
-            record.label = Self::metadata_operand_id(self.parse_debug_metadata_operand(None)?);
+            record.label = Some(self.parse_node()?);
             self.expect_debug_comma()?;
-            record.debug_loc = Self::metadata_operand_id(self.parse_debug_metadata_operand(None)?);
         } else {
-            record.location =
-                Self::metadata_operand_id(self.parse_metadata_operand(Some(function))?);
+            record.location = Some(self.parse_metadata(Some(function))?);
             self.expect_debug_comma()?;
-            record.variable = Self::metadata_operand_id(self.parse_debug_metadata_operand(None)?);
+            record.variable = Some(self.parse_node()?);
             self.expect_debug_comma()?;
-            record.expression = Self::metadata_operand_id(self.parse_debug_metadata_operand(None)?);
+            record.expression = Some(self.parse_node()?);
             self.expect_debug_comma()?;
             if kind == DebugRecordKind::Assign {
-                record.assign_id =
-                    Self::metadata_operand_id(self.parse_debug_metadata_operand(None)?);
+                record.assign_id = Some(self.parse_node()?);
                 self.expect_debug_comma()?;
-                record.address =
-                    Self::metadata_operand_id(self.parse_metadata_operand(Some(function))?);
+                record.address = Some(self.parse_metadata(Some(function))?);
                 self.expect_debug_comma()?;
-                record.address_expression =
-                    Self::metadata_operand_id(self.parse_debug_metadata_operand(None)?);
+                record.address_expression = Some(self.parse_node()?);
                 self.expect_debug_comma()?;
             }
-            record.debug_loc = Self::metadata_operand_id(self.parse_debug_metadata_operand(None)?);
         }
-        self.expect_punct(')')?;
+        record.debug_loc = Some(self.parse_node()?);
+        self.expect_token(')', "Expected ')' here")?;
         Ok(record)
-    }
-
-    fn parse_debug_metadata_operand(
-        &mut self,
-        function: Option<&mut Function>,
-    ) -> Result<MetadataOperand> {
-        let is_metadata = self.at_punct('!')
-            || matches!(self.peek_kind(), TokenKind::Meta(_))
-            || matches!(self.peek_kind(), TokenKind::Ident(text) if &**text == "null");
-        if !is_metadata {
-            return Err(self.error("expected '!' here"));
-        }
-        self.parse_metadata_operand(function)
-    }
-
-    fn metadata_operand_id(operand: MetadataOperand) -> Option<MetadataId> {
-        match operand {
-            MetadataOperand::Null => None,
-            MetadataOperand::Inline(id) | MetadataOperand::Node(id) => Some(id),
-        }
     }
 
     fn expect_debug_comma(&mut self) -> Result<()> {
@@ -11665,24 +11629,50 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// `LLParser::parseNamedType`.
     fn parse_type_definition(&mut self) -> Result<()> {
-        let (name, _, _) = self.expect_local()?;
+        let (name, _, name_span) = self.expect_local()?;
         self.expect_token('=', "expected '=' after name")?;
         if !self.eat_ident("type") {
             return Err(self.error("expected 'type' after name"));
+        }
+        let symbol = self.module.intern(&name);
+        let entry = self.module.types.lookup_named(&name);
+        if self.module.type_alias(symbol).is_some()
+            || entry.is_some_and(|id| self.module.types.is_defined(id))
+        {
+            return Err(Error::parse_at("redefinition of type", name_span));
         }
         if self.eat_ident("opaque") {
             let id = self.module.types.define_named_opaque(&name);
             self.module.register_named_type(id);
             return Ok(());
         }
-        let ty = self.parse_type()?;
-        match self.module.types.get(ty).clone() {
+        let is_bracket = self.at_punct('<') || self.at_punct('{');
+        let is_struct = self.at_punct('{')
+            || self.at_punct('<') && matches!(self.peek_kind_at(1), TokenKind::Punct('{'));
+        if !is_struct && entry.is_some() {
+            return Err(Error::parse_at(
+                "forward references to non-struct type",
+                name_span,
+            ));
+        }
+        let span = self.peek().span;
+        // LLParser reads these brackets without parseType: no `*` follows.
+        let ty = if is_bracket {
+            let start = self.parse_type_start()?;
+            self.parse_compound_type(start, false)?
+        } else {
+            self.parse_type()?
+        };
+        self.reject_void(ty, span)?;
+        match self.module.types.get(ty) {
             Type::Struct {
                 fields,
                 packed,
                 name: None,
-            } => {
+            } if is_struct => {
+                let (fields, packed) = (fields.clone(), *packed);
                 let id = self
                     .module
                     .types
@@ -11691,17 +11681,15 @@ impl<'a> Parser<'a> {
                 self.module.register_named_type(id);
                 self.struct_definitions.push((id, self.peek().span));
             }
-            Type::Opaque => {
-                let id = self.module.types.define_named_opaque(&name);
-                self.module.register_named_type(id);
+            // Another name of a struct defines nothing in LLParser.
+            Type::Struct { .. } => {}
+            _ if self.module.types.lookup_named(&name).is_some() => {
+                return Err(Error::parse_at(
+                    "non-struct types may not be recursive",
+                    name_span,
+                ));
             }
-            Type::Struct { name: Some(_), .. } => {
-                return Err(self.error("a named type cannot be defined as another named type"));
-            }
-            _ => {
-                let symbol = self.module.intern(&name);
-                self.module.add_type_alias(symbol, ty);
-            }
+            _ => self.module.add_type_alias(symbol, ty),
         }
         Ok(())
     }
@@ -12119,7 +12107,6 @@ impl<'a> Parser<'a> {
         self.local_generation = self.local_generation.wrapping_add(1);
         self.slot_locals.clear();
         self.large_slot_locals.clear_for_reuse();
-        self.pending_local_callee_addrspaces.clear();
         self.saw_forward_local = false;
         self.next_value = 0;
         let mut declaration_metadata = Vec::new();
@@ -12235,6 +12222,12 @@ impl<'a> Parser<'a> {
             return Err(Error::parse_at(message, linkage_loc));
         }
         check_local_linkage(linkage, visibility, dll_storage, linkage_loc)?;
+        if !self.module.types.is_return_type(ret_ty) {
+            return Err(Error::parse_at("invalid function return type", ret_span));
+        }
+        if !matches!(self.peek_kind(), TokenKind::Global(_)) {
+            return Err(self.error("expected function name"));
+        }
         let (name, span, quoted) = self.expect_global()?;
         let symbol = self.definition_symbol(&name, quoted, "function", span)?;
         self.implicit_intrinsics.remove(&symbol);
@@ -12440,9 +12433,6 @@ impl<'a> Parser<'a> {
         }
         if self.saw_forward_local {
             crate::module::resolve_local_operand_types(&mut function, &self.module.types);
-        }
-        if !self.pending_local_callee_addrspaces.is_empty() {
-            self.check_pending_local_callee_addrspaces(&function)?;
         }
         let id = function_id;
         if std::mem::take(&mut self.has_attr_list)
@@ -13604,10 +13594,13 @@ impl<'a> Parser<'a> {
                         {
                             let previous = function.local_type(existing);
                             if previous != INVALID_TYPE && previous != ty {
-                                return Err(self.error(format!(
-                                    "forward reference type mismatch for %{}",
-                                    self.module.name(symbol)
-                                )));
+                                return Err(Error::parse_at(
+                                    format!(
+                                        "instruction forward referenced with type '{}'",
+                                        llparser_type_string(&self.module.types, previous)
+                                    ),
+                                    name_loc,
+                                ));
                             }
                             function.define_local(existing, ty, inst_id);
                             existing
@@ -13778,7 +13771,7 @@ impl<'a> Parser<'a> {
         // Nearly every type is one token.
         match self.parse_type_start()? {
             TypeStart::Type(ty) if !self.at_type_suffix() => Ok(ty),
-            start => self.parse_compound_type(start),
+            start => self.parse_compound_type(start, true),
         }
     }
 
@@ -13794,9 +13787,10 @@ impl<'a> Parser<'a> {
 
     /// Reads the rest of a type. The types around the one being read are kept
     /// in a list, so the nesting depth of the input does not use the thread's
-    /// stack.
+    /// stack. Without `suffixes` the type ends with its last bracket, whatever
+    /// follows it.
     #[inline(never)]
-    fn parse_compound_type(&mut self, mut start: TypeStart) -> Result<TypeId> {
+    fn parse_compound_type(&mut self, mut start: TypeStart, suffixes: bool) -> Result<TypeId> {
         let mut open = OpenTypes::default();
         loop {
             let mut head = match start {
@@ -13804,6 +13798,9 @@ impl<'a> Parser<'a> {
                 TypeStart::Open(token) => self.parse_type_open(token, &mut open)?,
             };
             while let Some(base) = head {
+                if !suffixes && open.innermost.is_none() {
+                    return Ok(base);
+                }
                 let Some(ty) = self.parse_type_suffixes(base, &mut open)? else {
                     break;
                 };
@@ -13829,7 +13826,6 @@ impl<'a> Parser<'a> {
                 "x86_mmx" => self.module.types.x86_mmx(),
                 "target" => return Ok(TypeStart::Open('t')),
                 "metadata" => self.module.types.intern(Type::Metadata),
-                "opaque" => self.module.types.intern(Type::Opaque),
                 "ptr" => {
                     let addrspace = if self.eat_ident("addrspace") {
                         self.parse_addrspace()?
@@ -13890,7 +13886,8 @@ impl<'a> Parser<'a> {
         match token {
             '[' => {
                 let len = self.parse_element_count()?;
-                open.push(OpenType::Array { len });
+                let element_span = self.peek().span;
+                open.push(OpenType::Array { len, element_span });
                 Ok(None)
             }
             '{' => self.parse_struct_head(false, open),
@@ -13906,6 +13903,7 @@ impl<'a> Parser<'a> {
                     size,
                     size_span,
                     scalable,
+                    element_span: self.peek().span,
                 });
                 Ok(None)
             }
@@ -13939,6 +13937,7 @@ impl<'a> Parser<'a> {
         open.push(OpenType::Struct {
             fields: Vec::new(),
             packed,
+            field_span: self.peek().span,
         });
         Ok(None)
     }
@@ -13946,7 +13945,7 @@ impl<'a> Parser<'a> {
     /// Builds a struct after its `}`.
     fn finish_struct(&mut self, fields: Vec<TypeId>, packed: bool) -> Result<TypeId> {
         if packed {
-            self.expect_punct('>')?;
+            self.expect_token('>', "expected '>' at end of packed struct")?;
         }
         Ok(self.module.types.intern(Type::Struct {
             fields,
@@ -13964,15 +13963,27 @@ impl<'a> Parser<'a> {
         open: &mut OpenTypes,
     ) -> Result<Option<TypeId>> {
         let finished = match outer {
-            OpenType::Array { len } => {
+            OpenType::Array { len, element_span } => {
+                let is_element = self.module.types.is_aggregate_element(ty);
+                if !is_element {
+                    self.reject_void(ty, element_span)?;
+                }
                 self.expect_token(']', "expected end of sequential type")?;
+                if !is_element {
+                    return Err(Error::parse_at("invalid array element type", element_span));
+                }
                 self.module.types.array(ty, len)
             }
             OpenType::Vector {
                 size,
                 size_span,
                 scalable,
+                element_span,
             } => {
+                let is_element = self.module.types.is_vector_element(ty);
+                if !is_element {
+                    self.reject_void(ty, element_span)?;
+                }
                 self.expect_token('>', "expected end of sequential type")?;
                 // LLParser::parseArrayVectorType checks these after `>`.
                 if size == 0 {
@@ -13981,12 +13992,31 @@ impl<'a> Parser<'a> {
                 let Ok(len) = u32::try_from(size) else {
                     return Err(Error::parse_at("size too large for vector", size_span));
                 };
+                if !is_element {
+                    return Err(Error::parse_at("invalid vector element type", element_span));
+                }
                 self.module.types.vector(ty, len, scalable)
             }
-            OpenType::Struct { mut fields, packed } => {
+            OpenType::Struct {
+                mut fields,
+                packed,
+                field_span,
+            } => {
+                if !self.module.types.is_aggregate_element(ty) {
+                    self.reject_void(ty, field_span)?;
+                    return Err(Error::parse_at(
+                        "invalid element type for struct",
+                        field_span,
+                    ));
+                }
                 fields.push(ty);
                 if self.eat_punct(',') {
-                    open.push(OpenType::Struct { fields, packed });
+                    let field_span = self.peek().span;
+                    open.push(OpenType::Struct {
+                        fields,
+                        packed,
+                        field_span,
+                    });
                     return Ok(None);
                 }
                 self.expect_token('}', "expected '}' at end of struct")?;
@@ -14038,6 +14068,7 @@ impl<'a> Parser<'a> {
                 if !typed_pointer && matches!(self.module.types.get(base), Type::Pointer(_)) {
                     return Err(self.error("ptr* is invalid - use ptr instead"));
                 }
+                self.check_pointee(base, "pointers to void are invalid - use i8* instead")?;
                 self.advance();
                 base = self.module.types.pointer();
                 typed_pointer = true;
@@ -14047,14 +14078,18 @@ impl<'a> Parser<'a> {
                 if !typed_pointer && matches!(self.module.types.get(base), Type::Pointer(_)) {
                     return Err(self.error("ptr* is invalid - use ptr instead"));
                 }
+                self.check_pointee(base, "pointers to void are invalid; use i8* instead")?;
                 self.advance();
                 let addrspace = self.parse_addrspace()?;
-                self.expect_punct('*')?;
+                self.expect_token('*', "expected '*' in address space")?;
                 base = self.module.types.pointer_in(addrspace);
                 typed_pointer = true;
                 continue;
             }
             if matches!(self.peek_kind(), TokenKind::Punct('(')) {
+                if !self.module.types.is_return_type(base) {
+                    return Err(self.error("invalid function return type"));
+                }
                 self.advance();
                 let varargs = self.eat_ellipsis();
                 if !varargs && !self.at_punct(')') {
@@ -14073,6 +14108,17 @@ impl<'a> Parser<'a> {
             break;
         }
         Ok(Some(base))
+    }
+
+    /// `PointerType::isValidElementType`, at the token that makes a pointer.
+    fn check_pointee(&self, ty: TypeId, void_message: &str) -> Result<()> {
+        let message = match self.module.types.get(ty) {
+            Type::Label => "basic block pointers are invalid",
+            Type::Void => void_message,
+            Type::Metadata | Type::Token => "pointer to this type is invalid",
+            _ => return Ok(()),
+        };
+        Err(self.error(message))
     }
 
     /// LLParser::parseType without AllowVoid, for a type parsed at `span`.
@@ -14538,15 +14584,7 @@ impl<'a> Parser<'a> {
                     _ => self.module.const_float_bits(ty, bits as u64),
                 }
             }
-            TokenKind::CStr(bytes) => {
-                self.check_string_constant_type(ty, bytes.len(), span)?;
-                // ConstantDataArray::get: all zero is `zeroinitializer`.
-                if bytes.iter().all(|byte| *byte == 0) {
-                    return Ok(Some(self.module.const_zero(ty)));
-                }
-                self.module
-                    .add_constant(Constant::new(ty, ConstKind::String(bytes.into_owned())))
-            }
+            TokenKind::CStr(bytes) => self.string_constant(ty, bytes, span)?,
             TokenKind::Global(name) => {
                 let symbol = self.reference_symbol(&name, quoted, span)?;
                 if let Some(open) = self.open_constants.last()
@@ -14577,8 +14615,16 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(text) => {
                 let open = match &*text {
                     "getelementptr" => Some(self.open_const_gep(ty, span)?),
-                    // With its string it is a token of its own.
-                    "c" => return Err(self.error("expected string")),
+                    // C++ reads `c` apart from its string: `c "a"` is one, too.
+                    "c" => {
+                        if !matches!(self.peek_kind(), TokenKind::Str(_)) {
+                            return Err(self.error("expected string"));
+                        }
+                        let TokenKind::Str(bytes) = self.take().kind else {
+                            unreachable!("a string was just seen");
+                        };
+                        return Ok(Some(self.string_constant(ty, bytes, span)?));
+                    }
                     "extractelement" => Some(OpenConstantKind::ExtractElement),
                     "insertelement" => Some(OpenConstantKind::InsertElement),
                     "shufflevector" => Some(OpenConstantKind::ShuffleVector),
@@ -14693,6 +14739,17 @@ impl<'a> Parser<'a> {
             }
             _ => return Err(Error::parse_at("expected value token", span)),
         }))
+    }
+
+    fn string_constant(&mut self, ty: TypeId, bytes: Cow<'_, [u8]>, span: Span) -> Result<ConstId> {
+        self.check_string_constant_type(ty, bytes.len(), span)?;
+        // ConstantDataArray::get: all zero is `zeroinitializer`.
+        if bytes.iter().all(|byte| *byte == 0) {
+            return Ok(self.module.const_zero(ty));
+        }
+        Ok(self
+            .module
+            .add_constant(Constant::new(ty, ConstKind::String(bytes.into_owned()))))
     }
 
     /// LLParser builds `c"..."` as `[N x i8]` (`[N x b8]` for an array of
@@ -15596,8 +15653,8 @@ impl<'a> Parser<'a> {
         Err(Error::parse_at(
             format!(
                 "invalid cast opcode for cast from '{}' to '{}'",
-                self.module.types.display_bounded(from, 512),
-                self.module.types.display_bounded(to, 512)
+                llparser_type_string(&self.module.types, from),
+                llparser_type_string(&self.module.types, to)
             ),
             span,
         ))
@@ -15834,8 +15891,8 @@ impl<'a> Parser<'a> {
                     format!(
                         "'%{}' defined with type '{}' but expected '{}'",
                         name,
-                        self.module.types.display_bounded(local_ty, 512),
-                        self.module.types.display_bounded(ty, 512)
+                        llparser_type_string(&self.module.types, local_ty),
+                        llparser_type_string(&self.module.types, ty)
                     ),
                     span,
                 ));
@@ -15896,8 +15953,8 @@ impl<'a> Parser<'a> {
                         format!(
                             "'%{}' defined with type '{}' but expected '{}'",
                             name,
-                            self.module.types.display_bounded(local_ty, 512),
-                            self.module.types.display_bounded(ty, 512)
+                            llparser_type_string(&self.module.types, local_ty),
+                            llparser_type_string(&self.module.types, ty)
                         ),
                         span,
                     ));
@@ -15954,8 +16011,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_block_ref(&mut self, function: &mut Function) -> Result<BlockId> {
-        // LLParser's lexer reads a line break as space, here as anywhere.
-        self.expect_ident_is("label")?;
+        if !self.eat_ident("label") {
+            return Err(self.other_than_a_block(function));
+        }
         // LLParser::parseTypeAndValue: the lexer reads a line break as
         // space, so a missing label is reported at the next token.
         let token = self.take();
@@ -15977,14 +16035,31 @@ impl<'a> Parser<'a> {
         Ok(self.block_or_insert(function, symbol))
     }
 
+    /// The error of LLParser::parseTypeAndBasicBlock for what is no label.
+    #[cold]
+    fn other_than_a_block(&mut self, function: &mut Function) -> Error {
+        let span = self.peek().span;
+        let value = self.parse_type().and_then(|ty| {
+            self.reject_void(ty, span)?;
+            self.parse_value_forward(function, ty)
+        });
+        value.map_or_else(
+            |error| error,
+            |_| Error::parse_at("expected a basic block", span),
+        )
+    }
+
     /// The pointer type of the callee of a call that names `addrspace`.
     fn callee_type(&mut self, addrspace: Option<u32>) -> TypeId {
         let addrspace = addrspace.unwrap_or_else(|| self.program_address_space());
         self.module.types.pointer_in(addrspace)
     }
 
-    fn queue_callee_addrspace(
+    /// Checks the callee of a call that names `addrspace`: its type is a
+    /// pointer to that address space.
+    fn check_callee_type(
         &mut self,
+        function: &Function,
         callee: Operand,
         addrspace: Option<u32>,
         span: Span,
@@ -15999,12 +16074,21 @@ impl<'a> Parser<'a> {
                 self.check_global_reference(self.module.globals[id].name, ty, span)?;
             }
             OperandKind::Local(local) => {
-                self.pending_local_callee_addrspaces
-                    .push(PendingLocalCalleeAddrspace {
-                        local,
-                        addrspace,
+                let ty = self.callee_type(addrspace);
+                if callee.ty != ty {
+                    let types = &self.module.types;
+                    let name = function.local_name(local);
+                    let name = name.map_or("", |name| self.module.name(name));
+                    return Err(Error::parse_at(
+                        format!(
+                            "'%{}' defined with type '{}' but expected '{}'",
+                            name.strip_prefix(LOCAL_SLOT_PREFIX).unwrap_or(name),
+                            llparser_type_string(types, callee.ty),
+                            llparser_type_string(types, ty)
+                        ),
                         span,
-                    });
+                    ));
+                }
             }
             OperandKind::Const(id) => {
                 if !matches!(self.module.constant(id).kind, ConstKind::InlineAsm { .. }) {
@@ -16028,33 +16112,6 @@ impl<'a> Parser<'a> {
             && callee.ty != expected_ty
         {
             return Err(self.constant_type_mismatch(callee.ty, expected_ty, span));
-        }
-        Ok(())
-    }
-
-    fn check_pending_local_callee_addrspaces(&self, function: &Function) -> Result<()> {
-        for pending in &self.pending_local_callee_addrspaces {
-            let ty = function.local_type(pending.local);
-            if !self.module.types.is_valid(ty) {
-                continue;
-            }
-            let Type::Pointer(actual) = self.module.types.get(ty) else {
-                return Err(Error::parse_at(
-                    "call callee must have pointer type",
-                    pending.span,
-                ));
-            };
-            let expected = pending
-                .addrspace
-                .unwrap_or_else(|| self.program_address_space());
-            if *actual != expected {
-                return Err(Error::parse_at(
-                    format!(
-                        "call uses pointer address space {expected}, but the callee uses {actual}"
-                    ),
-                    pending.span,
-                ));
-            }
         }
         Ok(())
     }
@@ -16763,11 +16820,19 @@ impl<'a> Parser<'a> {
                     let dest = self.parse_block_ref(function)?;
                     Ok((InstKind::Br { dest }, None))
                 } else {
+                    let span = self.peek().span;
                     let ty = self.parse_type()?;
+                    self.reject_void(ty, span)?;
                     let cond = self.parse_value_forward(function, ty)?;
-                    self.expect_punct(',')?;
+                    if !matches!(self.module.types.get(ty), Type::Int(1)) {
+                        return Err(Error::parse_at(
+                            "branch condition must have 'i1' type",
+                            span,
+                        ));
+                    }
+                    self.expect_token(',', "expected ',' after branch condition")?;
                     let then_block = self.parse_block_ref(function)?;
-                    self.expect_punct(',')?;
+                    self.expect_token(',', "expected ',' after true destination")?;
                     let else_block = self.parse_block_ref(function)?;
                     Ok((
                         InstKind::CondBr {
@@ -16890,8 +16955,8 @@ impl<'a> Parser<'a> {
                     return Err(Error::parse_at(
                         format!(
                             "insertvalue operand and field disagree in type: '{}' instead of '{}'",
-                            self.module.types.display_bounded(value_ty, 512),
-                            self.module.types.display_bounded(expected, 512)
+                            llparser_type_string(&self.module.types, value_ty),
+                            llparser_type_string(&self.module.types, expected)
                         ),
                         value_loc,
                     ));
@@ -17598,6 +17663,7 @@ impl<'a> Parser<'a> {
             return Err(error);
         }
         crate::attrs::sort_attributes(&mut ret_attrs);
+        let ret_span = self.peek().span;
         let ty = self.parse_type()?;
         let ret_ty = match self.module.types.get(ty) {
             Type::Function { ret, .. } => *ret,
@@ -17623,15 +17689,7 @@ impl<'a> Parser<'a> {
                 let arg_ty = self.parse_type()?;
                 self.check_argument_type(arg_ty, arg_span)?;
                 if matches!(self.module.types.get(arg_ty), Type::Metadata) {
-                    let metadata = self.parse_metadata_operand(Some(function))?;
-                    let id = match metadata {
-                        MetadataOperand::Inline(id) | MetadataOperand::Node(id) => id,
-                        MetadataOperand::Null => {
-                            return Err(
-                                self.error("null metadata call arguments are not supported")
-                            );
-                        }
-                    };
+                    let id = self.parse_metadata(Some(function))?;
                     args.push(Operand::metadata(arg_ty, id));
                 } else {
                     let attrs = self.parse_param_attrs()?;
@@ -17684,8 +17742,18 @@ impl<'a> Parser<'a> {
         crate::attrs::upgrade_memory_keywords(&mut attrs);
         crate::attrs::sort_attributes(&mut attrs);
         let operand_bundles = self.parse_operand_bundles(function)?;
-        // The callee is checked before the arguments, where those are.
-        if let Err(error) = self.queue_callee_addrspace(callee, callee_addrspace, callee_span) {
+        // The type and the callee are checked before the arguments, where
+        // those are.
+        let is_return_type = self.module.types.is_return_type(ret_ty);
+        let checked = if is_return_type {
+            self.check_callee_type(function, callee, callee_addrspace, callee_span)
+        } else {
+            Err(Error::parse_at(
+                "Invalid result type for LLVM function",
+                ret_span,
+            ))
+        };
+        if let Err(error) = checked {
             if report_arg_error_now {
                 return Err(error);
             }
@@ -17733,6 +17801,7 @@ impl<'a> Parser<'a> {
             self.module.types.function(ret_ty, params, false)
         };
         if let OperandKind::Const(id) = callee.kind()
+            && is_return_type
             && let ConstKind::InlineAsm(data) = &mut self.module.constants[id].kind
         {
             data.fn_ty = fn_ty;
@@ -17799,7 +17868,7 @@ impl<'a> Parser<'a> {
             Some(&expected) if expected != arg_ty => Some(Error::parse_at(
                 format!(
                     "argument is not of expected type '{}'",
-                    self.module.types.display_bounded(expected, 512)
+                    llparser_type_string(&self.module.types, expected)
                 ),
                 span,
             )),
@@ -17846,15 +17915,7 @@ impl<'a> Parser<'a> {
                 loop {
                     let ty = self.parse_type()?;
                     if matches!(self.module.types.get(ty), Type::Metadata) {
-                        let operand = self.parse_metadata_operand(Some(function))?;
-                        let id = match operand {
-                            MetadataOperand::Inline(id) | MetadataOperand::Node(id) => id,
-                            MetadataOperand::Null => {
-                                return Err(self.error(
-                                    "null metadata operand bundle values are not supported",
-                                ));
-                            }
-                        };
+                        let id = self.parse_metadata(Some(function))?;
                         inputs.push(Operand::metadata(ty, id));
                     } else {
                         inputs.push(self.parse_value_forward(function, ty)?);
@@ -19576,34 +19637,19 @@ impl<'a> Parser<'a> {
                 ));
             }
         };
-        let operand = self.parse_metadata_operand(None)?;
-        let node = match operand {
-            MetadataOperand::Inline(id) | MetadataOperand::Node(id) => id,
-            MetadataOperand::Null => {
-                return Err(Error::parse_at(
-                    "metadata attachment must be a metadata node",
-                    token.span,
-                ));
-            }
-        };
-        if !matches!(
-            self.module.metadata(node),
-            Metadata::Node { .. }
-                | Metadata::Debug(_)
-                | Metadata::Location { .. }
-                | Metadata::Placeholder
-        ) {
-            return Err(Error::parse_at(
-                "metadata attachment must be a metadata node",
-                token.span,
-            ));
-        }
+        let node = self.parse_node()?;
         Ok(MetadataAttachment { kind, node })
     }
 
     fn error(&self, message: impl Into<String>) -> Error {
         Error::parse_at(message, self.peek().span)
     }
+}
+
+/// The error at the number of a `!number` that does not fit.
+fn metadata_number_error(mut span: Span) -> Error {
+    span.start += 1;
+    Error::parse_at("expected 32-bit integer (too large)", span)
 }
 
 const NOT_A_FUNCTION_EQUIVALENT: &str =
@@ -20401,7 +20447,10 @@ entry:
 "#;
         let error =
             parse_module(source).expect_err("implicit indirect call address space mismatch");
-        assert!(error.message.contains("address space"), "{error:?}");
+        assert_eq!(
+            error.message,
+            "'%fp' defined with type 'ptr' but expected 'ptr addrspace(1)'"
+        );
 
         let valid = source.replace("ptr %fp", "ptr addrspace(1) %fp");
         parse_module(&valid).expect("matching indirect call address space");

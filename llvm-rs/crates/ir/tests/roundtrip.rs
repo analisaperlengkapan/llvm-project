@@ -8548,7 +8548,7 @@ fn parser_bounds_huge_type_diagnostics() {
     let error = parse_module(&source).expect_err("mistyped aggregate argument must fail");
     assert!(error.message.contains("defined with type 'i32'"), "{error}");
     assert!(
-        error.message.len() < 1024,
+        error.message.len() < 1 << 17,
         "diagnostic length {}",
         error.message.len()
     );

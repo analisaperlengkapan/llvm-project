@@ -393,6 +393,35 @@ impl TypeTable {
         self.defined[id as usize]
     }
 
+    /// `FunctionType::isValidReturnType`.
+    pub fn is_return_type(&self, id: TypeId) -> bool {
+        !matches!(
+            self.get(id),
+            Type::Function { .. } | Type::Label | Type::Metadata
+        )
+    }
+
+    /// `StructType::isValidElementType`, and that of an array.
+    pub fn is_aggregate_element(&self, id: TypeId) -> bool {
+        !matches!(
+            self.get(id),
+            Type::Function { .. } | Type::Label | Type::Metadata | Type::Void | Type::Token
+        )
+    }
+
+    /// `VectorType::isValidElementType`.
+    pub fn is_vector_element(&self, id: TypeId) -> bool {
+        match self.get(id) {
+            Type::Int(_) | Type::Byte(_) | Type::Float(_) | Type::Pointer(_) => true,
+            // TargetExtType::CanBeVectorElement
+            Type::Target { name, .. } => {
+                &**name == "llvm.test.vectorelement"
+                    || name.starts_with("spirv.") && name.ends_with("TypedPointerType")
+            }
+            _ => false,
+        }
+    }
+
     /// Returns true when a named type was defined as opaque.
     pub fn is_opaque(&self, id: TypeId) -> bool {
         self.opaque[id as usize]
@@ -601,15 +630,19 @@ impl TypeTable {
             table: self,
             id,
             limit: usize::MAX,
+            with_body: false,
         }
     }
 
-    /// Returns a display wrapper that stops after `limit` bytes.
+    /// Returns a display wrapper for the text of LLParser's `getTypeString`,
+    /// where a named struct has its body (`%T = type { i32 }`), which stops
+    /// after `limit` bytes.
     pub fn display_bounded(&self, id: TypeId, limit: usize) -> TypeDisplay<'_> {
         TypeDisplay {
             table: self,
             id,
             limit,
+            with_body: true,
         }
     }
 
@@ -1148,6 +1181,7 @@ pub struct TypeDisplay<'a> {
     table: &'a TypeTable,
     id: TypeId,
     limit: usize,
+    with_body: bool,
 }
 
 const TYPE_DISPLAY_MAX_DEPTH: usize = 64;
@@ -1179,6 +1213,24 @@ impl fmt::Write for LimitedWriter<'_, '_> {
         self.remaining = 0;
         self.inner.write_str("...")
     }
+}
+
+fn fmt_struct_body(
+    table: &TypeTable,
+    fields: &[TypeId],
+    packed: bool,
+    out: &mut LimitedWriter<'_, '_>,
+    depth: usize,
+) -> fmt::Result {
+    out.write_str(if packed { "<{" } else { "{" })?;
+    for (index, field) in fields.iter().enumerate() {
+        out.write_str(if index == 0 { " " } else { ", " })?;
+        fmt_type(table, *field, out, depth + 1)?;
+    }
+    if !fields.is_empty() {
+        out.write_str(" ")?;
+    }
+    out.write_str(if packed { "}>" } else { "}" })
 }
 
 fn fmt_type(
@@ -1244,24 +1296,7 @@ fn fmt_type(
             fields,
             packed,
             name: None,
-        } => {
-            if *packed {
-                out.write_str("<{ ")?;
-            } else {
-                out.write_str("{ ")?;
-            }
-            for (index, field) in fields.iter().enumerate() {
-                if index > 0 {
-                    out.write_str(", ")?;
-                }
-                fmt_type(table, *field, out, depth + 1)?;
-            }
-            if *packed {
-                out.write_str(" }>")
-            } else {
-                out.write_str(" }")
-            }
-        }
+        } => fmt_struct_body(table, fields, *packed, out, depth),
         Type::Function {
             ret,
             params,
@@ -1292,7 +1327,19 @@ impl fmt::Display for TypeDisplay<'_> {
             inner: f,
             remaining: self.limit,
         };
-        fmt_type(self.table, self.id, &mut out, 0)
+        fmt_type(self.table, self.id, &mut out, 0)?;
+        if self.with_body && self.table.is_named(self.id) {
+            out.write_str(" = type ")?;
+            match self.table.struct_body(self.id) {
+                Some((fields, packed))
+                    if self.table.is_defined(self.id) && !self.table.is_opaque(self.id) =>
+                {
+                    fmt_struct_body(self.table, fields, packed, &mut out, 0)?;
+                }
+                _ => out.write_str("opaque")?,
+            }
+        }
+        Ok(())
     }
 }
 

@@ -502,3 +502,525 @@ fn the_memory_attribute_is_read_token_by_token() {
         parse_module(source).expect(source);
     }
 }
+
+/// `LLParser::parseMDNode` takes a node or its number, and
+/// `LLParser::parseMetadata` no `null`.
+#[test]
+fn nodes_are_not_strings_or_values() {
+    check_errors(&[
+        ("! \"a\"\n", "expected integer", "\"a\""),
+        ("!0 = !   \"a\"\n", "expected '{' here", "\"a\""),
+        ("!0 = distinct !   \"a\"\n", "expected '{' here", "\"a\""),
+        ("!x = !{!   \"a\"}\n", "expected integer", "\"a\"}"),
+        (
+            "@g = global i32 0, !foo !  \"a\"\n",
+            "expected integer",
+            "\"a\"",
+        ),
+        (
+            "@g = global i32 0, !foo !\"a\"\n",
+            "expected integer",
+            "\"a\"",
+        ),
+        (
+            "@g = global i32 0, !foo \"a\"\n",
+            "expected '!' here",
+            "\"a\"",
+        ),
+        (
+            "@g = global i32 0, !foo null\n",
+            "expected '!' here",
+            "null",
+        ),
+        ("@g = global i32 0, !foo {}\n", "expected '!' here", "{}"),
+        (
+            "@g = global i32 0, !foo !DIArgList()\n",
+            "expected metadata type",
+            "!DIArgList()",
+        ),
+        (
+            "declare !foo i32 1 void @f()\n",
+            "expected '!' here",
+            "i32 1 void @f(",
+        ),
+        (
+            "define void @f() !dbg ! \"a\" {\n  ret void\n}\n",
+            "expected integer",
+            "\"a\" {",
+        ),
+        (
+            "define void @f() {\n  ret void, !dbg ! \"a\"\n}\n",
+            "expected integer",
+            "\"a\"",
+        ),
+        ("!0 = !{! \"a\":}\n", "expected integer", "\"a\":}"),
+        ("!0 = !{!\"a\":}\n", "expected integer", "\"a\":}"),
+        (
+            "!7 = !DISubrange(count: !\"a\":)\n",
+            "expected integer",
+            "\"a\":)",
+        ),
+        ("!0 = !{!1,}\n!1 = !{}\n", "expected metadata operand", "}"),
+        (
+            "!0 = !{!1, !4294967296}\n",
+            "expected 32-bit integer (too large)",
+            "4294967296}",
+        ),
+        (
+            "!4294967296 = !{}\n",
+            "expected 32-bit integer (too large)",
+            "4294967296 = !",
+        ),
+        (
+            "define void @f(i32 %y) {\n  #dbg_value(i32 %y, ! \"a\", !0, !0)\n  ret void\n}\n!0 = !{}\n",
+            "expected integer",
+            "\"a\", !0, !0)",
+        ),
+        (
+            "define void @f(i32 %y) {\n  #dbg_value(i32 %y, !0, !\"a\", !0)\n  ret void\n}\n!0 = !{}\n",
+            "expected integer",
+            "\"a\", !0)",
+        ),
+        (
+            "define void @f(i32 %y) {\n  #dbg_value(i32 %y, !0, null, !0)\n  ret void\n}\n!0 = !{}\n",
+            "expected '!' here",
+            "null, !0)",
+        ),
+        (
+            "define void @f(i32 %y) {\n  #dbg_value(null, !0, !0, !0)\n  ret void\n}\n!0 = !{}\n",
+            "expected metadata operand",
+            "null, !0, !0, ",
+        ),
+        (
+            "define void @f(i32 %y) {\n  #dbg_value(i32 %y, !0, !0, 1)\n  ret void\n}\n!0 = !{}\n",
+            "expected '!' here",
+            "1)",
+        ),
+        (
+            "define void @f(i32 %y) {\n  #dbg_value(i32 %y, !0, !0, !0\n  ret void\n}\n!0 = !{}\n",
+            "Expected ')' here",
+            "ret void",
+        ),
+        (
+            "define void @f(i32 %y) {\n  #dbg_value !0\n  ret void\n}\n!0 = !{}\n",
+            "Expected '(' here",
+            "!0",
+        ),
+        (
+            "define void @f(i32 %y) {\n  #dbg_label(!0, !\"a\")\n  ret void\n}\n!0 = !{}\n",
+            "expected integer",
+            "\"a\")",
+        ),
+        (
+            "define void @f(i32 %y) {\n  #dbg_assign(i32 %y, !0, !0, !0, null, !0, !0)\n  ret void\n}\n!0 = !{}\n",
+            "expected metadata operand",
+            "null, !0, !0)",
+        ),
+        (
+            "declare void @llvm.x(metadata)\ndefine void @f(i32 %y) {\n  call void @llvm.x(metadata null)\n  ret void\n}\n!0 = !{}\n",
+            "expected metadata operand",
+            "null)",
+        ),
+        (
+            "declare void @x()\ndefine void @f(i32 %y) {\n  call void @x() [ \"x\"(metadata null) ]\n  ret void\n}\n!0 = !{}\n",
+            "expected metadata operand",
+            "null) ]",
+        ),
+    ]);
+}
+
+/// The label of a field is one token with its `:`, so an error in it comes
+/// before that of the token after it.
+#[test]
+fn labels_of_fields_come_before_their_values() {
+    check_errors(&[
+        (
+            "!0 = !DILocation(line: 1, foo: +x)\n",
+            "invalid field 'foo'",
+            "foo: +x)",
+        ),
+        (
+            "!0 = !DILocation(line: 1, line: +x)\n",
+            "field 'line' cannot be specified more than once",
+            "line: +x)",
+        ),
+        (
+            "!0 = !DILocation(line: 1, scope: +x)\n",
+            "bad payload format for nan literal",
+            "+x)",
+        ),
+    ]);
+}
+
+/// `isValidElementType` of arrays, vectors, structs and pointers.
+#[test]
+fn types_in_types() {
+    check_errors(&[
+        (
+            "@g = external global [2 x void]\n",
+            "void type only allowed for function results",
+            "void]",
+        ),
+        (
+            "@g = external global [2 x label]\n",
+            "invalid array element type",
+            "label]",
+        ),
+        (
+            "@g = external global [2 x token\n",
+            "expected end of sequential type",
+            "",
+        ),
+        (
+            "@g = external global [2 x void ()]\n",
+            "invalid array element type",
+            "void ()]",
+        ),
+        (
+            "@g = external global <2 x void\n",
+            "void type only allowed for function results",
+            "void",
+        ),
+        (
+            "@g = external global <2 x { i32 }>\n",
+            "invalid vector element type",
+            "{ i32 }>",
+        ),
+        (
+            "@g = external global <0 x metadata>\n",
+            "zero element vector is illegal",
+            "0 x metadata>",
+        ),
+        (
+            "@g = external global <2 x [2 x i32]>\n",
+            "invalid vector element type",
+            "[2 x i32]>",
+        ),
+        (
+            "%t = type opaque\n@g = external global <2 x %t>\n",
+            "invalid vector element type",
+            "%t>",
+        ),
+        (
+            "@g = external global <2 x target(\"spirv.Image\")>\n",
+            "invalid vector element type",
+            "target(\"spirv.",
+        ),
+        (
+            "@g = external global { i32, void }\n",
+            "void type only allowed for function results",
+            "void }",
+        ),
+        (
+            "@g = external global { metadata }\n",
+            "invalid element type for struct",
+            "metadata }",
+        ),
+        (
+            "@g = external global <{ i32, token, x }>\n",
+            "invalid element type for struct",
+            "token, x }>",
+        ),
+        (
+            "@g = external global <{ i32 } ptr\n",
+            "expected '>' at end of packed struct",
+            "ptr",
+        ),
+        ("@g = external global opaque\n", "expected type", "opaque"),
+        (
+            "@g = external global { opaque }\n",
+            "expected type",
+            "opaque }",
+        ),
+        (
+            "declare void @f(void*)\n",
+            "pointers to void are invalid - use i8* instead",
+            "*)",
+        ),
+        (
+            "declare void @f(void addrspace(1)*)\n",
+            "pointers to void are invalid; use i8* instead",
+            "addrspace(1)*)",
+        ),
+        (
+            "declare void @f(label*)\n",
+            "basic block pointers are invalid",
+            "*)",
+        ),
+        (
+            "declare void @f(metadata*)\n",
+            "pointer to this type is invalid",
+            "*)",
+        ),
+        (
+            "declare void @f(token addrspace(1)*)\n",
+            "pointer to this type is invalid",
+            "addrspace(1)*)",
+        ),
+        (
+            "declare void @f(i32 addrspace(1))\n",
+            "expected '*' in address space",
+            ")",
+        ),
+    ]);
+}
+
+/// `FunctionType::isValidReturnType`.
+#[test]
+fn types_that_no_function_returns() {
+    check_errors(&[
+        (
+            "declare metadata @f()\n",
+            "invalid function return type",
+            "metadata @f()",
+        ),
+        ("declare label\n", "invalid function return type", "label"),
+        (
+            "define void () @f() {\n",
+            "invalid function return type",
+            "void () @f() {",
+        ),
+        (
+            "declare private metadata @f()\n",
+            "invalid linkage for function declaration",
+            "private metada",
+        ),
+        ("declare void\n", "expected function name", ""),
+        ("declare void f()\n", "expected function name", "f()"),
+        (
+            "@g = external global metadata ()\n",
+            "invalid function return type",
+            "()",
+        ),
+        (
+            "@g = external global label (i32)\n",
+            "invalid function return type",
+            "(i32)",
+        ),
+        (
+            "@g = external global void () ()\n",
+            "invalid function return type",
+            "()",
+        ),
+        (
+            "define void @f(ptr %p) {\n  call metadata %p()\n  ret void\na:\n  ret void\n}\n",
+            "Invalid result type for LLVM function",
+            "metadata %p()",
+        ),
+        (
+            "define void @f(ptr %p) {\n  call label %p(i32 1)\n  ret void\na:\n  ret void\n}\n",
+            "Invalid result type for LLVM function",
+            "label %p(i32 1",
+        ),
+        (
+            "define void @f(ptr %p) {\n  call label %p(i32 1\n  ret void\na:\n  ret void\n}\n",
+            "expected ',' in argument list",
+            "ret void",
+        ),
+        (
+            "define void @f(ptr %p) {\n  call metadata asm \"\", \"\"()\n  ret void\na:\n  ret void\n}\n",
+            "Invalid result type for LLVM function",
+            "metadata asm \"",
+        ),
+        (
+            "define void @f(ptr %p) {\n  call metadata () %p()\n  ret void\na:\n  ret void\n}\n",
+            "invalid function return type",
+            "() %p()",
+        ),
+        (
+            "define void @f(ptr %p) {\n  invoke metadata %p() to label %a unwind label %a\n  ret void\na:\n  ret void\n}\n",
+            "Invalid result type for LLVM function",
+            "metadata %p() ",
+        ),
+        (
+            "define void @f(ptr %p) {\n  invoke metadata %p() to label %a unwind x\n  ret void\na:\n  ret void\n}\n",
+            "expected type",
+            "x",
+        ),
+    ]);
+}
+
+/// `LLParser::parseStructDefinition`.
+#[test]
+fn definitions_of_types() {
+    check_errors(&[
+        (
+            "%x = type i32\n%x = type i32\n",
+            "redefinition of type",
+            "%x = type i32",
+        ),
+        (
+            "%x = type { i32 }\n%x = type opaque\n",
+            "redefinition of type",
+            "%x = type opaq",
+        ),
+        (
+            "%x = type opaque\n%x = type { i32 }\n",
+            "redefinition of type",
+            "%x = type { i3",
+        ),
+        (
+            "%0 = type i32\n%0 = type { i32 }\n",
+            "redefinition of type",
+            "%0 = type { i3",
+        ),
+        (
+            "%x = type { %y }\n%y = type i32\n",
+            "forward references to non-struct type",
+            "%y = type i32",
+        ),
+        (
+            "%x = type [2 x %x]\n",
+            "non-struct types may not be recursive",
+            "%x = type [2 x",
+        ),
+        (
+            "%x = type void\n",
+            "void type only allowed for function results",
+            "void",
+        ),
+        ("%x = type { i32 }*\n", "expected top-level entity", "*"),
+        (
+            "%x = type <{ i32 }> ()\n",
+            "expected top-level entity",
+            "()",
+        ),
+        ("%x = type <2 x i32>*\n", "expected top-level entity", "*"),
+        (
+            "%x = type { i32 } { i32 }\n",
+            "expected top-level entity",
+            "{ i32 }",
+        ),
+        ("%x = type\n", "expected type", ""),
+    ]);
+}
+
+/// The types that `getTypeString` spells: a named struct has its body.
+#[test]
+fn types_in_messages() {
+    check_errors(&[
+        (
+            "%t = type <{ i32, {} }>\ndefine void @f(%t %p) {\n  call void %p()\n  ret void\n}\n",
+            "'%p' defined with type '%t = type <{ i32, {} }>' but expected 'ptr'",
+            "%p()",
+        ),
+        (
+            "%t = type { %u, ptr }\n%u = type {}\ndefine void @f(%t %p) {\n  %x = add i32 %p, 1\n  ret void\n}\n",
+            "'%p' defined with type '%t = type { %u, ptr }' but expected 'i32'",
+            "%p, 1",
+        ),
+        (
+            "%t = type { i8 }\ndefine void @f(ptr %p) {\n  %x = bitcast ptr %p to %t\n  ret void\n}\n",
+            "invalid cast opcode for cast from 'ptr' to '%t = type { i8 }'",
+            "ptr %p to %t",
+        ),
+        (
+            "%t = type { i8 }\ndefine void @f(i32 %p) {\n  %x = insertvalue { %t } undef, i32 %p, 0\n  ret void\n}\n",
+            "insertvalue operand and field disagree in type: 'i32' instead of '%t = type { i8 }'",
+            "i32 %p, 0",
+        ),
+        (
+            "define void @f(i32) {\n  call void %0()\n  ret void\n}\n",
+            "'%0' defined with type 'i32' but expected 'ptr'",
+            "%0()",
+        ),
+        (
+            "define void @f(ptr %\"a b\") {\n  call addrspace(2) void %\"a b\"(i32 1)\n  ret void\n}\n",
+            "'%a b' defined with type 'ptr' but expected 'ptr addrspace(2)'",
+            "%\"a b\"(i32 1)",
+        ),
+        (
+            "define void @f() {\n  br label %b\na:\n  %x = add i32 %p, 1\n  ret void\nb:\n  %p = add i64 1, 1\n  br label %a\n}\n",
+            "instruction forward referenced with type 'i32'",
+            "%p = add i64 1",
+        ),
+    ]);
+}
+
+/// `LLParser::parseTypeAndBasicBlock` and `parseBr`.
+#[test]
+fn branches_go_to_blocks() {
+    for (instruction, message, at) in [
+        (
+            "br void",
+            "void type only allowed for function results",
+            "void",
+        ),
+        (
+            "br i32 %y",
+            "branch condition must have 'i1' type",
+            "i32 %y",
+        ),
+        ("br i1 1", "expected ',' after branch condition", ""),
+        (
+            "br i1 1, label %a",
+            "expected ',' after true destination",
+            "",
+        ),
+        (
+            "br label 0",
+            "integer/byte constant must have integer/byte type",
+            "0",
+        ),
+        (
+            "br i1 1, i32 %y, label %a",
+            "expected a basic block",
+            "i32 %y",
+        ),
+        (
+            "switch i32 %y, label %a [ i32 1, i32 2 ]",
+            "expected a basic block",
+            "i32 2",
+        ),
+        ("switch i32 %y, label %a [ i32 1, x ]", "expected type", "x"),
+        (
+            "indirectbr ptr null, [ label %a, void ]",
+            "void type only allowed for function results",
+            "void",
+        ),
+        (
+            "invoke void @g() to label %a unwind i32 1",
+            "expected a basic block",
+            "i32 1",
+        ),
+    ] {
+        let source = format!("declare void @g()\ndefine void @f(i32 %y) {{\n  {instruction}\n}}\n");
+        check_errors(&[(&source, message, if at.is_empty() { "}" } else { at })]);
+    }
+}
+
+/// Text that makes C++ fail an assertion.
+#[test]
+fn text_that_crashes_cxx() {
+    check_errors(&[
+        // divergence D-0038: C++ fails an assertion.
+        (
+            "@g = global double 0x1.8p\n",
+            "invalid floating-point literal",
+            "0x1.8p",
+        ),
+        (
+            "@g = global float -nan(0x)\n",
+            "invalid floating-point literal",
+            "-nan(0x)",
+        ),
+        // divergence D-0039: C++ fails an assertion.
+        (
+            "!0 = !{!DIArgList()}\n",
+            "DIArgList is only valid in function-local metadata",
+            "()}",
+        ),
+        // divergence D-0040: C++ fails an assertion.
+        (
+            "@g = global i32 c \"ab\"\n",
+            "constant expression type mismatch: got type '[2 x i8]' but expected 'i32'",
+            "c \"ab\"",
+        ),
+        // divergence D-0041: C++ fails an assertion.
+        (
+            "define void @f() {\n  #dbg_label(!{}, !0)\n  ret void\n}\n!0 = !{}\n",
+            "invalid debug location",
+            "dbg_label",
+        ),
+    ]);
+}
