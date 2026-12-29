@@ -1,0 +1,1050 @@
+>>> chain20
+define void @f() {
+  ret void
+}
+@a0 = alias void (), ptr @a1
+@a1 = alias void (), ptr @a2
+@a2 = alias void (), ptr @a3
+@a3 = alias void (), ptr @a4
+@a4 = alias void (), ptr @a5
+@a5 = alias void (), ptr @a6
+@a6 = alias void (), ptr @a7
+@a7 = alias void (), ptr @a8
+@a8 = alias void (), ptr @a9
+@a9 = alias void (), ptr @a10
+@a10 = alias void (), ptr @a11
+@a11 = alias void (), ptr @a12
+@a12 = alias void (), ptr @a13
+@a13 = alias void (), ptr @a14
+@a14 = alias void (), ptr @a15
+@a15 = alias void (), ptr @a16
+@a16 = alias void (), ptr @a17
+@a17 = alias void (), ptr @a18
+@a18 = alias void (), ptr @a19
+@a19 = alias void (), ptr @a20
+@a20 = alias void (), ptr @f
+<<<
+ok
+>>> cycle2
+@a = alias i32, ptr @b
+@b = alias i32, ptr @a
+<<<
+assembly parsed, but does not verify as correct!
+Aliases cannot form a cycle
+ptr @a
+Aliases cannot form a cycle
+ptr @b
+>>> self
+@a = alias i32, ptr @a
+<<<
+assembly parsed, but does not verify as correct!
+Aliases cannot form a cycle
+ptr @a
+>>> cycle-tail
+@x = alias i32, ptr @a
+@a = alias i32, ptr @b
+@b = alias i32, ptr @a
+<<<
+assembly parsed, but does not verify as correct!
+Aliases cannot form a cycle
+ptr @x
+Aliases cannot form a cycle
+ptr @a
+Aliases cannot form a cycle
+ptr @b
+>>> weak
+@g = global i32 0
+@a = weak alias i32, ptr @g
+@b = alias i32, ptr @a
+@c = alias i32, ptr @b
+<<<
+assembly parsed, but does not verify as correct!
+Alias cannot point to an interposable alias
+ptr @b
+>>> weak-expr
+@g = global i32 0
+@a = weak alias i32, ptr @g
+@b = alias i32, getelementptr (i8, ptr @a, i32 1)
+<<<
+ok
+>>> decl
+@g = external global i32
+@a = alias i32, ptr @g
+@b = alias i32, ptr @a
+<<<
+assembly parsed, but does not verify as correct!
+Alias must point to a definition
+ptr @a
+Alias must point to a definition
+ptr @b
+>>> declfn
+declare void @g()
+@a = alias void (), ptr @g
+<<<
+assembly parsed, but does not verify as correct!
+Alias must point to a definition
+ptr @a
+>>> avail
+@g = available_externally global i32 0
+@a = alias i32, ptr @g
+<<<
+assembly parsed, but does not verify as correct!
+Alias must point to a definition
+ptr @a
+>>> avail2
+@g = available_externally global i32 0
+@a = available_externally alias i32, ptr @g
+@b = available_externally alias i32, ptr @a
+<<<
+ok
+>>> avail3
+@g = global i32 0
+@a = available_externally alias i32, ptr @g
+<<<
+assembly parsed, but does not verify as correct!
+available_externally alias must point to available_externally global value
+ptr @a
+>>> avail4
+@g = available_externally global i32 0
+@a = available_externally alias i32, ptr @g
+@b = alias i32, ptr @a
+<<<
+assembly parsed, but does not verify as correct!
+Alias must point to a definition
+ptr @b
+>>> avail-expr
+@g = available_externally global i32 0
+@a = available_externally alias i32, getelementptr (i8, ptr @g, i32 1)
+<<<
+assembly parsed, but does not verify as correct!
+available_externally alias must point to available_externally global value
+ptr @a
+>>> null
+@a = alias i32, ptr null
+<<<
+assembly parsed, but does not verify as correct!
+Aliasee should be either GlobalValue or ConstantExpr
+ptr @a
+>>> undef
+@a = alias i32, ptr undef
+<<<
+assembly parsed, but does not verify as correct!
+Aliasee should be either GlobalValue or ConstantExpr
+ptr @a
+>>> inttoptr
+@a = alias i32, inttoptr (i64 5 to ptr)
+<<<
+ok
+>>> ptr-expr
+@g = global i32 0
+@a = alias i32, inttoptr (i64 add (i64 ptrtoint (ptr @g to i64), i64 4) to ptr)
+<<<
+ok
+>>> ptr-expr-decl
+@g = external global i32
+@a = alias i32, inttoptr (i64 add (i64 ptrtoint (ptr @g to i64), i64 4) to ptr)
+<<<
+assembly parsed, but does not verify as correct!
+Alias must point to a definition
+ptr @a
+>>> ptr-sub
+@h = global i32 0
+@g = external global i32
+@a = alias i32, inttoptr (i64 sub (i64 ptrtoint (ptr @h to i64), i64 ptrtoint (ptr @g to i64)) to ptr)
+<<<
+assembly parsed, but does not verify as correct!
+Alias must point to a definition
+ptr @a
+>>> expr-alias-decl
+@g = external global i32
+@b = alias i32, ptr @g
+@a = alias i32, getelementptr (i8, ptr @b, i32 1)
+<<<
+assembly parsed, but does not verify as correct!
+Alias must point to a definition
+ptr @b
+Alias must point to a definition
+ptr @a
+>>> asc
+@g = global i32 0
+@a = alias i32, addrspacecast (ptr @g to ptr addrspace(1))
+<<<
+ok
+>>> asc2
+@g = global i32 0
+@a = alias i32, ptr addrspace(1) addrspacecast (ptr @g to ptr addrspace(1))
+<<<
+ok
+>>> if-ok
+define ptr @r() {
+  ret ptr null
+}
+@i = ifunc void (), ptr @r
+<<<
+ok
+>>> if-chain
+define ptr @r() {
+  ret ptr null
+}
+@a0 = alias ptr (), ptr @a1
+@a1 = alias ptr (), ptr @a2
+@a2 = alias ptr (), ptr @a3
+@a3 = alias ptr (), ptr @a4
+@a4 = alias ptr (), ptr @a5
+@a5 = alias ptr (), ptr @a6
+@a6 = alias ptr (), ptr @a7
+@a7 = alias ptr (), ptr @a8
+@a8 = alias ptr (), ptr @a9
+@a9 = alias ptr (), ptr @a10
+@a10 = alias ptr (), ptr @a11
+@a11 = alias ptr (), ptr @a12
+@a12 = alias ptr (), ptr @a13
+@a13 = alias ptr (), ptr @a14
+@a14 = alias ptr (), ptr @a15
+@a15 = alias ptr (), ptr @a16
+@a16 = alias ptr (), ptr @a17
+@a17 = alias ptr (), ptr @a18
+@a18 = alias ptr (), ptr @a19
+@a19 = alias ptr (), ptr @a20
+@a20 = alias ptr (), ptr @r
+@i = ifunc void (), ptr @a0
+@j = ifunc void (), ptr @a10
+<<<
+ok
+>>> if-decl
+declare ptr @r()
+@i = ifunc void (), ptr @r
+<<<
+assembly parsed, but does not verify as correct!
+IFunc resolver must be a definition
+ptr @i
+>>> if-var
+@g = global i32 0
+@i = ifunc void (), ptr @g
+<<<
+assembly parsed, but does not verify as correct!
+IFunc must have a Function resolver
+ptr @i
+>>> if-null
+@i = ifunc void (), ptr null
+<<<
+assembly parsed, but does not verify as correct!
+IFunc must have a Function resolver
+ptr @i
+>>> if-void
+define void @f() {
+  ret void
+}
+@i = ifunc void (), ptr @f
+<<<
+assembly parsed, but does not verify as correct!
+IFunc resolver must return a pointer
+ptr @i
+>>> if-int
+define i32 @r() {
+  ret i32 0
+}
+@i = ifunc void (), ptr @r
+<<<
+assembly parsed, but does not verify as correct!
+IFunc resolver must return a pointer
+ptr @i
+>>> if-gep
+define ptr @r() {
+  ret ptr null
+}
+@i = ifunc void (), getelementptr (i8, ptr @r, i32 1)
+<<<
+assembly parsed, but does not verify as correct!
+IFunc must have a Function resolver
+ptr @i
+>>> if-asc
+define ptr @r() {
+  ret ptr null
+}
+@i = ifunc void (), addrspacecast (ptr @r to ptr addrspace(1))
+<<<
+ok
+>>> if-avail
+define available_externally ptr @r() {
+  ret ptr null
+}
+@i = ifunc void (), ptr @r
+<<<
+assembly parsed, but does not verify as correct!
+IFunc resolver must be a definition
+ptr @i
+>>> if-cycle
+@a = alias i32, ptr @b
+@b = alias i32, ptr @a
+@i = ifunc void (), ptr @a
+<<<
+assembly parsed, but does not verify as correct!
+Aliases cannot form a cycle
+ptr @a
+Aliases cannot form a cycle
+ptr @b
+IFunc must have a Function resolver
+ptr @i
+>>> if-ifunc
+define ptr @r() {
+  ret ptr null
+}
+@j = ifunc ptr (), ptr @r
+@i = ifunc void (), ptr @j
+<<<
+assembly parsed, but does not verify as correct!
+IFunc must have a Function resolver
+ptr @i
+>>> if-weak
+define weak ptr @r() {
+  ret ptr null
+}
+@i = ifunc void (), ptr @r
+<<<
+ok
+>>> alias-ifunc
+define ptr @r() {
+  ret ptr null
+}
+@j = ifunc void (), ptr @r
+@i = alias void (), ptr @j
+<<<
+ok
+>>> if-i32
+define ptr @r() {
+  ret ptr null
+}
+@i = ifunc void (), i32 5
+<<<
+4:21: error: An alias or ifunc must have pointer type
+@i = ifunc void (), i32 5
+                    ^
+>>> al-fwd
+@a = alias i32, ptr @g
+@g = global i32 0
+<<<
+ok
+>>> al-type
+@a = alias i32, i32 5
+<<<
+1:17: error: An alias or ifunc must have pointer type
+@a = alias i32, i32 5
+                ^
+>>> al-label
+@a = alias label, ptr @g
+@g = global i32 0
+<<<
+ok
+>>> al-void
+@a = alias void, ptr @g
+@g = global i32 0
+<<<
+1:12: error: void type only allowed for function results
+@a = alias void, ptr @g
+           ^
+>>> al-meta
+@a = alias metadata, ptr @g
+@g = global i32 0
+<<<
+ok
+>>> al-opaque
+%t = type opaque
+@a = alias %t, ptr @g
+@g = global i32 0
+<<<
+ok
+>>> al-bc
+@g = global i32 0
+@a = alias i32, bitcast (ptr @g to ptr)
+<<<
+ok
+>>> al-bc2
+@a = alias i32, bitcast (i32 5 to float)
+<<<
+1:17: error: An alias or ifunc must have pointer type
+@a = alias i32, bitcast (i32 5 to float)
+                ^
+>>> al-link
+@g = global i32 0
+@a = common alias i32, ptr @g
+<<<
+2:1: error: invalid linkage type for alias
+@a = common alias i32, ptr @g
+^
+>>> al-link2
+@g = global i32 0
+@a = appending alias i32, ptr @g
+<<<
+2:1: error: invalid linkage type for alias
+@a = appending alias i32, ptr @g
+^
+>>> al-link3
+@g = global i32 0
+@a = extern_weak alias i32, ptr @g
+<<<
+2:1: error: invalid linkage type for alias
+@a = extern_weak alias i32, ptr @g
+^
+>>> if-link
+define ptr @r() {
+  ret ptr null
+}
+@i = extern_weak ifunc void (), ptr @r
+<<<
+assembly parsed, but does not verify as correct!
+IFunc should have private, internal, linkonce, weak, linkonce_odr, weak_odr, or external linkage!
+ptr @i
+>>> if-link2
+define ptr @r() {
+  ret ptr null
+}
+@i = available_externally ifunc void (), ptr @r
+<<<
+assembly parsed, but does not verify as correct!
+IFunc should have private, internal, linkonce, weak, linkonce_odr, weak_odr, or external linkage!
+ptr @i
+>>> gv-opaque
+%t = type opaque
+@a = global %t undef
+<<<
+2:16: error: invalid type for undef constant
+@a = global %t undef
+               ^
+>>> gv-tt
+@a = global target("spirv.Image", i32) undef
+<<<
+ok
+>>> gv-ext-opaque
+%t = type opaque
+@a = external global %t
+<<<
+ok
+>>> gv-tt2
+@a = global target("spirv.Image", i32) zeroinitializer
+<<<
+1:40: error: invalid type for null constant
+@a = global target("spirv.Image", i32) zeroinitializer
+                                       ^
+>>> term1
+define void @f() {
+a:
+  ret void
+  unreachable
+}
+<<<
+ok
+>>> w1
+@g = global i32 0
+@a = weak alias i32, ptr @g
+@b =  alias i32, ptr @a
+@c =  alias i32, ptr @b
+@d =  alias i32, ptr @c
+@e =  alias i32, ptr @d
+<<<
+assembly parsed, but does not verify as correct!
+Alias cannot point to an interposable alias
+ptr @b
+Alias cannot point to an interposable alias
+ptr @d
+>>> w2
+@g = global i32 0
+@e =  alias i32, ptr @d
+@d =  alias i32, ptr @c
+@c =  alias i32, ptr @b
+@b =  alias i32, ptr @a
+@a = weak alias i32, ptr @g
+<<<
+assembly parsed, but does not verify as correct!
+Alias cannot point to an interposable alias
+ptr @d
+Alias cannot point to an interposable alias
+ptr @b
+>>> c3
+@a =  alias i32, ptr @b
+@b =  alias i32, ptr @c
+@c =  alias i32, ptr @a
+<<<
+assembly parsed, but does not verify as correct!
+Aliases cannot form a cycle
+ptr @a
+Aliases cannot form a cycle
+ptr @b
+Aliases cannot form a cycle
+ptr @c
+>>> c4
+@x =  alias i32, ptr @a
+@y =  alias i32, ptr @x
+@a =  alias i32, ptr @b
+@b =  alias i32, ptr @c
+@c =  alias i32, ptr @d
+@d =  alias i32, ptr @a
+<<<
+assembly parsed, but does not verify as correct!
+Aliases cannot form a cycle
+ptr @x
+Aliases cannot form a cycle
+ptr @y
+Aliases cannot form a cycle
+ptr @a
+Aliases cannot form a cycle
+ptr @b
+Aliases cannot form a cycle
+ptr @c
+Aliases cannot form a cycle
+ptr @d
+>>> c5
+@a =  alias i32, ptr @b
+@b =  alias i32, ptr @c
+@c =  alias i32, ptr @d
+@d =  alias i32, ptr @e
+@e =  alias i32, ptr @a
+@z =  alias i32, ptr @c
+<<<
+assembly parsed, but does not verify as correct!
+Aliases cannot form a cycle
+ptr @a
+Aliases cannot form a cycle
+ptr @b
+Aliases cannot form a cycle
+ptr @c
+Aliases cannot form a cycle
+ptr @d
+Aliases cannot form a cycle
+ptr @e
+Aliases cannot form a cycle
+ptr @z
+>>> dm
+@g = global i32 0
+@x =  alias i32, ptr @g
+@p =  alias i32, ptr @x
+@q =  alias i32, ptr @x
+@a = alias i32, inttoptr (i64 sub (i64 ptrtoint (ptr @p to i64), i64 ptrtoint (ptr @q to i64)) to ptr)
+@b = alias i32, inttoptr (i64 sub (i64 ptrtoint (ptr @x to i64), i64 ptrtoint (ptr @x to i64)) to ptr)
+<<<
+assembly parsed, but does not verify as correct!
+Aliases cannot form a cycle
+ptr @a
+>>> dm2
+@h = external global i32
+@g = global i32 0
+@x =  alias i32, ptr @g
+@p =  alias i32, ptr @x
+@q =  alias i32, ptr @h
+@k =  alias i32, ptr @q
+@l =  alias i32, ptr @k
+@a = alias i32, inttoptr (i64 sub (i64 ptrtoint (ptr @p to i64), i64 ptrtoint (ptr @l to i64)) to ptr)
+@b = alias i32, inttoptr (i64 sub (i64 ptrtoint (ptr @l to i64), i64 ptrtoint (ptr @p to i64)) to ptr)
+@m =  alias i32, ptr @p
+@n =  alias i32, ptr @a
+@o =  alias i32, ptr @n
+<<<
+assembly parsed, but does not verify as correct!
+Alias must point to a definition
+ptr @q
+Alias must point to a definition
+ptr @k
+Alias must point to a definition
+ptr @l
+Alias must point to a definition
+ptr @a
+Alias must point to a definition
+ptr @b
+Alias must point to a definition
+ptr @n
+Alias must point to a definition
+ptr @o
+>>> we
+@g = global i32 0
+@a = weak alias i32, ptr @g
+@b = weak alias i32, ptr @a
+@c = weak alias i32, ptr @b
+@d =  alias i32, ptr @c
+@e =  alias i32, ptr @d
+@f =  alias i32, ptr @e
+<<<
+assembly parsed, but does not verify as correct!
+Alias cannot point to an interposable alias
+ptr @b
+Alias cannot point to an interposable alias
+ptr @c
+Alias cannot point to an interposable alias
+ptr @d
+Alias cannot point to an interposable alias
+ptr @e
+Alias cannot point to an interposable alias
+ptr @f
+>>> dl
+@h = external global i32
+@a =  alias i32, ptr @h
+@b =  alias i32, ptr @a
+@c =  alias i32, ptr @b
+@d =  alias i32, ptr @c
+<<<
+assembly parsed, but does not verify as correct!
+Alias must point to a definition
+ptr @a
+Alias must point to a definition
+ptr @b
+Alias must point to a definition
+ptr @c
+Alias must point to a definition
+ptr @d
+>>> ae
+@g = available_externally global i32 0
+@a = available_externally alias i32, ptr @g
+@b = available_externally alias i32, ptr @a
+@c = available_externally alias i32, ptr @b
+@d =  alias i32, ptr @c
+@e =  alias i32, ptr @d
+<<<
+assembly parsed, but does not verify as correct!
+Alias must point to a definition
+ptr @d
+Alias must point to a definition
+ptr @e
+>>> ae2
+@g = global i32 0
+@a =  alias i32, ptr @g
+@b = available_externally alias i32, ptr @a
+@c = available_externally alias i32, ptr @b
+@d = available_externally alias i32, ptr @c
+<<<
+assembly parsed, but does not verify as correct!
+available_externally alias must point to available_externally global value
+ptr @b
+available_externally alias must point to available_externally global value
+ptr @c
+available_externally alias must point to available_externally global value
+ptr @d
+>>> two errors in order
+@d1 = external global i32
+@w = weak global i32 0
+@wa = weak alias i32, ptr @w
+@xx = alias i32, ptr @wa
+@a = alias i32, inttoptr (i64 sub (i64 ptrtoint (ptr @d1 to i64), i64 ptrtoint (ptr @xx to i64)) to ptr)
+<<<
+assembly parsed, but does not verify as correct!
+Alias cannot point to an interposable alias
+ptr @xx
+Alias must point to a definition
+ptr @a
+Alias cannot point to an interposable alias
+ptr @a
+>>> four of the same
+@d1 = external global i32
+@a = alias i32, inttoptr (i64 sub (i64 sub (i64 ptrtoint (ptr @d1 to i64), i64 ptrtoint (ptr @d1 to i64)), i64 sub (i64 ptrtoint (ptr @d1 to i64), i64 ptrtoint (ptr @d1 to i64))) to ptr)
+<<<
+assembly parsed, but does not verify as correct!
+Alias must point to a definition
+ptr @a
+Alias must point to a definition
+ptr @a
+Alias must point to a definition
+ptr @a
+Alias must point to a definition
+ptr @a
+>>> shared twice through aliases
+@g = global i32 0
+@e = alias i32, ptr @g
+@f = alias i32, ptr @e
+@a = alias i32, inttoptr (i64 sub (i64 ptrtoint (ptr @f to i64), i64 ptrtoint (ptr @f to i64)) to ptr)
+@b = alias i32, ptr @a
+@c = alias i32, ptr @b
+<<<
+assembly parsed, but does not verify as correct!
+Aliases cannot form a cycle
+ptr @a
+Aliases cannot form a cycle
+ptr @b
+Aliases cannot form a cycle
+ptr @c
+>>> held twice, not an alias
+@g = global i32 0
+@e = alias i32, ptr @g
+@a = alias i32, inttoptr (i64 sub (i64 ptrtoint (ptr @e to i64), i64 ptrtoint (ptr @e to i64)) to ptr)
+<<<
+ok
+>>> cycle three
+@a = alias i32, ptr @b
+@b = alias i32, ptr @c
+@c = alias i32, ptr @a
+@o = alias i32, ptr @a
+@p = alias i32, getelementptr (i8, ptr @a, i64 4)
+<<<
+assembly parsed, but does not verify as correct!
+Aliases cannot form a cycle
+ptr @a
+Aliases cannot form a cycle
+ptr @b
+Aliases cannot form a cycle
+ptr @c
+Aliases cannot form a cycle
+ptr @o
+Aliases cannot form a cycle
+ptr @p
+>>> order of the module
+@z = ifunc void (), ptr @d
+@y = alias i32, ptr @e
+@e = external global i32
+@v = global i32 0, comdat
+@x = internal hidden global i32 0
+$v = comdat any
+declare void @d()
+define void @f() {
+  %a = add i32 1, 2
+  ret i32 %a
+}
+<<<
+5:1: error: symbol with local linkage must have default visibility
+@x = internal hidden global i32 0
+^
+>>> order functions then variables
+@z = ifunc void (), ptr @d
+@y = alias i32, ptr @e
+@e = external global i32
+@s = common global i32 1
+@cs = common constant i32 0
+declare void @d()
+define void @g() {
+  ret i32 0
+}
+define void @f() {
+  ret i32 0
+}
+<<<
+8:7: error: value doesn't match function result type 'void'
+  ret i32 0
+      ^
+>>> available functions
+define available_externally void @f() { 
+  ret void 
+}
+@a = alias void (), ptr @f
+@b = available_externally alias void (), ptr @f
+@c = available_externally alias void (), getelementptr (i8, ptr @f, i64 1)
+<<<
+assembly parsed, but does not verify as correct!
+Alias must point to a definition
+ptr @a
+available_externally alias must point to available_externally global value
+ptr @c
+>>> available comdat
+$f = comdat any
+define available_externally void @f() comdat { 
+  ret void 
+}
+<<<
+assembly parsed, but does not verify as correct!
+Declaration may not be in a Comdat!
+ptr @f
+>>> available var comdat
+$f = comdat any
+@f = available_externally global i32 0, comdat
+<<<
+assembly parsed, but does not verify as correct!
+Declaration may not be in a Comdat!
+ptr @f
+>>> declare comdat
+$f = comdat any
+declare void @f() comdat
+<<<
+assembly parsed, but does not verify as correct!
+Declaration may not be in a Comdat!
+ptr @f
+>>> declared var comdat
+$f = comdat any
+@f = external global i32, comdat
+<<<
+assembly parsed, but does not verify as correct!
+Declaration may not be in a Comdat!
+ptr @f
+>>> weak decl
+@f = weak global i32
+<<<
+2:1: error: expected value token
+
+^
+>>> hidden dllexport
+@f = hidden dllexport global i32 0
+<<<
+assembly parsed, but does not verify as correct!
+dllexport GlobalValue must have default or protected visibility
+ptr @f
+>>> hidden dllexport function
+define hidden dllexport void @f() {
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+dllexport GlobalValue must have default or protected visibility
+ptr @f
+>>> dllimport defined
+@f = dllimport global i32 0
+<<<
+assembly parsed, but does not verify as correct!
+Global is marked as dllimport, but not external
+ptr @f
+>>> dllimport defined function
+define dllimport void @f() {
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+Global is marked as dllimport, but not external
+ptr @f
+>>> dllimport available
+@f = available_externally dllimport global i32 0
+<<<
+ok
+>>> dllimport hidden
+@f = external hidden dllimport global i32
+<<<
+assembly parsed, but does not verify as correct!
+dllimport GlobalValue must have default visibility
+ptr @f
+>>> dllimport internal
+@f = internal dllimport global i32 0
+<<<
+1:1: error: symbol with local linkage cannot have a DLL storage class
+@f = internal dllimport global i32 0
+^
+>>> appending
+@f = appending global i32 0
+<<<
+assembly parsed, but does not verify as correct!
+Only global arrays can have appending linkage!
+ptr @f
+>>> appending ifunc
+define ptr @r() {
+  ret ptr null
+}
+@f = appending ifunc void (), ptr @r
+<<<
+assembly parsed, but does not verify as correct!
+Only global variables can have appending linkage!
+ptr @f
+IFunc should have private, internal, linkonce, weak, linkonce_odr, weak_odr, or external linkage!
+ptr @f
+>>> appending external
+@f = external global i32
+@g = appending global [1 x i32] zeroinitializer
+<<<
+ok
+>>> common comdat
+$f = comdat any
+@f = common global i32 0, comdat
+<<<
+assembly parsed, but does not verify as correct!
+'common' global may not be in a Comdat!
+ptr @f
+>>> common float
+@f = common global double -0.0
+@g = common global double 0.0
+@h = common global [2 x i32] [i32 0, i32 0]
+@i = common global <2 x i32> <i32 0, i32 0>
+@j = common global {i32, float} {i32 0, float 0.0}
+@k = common global [2 x i8] c"\00\00"
+@l = common global ptr null
+<<<
+assembly parsed, but does not verify as correct!
+'common' global must have a zero initializer!
+ptr @f
+>>> common undef
+@g = common global double undef
+<<<
+assembly parsed, but does not verify as correct!
+'common' global must have a zero initializer!
+ptr @g
+>>> common poison
+@g = common global double poison
+<<<
+assembly parsed, but does not verify as correct!
+'common' global must have a zero initializer!
+ptr @g
+>>> ifunc arg addrspace
+@g = ifunc void (), ptr @r
+define void @r() {
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+IFunc resolver must return a pointer
+ptr @g
+>>> ifunc through alias
+@g = ifunc void (), ptr @ra
+@ra = alias ptr (), ptr @r
+@h = ifunc void (), addrspacecast (ptr addrspace(1) addrspacecast (ptr @ra to ptr addrspace(1)) to ptr)
+@i = ifunc void (), getelementptr (i8, ptr @r, i64 0)
+define ptr @r() {
+  ret ptr null
+}
+<<<
+ok
+>>> ifunc null
+@g = ifunc void (), ptr null
+@h = ifunc void (), ptr inttoptr (i64 5 to ptr)
+@i = ifunc void (), ptr @i
+@j = ifunc void (), getelementptr (i8, ptr @r, i64 1)
+define ptr @r() {
+  ret ptr null
+}
+<<<
+assembly parsed, but does not verify as correct!
+IFunc must have a Function resolver
+ptr @g
+IFunc must have a Function resolver
+ptr @h
+IFunc must have a Function resolver
+ptr @i
+IFunc must have a Function resolver
+ptr @j
+>>> ifunc no_cfi
+@g = ifunc void (), ptr no_cfi @r
+define ptr @r() {
+  ret ptr null
+}
+<<<
+assembly parsed, but does not verify as correct!
+IFunc must have a Function resolver
+ptr @g
+>>> alias of undef
+@g = alias i8, ptr undef
+@h = alias i8, ptr null
+@i = alias i8, ptr poison
+@j = alias i8, inttoptr (i64 1 to ptr)
+<<<
+assembly parsed, but does not verify as correct!
+Aliasee should be either GlobalValue or ConstantExpr
+ptr @g
+Aliasee should be either GlobalValue or ConstantExpr
+ptr @h
+Aliasee should be either GlobalValue or ConstantExpr
+ptr @i
+>>> alias of blockaddress
+@g = alias i8, ptr blockaddress(@r, %a)
+define ptr @r() {
+  br label %a
+a:
+  ret ptr null
+}
+<<<
+assembly parsed, but does not verify as correct!
+Aliasee should be either GlobalValue or ConstantExpr
+ptr @g
+>>> alias meta
+@g = global i32 0
+@a = alias i32, ptr @g, !foo !0
+!0 = !{}
+<<<
+2:25: error: unknown alias or ifunc property!
+@a = alias i32, ptr @g, !foo !0
+                        ^
+>>> ifunc meta
+define ptr @r() {
+  ret ptr null
+}
+@a = ifunc void (), ptr @r, !foo !0
+!0 = !{}
+<<<
+ok
+>>> alias attr
+@g = global i32 0
+@a = alias i32, ptr @g #0
+attributes #0 = { nounwind }
+<<<
+2:24: error: expected top-level entity
+@a = alias i32, ptr @g #0
+                       ^
+>>> alias attr comma
+@g = global i32 0
+@a = alias i32, ptr @g, #0
+attributes #0 = { nounwind }
+<<<
+2:25: error: unknown alias or ifunc property!
+@a = alias i32, ptr @g, #0
+                        ^
+>>> alias attr str
+@g = global i32 0
+@a = alias i32, ptr @g "foo"
+<<<
+2:24: error: expected top-level entity
+@a = alias i32, ptr @g "foo"
+                       ^
+>>> alias align
+@g = global i32 0
+@a = alias i32, ptr @g, align 4
+<<<
+2:25: error: unknown alias or ifunc property!
+@a = alias i32, ptr @g, align 4
+                        ^
+>>> alias partition
+@g = global i32 0
+@a = alias i32, ptr @g, partition "p"
+<<<
+ok
+>>> alias partition none 2
+@g = global i32 0
+@a = alias i32, ptr @g, partition "x", partition "y"
+<<<
+ok
+>>> alias end comma
+@g = global i32 0
+@a = alias i32, ptr @g,
+<<<
+3:1: error: unknown alias or ifunc property!
+
+^
+>>> ifunc section
+define ptr @r() {
+  ret ptr null
+}
+@a = ifunc void (), ptr @r, section "x"
+<<<
+4:29: error: unknown alias or ifunc property!
+@a = ifunc void (), ptr @r, section "x"
+                            ^
+>>> comdat names
+$"1x" = comdat any
+$"-1" = comdat any
+$".x" = comdat any
+$"a$b" = comdat any
+$"" = comdat any
+@a = global i32 0, comdat($"1x")
+@b = global i32 0, comdat($"-1")
+@c = global i32 0, comdat($".x")
+@d = global i32 0, comdat($"a$b")
+define void @f() comdat($"1x") {
+  ret void
+}
+<<<
+ok
+>>> comdat fn number
+$"0" = comdat any
+define void @"0"() comdat {
+  ret void
+}
+<<<
+ok
+>>> strlabel
+@g = constant [2 x i8] c "ab" :
+<<<
+1:31: error: expected top-level entity
+@g = constant [2 x i8] c "ab" :
+                              ^
+>>> alias partition none
+@g = global i32 0
+@a = alias i32, ptr @g, partition 5
+<<<
+2:35: error: expected partition string
+@a = alias i32, ptr @g, partition 5
+                                  ^
+>>> chain of offsets that ends in a cycle
+@a = alias i8, getelementptr (i8, ptr @b, i64 1)
+@b = alias i8, ptr @a
+<<<
+assembly parsed, but does not verify as correct!
+Aliases cannot form a cycle
+ptr @a
+Aliases cannot form a cycle
+ptr @b

@@ -5,11 +5,11 @@
 
 use llvm_rust_ir::{
     DebugInfoUpgrade, FuncId, Module, VerifyError, verify_functions_errors, verify_module,
-    verify_module_globals, verify_module_tail,
+    verify_module_tables, verify_module_tail,
 };
 
 pub fn verify_module_parallel(module: &Module) -> Result<(), Vec<VerifyError>> {
-    let mut errors = verify_module_globals(module);
+    let mut errors = verify_module_tables(module);
     let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
     let workers = std::thread::available_parallelism()
         .map(|value| value.get())

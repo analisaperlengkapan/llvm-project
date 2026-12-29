@@ -30,6 +30,7 @@ mod struct_returns;
 pub mod summary;
 mod sve;
 pub mod ty;
+mod unique_nodes;
 pub mod value;
 pub mod verify;
 mod verify_attrs;
@@ -69,18 +70,18 @@ pub use module::{
 pub use names::{decode_name_bytes, encode_name_bytes};
 pub use parser::{
     MetadataBlock, ParseError, PrefixParse, lex_count, mangle_type, mangle_type_matches,
-    metadata_suffix_start, parse_metadata_block, parse_module, parse_module_with_release,
-    parse_module_without_debug_info_upgrade, parse_prefix, upgrade_annotation_intrinsics,
-    upgrade_bf16_intrinsics, upgrade_intrinsic_declarations, upgrade_legacy_intrinsic_names,
-    upgrade_mem_intrinsics,
+    metadata_suffix_start, parse_metadata_block, parse_module, parse_module_bytes,
+    parse_module_with_release, parse_module_without_debug_info_upgrade, parse_prefix,
+    upgrade_annotation_intrinsics, upgrade_bf16_intrinsics, upgrade_intrinsic_declarations,
+    upgrade_legacy_intrinsic_names, upgrade_mem_intrinsics,
 };
 pub use print::{print_module, print_module_chunks};
 pub use struct_returns::upgrade_struct_returns;
-pub use ty::{FloatKind, Type, TypeId, TypeTable, UNNAMED_TYPE_PREFIX};
+pub use ty::{FloatKind, Type, TypeId, TypeTable, UNNAMED_TYPE_PREFIX, struct_key, struct_name};
 pub use value::{Operand, OperandKind};
 pub use verify::{
     VerifyError, verify_function_errors, verify_functions_errors, verify_module,
-    verify_module_globals, verify_module_tail,
+    verify_module_tables, verify_module_tail,
 };
 pub use verify_attrs::AttributeFilter;
 

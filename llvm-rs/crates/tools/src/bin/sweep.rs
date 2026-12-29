@@ -10,7 +10,7 @@ use std::io::{self, BufWriter, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use llvm_rust_bitcode::{read_bitcode, write_bitcode};
-use llvm_rust_ir::{parse_module_without_debug_info_upgrade, print_module};
+use llvm_rust_ir::{parse_module_bytes, print_module};
 use llvm_rust_support::ErrorKind;
 use llvm_rust_tools::diag::{render_fatal_usage, render_source_error};
 use llvm_rust_tools::verify::{Verdict, upgrade_and_verify};
@@ -19,17 +19,15 @@ use llvm_rust_tools::verify::{Verdict, upgrade_and_verify};
 const PROGRAM: &str = "llvm-as";
 
 /// The module after a bitcode round trip, or the messages.
-fn round_trip(path: &str) -> Result<String, String> {
-    let source = std::fs::read_to_string(path).map_err(|error| {
-        // As llvm-as-rust: the file exists, so it is not UTF-8.
-        format!("{PROGRAM}: {path}: error: {error}\n")
-    })?;
-    let mut module = parse_module_without_debug_info_upgrade(&source)
+fn round_trip(path: &str) -> Result<String, Vec<u8>> {
+    let source =
+        std::fs::read(path).map_err(|error| format!("{PROGRAM}: {path}: error: {error}\n"))?;
+    let mut module = parse_module_bytes(&source, true)
         .map_err(|error| render_source_error(PROGRAM, path, &source, &error))?;
     module.cache_metadata_liveness();
     match upgrade_and_verify(&mut module, PROGRAM, path) {
         Verdict::Valid(_) => {}
-        Verdict::Invalid(message) | Verdict::Broken(message) => return Err(message),
+        Verdict::Invalid(message) | Verdict::Broken(message) => return Err(message.into()),
     }
     let bitcode = write_bitcode(&mut module).map_err(|error| match error.kind {
         ErrorKind::FatalUsage => render_fatal_usage(&error),
@@ -48,18 +46,19 @@ fn main() -> io::Result<()> {
     for path in files.lines() {
         let result = catch_unwind(AssertUnwindSafe(|| round_trip(path)));
         let (status, text) = match result {
-            Ok(Ok(text)) => (0, text),
+            Ok(Ok(text)) => (0, text.into_bytes()),
             Ok(Err(message)) => (1, message),
             Err(panic) => {
                 let message = panic
                     .downcast_ref::<String>()
                     .cloned()
                     .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_string()));
-                (101, message.unwrap_or_else(|| "panic".to_string()))
+                let message = message.unwrap_or_else(|| "panic".to_string());
+                (101, message.into_bytes())
             }
         };
         writeln!(output, "{status} {}", text.len())?;
-        output.write_all(text.as_bytes())?;
+        output.write_all(&text)?;
         output.write_all(b"\n")?;
         // A file that ends the process must not take the results before it.
         output.flush()?;

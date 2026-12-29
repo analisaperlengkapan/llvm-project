@@ -5,11 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::exit;
 
 use llvm_rust_bitcode::{write_bitcode, write_bitcode_to_file};
-use llvm_rust_ir::{Module, parse_module_without_debug_info_upgrade, print_module_chunks};
+use llvm_rust_ir::{Module, parse_module_bytes, print_module_chunks};
 use llvm_rust_support::{Error, ErrorKind, Result};
 use llvm_rust_tools::cli::{self, Spec};
 use llvm_rust_tools::diag::{self, render_fatal_usage};
-use llvm_rust_tools::mmap_source::MappedSource;
 use llvm_rust_tools::parallel::parse_module_parallel_without_debug_info_upgrade;
 use llvm_rust_tools::verify::{Verdict, upgrade_and_verify};
 
@@ -35,9 +34,20 @@ OPTIONS:
 
 fn main() {
     let argv0 = env::args().next().unwrap_or_else(|| "llvm-as".to_string());
-    if let Err(message) = run(&argv0) {
-        eprint!("{message}");
+    if let Err(Failure(message)) = run(&argv0) {
+        // Nothing can be told if standard error is closed.
+        let _ = io::stderr().write_all(&message);
         exit(1);
+    }
+}
+
+/// What to print before exiting with status 1. A line of the source in it
+/// need not be UTF-8.
+struct Failure(Vec<u8>);
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self(message.into_bytes())
     }
 }
 
@@ -232,7 +242,7 @@ fn create_temporary_sibling(path: &Path) -> Result<(PathBuf, File)> {
     Err(Error::io("could not create a temporary output file"))
 }
 
-fn run(argv0: &str) -> std::result::Result<(), String> {
+fn run(argv0: &str) -> std::result::Result<(), Failure> {
     let args = cli::parse(argv0, env::args().skip(1), SPECS, Some(1))
         .map_err(|message| format!("{message}\n"))?;
     if args.help {
@@ -242,45 +252,30 @@ fn run(argv0: &str) -> std::result::Result<(), String> {
     let input = args.positionals.first().cloned().filter(|path| path != "-");
     let buffer = diag::buffer_name(input.as_deref()).to_string();
 
-    let (owned_source, mapped) = match &input {
-        Some(path) => {
-            let mapped = MappedSource::open(Path::new(path)).map_err(|error| {
-                format!(
-                    "{argv0}: {buffer}: error: Could not open input file: {}\n",
-                    io_message(&error)
-                )
-            })?;
-            (None, Some(mapped))
-        }
-        None => {
-            let mut source = String::new();
-            io::stdin().read_to_string(&mut source).map_err(|error| {
-                format!(
-                    "{argv0}: {buffer}: error: Could not open input file: {}\n",
-                    io_message(&error)
-                )
-            })?;
-            (Some(source), None)
-        }
+    let unreadable = |error: io::Error| {
+        format!(
+            "{argv0}: {buffer}: error: Could not open input file: {}\n",
+            io_message(&error)
+        )
     };
-    let source = match &mapped {
-        Some(mapped) => mapped
-            .as_str()
-            .map_err(|_| format!("{argv0}: {buffer}: error: source is not valid UTF-8\n"))?,
-        None => owned_source.as_deref().expect("stdin source"),
+    let source = match &input {
+        Some(path) => fs::read(path).map_err(unreadable)?,
+        None => {
+            let mut source = Vec::new();
+            io::stdin().read_to_end(&mut source).map_err(unreadable)?;
+            source
+        }
     };
 
     // The parallel parser pays a split and metadata-merge cost that only
     // large modules amortize; ordinary modules parse faster on one thread.
-    let mut module = if source.len() >= 8 * 1024 * 1024 {
-        parse_module_parallel_without_debug_info_upgrade(source)
-    } else {
-        parse_module_without_debug_info_upgrade(source)
+    let is_large = source.len() >= 8 * 1024 * 1024;
+    let large_text = is_large.then(|| core::str::from_utf8(&source));
+    let mut module = match large_text {
+        Some(Ok(text)) => parse_module_parallel_without_debug_info_upgrade(text),
+        _ => parse_module_bytes(&source, true),
     }
-    .map_err(|error| diag::render_source_error(argv0, &buffer, source, &error))?;
-    if let Some(mapped) = &mapped {
-        mapped.release(source.len());
-    }
+    .map_err(|error| Failure(diag::render_source_error(argv0, &buffer, &source, &error)))?;
     // C++ creates the module with the buffer name as its identifier and
     // source file name: the input path, or `<stdin>`. An explicit
     // `source_filename`, even an empty one, wins.
@@ -289,13 +284,12 @@ fn run(argv0: &str) -> std::result::Result<(), String> {
     }
     // Streaming pays a seek per block-size patch; keep small outputs in memory.
     let stream_output = source.len() >= 32 * 1024 * 1024;
-    drop(mapped);
-    drop(owned_source);
+    drop(source);
     module.cache_metadata_liveness();
     if !args.flag("disable-verify") {
         match upgrade_and_verify(&mut module, argv0, &buffer) {
             Verdict::Valid(warnings) => eprint!("{warnings}"),
-            Verdict::Invalid(message) => return Err(message),
+            Verdict::Invalid(message) => return Err(message.into()),
             Verdict::Broken(message) => {
                 eprint!("{message}");
                 // `report_fatal_error` aborts.

@@ -43,6 +43,11 @@ impl Linkage {
         )
     }
 
+    /// `GlobalAlias::isValidLinkage`.
+    pub const fn is_valid_for_alias(self) -> bool {
+        !matches!(self, Self::Common | Self::Appending | Self::ExternWeak)
+    }
+
     /// Parses a linkage keyword.
     pub fn parse(text: &str) -> Option<Self> {
         Some(match text {

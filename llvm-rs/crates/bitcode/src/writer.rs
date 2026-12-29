@@ -1183,6 +1183,7 @@ impl<'a> Writer<'a> {
                     let numeric = name.bytes().all(|byte| byte.is_ascii_digit());
                     if self.module.types.is_opaque(id) || !self.module.types.is_defined(id) {
                         if !numeric {
+                            let name = llvm_rust_ir::struct_name(name);
                             let name_operands: Vec<u64> = name.bytes().map(|b| b as u64).collect();
                             self.stream.emit_record(TYPE_STRUCT_NAME, &name_operands);
                         }
@@ -1190,6 +1191,7 @@ impl<'a> Writer<'a> {
                         return Ok(());
                     }
                     if !numeric {
+                        let name = llvm_rust_ir::struct_name(name);
                         let name_operands: Vec<u64> = name.bytes().map(|b| b as u64).collect();
                         self.stream.emit_record(TYPE_STRUCT_NAME, &name_operands);
                     }
@@ -2515,8 +2517,7 @@ impl<'a> Writer<'a> {
                 flags,
                 kind,
                 factor,
-                numerator,
-                denominator,
+                ratio,
             } => {
                 record.push(u64::from(node.distinct) | 2);
                 record.push(u64::from(*tag));
@@ -2527,10 +2528,9 @@ impl<'a> Writer<'a> {
                 record.push(u64::from(*flags));
                 record.push(u64::from(*kind));
                 record.push(*factor);
-                for value in [*numerator, *denominator] {
-                    let bits = 128 - value.leading_zeros();
-                    let bits = bits.max(1);
-                    let words: u32 = if bits > 64 { 2 } else { 1 };
+                for value in **ratio {
+                    let (value, bits) = (value.value(), value.bits());
+                    let words: u32 = if value >> 64 == 0 { 1 } else { 2 };
                     record.push((u64::from(words) << 32) | u64::from(bits));
                     let mut push_word = |word: u64| {
                         if (word as i64) >= 0 {
@@ -5473,7 +5473,7 @@ fn type_named_from_text(module: &Module, text: &str) -> Option<TypeId> {
         .and_then(|name| name.strip_suffix('"'))
     {
         return llvm_rust_ir::names::unescape_name(quoted)
-            .and_then(|name| module.types.lookup_named(&name));
+            .and_then(|name| module.types.lookup_named(&llvm_rust_ir::struct_key(&name)));
     }
     module.types.lookup_named(name)
 }

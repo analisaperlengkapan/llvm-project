@@ -54,6 +54,9 @@ whose `.ll` files are `llvm-dis` output from the C++ oracle):
   forward_struct_in_signature
                     %a = type { void (%a*)* } with types numbered as LLVM 3.x
                     did: %a* comes three types before %a
+  removed_constexprs_in_order
+                    `or` constant expressions in two phis that share an edge
+                    and in the instructions before and after them
 In every pointer variant the lowest pointer slot of the type table is an
 unrelated i64*, so a reader that takes the element type from the opaque
 pointer type instead of the pointer's own type ID reads i64.
@@ -74,6 +77,13 @@ Scaling shapes (rn_scale.py), N given:
   implicit_section_shared_list
                         N declarations sharing one function attribute list
                         of "implicit-section-name" and N string attributes
+  removed_constexpr_per_function
+                        N functions, each returning its own `or` constant
+                        expression, which LLVM 15 and later expand
+  switch_phi_constexprs a switch with N targets, each with a phi of an `or`
+                        constant expression
+  phi_removed_constexprs
+                        a phi of N `or` constant expressions, one per edge
 """
 import sys
 
@@ -94,7 +104,10 @@ VALUE_SYMTAB_BLOCK, VST_ENTRY = 14, 1
 CST_SETTYPE, CST_NULL, CST_INTEGER, CST_AGGREGATE, CST_DATA = 1, 2, 4, 7, 22
 CST_INLINEASM_OLD2, CALL_EXPLICIT_TYPE = 23, 1 << 15
 CST_CE_CAST, CAST_BITCAST, TYPE_FLOAT = 11, 11, 3
+CST_CE_BINOP, BINOP_OR, CAST_PTRTOINT = 10, 11, 9
+INST_BINOP, BINOP_ADD = 2, 0
 INST_DECLAREBLOCKS, INST_CAST, INST_EXTRACTELT, INST_RET, INST_BR = 1, 3, 6, 10, 11
+INST_SWITCH = 12
 INST_PHI, INST_LOAD, INST_STOREATOMIC, INST_GEP = 16, 20, 42, 43
 
 
@@ -549,6 +562,116 @@ def implicit_section_shared_list(n) -> bytes:
     return module(body)
 
 
+def removed_constexprs(w, first, count, address):
+    """The constants i32 1 to `count`, with value IDs from `first` on, then `or`
+    of `address` and each of these."""
+    w.enter(CONSTANTS_BLOCK, 4)
+    w.record(CST_SETTYPE, [0])
+    for value in range(1, count + 1):
+        w.record(CST_INTEGER, [value << 1])  # sign-rotated
+    for index in range(count):
+        w.record(CST_CE_BINOP, [BINOP_OR, address, first + index])
+    w.end()
+
+
+def foo_and_functions(w, count, params):
+    """`@foo = global i32 0` is value 0, then come `count` functions that return
+    an i32. Returns the value ID of `ptrtoint (@foo to i32)`, the last one."""
+    w.types([
+        (TYPE_INTEGER, [32]),  # 0 i32
+        (TYPE_POINTER, [0, 0]),  # 1 i32*
+        (TYPE_FUNCTION, [0, 0] + [0] * params),  # 2 i32 (i32 ...)
+        (TYPE_POINTER, [2, 0]),  # 3 a pointer to it
+    ])
+    w.record(MODULE_GLOBALVAR, [1, 0, count + 2, 0, 0, 0])
+    for _ in range(count):
+        define(w, 3)
+    w.enter(CONSTANTS_BLOCK, 4)
+    w.record(CST_SETTYPE, [0])
+    w.record(CST_NULL, [])  # i32 0
+    w.record(CST_CE_CAST, [CAST_PTRTOINT, 1, 0])
+    w.end()
+    return count + 2
+
+
+def removed_constexpr_per_function(n) -> bytes:
+    def body(w):
+        address = foo_and_functions(w, n, 0)
+        for _ in range(n):
+            w.enter(FUNCTION_BLOCK, 4)
+            w.record(INST_DECLAREBLOCKS, [1])
+            removed_constexprs(w, address + 1, 1, address)
+            w.record(INST_RET, [1])
+            w.end()
+
+    return module(body)
+
+
+def switch_phi_constexprs(n) -> bytes:
+    def body(w):
+        address = foo_and_functions(w, 1, 1)
+        argument, first = address + 1, address + 2
+        w.enter(FUNCTION_BLOCK, 4)
+        w.record(INST_DECLAREBLOCKS, [n + 1])
+        removed_constexprs(w, first, n, address)
+        next_value = first + 2 * n
+        # SWITCH: [type, condition, default block, (case value, block)...]
+        cases = [part for k in range(1, n) for part in (first + k - 1, k + 1)]
+        w.record(INST_SWITCH, [0, next_value - argument, 1] + cases)
+        for _ in range(n):
+            # The phi and its constant expression have the same distance in each.
+            w.record(INST_PHI, [0, n << 1, 0])
+            w.record(INST_RET, [1])
+        w.end()
+
+    return module(body)
+
+
+def phi_removed_constexprs(n) -> bytes:
+    def body(w):
+        address = foo_and_functions(w, 1, 1)
+        zero, argument, first = address - 1, address + 1, address + 2
+        w.enter(FUNCTION_BLOCK, 4)
+        w.record(INST_DECLAREBLOCKS, [n + 2])
+        removed_constexprs(w, first, n, address)
+        phi = first + 2 * n
+        # Case k goes to block k + 1, which goes to the last one.
+        cases = [part for k in range(n) for part in (first + k - 1 if k else zero, k + 1)]
+        w.record(INST_SWITCH, [0, phi - argument, n + 1] + cases)
+        for _ in range(n):
+            w.record(INST_BR, [n + 1])
+        edges = [part for k in range(n) for part in ((phi - (first + n + k)) << 1, k + 1)]
+        w.record(INST_PHI, [0, (phi - zero) << 1, 0] + edges)
+        w.record(INST_RET, [1])
+        w.end()
+
+    return module(body)
+
+
+def removed_constexprs_in_order() -> bytes:
+    def body(w):
+        address = foo_and_functions(w, 1, 1)
+        argument, first = address + 1, address + 2
+        w.enter(FUNCTION_BLOCK, 4)
+        w.record(INST_DECLAREBLOCKS, [2])
+        removed_constexprs(w, first, 6, address)
+        start = first + 12  # the first instruction
+        expr = [first + 6 + k for k in range(6)]
+        # %a = add %x, expr 0; switch i32 %x, label %1 [ i32 1, label %1 ]
+        w.record(INST_BINOP, [start - argument, start - expr[0], BINOP_ADD])
+        w.record(INST_SWITCH, [0, start + 1 - argument, 1, first, 1])
+        # Two phis of one constant expression each, for both edges.
+        for phi, value in ((start + 1, expr[1]), (start + 2, expr[2])):
+            w.record(INST_PHI, [0, (phi - value) << 1, 0, (phi - value) << 1, 0])
+        # %b = add of the first phi and expr 3; %c = add expr 4, expr 5
+        w.record(INST_BINOP, [2, start + 3 - expr[3], BINOP_ADD])
+        w.record(INST_BINOP, [start + 4 - expr[4], start + 4 - expr[5], BINOP_ADD])
+        w.record(INST_RET, [1])
+        w.end()
+
+    return module(body)
+
+
 def x86_intrcc_declaration(param) -> bytes:
     """declare x86_intrcc void @f(PARAM...), PARAM i32* or i32."""
     def body(w):
@@ -690,6 +813,7 @@ FIXTURES = {
     "implicit_section": lambda: implicit_section_shared_list(3),
     "shared_unit_lists": shared_unit_lists,
     "forward_struct_in_signature": forward_struct_in_signature,
+    "removed_constexprs_in_order": removed_constexprs_in_order,
     "old_global_variables": lambda: old_global_variables([5, 6, 5]),
     "old_global_variables_null": lambda: old_global_variables([0, 5, 0, 6, 5]),
 }
@@ -702,6 +826,9 @@ SHAPES = {
     "forward_vector_bitcasts": forward_vector_bitcasts,
     "chained_deferred_bitcasts": chained_deferred_bitcasts,
     "implicit_section_shared_list": implicit_section_shared_list,
+    "removed_constexpr_per_function": removed_constexpr_per_function,
+    "switch_phi_constexprs": switch_phi_constexprs,
+    "phi_removed_constexprs": phi_removed_constexprs,
 }
 
 

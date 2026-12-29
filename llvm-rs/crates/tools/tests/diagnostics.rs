@@ -467,3 +467,29 @@ fn errors_are_those_of_cxx_llvm_as() {
     }
     assert!(differences.is_empty(), "{differences}");
 }
+
+/// A source that is not UTF-8 is read from a file and from standard input,
+/// and the line of an error keeps its bytes.
+#[test]
+fn a_source_need_not_be_utf8() {
+    let path = std::env::temp_dir().join(format!("llvm-rust-bytes-{}.ll", std::process::id()));
+    let run = |source: &[u8], from_file: bool| {
+        std::fs::write(&path, source).expect("write the source");
+        let input = std::fs::File::open(&path).expect("open the source");
+        let name = path.to_str().expect("UTF-8");
+        Command::new(env!("CARGO_BIN_EXE_llvm-as-rust"))
+            .args([if from_file { name } else { "-" }, "-disable-output"])
+            .stdin(input)
+            .output()
+            .expect("run llvm-as-rust")
+    };
+    for from_file in [false, true] {
+        let good = run(b"; \xff\n@a = global [1 x i8] c\"\xff\"\n", from_file);
+        assert!(good.status.success() && good.stderr.is_empty(), "{good:?}");
+        let bad = run(b"@a = global i32 0 \xff\t?\n", from_file);
+        assert_eq!(bad.status.code(), Some(1));
+        let expected = b":1:19: error: expected top-level entity\n@a = global i32 0 \xff     ?\n";
+        assert!(bad.stderr.ends_with(expected), "{bad:?}");
+    }
+    let _ = std::fs::remove_file(&path);
+}

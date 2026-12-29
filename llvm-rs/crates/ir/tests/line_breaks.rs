@@ -251,5 +251,7 @@ fn definitions_do_not_end_with_their_line() {
 !n = !{!2}
 ";
     let error = parse_module(source).expect_err("!2 is not defined");
-    assert!(error.message.contains("`!2`"), "{}", error.message);
+    assert_eq!(error.message, "use of undefined metadata '!2'");
+    let span = error.span.expect("a place");
+    assert_eq!(span.start as usize, source.rfind("2}").expect("the number"));
 }

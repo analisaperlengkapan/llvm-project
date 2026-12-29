@@ -759,6 +759,96 @@ needs no test.
 - **Reason:** ADR-0010 exception 1.
 - **Upstream:** not reported yet. Found in the review of the `roundtrip` fixes.
 
+## D-0036: a missing operand in the metadata of a function
+
+- **Input:** `llvm-as` on
+  ```llvm
+  declare !reqd_work_group_size !0 void @f()
+  !0 = !{null, i32 1, i32 1}
+  ```
+  or on a function definition with `!prof` and `!{!"unknown", null}`.
+- **C++** (oracle at upstream b2a02fa0943d, assertions on):
+  `Verifier::verifyFunctionMetadata` calls `mdconst::dyn_extract` and
+  `dyn_cast<MDString>` on the operand and fails the assertion `dyn_cast on a
+  non-existent value`.
+- **Rust:** rejects the module with the message of the check that C++ is in:
+  `reqd_work_group_size operands must be integer constants` and `'unknown'
+  !prof should have an additional operand of type string`.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in the review of the older differences.
+
+## D-0037: `invoke` of a constrained floating-point intrinsic
+
+- **Input:** `llvm-as` on `invoke float
+  @llvm.experimental.constrained.fadd.f32(...)`.
+- **C++** (oracle at upstream b2a02fa0943d, assertions on): reports that the
+  intrinsic cannot be invoked, goes on, and fails the assertion of
+  `cast<ConstrainedFPIntrinsic>`, which only a `call` is.
+- **Rust:** rejects the module: `Cannot invoke an intrinsic other than ...`.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in the review of the older differences.
+
+## D-0038: a floating-point literal without the digits that it needs
+
+- **Input:** `llvm-as` on `@g = global double 0x1.8p` or
+  `@g = global float -nan(0x)`.
+- **C++** (oracle at upstream b2a02fa0943d): the lexer takes both and gives them
+  to `APFloat`, whose error is `Invalid float strings should be caught by the
+  lexer`, an `llvm_unreachable`.
+- **Rust:** rejects the module at the literal: `invalid floating-point literal`.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in the review of the older differences.
+
+## D-0039: `!DIArgList` in a node
+
+- **Input:** `llvm-as` on `!0 = !{!DIArgList()}`.
+- **C++** (oracle at upstream b2a02fa0943d, assertions on):
+  `LLParser::parseDIArgList` fails the assertion `Expected valid function
+  state`.
+- **Rust:** rejects the module: `DIArgList is only valid in function-local
+  metadata`.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in the review of the older differences.
+
+## D-0040: a string constant whose type is no array
+
+- **Input:** `llvm-as` on `@g = global i32 c "ab"`.
+- **C++** (oracle at upstream b2a02fa0943d, assertions on): LLParser casts the
+  type to `ArrayType`, and the assertion fails.
+- **Rust:** reports what C++ reports for an array of another type: `constant
+  expression type mismatch: got type '[2 x i8]' but expected 'i32'`.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in the review of the older differences.
+
+## D-0041: `#dbg_label` whose label is another node
+
+- **Input:** `llvm-as` on `#dbg_label(!{}, !0)` in a function.
+- **C++** (oracle at upstream b2a02fa0943d, assertions on): the constructor of
+  `DbgLabelRecord` fails the assertion `Label type must be or resolve to a
+  DILabel`.
+- **Rust:** rejects the module: `invalid debug location`.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in the review of the older differences.
+
+## D-0042: a type of over 64 KiB in a message
+
+- **Input:** `llvm-as` on
+  ```llvm
+  %t0 = type i32
+  %t1 = type target("t", %t0, %t0)
+  ; and so on: the text of %tN has over 2^N bytes
+  define void @f() {
+    %p = freeze %t60 undef
+    call void %p()
+    ret void
+  }
+  ```
+- **C++** (oracle at upstream b2a02fa0943d): `getTypeString` spells all of the
+  type, in time and memory that double with each line.
+- **Rust:** the same message, but the type ends after 64 KiB.
+- **Reason:** ADR-0010 exception 3.
+- **Upstream:** not reported yet. Found in the review of the older differences.
+
 ## D-0043: module summaries that LLParser or the writer asserts on
 
 - **Input:** `llvm-as` on a summary in which
@@ -793,6 +883,17 @@ needs no test.
 - **Reason:** ADR-0010 exception 1.
 - **Upstream:** not reported yet. Found in the reviews of the `roundtrip` fixes.
 
+## D-0044: a label as metadata
+
+- **Input:** `llvm-as` on `call void @g(metadata !DIArgList(label %a))`, on
+  `call void @g(metadata label %a)` and on `#dbg_value(label %a, ...)`.
+- **C++** (oracle at upstream b2a02fa0943d, assertions on):
+  `ValueAsMetadata::get` fails the assertion `Expected constant or
+  function-local value`.
+- **Rust:** rejects the module: `a label cannot be metadata`.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in the review of the older differences.
+
 ## D-0045: the order of more than 16 references of a function summary
 
 - **Input:** `llvm-as` on a function summary with more than 16 `refs`.
@@ -805,6 +906,131 @@ needs no test.
 - **Reason:** the order has no meaning, and C++ LLVM does not define it, so there
   is no output to match. None of the exceptions of ADR-0010 names this case.
 - **Upstream:** nothing to report.
+
+## D-0046: the address of a numbered block after its function
+
+- **Input:** `llvm-as` on
+  ```llvm
+  define void @f() {
+    br label %1
+  1:
+    ret void
+  }
+  define ptr @g() {
+    ret ptr blockaddress(@f, %1)
+  }
+  ```
+- **C++** (oracle at upstream b2a02fa0943d): llvm-as rejects the module: `cannot
+  take address of numeric label after the function is defined`. It is what C++
+  llvm-dis prints for the bitcode of the same module, so C++ cannot read its own
+  output.
+- **Rust:** accepts the module.
+- **Reason:** ADR-0010 exception 2.
+- **Upstream:** not reported yet. Found in the review of the older differences.
+
+## D-0047: a label where an instruction takes any value
+
+- **Input:** `llvm-as` on `%y = freeze label %b8`, where `%b8` is the ninth
+  block of the function, and on the same operand of `select`, `phi`, `va_arg` and
+  `resume` and in the brackets of `cleanuppad` and `catchpad`.
+- **C++** (oracle at upstream b2a02fa0943d, assertions on): accepts these, and
+  writes the number of the block where that of a value belongs. C++
+  llvm-dis rejects that bitcode, `Never resolved value found in function`,
+  `Invalid phi record` or `Invalid va_arg record`. If a value has the number, it
+  reads that one instead: `%y = freeze i32 %x`, `resume ptr null`, or
+  `cleanuppad within none [ptr @f]`. Where the verifier walks the predecessors of
+  the block, as for one with a `phi` or for that of the pad, it takes the
+  instruction for the end of a block and fails an assertion in `PredIterator`. It
+  rejects a label in `catchpad`, `Argument operand must be alloca or constant.`,
+  and one of the entry block, as in `freeze label %0`: `Entry block to function
+  must not have predecessors!`.
+- **Rust:** rejects the module: `basic block used as a value`.
+- **Reason:** ADR-0010 exception 2, and exception 1 where C++ fails an assertion.
+  None of the exceptions names the last two cases, which both reject with
+  different messages.
+- **Upstream:** not reported yet. Found in the review of the older differences.
+
+## D-0048: aliases and constants that others share
+
+- **Input:** `llvm-as` on aliases of which each has the one before it twice:
+  ```llvm
+  @a0 = global i8 0
+  @a1 = alias i8, getelementptr (i8, ptr @a0, i64 ptrtoint (ptr @a0 to i64))
+  @a2 = alias i8, getelementptr (i8, ptr @a1, i64 ptrtoint (ptr @a1 to i64))
+  ```
+  and so on, or an alias of a constant built in this way.
+- **C++** (oracle at upstream b2a02fa0943d): `Verifier::visitAliaseeSubExpr`
+  visits a constant again for each of its uses, which takes 2^n steps for n
+  levels: 13 s for 28 of them. It reports `Aliases cannot form a cycle` where two
+  aliases of one alias meet in a constant, too, although there is no cycle.
+- **Rust:** visits what C++ visits, in its order and with its errors, for up to
+  2^20 steps and 64 more for each alias. For the aliases after that, it looks at
+  each value once. It then reports the first error of an alias only, and accepts
+  two aliases of one alias in a constant.
+- **Reason:** ADR-0010 exception 3. C++ needs well under a second for 2^20 steps,
+  so this also concerns modules between that and what C++ cannot finish: 3,000
+  aliases above a chain of 1,500 are enough.
+- **Upstream:** not reported yet. Found in the review of the older differences.
+
+## D-0049: `cmpxchg` of a type without an alignment
+
+- **Input:** `llvm-as` on `cmpxchg ptr %p, i24 %c, i24 %n seq_cst seq_cst`, whose
+  size is no power of two, or on the same with `[0 x i8]` or
+  `<vscale x 1 x i8>`.
+- **C++** (oracle at upstream b2a02fa0943d, assertions on): `parseCmpXchg` makes an
+  `Align` of the size, even if the instruction has an alignment. It fails an
+  assertion, `Alignment is not a power of 2` or `Value must not be 0`, or ends
+  with `LLVM ERROR: cannot implicitly convert a scalable size to a fixed-width
+  size`.
+- **Rust:** rejects the module: `atomic alignment cannot be inferred for this
+  operand type`. With an alignment or a scalable type, the verifier rejects the
+  type: `atomic memory access' operand must have a power-of-two size` or `cmpxchg
+  operand must have integer or pointer type`.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in the review of the older differences.
+
+## D-0050: a member of a type that becomes another one
+
+- **Input:** `llvm-as` on
+  ```llvm
+  !n = !{!0, !1, !2}
+  !0 = !DICompositeType(tag: DW_TAG_structure_type, elements: !3, identifier: "S")
+  !1 = !DIDerivedType(tag: DW_TAG_member, name: "m", scope: !2, baseType: !5)
+  !2 = !DICompositeType(tag: DW_TAG_structure_type, elements: !4, identifier: "S")
+  !3 = !{}
+  !4 = !{}
+  !5 = !DIBasicType(name: "i", size: 32)
+  ```
+  where `!2` turns out to be `!0` only once `!4` is read.
+- **C++** (oracle at upstream b2a02fa0943d): writes the bitcode and crashes in
+  `MetadataTracking::untrack` when it deletes the context, or does so while it
+  reads the module.
+- **Rust:** writes the same bitcode and ends.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in the review of the metadata merges.
+
+## D-0051: an alias of itself with an offset
+
+- **Input:** `llvm-as` on `@a = alias i8, getelementptr (i8, ptr @a, i64 1)`.
+- **C++** (oracle at upstream b2a02fa0943d): `Verifier::visitAliaseeSubExpr` calls
+  itself for the same alias until the stack overflows, and `llvm-as` crashes.
+- **Rust:** rejects the module: `Aliases cannot form a cycle`, as both do for
+  `@a = alias i8, ptr @a`.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in the review of the older differences.
+
+## D-0052: an argument with an empty name
+
+- **Input:** `llvm-as` on `define void @f(i32 %"", i32 %"")`, or on `ret i32 %0` in
+  `define i32 @f(i32 %"")`.
+- **C++** (oracle at upstream b2a02fa0943d, assertions on): `parseArgumentList`
+  notes no number for such an argument, and `PerFunctionState` reads one behind
+  the end of `UnnamedArgNums`. What follows depends on the memory there: the first
+  function fails the assertion `Invalid value ID`, and in the second one `%0` is
+  undefined.
+- **Rust:** gives the argument the next number, as if it had no name.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in the review of the older differences.
 
 ## Closed
 

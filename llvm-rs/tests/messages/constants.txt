@@ -1,0 +1,634 @@
+>>> a1
+@a = global i64 ptrtoint ptr null to i64
+<<<
+1:26: error: expected '(' after constantexpr cast
+@a = global i64 ptrtoint ptr null to i64
+                         ^
+>>> a2
+@a = global i64 ptrtoint (ptr null, i64)
+<<<
+1:35: error: expected 'to' in constantexpr cast
+@a = global i64 ptrtoint (ptr null, i64)
+                                  ^
+>>> a3
+@a = global i64 ptrtoint (ptr null to i64
+@b = global i32 0
+<<<
+2:1: error: expected ')' at end of constantexpr cast
+@b = global i32 0
+^
+>>> a4
+@a = global i64 add i32 1, i64 1
+<<<
+1:21: error: expected '(' in binary constantexpr
+@a = global i64 add i32 1, i64 1
+                    ^
+>>> a5
+@a = global i64 add (i32 1 i64 1)
+<<<
+1:28: error: expected comma in binary constantexpr
+@a = global i64 add (i32 1 i64 1)
+                           ^
+>>> a6
+@a = global i64 add (i64 1, i64 1, i64 1)
+<<<
+1:34: error: expected ')' in binary constantexpr
+@a = global i64 add (i64 1, i64 1, i64 1)
+                                 ^
+>>> a7
+@a = global i64 xor nuw (i64 1, i64 1)
+<<<
+1:21: error: expected '(' in binary constantexpr
+@a = global i64 xor nuw (i64 1, i64 1)
+                    ^
+>>> a8
+@a = global i64 add nsw nuw (i64 ptrtoint (ptr @a to i64), i64 1)
+@b = global i64 add nuw nsw (i64 ptrtoint (ptr @a to i64), i64 1)
+@c = global i64 sub nuw (i64 ptrtoint (ptr @a to i64), i64 1)
+@d = global i64 sub nsw (i64 ptrtoint (ptr @a to i64), i64 1)
+<<<
+ok
+>>> a9
+@a = global i64 add nuw nuw (i64 1, i64 1)
+<<<
+1:25: error: expected '(' in binary constantexpr
+@a = global i64 add nuw nuw (i64 1, i64 1)
+                        ^
+>>> a10
+@a = global i64 add exact (i64 1, i64 1)
+<<<
+1:21: error: expected '(' in binary constantexpr
+@a = global i64 add exact (i64 1, i64 1)
+                    ^
+>>> a11
+@a = global float add (float 1.0, float 1.0)
+<<<
+1:19: error: constexpr requires integer or integer vector operands
+@a = global float add (float 1.0, float 1.0)
+                  ^
+>>> a12
+@a = global i32 add (i64 1, i64 1)
+<<<
+1:17: error: constant expression type mismatch: got type 'i64' but expected 'i32'
+@a = global i32 add (i64 1, i64 1)
+                ^
+>>> a13
+@a = global <2 x i32> add (<2 x i32> zeroinitializer, <2 x i32> <i32 1, i32 2>)
+<<<
+ok
+>>> b1
+@a = global <2 x i32> splat i32 1
+<<<
+1:29: error: expected '(' after vector splat
+@a = global <2 x i32> splat i32 1
+                            ^
+>>> b2
+@a = global <2 x i32> splat (i32 1, i32 1)
+<<<
+1:35: error: expected ')' at end of vector splat
+@a = global <2 x i32> splat (i32 1, i32 1)
+                                  ^
+>>> b3
+@a = global <2 x i32> splat ()
+<<<
+1:30: error: expected type
+@a = global <2 x i32> splat ()
+                             ^
+>>> c1
+@a = global ptr ptrauth ptr null
+<<<
+1:25: error: expected '(' in constant ptrauth expression
+@a = global ptr ptrauth ptr null
+                        ^
+>>> c2
+@a = global ptr ptrauth (ptr null)
+<<<
+1:34: error: expected comma in constant ptrauth expression
+@a = global ptr ptrauth (ptr null)
+                                 ^
+>>> c3
+@a = global ptr ptrauth (ptr null i32 0)
+<<<
+1:35: error: expected comma in constant ptrauth expression
+@a = global ptr ptrauth (ptr null i32 0)
+                                  ^
+>>> c4
+@a = global ptr ptrauth (ptr null, i32 0, i32 0)
+<<<
+1:17: error: constant ptrauth integer discriminator must be i64 constant
+@a = global ptr ptrauth (ptr null, i32 0, i32 0)
+                ^
+>>> c5
+@a = global ptr ptrauth (ptr null, i32 0, i64 0, i32 0)
+<<<
+1:17: error: constant ptrauth address discriminator must be a pointer
+@a = global ptr ptrauth (ptr null, i32 0, i64 0, i32 0)
+                ^
+>>> c6
+@a = global ptr ptrauth (ptr null, i32 0, i64 0, ptr null, i32 0)
+<<<
+1:17: error: constant ptrauth deactivation symbol must be a pointer
+@a = global ptr ptrauth (ptr null, i32 0, i64 0, ptr null, i32 0)
+                ^
+>>> c7
+@a = global ptr ptrauth (ptr null, i32 0, i64 0, ptr null, ptr null, ptr null)
+<<<
+1:68: error: expected ')' in constant ptrauth expression
+@a = global ptr ptrauth (ptr null, i32 0, i64 0, ptr null, ptr null, ptr null)
+                                                                   ^
+>>> c8
+@a = global ptr addrspace(1) ptrauth (ptr addrspace(1) null, i32 0)
+@b = global ptr addrspace(1) ptrauth (ptr addrspace(1) null, i32 zeroinitializer, i64 5)
+@c = global ptr ptrauth (ptr @a, i32 1, i64 5, ptr @a)
+@d = global ptr ptrauth (ptr @a, i32 1, i64 5, ptr @a, ptr @b)
+<<<
+ok
+>>> c9
+@a = global ptr ptrauth (ptr null, i32 undef)
+<<<
+1:17: error: constant ptrauth key must be i32 constant
+@a = global ptr ptrauth (ptr null, i32 undef)
+                ^
+>>> c10
+@a = global ptr ptrauth (ptr null, i64 0)
+<<<
+1:17: error: constant ptrauth key must be i32 constant
+@a = global ptr ptrauth (ptr null, i64 0)
+                ^
+>>> c11
+@a = global ptr ptrauth (i32 0, i64 0)
+<<<
+1:17: error: constant ptrauth base pointer must be a pointer
+@a = global ptr ptrauth (i32 0, i64 0)
+                ^
+>>> c12
+@a = global i32 ptrauth (ptr null, i32 0)
+<<<
+1:17: error: constant expression type mismatch: got type 'ptr' but expected 'i32'
+@a = global i32 ptrauth (ptr null, i32 0)
+                ^
+>>> d1
+@a = global ptr getelementptr i8, ptr null
+<<<
+1:31: error: expected '(' in constantexpr
+@a = global ptr getelementptr i8, ptr null
+                              ^
+>>> d2
+@a = global ptr getelementptr (i8)
+<<<
+1:34: error: expected comma after getelementptr's type
+@a = global ptr getelementptr (i8)
+                                 ^
+>>> d3
+@a = global ptr getelementptr (i8, )
+<<<
+1:17: error: base of getelementptr must be a pointer
+@a = global ptr getelementptr (i8, )
+                ^
+>>> d4
+@a = global ptr getelementptr (i8, i32 1)
+<<<
+1:17: error: base of getelementptr must be a pointer
+@a = global ptr getelementptr (i8, i32 1)
+                ^
+>>> d5
+@a = global ptr getelementptr (i8, ptr null, inrange i32 1)
+<<<
+1:46: error: expected ')' in constantexpr
+@a = global ptr getelementptr (i8, ptr null, inrange i32 1)
+                                             ^
+>>> d6
+@a = global ptr getelementptr (i8, ptr null, )
+<<<
+1:46: error: expected type
+@a = global ptr getelementptr (i8, ptr null, )
+                                             ^
+>>> d7
+@a = global ptr getelementptr (i8, ptr null ]
+<<<
+1:45: error: expected ')' in constantexpr
+@a = global ptr getelementptr (i8, ptr null ]
+                                            ^
+>>> d8
+@a = global ptr getelementptr (i8, ])
+<<<
+1:36: error: expected ')' in constantexpr
+@a = global ptr getelementptr (i8, ])
+                                   ^
+>>> d9
+@a = global ptr getelementptr inrange (i8, ptr null)
+<<<
+1:40: error: expected integer
+@a = global ptr getelementptr inrange (i8, ptr null)
+                                       ^
+>>> d10
+@a = global ptr getelementptr inrange(0, 4 (i8, ptr null)
+<<<
+1:44: error: expected ')'
+@a = global ptr getelementptr inrange(0, 4 (i8, ptr null)
+                                           ^
+>>> d11
+@a = global ptr getelementptr inrange(0 4) (i8, ptr null)
+<<<
+1:41: error: expected ','
+@a = global ptr getelementptr inrange(0 4) (i8, ptr null)
+                                        ^
+>>> e1
+@a = global i32 extractelement <2 x i32> zeroinitializer, i32 0
+<<<
+1:32: error: expected '(' in constantexpr
+@a = global i32 extractelement <2 x i32> zeroinitializer, i32 0
+                               ^
+>>> e2
+@a = global i32 extractelement ()
+<<<
+1:17: error: expected two operands to extractelement
+@a = global i32 extractelement ()
+                ^
+>>> e3
+@a = global i32 extractelement (<2 x i32> zeroinitializer)
+<<<
+1:17: error: expected two operands to extractelement
+@a = global i32 extractelement (<2 x i32> zeroinitializer)
+                ^
+>>> e4
+@a = global i32 extractelement (<2 x i32> zeroinitializer, i32 0, i32 0)
+<<<
+1:17: error: expected two operands to extractelement
+@a = global i32 extractelement (<2 x i32> zeroinitializer, i32 0, i32 0)
+                ^
+>>> e5
+@a = global i32 extractelement (i32 0, i32 0)
+<<<
+1:17: error: invalid extractelement operands
+@a = global i32 extractelement (i32 0, i32 0)
+                ^
+>>> e6
+@a = global i32 extractelement (<2 x i32> zeroinitializer, float 0.0)
+<<<
+1:17: error: invalid extractelement operands
+@a = global i32 extractelement (<2 x i32> zeroinitializer, float 0.0)
+                ^
+>>> e7
+@a = global i64 extractelement (<2 x i32> zeroinitializer, i32 0)
+<<<
+1:17: error: constant expression type mismatch: got type 'i32' but expected 'i64'
+@a = global i64 extractelement (<2 x i32> zeroinitializer, i32 0)
+                ^
+>>> e8
+@a = global i32 extractelement (<2 x i32> zeroinitializer i32 0)
+<<<
+1:59: error: expected ')' in constantexpr
+@a = global i32 extractelement (<2 x i32> zeroinitializer i32 0)
+                                                          ^
+>>> e9
+@a = global i32 extractelement (<2 x i32> zeroinitializer, )
+<<<
+1:60: error: expected type
+@a = global i32 extractelement (<2 x i32> zeroinitializer, )
+                                                           ^
+>>> f1
+@a = global <2 x i32> insertelement (<2 x i32> zeroinitializer, i32 0)
+<<<
+1:23: error: expected three operands to insertelement
+@a = global <2 x i32> insertelement (<2 x i32> zeroinitializer, i32 0)
+                      ^
+>>> f2
+@a = global <2 x i32> insertelement (<2 x i32> zeroinitializer, i64 0, i32 0)
+<<<
+1:23: error: invalid insertelement operands
+@a = global <2 x i32> insertelement (<2 x i32> zeroinitializer, i64 0, i32 0)
+                      ^
+>>> f3
+@a = global <2 x i32> insertelement (i32 0, i32 0, i32 0)
+<<<
+1:23: error: invalid insertelement operands
+@a = global <2 x i32> insertelement (i32 0, i32 0, i32 0)
+                      ^
+>>> f4
+@a = global <2 x i64> insertelement (<2 x i32> zeroinitializer, i32 0, i32 0)
+<<<
+1:23: error: constant expression type mismatch: got type '<2 x i32>' but expected '<2 x i64>'
+@a = global <2 x i64> insertelement (<2 x i32> zeroinitializer, i32 0, i32 0)
+                      ^
+>>> f5
+@a = global <2 x i32> insertelement (<2 x i32> zeroinitializer, i32 5, i64 1)
+<<<
+ok
+>>> g1
+@a = global <2 x i32> shufflevector (<2 x i32> zeroinitializer, <2 x i32> zeroinitializer)
+<<<
+1:23: error: expected three operands to shufflevector
+@a = global <2 x i32> shufflevector (<2 x i32> zeroinitializer, <2 x i32> zeroinitializer)
+                      ^
+>>> g2
+@a = global <2 x i32> shufflevector (<2 x i32> zeroinitializer, <3 x i32> zeroinitializer, <2 x i32> zeroinitializer)
+<<<
+1:23: error: invalid operands to shufflevector
+@a = global <2 x i32> shufflevector (<2 x i32> zeroinitializer, <3 x i32> zeroinitializer, <2 x i32> zeroinitializer)
+                      ^
+>>> g3
+@a = global <2 x i32> shufflevector (<2 x i32> zeroinitializer, <2 x i32> zeroinitializer, <2 x i32> <i32 0, i32 4>)
+<<<
+1:23: error: invalid operands to shufflevector
+@a = global <2 x i32> shufflevector (<2 x i32> zeroinitializer, <2 x i32> zeroinitializer, <2 x i32> <i32 0, i32 4>)
+                      ^
+>>> g4
+@a = global <2 x i32> shufflevector (<2 x i32> zeroinitializer, <2 x i32> zeroinitializer, <3 x i32> zeroinitializer)
+<<<
+1:23: error: constant expression type mismatch: got type '<3 x i32>' but expected '<2 x i32>'
+@a = global <2 x i32> shufflevector (<2 x i32> zeroinitializer, <2 x i32> zeroinitializer, <3 x i32> zeroinitializer)
+                      ^
+>>> g5
+@a = global <2 x i32> shufflevector (<2 x i32> <i32 1, i32 2>, <2 x i32> <i32 3, i32 4>, <2 x i32> <i32 1, i32 3>)
+<<<
+ok
+>>> g6
+@a = global <2 x i32> shufflevector (<2 x i32> <i32 1, i32 2>, <2 x i32> <i32 3, i32 4>, <2 x i64> <i64 1, i64 3>)
+<<<
+1:23: error: invalid operands to shufflevector
+@a = global <2 x i32> shufflevector (<2 x i32> <i32 1, i32 2>, <2 x i32> <i32 3, i32 4>, <2 x i64> <i64 1, i64 3>)
+                      ^
+>>> g7
+@a = global <2 x i32> shufflevector (<2 x i32> <i32 1, i32 2>, <2 x i32> <i32 3, i32 4>, <2 x i32> <i32 1, i32 undef>)
+<<<
+ok
+>>> h1
+@a = global i64 sext (i32 1 to i64)
+<<<
+1:17: error: sext constexprs are no longer supported
+@a = global i64 sext (i32 1 to i64)
+                ^
+>>> h2
+@a = global i64 zext i32 1
+<<<
+1:17: error: zext constexprs are no longer supported
+@a = global i64 zext i32 1
+                ^
+>>> h3
+@a = global i64 mul (i32 1, i32 2)
+<<<
+1:17: error: mul constexprs are no longer supported
+@a = global i64 mul (i32 1, i32 2)
+                ^
+>>> h4
+@a = global i32 fneg (float 1.0)
+<<<
+1:17: error: fneg constexprs are no longer supported
+@a = global i32 fneg (float 1.0)
+                ^
+>>> h5
+@a = global i32 select (i1 1, i32 1, i32 2)
+<<<
+1:17: error: select constexprs are no longer supported
+@a = global i32 select (i1 1, i32 1, i32 2)
+                ^
+>>> h6
+@a = global i32 trunc (i64 5 to i32)
+<<<
+ok
+>>> h7
+@a = global float bitcast (i32 5 to float)
+<<<
+ok
+>>> i1
+@a = global {i32, ptr} { i32 1, ptr getelementptr (i8, ptr @a, i32 1) }
+@b = global [2 x i64] [i64 ptrtoint (ptr @a to i64), i64 sub (i64 1, i64 ptrtoint (ptr @b to i64))]
+<<<
+ok
+>>> i2
+define i64 @f(i64 %x) {
+  %y = add i64 %x, ptrtoint (ptr @f to i64)
+  %z = add i64 %x, add (i32 1, i32 2)
+  ret i64 %y
+}
+<<<
+3:20: error: constant expression type mismatch: got type 'i32' but expected 'i64'
+  %z = add i64 %x, add (i32 1, i32 2)
+                   ^
+>>> ins undef idx scalable
+@d = global <vscale x 2 x i32> insertelement (<vscale x 2 x i32> zeroinitializer, i32 1, i32 undef)
+<<<
+assembly parsed, but does not verify as correct!
+Globals cannot contain scalable types
+ptr @d
+>>> ins null scalable
+@d = global <vscale x 2 x i32> insertelement (<vscale x 2 x i32> zeroinitializer, i32 0, i32 3)
+<<<
+assembly parsed, but does not verify as correct!
+Globals cannot contain scalable types
+ptr @d
+>>> ins poison scalable
+@d = global <vscale x 2 x i32> insertelement (<vscale x 2 x i32> poison, i32 0, i32 3)
+<<<
+assembly parsed, but does not verify as correct!
+Globals cannot contain scalable types
+ptr @d
+>>> ins oob expr
+@g = global i32 0
+@d = global <2 x i32> insertelement (<2 x i32> bitcast (<1 x i64> <i64 ptrtoint (ptr @g to i64)> to <2 x i32>), i32 0, i32 3)
+<<<
+ok
+>>> ins expr
+@g = global i32 0
+@d = global <2 x i32> insertelement (<2 x i32> bitcast (<1 x i64> <i64 ptrtoint (ptr @g to i64)> to <2 x i32>), i32 0, i32 1)
+<<<
+ok
+>>> ins expr undef
+@g = global i32 0
+@d = global <2 x i32> insertelement (<2 x i32> bitcast (<1 x i64> <i64 ptrtoint (ptr @g to i64)> to <2 x i32>), i32 0, i32 undef)
+<<<
+ok
+>>> ins index expr
+@g = global i32 0
+@d = global <2 x i32> insertelement (<2 x i32> zeroinitializer, i32 0, i32 ptrtoint (ptr @g to i32))
+@e = global <2 x i32> insertelement (<2 x i32> zeroinitializer, i32 1, i32 ptrtoint (ptr @g to i32))
+<<<
+ok
+>>> ins float
+@d = global <2 x float> insertelement (<2 x float> zeroinitializer, float 0.0, i32 7)
+@e = global <2 x float> insertelement (<2 x float> zeroinitializer, float -0.0, i32 7)
+@f = global <2 x ptr> insertelement (<2 x ptr> zeroinitializer, ptr null, i32 7)
+@h = global <2 x ptr> insertelement (<2 x ptr> <ptr null, ptr null>, ptr null, i32 7)
+@i = global <2 x i32> insertelement (<2 x i32> <i32 0, i32 0>, i32 0, i32 7)
+<<<
+ok
+>>> ext
+@g = global i32 0
+@a = global i32 extractelement (<2 x i32> poison, i32 ptrtoint (ptr @g to i32))
+@b = global i32 extractelement (<2 x i32> undef, i32 ptrtoint (ptr @g to i32))
+@c = global i32 extractelement (<2 x i32> undef, i32 undef)
+@d = global i32 extractelement (<2 x i32> undef, i32 5)
+@e = global i32 extractelement (<2 x i32> <i32 1, i32 2>, i32 5)
+@f = global i32 extractelement (<2 x i32> <i32 1, i32 2>, i32 1)
+@h = global i32 extractelement (<2 x i32> <i32 1, i32 2>, i32 ptrtoint (ptr @g to i32))
+@i = global i32 extractelement (<2 x i32> bitcast (<1 x i64> <i64 ptrtoint (ptr @g to i64)> to <2 x i32>), i32 1)
+@j = global i32 extractelement (<2 x i32> bitcast (<1 x i64> <i64 ptrtoint (ptr @g to i64)> to <2 x i32>), i32 2)
+@k = global i32 extractelement (<2 x i32> insertelement (<2 x i32> bitcast (<1 x i64> <i64 ptrtoint (ptr @g to i64)> to <2 x i32>), i32 7, i32 1), i32 1)
+@l = global i32 extractelement (<2 x i32> insertelement (<2 x i32> bitcast (<1 x i64> <i64 ptrtoint (ptr @g to i64)> to <2 x i32>), i32 7, i32 1), i32 0)
+@m = global i32 extractelement (<2 x i32> insertelement (<2 x i32> bitcast (<1 x i64> <i64 ptrtoint (ptr @g to i64)> to <2 x i32>), i32 7, i32 1), i64 1)
+<<<
+ok
+>>> ext scalable
+@g = global i32 0
+@a = global i32 extractelement (<vscale x 2 x i32> zeroinitializer, i32 1)
+@b = global i32 extractelement (<vscale x 2 x i32> zeroinitializer, i32 2)
+@c = global i32 extractelement (<vscale x 2 x i32> splat (i32 7), i32 1)
+@d = global i32 extractelement (<vscale x 2 x i32> splat (i32 7), i32 2)
+@e = global i32 extractelement (<vscale x 2 x i32> insertelement (<vscale x 2 x i32> poison, i32 9, i32 5), i32 5)
+@f = global i32 extractelement (<vscale x 2 x i32> insertelement (<vscale x 2 x i32> poison, i32 9, i32 5), i32 4)
+@h = global i32 extractelement (<vscale x 2 x i32> insertelement (<vscale x 2 x i32> zeroinitializer, i32 9, i32 5), i32 4)
+<<<
+ok
+>>> ext gep
+@g = global i32 0
+@a = global ptr extractelement (<2 x ptr> getelementptr (i8, ptr @g, <2 x i64> <i64 1, i64 2>), i32 1)
+@b = global ptr extractelement (<2 x ptr> getelementptr (i8, <2 x ptr> <ptr @a, ptr @g>, i64 5), i32 1)
+@c = global ptr extractelement (<2 x ptr> getelementptr inbounds (i8, <2 x ptr> <ptr @a, ptr @g>, <2 x i64> <i64 1, i64 0>), i32 1)
+@d = global ptr extractelement (<2 x ptr> getelementptr inbounds (i8, <2 x ptr> <ptr @a, ptr @g>, <2 x i64> <i64 1, i64 4>), i32 ptrtoint (ptr @g to i32))
+<<<
+ok
+>>> shuf scalable
+@g = global i32 0
+@a = global <vscale x 4 x i32> shufflevector (<vscale x 2 x i32> zeroinitializer, <vscale x 2 x i32> poison, <vscale x 4 x i32> zeroinitializer)
+@b = global <vscale x 4 x i32> shufflevector (<vscale x 2 x i32> splat (i32 1), <vscale x 2 x i32> poison, <vscale x 4 x i32> zeroinitializer)
+@c = global <vscale x 2 x i32> shufflevector (<vscale x 2 x i32> undef, <vscale x 2 x i32> poison, <vscale x 2 x i32> zeroinitializer)
+@d = global <vscale x 2 x i32> shufflevector (<vscale x 2 x i32> splat (i32 1), <vscale x 2 x i32> poison, <vscale x 2 x i32> poison)
+@e = global <vscale x 2 x i32> shufflevector (<vscale x 2 x i32> splat (i32 1), <vscale x 2 x i32> poison, <vscale x 2 x i32> undef)
+@f = global <vscale x 2 x i32> shufflevector (<vscale x 2 x i32> insertelement (<vscale x 2 x i32> poison, i32 0, i32 0), <vscale x 2 x i32> poison, <vscale x 2 x i32> zeroinitializer)
+@h = global <vscale x 2 x i32> shufflevector (<vscale x 2 x i32> insertelement (<vscale x 2 x i32> poison, i32 0, i32 1), <vscale x 2 x i32> poison, <vscale x 2 x i32> zeroinitializer)
+@i = global <vscale x 2 x i32> shufflevector (<vscale x 2 x i32> insertelement (<vscale x 2 x i32> poison, i32 5, i64 0), <vscale x 2 x i32> zeroinitializer, <vscale x 2 x i32> zeroinitializer)
+<<<
+assembly parsed, but does not verify as correct!
+Globals cannot contain scalable types
+ptr @a
+Globals cannot contain scalable types
+ptr @b
+Globals cannot contain scalable types
+ptr @c
+Globals cannot contain scalable types
+ptr @d
+Globals cannot contain scalable types
+ptr @e
+Globals cannot contain scalable types
+ptr @f
+Globals cannot contain scalable types
+ptr @h
+Globals cannot contain scalable types
+ptr @i
+>>> splat scalable
+@a = global <vscale x 2 x i32> splat (i32 0)
+@b = global <vscale x 2 x i32> splat (i32 undef)
+@c = global <vscale x 2 x i32> splat (i32 poison)
+@d = global <vscale x 2 x i32> splat (i32 3)
+@e = global <vscale x 2 x ptr> splat (ptr null)
+<<<
+assembly parsed, but does not verify as correct!
+Globals cannot contain scalable types
+ptr @a
+Globals cannot contain scalable types
+ptr @b
+Globals cannot contain scalable types
+ptr @c
+Globals cannot contain scalable types
+ptr @d
+Globals cannot contain scalable types
+ptr @e
+>>> add vec
+@g = global i32 0
+@a = global <2 x i32> add (<2 x i32> <i32 1, i32 2>, <2 x i32> <i32 3, i32 4>)
+@b = global <2 x i32> sub (<2 x i32> <i32 1, i32 2>, <2 x i32> <i32 3, i32 undef>)
+@c = global <2 x i32> xor (<2 x i32> <i32 1, i32 2>, <2 x i32> <i32 3, i32 poison>)
+@d = global <2 x i32> add (<2 x i32> splat (i32 1), <2 x i32> splat (i32 2))
+@e = global <2 x i32> add (<2 x i32> zeroinitializer, <2 x i32> bitcast (<1 x i64> <i64 ptrtoint (ptr @g to i64)> to <2 x i32>))
+@f = global <2 x i32> add (<2 x i32> <i32 1, i32 2>, <2 x i32> bitcast (<1 x i64> <i64 ptrtoint (ptr @g to i64)> to <2 x i32>))
+@h = global <2 x i32> add (<2 x i32> <i32 1, i32 ptrtoint (ptr @g to i32)>, <2 x i32> <i32 5, i32 7>)
+@i = global <2 x i32> add (<2 x i32> undef, <2 x i32> undef)
+@j = global <2 x i32> xor (<2 x i32> undef, <2 x i32> undef)
+@k = global <2 x i32> sub (<2 x i32> poison, <2 x i32> undef)
+@l = global <2 x i32> sub (<2 x i32> undef, <2 x i32> <i32 1, i32 2>)
+@m = global <vscale x 2 x i32> add (<vscale x 2 x i32> splat (i32 1), <vscale x 2 x i32> splat (i32 2))
+@n = global <vscale x 2 x i32> add (<vscale x 2 x i32> zeroinitializer, <vscale x 2 x i32> splat (i32 2))
+@o = global <vscale x 2 x i32> add (<vscale x 2 x i32> undef, <vscale x 2 x i32> splat (i32 2))
+<<<
+assembly parsed, but does not verify as correct!
+Globals cannot contain scalable types
+ptr @m
+Globals cannot contain scalable types
+ptr @n
+Globals cannot contain scalable types
+ptr @o
+>>> scalars
+@g = global i32 0
+@a = global i32 add nuw (i32 1, i32 2)
+@b = global i32 add nuw nsw (i32 ptrtoint (ptr @g to i32), i32 0)
+@c = global i32 add (i32 0, i32 ptrtoint (ptr @g to i32))
+@d = global i32 add (i32 5, i32 ptrtoint (ptr @g to i32))
+@e = global i32 add nsw (i32 5, i32 ptrtoint (ptr @g to i32))
+@f = global i32 sub (i32 5, i32 ptrtoint (ptr @g to i32))
+@h = global i32 sub (i32 ptrtoint (ptr @g to i32), i32 0)
+@i = global i32 sub (i32 ptrtoint (ptr @g to i32), i32 ptrtoint (ptr @g to i32))
+@j = global i32 xor (i32 ptrtoint (ptr @g to i32), i32 0)
+@k = global i32 xor (i32 7, i32 ptrtoint (ptr @g to i32))
+@l = global i32 xor (i32 7, i32 5)
+@m = global i32 add (i32 undef, i32 5)
+@n = global i32 xor (i32 undef, i32 undef)
+@o = global i32 sub (i32 undef, i32 poison)
+@p = global i32 add (i32 poison, i32 0)
+@q = global i32 add (i32 undef, i32 0)
+@r = global i32 add (i32 add (i32 ptrtoint (ptr @g to i32), i32 5), i32 7)
+@s = global i32 add nuw (i32 add nuw (i32 ptrtoint (ptr @g to i32), i32 5), i32 7)
+@t = global i32 xor (i32 xor (i32 ptrtoint (ptr @g to i32), i32 5), i32 5)
+@u = global i32 sub (i32 sub (i32 ptrtoint (ptr @g to i32), i32 5), i32 7)
+@v = global i32 add (i32 5, i32 add (i32 ptrtoint (ptr @g to i32), i32 7))
+@w = global i32 add (i32 ptrtoint (ptr @g to i32), i32 undef)
+@x = global i1 add (i1 true, i1 ptrtoint (ptr @g to i1))
+@y = global i1 sub (i1 ptrtoint (ptr @g to i1), i1 true)
+@z = global i8 sub (i8 0, i8 1)
+@za = global i32 sub (i32 0, i32 undef)
+@zb = global i32 xor (i32 ptrtoint (ptr @g to i32), i32 -1)
+@zc = global i32 add (i32 ptrtoint (ptr @g to i32), i32 ptrtoint (ptr @g to i32))
+<<<
+ok
+>>> vectors
+@g = global i32 0
+@a = global <2 x i32> add (<2 x i32> <i32 1, i32 2>, <2 x i32> <i32 3, i32 4>)
+@b = global <2 x i32> sub (<2 x i32> <i32 1, i32 2>, <2 x i32> <i32 3, i32 undef>)
+@c = global <2 x i32> xor (<2 x i32> <i32 1, i32 2>, <2 x i32> <i32 3, i32 poison>)
+@d = global <2 x i32> add (<2 x i32> splat (i32 1), <2 x i32> splat (i32 2))
+@e = global <2 x i32> add (<2 x i32> zeroinitializer, <2 x i32> bitcast (<1 x i64> <i64 ptrtoint (ptr @g to i64)> to <2 x i32>))
+@f = global <2 x i32> add (<2 x i32> <i32 1, i32 2>, <2 x i32> bitcast (<1 x i64> <i64 ptrtoint (ptr @g to i64)> to <2 x i32>))
+@h = global <2 x i32> add (<2 x i32> <i32 1, i32 ptrtoint (ptr @g to i32)>, <2 x i32> <i32 5, i32 7>)
+@i = global <2 x i32> add (<2 x i32> undef, <2 x i32> undef)
+@j = global <2 x i32> xor (<2 x i32> undef, <2 x i32> undef)
+@k = global <2 x i32> sub (<2 x i32> poison, <2 x i32> undef)
+@l = global <2 x i32> sub (<2 x i32> undef, <2 x i32> <i32 1, i32 2>)
+@la = global <2 x i32> add nuw (<2 x i32> <i32 1, i32 ptrtoint (ptr @g to i32)>, <2 x i32> <i32 5, i32 7>)
+@lb = global <2 x i32> add nuw (<2 x i32> splat (i32 ptrtoint (ptr @g to i32)), <2 x i32> splat (i32 7))
+<<<
+ok
+>>> scalable vectors
+@g = global i32 0
+@m = global <vscale x 2 x i32> add (<vscale x 2 x i32> splat (i32 1), <vscale x 2 x i32> splat (i32 2))
+@n = global <vscale x 2 x i32> add (<vscale x 2 x i32> zeroinitializer, <vscale x 2 x i32> splat (i32 2))
+@o = global <vscale x 2 x i32> add (<vscale x 2 x i32> undef, <vscale x 2 x i32> splat (i32 2))
+@p = global <vscale x 2 x i32> xor (<vscale x 2 x i32> undef, <vscale x 2 x i32> undef)
+@q = global <vscale x 2 x i32> add (<vscale x 2 x i32> insertelement (<vscale x 2 x i32> poison, i32 5, i32 1), <vscale x 2 x i32> splat (i32 2))
+@r = global <vscale x 2 x i32> add (<vscale x 2 x i32> splat (i32 ptrtoint (ptr @g to i32)), <vscale x 2 x i32> splat (i32 2))
+@s = global <vscale x 2 x i32> splat (i32 ptrtoint (ptr @g to i32))
+<<<
+assembly parsed, but does not verify as correct!
+Globals cannot contain scalable types
+ptr @m
+Globals cannot contain scalable types
+ptr @n
+Globals cannot contain scalable types
+ptr @o
+Globals cannot contain scalable types
+ptr @p
+Globals cannot contain scalable types
+ptr @q
+Globals cannot contain scalable types
+ptr @r
+Globals cannot contain scalable types
+ptr @s

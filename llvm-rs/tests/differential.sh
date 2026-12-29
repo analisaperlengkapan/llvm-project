@@ -221,6 +221,14 @@ else
     done
 fi
 
+# What both tools say about short sources, most of them wrong.
+if python3 ../utils/rust-native/rn_messages.py \
+    --oracle-bin "$PREFERRED_BIN" --rust-bin "$BIN_DIR"; then
+    PASS=$((PASS + 1))
+else
+    FAIL=$((FAIL + 1))
+fi
+
 echo "SUMMARY oracle=$PREFERRED_BIN ($PREFERRED_MAJOR) v2=${V2_BIN:-none}"
 echo "SUMMARY PASS=$PASS FAIL=$FAIL SKIP=$SKIP"
 [ "$FAIL" -eq 0 ]

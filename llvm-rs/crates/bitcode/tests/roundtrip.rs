@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use llvm_rust_bitcode::{read_bitcode, write_bitcode};
 use llvm_rust_ir::{
-    ConstExpr, ConstKind, Constant, DebugLocation, InstKind, Instruction, Metadata,
-    MetadataAttachment, Operand, parse_module, print_module, verify_module,
+    BinOp, ConstExpr, ConstKind, Constant, DebugLocation, InstKind, Instruction, Metadata,
+    MetadataAttachment, Module, Operand, parse_module, print_module, verify_module,
 };
 
 fn corpus() -> Vec<PathBuf> {
@@ -2589,11 +2589,10 @@ lpad:
   resume { ptr, i32 } %lp
 }
 "#;
+    // No invoke that verifies takes metadata: this is for -disable-verify.
     let mut module = parse_module(source).expect("parse invoke metadata");
-    verify_module(&module).expect("verify invoke metadata");
     let bytes = write_bitcode(&mut module).expect("write invoke metadata");
     let read = read_bitcode(&bytes).expect("read invoke metadata");
-    verify_module(&read).expect("verify read invoke metadata");
     let printed = print_module(&read);
     assert!(printed.contains("metadata !\"tag\""), "{printed}");
 }
@@ -3831,9 +3830,22 @@ define %struct.S @f(ptr %A) {
     );
 }
 
+/// Parses `source` and makes each constant `sub` an `or`, which bitcode of an
+/// older LLVM can have and text cannot.
+fn parse_with_removed_exprs(source: &str) -> Module {
+    let mut module = parse_module(source).expect(source);
+    let ids: Vec<_> = module.constants.iter().map(|(id, _)| id).collect();
+    for id in ids {
+        if let ConstKind::Expr(ConstExpr::Binary { op, .. }) = &mut module.constants[id].kind {
+            *op = BinOp::Or;
+        }
+    }
+    module
+}
+
 #[test]
 fn expands_a_wide_phi_of_removed_const_exprs_in_linear_time() {
-    // One edge block and one instruction per incoming value (`or x, 0`
+    // One edge block and one instruction per incoming value (`sub x, 0`
     // would fold, so the operands start at 1). Naming each
     // by trying every suffix against every block and local was cubic: 4,000
     // incoming values took 58 s in a release build.
@@ -3850,25 +3862,29 @@ fn expands_a_wide_phi_of_removed_const_exprs_in_linear_time() {
     source.push_str("cont:\n  %res = phi i32 [ 0, %entry ]");
     for k in 0..N {
         source.push_str(&format!(
-            ", [ or (i32 ptrtoint (ptr @foo to i32), i32 {}), %p{k} ]",
+            ", [ sub (i32 ptrtoint (ptr @foo to i32), i32 {}), %p{k} ]",
             k + 1
         ));
     }
     source.push_str("\n  ret i32 %res\n}\n");
-    let mut module = parse_module(&source).expect("parse wide phi");
+    let mut module = parse_with_removed_exprs(&source);
     let bytes = write_bitcode(&mut module).expect("write wide phi");
     let read = read_bitcode(&bytes).expect("read wide phi");
     verify_module(&read).expect("verify wide phi");
     let text = print_module(&read);
+    // Blocks and instructions take their numbers in turn, as in C++.
     for k in 0..N {
-        let block = if k == 0 {
-            "phi.constexpr:".to_string()
-        } else {
-            format!("phi.constexpr{k}:")
+        let (block, value) = match k {
+            0 => ("phi.constexpr:".to_string(), "%constexpr =".to_string()),
+            _ => (
+                format!("phi.constexpr{}:", 2 * k - 1),
+                format!("%constexpr{} =", 2 * k),
+            ),
         };
-        assert!(text.contains(&format!("\n{block}")), "missing {block}");
+        let start = text.find(&format!("\n{block}")).expect(&block);
+        let next = text[start + 1..].lines().nth(1).expect(&block);
+        assert!(next.trim_start().starts_with(&value), "{block} {next}");
     }
-    assert!(text.contains(&format!("%constexpr{} = or i32", N - 1)));
 }
 
 #[test]
@@ -3891,13 +3907,13 @@ nonconst:
   br i1 %cmp, label %cont, label %cont
 
 cont:
-  %res = phi i32 [ or (i32 ptrtoint (ptr @foo to i32), i32 5), %entry ], [ or (i32 ptrtoint (ptr @foo to i32), i32 5), %entry ], [ 1, %nonconst ], [ 1, %nonconst ]
+  %res = phi i32 [ sub (i32 ptrtoint (ptr @foo to i32), i32 5), %entry ], [ sub (i32 ptrtoint (ptr @foo to i32), i32 5), %entry ], [ 1, %nonconst ], [ 1, %nonconst ]
   %other = phi i32 [ 7, %entry ], [ 7, %entry ], [ 8, %nonconst ], [ 8, %nonconst ]
   %sum = add i32 %res, %other
   ret i32 %sum
 }
 "#;
-    let mut module = parse_module(source).expect("parse phi constexpr");
+    let mut module = parse_with_removed_exprs(source);
     let bytes = write_bitcode(&mut module).expect("write phi constexpr");
     let read = read_bitcode(&bytes).expect("read phi constexpr");
     verify_module(&read).expect("verify expanded phi constexpr");
@@ -4021,12 +4037,12 @@ nonconst:
 
 cont:
   %other = phi i32 [ 7, %entry ], [ 7, %entry ], [ 8, %nonconst ], [ 8, %nonconst ]
-  %res = phi i32 [ or (i32 ptrtoint (ptr @foo to i32), i32 5), %entry ], [ or (i32 ptrtoint (ptr @foo to i32), i32 5), %entry ], [ 1, %nonconst ], [ 1, %nonconst ]
+  %res = phi i32 [ sub (i32 ptrtoint (ptr @foo to i32), i32 5), %entry ], [ sub (i32 ptrtoint (ptr @foo to i32), i32 5), %entry ], [ 1, %nonconst ], [ 1, %nonconst ]
   %sum = add i32 %res, %other
   ret i32 %sum
 }
 "#;
-    let mut module = parse_module(source).expect("parse phi constexpr");
+    let mut module = parse_with_removed_exprs(source);
     let bytes = write_bitcode(&mut module).expect("write phi constexpr");
     let read = read_bitcode(&bytes).expect("read phi constexpr");
     verify_module(&read).expect("verify expanded phi constexpr");
@@ -5062,6 +5078,14 @@ fn a_named_struct_is_found_before_its_record() {
     // it was found ("unsupported forward type index"). From
     // `rn_typed_bitcode.py`; the `.ll` file is the C++ oracle's.
     compare_with_cxx_output("typed_pointer_forward_struct_in_signature");
+}
+
+#[test]
+fn removed_constant_expressions_are_expanded_in_order() {
+    // The new blocks and instructions of a function take their numbers from one
+    // counter, in the order of the instructions, the phis among them. From
+    // `rn_typed_bitcode.py`; the `.ll` file is the C++ oracle's.
+    compare_with_cxx_output("typed_pointer_removed_constexprs_in_order");
 }
 
 /// Reads the fixture `name`.bc and expects the text of `name`.ll.

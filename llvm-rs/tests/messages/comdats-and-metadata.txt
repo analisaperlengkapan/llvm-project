@@ -1,0 +1,212 @@
+>>> undefined two
+@g = global i32 0, comdat($zz)
+@h = global i32 0, comdat($missing)
+@i = global i32 0, comdat($missing)
+<<<
+2:27: error: use of undefined comdat '$missing'
+@h = global i32 0, comdat($missing)
+                          ^
+>>> undefined own
+@g = global i32 0, comdat
+<<<
+1:20: error: use of undefined comdat '$g'
+@g = global i32 0, comdat
+                   ^
+>>> undefined own fn
+define void @f() comdat {
+  ret void
+}
+<<<
+1:18: error: use of undefined comdat '$f'
+define void @f() comdat {
+                 ^
+>>> undefined fn paren
+define void @f() comdat($x) {
+  ret void
+}
+<<<
+1:25: error: use of undefined comdat '$x'
+define void @f() comdat($x) {
+                        ^
+>>> unnamed
+@0 = global i32 0, comdat
+<<<
+2:1: error: comdat cannot be unnamed
+
+^
+>>> unnamed fn
+define void @0() comdat {
+  ret void
+}
+<<<
+1:25: error: comdat cannot be unnamed
+define void @0() comdat {
+                        ^
+>>> quoted number
+$"0" = comdat any
+@"0" = global i32 0, comdat
+<<<
+ok
+>>> later
+@g = global i32 0, comdat($a)
+$a = comdat any
+<<<
+ok
+>>> twice
+$a = comdat any
+$a = comdat largest
+<<<
+2:1: error: redefinition of comdat '$a'
+$a = comdat largest
+^
+>>> twice late
+@g = global i32 0, comdat($a)
+$a = comdat any
+$a = comdat largest
+<<<
+3:1: error: redefinition of comdat '$a'
+$a = comdat largest
+^
+>>> no equals
+$a comdat any
+<<<
+1:4: error: expected '=' here
+$a comdat any
+   ^
+>>> no comdat
+$a = any
+<<<
+1:6: error: expected comdat type
+$a = any
+     ^
+>>> no comdat label
+$a = comdat: any
+<<<
+1:6: error: expected comdat type
+$a = comdat: any
+     ^
+>>> no kind
+$a = comdat
+<<<
+2:1: error: unknown selection kind
+
+^
+>>> bad kind
+$a = comdat foo
+<<<
+1:13: error: unknown selection kind
+$a = comdat foo
+            ^
+>>> bad kind int
+$a = comdat 5
+<<<
+1:13: error: unknown selection kind
+$a = comdat 5
+            ^
+>>> kind label
+$a = comdat any:
+<<<
+1:13: error: unknown selection kind
+$a = comdat any:
+            ^
+>>> not a var
+@g = global i32 0, comdat(foo)
+<<<
+1:27: error: expected comdat variable
+@g = global i32 0, comdat(foo)
+                          ^
+>>> no paren
+$a = comdat any
+@g = global i32 0, comdat($a
+<<<
+3:1: error: expected ')' after comdat var
+
+^
+>>> no paren 2
+$a = comdat any
+@g = global i32 0, comdat($a, align 4
+<<<
+2:29: error: expected ')' after comdat var
+@g = global i32 0, comdat($a, align 4
+                            ^
+>>> alias comdat
+$a = comdat any
+@g = global i32 0, comdat($a)
+@h = alias i32, ptr @g, comdat($a)
+<<<
+3:25: error: unknown alias or ifunc property!
+@h = alias i32, ptr @g, comdat($a)
+                        ^
+>>> decl comdat
+$a = comdat any
+declare void @f() comdat($a)
+<<<
+assembly parsed, but does not verify as correct!
+Declaration may not be in a Comdat!
+ptr @f
+>>> ext comdat
+$a = comdat any
+@f = external global i32, comdat($a)
+<<<
+assembly parsed, but does not verify as correct!
+Declaration may not be in a Comdat!
+ptr @f
+>>> undefined comdat and metadata
+@f = global i32 0, comdat($a)
+!a = !{!0}
+<<<
+1:27: error: use of undefined comdat '$a'
+@f = global i32 0, comdat($a)
+                          ^
+>>> undefined comdat and type
+@f = global i32 0, comdat($a)
+@g = external global %t
+<<<
+2:22: error: use of undefined type named 't'
+@g = external global %t
+                     ^
+>>> undefined metadata
+!a = !{!70, !7, !6}
+!7 = !{!9, !"!6", !  6}
+<<<
+1:18: error: use of undefined metadata '!6'
+!a = !{!70, !7, !6}
+                 ^
+>>> undefined metadata big
+!a = !{!70000, !99999, !80000}
+<<<
+1:9: error: use of undefined metadata '!70000'
+!a = !{!70000, !99999, !80000}
+        ^
+>>> undefined metadata inst
+define void @f() {
+  ret void, !dbg !5
+}
+<<<
+2:19: error: use of undefined metadata '!5'
+  ret void, !dbg !5
+                  ^
+>>> undefined metadata and dso
+@g = global ptr dso_local_equivalent @f
+!a = !{!0}
+<<<
+1:38: error: unknown function 'f' referenced by dso_local_equivalent
+@g = global ptr dso_local_equivalent @f
+                                     ^
+>>> comdat start
+$ = comdat any
+<<<
+1:1: error: expected top-level entity
+$ = comdat any
+^
+>>> comdat string
+$"a b" = comdat any
+@"a b" = global i32 0, comdat
+<<<
+ok
+>>> undefined string
+@"a b" = global i32 0, comdat
+<<<
+1:24: error: use of undefined comdat '$a b'
+@"a b" = global i32 0, comdat
+                       ^

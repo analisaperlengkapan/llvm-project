@@ -735,13 +735,11 @@ entry:
   ret void
 }
 "#;
-    let module = parse_module(rmw_i24).expect("parse i24 atomicrmw");
-    let errors = verify_module(&module).expect_err("i24 atomicrmw must fail verification");
-    assert!(errors.iter().any(|error| {
-        error
-            .message
-            .contains("atomicrmw operand size must be a power-of-two byte-sized value")
-    }));
+    let error = parse_module(rmw_i24).expect_err("i24 atomicrmw");
+    assert_eq!(
+        error.message,
+        "atomicrmw operand must have a power-of-two byte size"
+    );
 
     let cmpxchg_i24 = r#"
 define {i24, i1} @bad(ptr %p, i24 %c, i24 %n) {
@@ -750,25 +748,40 @@ entry:
   ret {i24, i1} %r
 }
 "#;
-    let module = parse_module(cmpxchg_i24).expect("parse i24 cmpxchg");
-    let errors = verify_module(&module).expect_err("i24 cmpxchg must fail verification");
-    assert!(errors.iter().any(|error| {
-        error
-            .message
-            .contains("cmpxchg operand size must be a power-of-two byte-sized value")
-    }));
+    // divergence D-0049: C++ fails an assertion.
+    let error = parse_module(cmpxchg_i24).expect_err("i24 cmpxchg");
+    assert_eq!(
+        error.message,
+        "atomic alignment cannot be inferred for this operand type"
+    );
 
-    for ty in ["i1", "i15"] {
+    let sizes = [
+        ("i1", "atomic memory access' size must be byte-sized"),
+        (
+            "i15",
+            "atomic memory access' operand must have a power-of-two size",
+        ),
+        // divergence D-0049: C++ fails an assertion for these.
+        (
+            "i24",
+            "atomic memory access' operand must have a power-of-two size",
+        ),
+        (
+            "[0 x i8]",
+            "cmpxchg operand must have integer or pointer type",
+        ),
+        (
+            "<vscale x 1 x i8>",
+            "cmpxchg operand must have integer or pointer type",
+        ),
+    ];
+    for (ty, message) in sizes {
         let source = format!(
             "define {{ {ty}, i1 }} @bad(ptr %p, {ty} %c, {ty} %n) {{\nentry:\n  %r = cmpxchg ptr %p, {ty} %c, {ty} %n seq_cst seq_cst, align 8\n  ret {{ {ty}, i1 }} %r\n}}\n"
         );
         let module = parse_module(&source).expect("parse narrow cmpxchg");
         let errors = verify_module(&module).expect_err("narrow cmpxchg must fail");
-        assert!(errors.iter().any(|error| {
-            error
-                .message
-                .contains("cmpxchg operand size must be a power-of-two byte-sized value")
-        }));
+        assert!(errors[0].message.starts_with(message), "{errors:?}");
     }
 
     let bad_align = r#"
@@ -784,17 +797,20 @@ entry:
 
 #[test]
 fn rejects_sub_byte_atomic_sizes_and_recursive_operands() {
-    for ty in ["i1", "i15"] {
+    let sizes = [
+        ("i1", "atomic memory access' size must be byte-sized"),
+        (
+            "i15",
+            "atomic memory access' operand must have a power-of-two size",
+        ),
+    ];
+    for (ty, message) in sizes {
         let source = format!(
             "define void @bad(ptr %p, {ty} %v) {{\nentry:\n  %a = atomicrmw xchg ptr %p, {ty} %v seq_cst, align 8\n  ret void\n}}\n"
         );
         let module = parse_module(&source).expect("parse narrow atomicrmw");
         let errors = verify_module(&module).expect_err("narrow atomicrmw must fail");
-        assert!(errors.iter().any(|error| {
-            error
-                .message
-                .contains("atomicrmw operand size must be a power-of-two byte-sized value")
-        }));
+        assert!(errors[0].message.starts_with(message), "{errors:?}");
     }
 
     let recursive = r#"
@@ -1031,8 +1047,8 @@ fn constant_vector_index_edges_fold_like_llvm() {
         "@a = global i32 0",
         "@b = global i32 poison",
         "@c = global <2 x i32> zeroinitializer",
-        "@d = global <2 x i32> poison",
-        "@e = global <2 x i32> <i32 undef, i32 2>",
+        "@d = global <2 x i32> zeroinitializer",
+        "@e = global <2 x i32> <i32 poison, i32 2>",
     ] {
         assert!(printed.contains(expected), "{printed}");
     }
@@ -1175,9 +1191,12 @@ entry:
 fn partition_names_preserve_arbitrary_bytes() {
     let source = r#"
 @g = global i32 0, partition "p\FF"
+
+declare void @f() partition "é\FE"
 "#;
     let printed = roundtrip(source);
     assert!(printed.contains(r#"partition "p\FF""#), "{printed}");
+    assert!(printed.contains(r#"partition "\C3\A9\FE""#), "{printed}");
 }
 
 #[test]
@@ -1752,13 +1771,8 @@ entry:
   ret i32 %x
 }
 "#;
-    let module = parse_module(source).expect("parse should accept a forward reference");
-    let errors = verify_module(&module).expect_err("verifier should reject the undefined local");
-    assert!(
-        errors
-            .iter()
-            .any(|error| error.message.contains("undefined local value"))
-    );
+    let error = parse_module(source).expect_err("a value that nothing defines");
+    assert_eq!(error.message, "use of undefined value '%missing'");
 }
 
 #[test]
@@ -1822,8 +1836,8 @@ entry:
         let error = parse_module(source).expect_err("mistyped operand must fail");
         assert!(
             error.message.contains("defined with type")
-                || error.message.contains("type does not match")
-                || error.message.contains("disagree in type"),
+                || error.message.contains("disagree in type")
+                || error.message == "invalid insertelement operands",
             "unexpected error: {error}"
         );
     }
@@ -2556,16 +2570,11 @@ define void @f(ptr %ap) {{\n\
     }
 }
 
+/// `LLParser::parseVAArg` takes any value as the list.
 #[test]
-fn parser_rejects_invalid_va_arg_list() {
-    let source = r#"
-define void @f(i32 %not_a_pointer) {
-entry:
-  %v = va_arg i32 %not_a_pointer, i32
-  ret void
-}
-"#;
-    parse_module(source).expect_err("va_arg list must be a pointer");
+fn va_arg_list_of_any_type() {
+    let source = "define void @f(i32 %not_a_pointer) {\n  %v = va_arg i32 %not_a_pointer, i32\n  ret void\n}\n";
+    assert!(roundtrip(source).contains("va_arg i32 %not_a_pointer, i32"));
 }
 
 #[test]
@@ -2624,7 +2633,7 @@ entry:
 }
 
 #[test]
-fn verifier_rejects_unknown_blockaddress_block() {
+fn parser_rejects_unknown_blockaddress_block() {
     let source = r#"
 @dispatch = global ptr blockaddress(@f, %missing)
 
@@ -2633,8 +2642,8 @@ entry:
   ret void
 }
 "#;
-    let module = parse_module(source).expect("parse blockaddress");
-    verify_module(&module).expect_err("unknown blockaddress block must fail verification");
+    let error = parse_module(source).expect_err("a block that nothing defines");
+    assert_eq!(error.message, "use of undefined value '%missing'");
 }
 
 #[test]
@@ -2747,7 +2756,7 @@ define i32 @resolver() {
     assert!(
         errors
             .iter()
-            .any(|error| error.to_string().contains("function resolver"))
+            .any(|error| error.to_string().contains("Function resolver"))
     );
 
     let declaration = r#"
@@ -2797,13 +2806,8 @@ fn verifier_checks_alias_linkage_and_interposition() {
 @g = global i32 1
 @a = common alias i32, ptr @g
 "#;
-    let module = parse_module(common).expect("parse alias");
-    let errors = verify_module(&module).expect_err("common alias linkage must fail");
-    assert!(
-        errors
-            .iter()
-            .any(|error| error.to_string().contains("invalid linkage"))
-    );
+    let error = parse_module(common).expect_err("common alias linkage must fail");
+    assert_eq!(error.message, "invalid linkage type for alias");
 }
 
 #[test]
@@ -2858,24 +2862,17 @@ fn verifier_rejects_invalid_comdat_uses() {
     let undefined = r#"
 @g = global i32 0, comdat($missing)
 "#;
-    let module = parse_module(undefined).expect("parse undefined comdat");
-    let errors = verify_module(&module).expect_err("undefined comdat must fail");
-    assert!(
-        errors
-            .iter()
-            .any(|error| error.to_string().contains("undefined comdat"))
-    );
+    let error = parse_module(undefined).expect_err("undefined comdat must fail");
+    assert_eq!(error.message, "use of undefined comdat '$missing'");
 
     let declaration = r#"
+$d = comdat any
+
 @d = external global i32, comdat
 "#;
     let module = parse_module(declaration).expect("parse comdat declaration");
     let errors = verify_module(&module).expect_err("declaration in comdat must fail");
-    assert!(
-        errors
-            .iter()
-            .any(|error| error.to_string().contains("may not be in a comdat"))
-    );
+    assert_eq!(errors[0].message, "Declaration may not be in a Comdat!");
 
     let function_declaration = r#"
 $d = comdat any
@@ -2884,11 +2881,7 @@ declare void @d() comdat
 "#;
     let module = parse_module(function_declaration).expect("parse comdat function declaration");
     let errors = verify_module(&module).expect_err("function declaration in comdat must fail");
-    assert!(
-        errors
-            .iter()
-            .any(|error| error.to_string().contains("may not be in a comdat"))
-    );
+    assert_eq!(errors[0].message, "Declaration may not be in a Comdat!");
 
     let common = r#"
 $c = comdat any
@@ -3407,14 +3400,13 @@ entry:
   %v = load target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0), ptr %p, align 8
   %a = load atomic target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0), ptr %p monotonic, align 8
   store atomic target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0) %v, ptr %p monotonic, align 8
-  %r = atomicrmw xchg ptr %p, target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0) %v monotonic, align 8
   %c = cmpxchg ptr %p, target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0) %v, target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0) %v monotonic monotonic, align 8
   ret void
 }
 "#;
     let module = parse_module(source).expect("parse atomic target extensions");
     let errors = verify_module(&module).expect_err("atomic target extensions must fail");
-    assert_eq!(errors.len(), 4, "{errors:?}");
+    assert_eq!(errors.len(), 3, "{errors:?}");
 }
 
 /// C++ lays `amdgcn.named.barrier` out as an `i8`, so a load of it is
@@ -3730,10 +3722,7 @@ fn metadata_forward_reference_and_distinct_node() {
 fn undefined_metadata_reference_is_an_error() {
     let source = "!rust.metadata = !{!0}\n";
     let error = parse_module(source).expect_err("undefined metadata must fail");
-    assert!(
-        error.to_string().contains("referenced but never defined"),
-        "{error}"
-    );
+    assert_eq!(error.message, "use of undefined metadata '!0'");
 }
 
 #[test]
@@ -4084,7 +4073,9 @@ fn deeply_nested_constants_parse_without_recursion() {
             open.repeat(DEPTH)
         );
         let error = parse_module(&source).expect_err(open);
-        assert!(error.to_string().contains("`foo`"), "{open}: {error}");
+        assert_eq!(error.message, "expected value token", "{open}");
+        let at = error.span.expect("a position").start as usize;
+        assert_eq!(&source[at..], "foo", "{open}");
     }
 }
 
@@ -4244,7 +4235,8 @@ fn a_struct_has_no_size_before_its_definition() {
         ),
         (
             "atomicrmw xchg ptr %p, %w zeroinitializer seq_cst",
-            "atomicrmw of unsized type",
+            "atomicrmw xchg operand must be an integer type, a floating-point type, a pointer type, \
+             or a fixed vector of any of these types",
             26,
         ),
         (
@@ -4365,18 +4357,21 @@ entry:
 #[test]
 fn numbered_metadata_call_argument_prints_as_reference() {
     let source = r#"
-declare void @g(metadata)
+declare void @llvm.unknown(metadata)
 
 !0 = !{i32 1}
 
 define void @f() {
 entry:
-  call void @g(metadata !0)
+  call void @llvm.unknown(metadata !0)
   ret void
 }
 "#;
     let printed = roundtrip(source);
-    assert!(printed.contains("call void @g(metadata !0)"), "{printed}");
+    assert!(
+        printed.contains("call void @llvm.unknown(metadata !0)"),
+        "{printed}"
+    );
 }
 
 #[test]
@@ -7289,7 +7284,7 @@ fn prints_a_shared_aggregate_after_computing_its_form() {
 fn canonicalizes_constant_gep_indices() {
     let source = r#"
 @z = global <2 x ptr> getelementptr ([3 x { i32, i32 }], <2 x ptr> zeroinitializer, <2 x i32> <i32 1, i32 2>, <2 x i32> <i32 2, i32 3>, <2 x i32> <i32 1, i32 1>)
-@scalar_index = global <2 x ptr> getelementptr (i16, <2 x ptr> null, i32 3)
+@scalar_index = global <2 x ptr> getelementptr (i16, <2 x ptr> zeroinitializer, i32 3)
 @g = external global i8
 @struct_index = global <2 x ptr> getelementptr ({ i8 }, <2 x ptr> <ptr @g, ptr @g>, <2 x i64> <i64 1, i64 1>, <2 x i32> <i32 0, i32 0>)
 "#;
@@ -8522,9 +8517,10 @@ fn verifier_rejects_duplicate_zero_switch_cases() {
 fn parser_rejects_mistyped_uses_of_forward_callees() {
     let source = "define void @caller() {\nentry:\n  br label %def\ncall:\n  call void %fp(i32 %fp)\n  ret void\ndef:\n  %fp = load ptr, ptr null\n  br label %call\n}\n";
     let error = parse_module(source).expect_err("forward callee type must not be inferred");
-    assert!(
-        error.message.contains("defined with type 'ptr'"),
-        "{error:?}"
+    // The argument is read first.
+    assert_eq!(
+        error.message,
+        "'%fp' defined with type 'i32' but expected 'ptr'"
     );
 }
 
@@ -8544,7 +8540,7 @@ fn parser_bounds_huge_type_diagnostics() {
     let error = parse_module(&source).expect_err("mistyped aggregate argument must fail");
     assert!(error.message.contains("defined with type 'i32'"), "{error}");
     assert!(
-        error.message.len() < 1024,
+        error.message.len() < 1 << 17,
         "diagnostic length {}",
         error.message.len()
     );

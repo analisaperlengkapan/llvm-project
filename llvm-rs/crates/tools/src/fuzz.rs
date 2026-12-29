@@ -12,7 +12,8 @@ use llvm_rust_bitcode::{
     ANONYMOUS_FUNCTION, NO_VALUE_INFO, NUL_IN_ATTRIBUTE, read_bitcode, write_bitcode,
 };
 use llvm_rust_ir::{
-    Module, parse_module, parse_module_without_debug_info_upgrade, print_module, verify_module,
+    Module, parse_module, parse_module_bytes, parse_module_without_debug_info_upgrade,
+    print_module, verify_module,
 };
 use llvm_rust_support::{Error, ErrorKind};
 
@@ -139,11 +140,9 @@ pub fn roundtrip(data: &[u8]) {
     );
 }
 
-/// Parses `data` as textual IR; `None` if it is not UTF-8 (llvm-as-rust
-/// rejects such input before parsing) or does not parse.
+/// Parses `data` as textual IR; `None` if it does not parse.
 fn parse(data: &[u8]) -> Option<Module> {
-    let text = core::str::from_utf8(data).ok()?;
-    parse_module(text).ok()
+    parse_module_bytes(data, false).ok()
 }
 
 /// Whether writing bitcode stopped at a function that the module's summary

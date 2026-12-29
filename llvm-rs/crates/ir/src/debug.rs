@@ -275,8 +275,10 @@ pub enum DebugKind {
         flags: u32,
         kind: u32,
         factor: u64,
-        numerator: u128,
-        denominator: u128,
+        /// The numerator and the denominator. They are boxed because few
+        /// modules have this type, and in here they would make every node
+        /// larger.
+        ratio: Box<[DebugInt; 2]>,
     },
     SubrangeType {
         name: Option<MetadataId>,
@@ -1239,6 +1241,69 @@ impl DebugNode {
     }
 }
 
+pub const DW_ATE_SIGNED_FIXED: u32 = 0x0d;
+
+/// An integer with its width, as the `APInt` of a `DIFixedPointType`.
+///
+/// The type's encoding says whether the integer has a sign, so C++ LLVM reads
+/// `numerator: 1`, which it keeps in one bit, as -1 in a signed type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DebugInt {
+    /// The bits, with zeros above the width.
+    value: u128,
+    /// The width. One above 128 has only zeros there.
+    bits: u32,
+}
+
+impl DebugInt {
+    /// The lower `bits` bits of `value`.
+    pub const fn new(value: u128, bits: u32) -> Self {
+        let value = if bits < 128 {
+            value & ((1 << bits) - 1)
+        } else {
+            value
+        };
+        Self { value, bits }
+    }
+
+    /// `value` in as few bits as the lexer of C++ LLVM gives it.
+    pub fn from_unsigned(value: u128) -> Self {
+        Self::new(value, (128 - value.leading_zeros()).max(1))
+    }
+
+    /// `value`, which has a minus sign, in as few bits as the lexer of C++ LLVM
+    /// gives it.
+    pub fn from_negative(value: i128) -> Self {
+        let sign = if value < 0 { !value } else { value };
+        Self::new(value as u128, 129 - sign.leading_zeros())
+    }
+
+    pub const fn is_zero(self) -> bool {
+        self.value == 0
+    }
+
+    /// The bits, with zeros above the width.
+    pub const fn value(self) -> u128 {
+        self.value
+    }
+
+    pub const fn bits(self) -> u32 {
+        self.bits
+    }
+
+    /// The value of a signed integer, unless it is above that of an `i128`.
+    pub fn signed(self) -> Option<i128> {
+        match self.bits {
+            0 => Some(0),
+            bits @ 1..=128 => {
+                let shift = 128 - bits;
+                Some(((self.value << shift) as i128) >> shift)
+            }
+            _ => i128::try_from(self.value).ok(),
+        }
+    }
+}
+
 /// Returns the APInt bit width LLVM assigns to a `DIEnumerator` value.
 pub fn enumerator_bit_width(value: u128, value_high: u64, is_unsigned: bool) -> u32 {
     let limbs = [value as u64, (value >> 64) as u64, value_high];
@@ -1262,7 +1327,7 @@ fn wide_bit_length(limbs: [u64; 3]) -> u32 {
     0
 }
 
-fn wide_negate(mut limbs: [u64; 3]) -> [u64; 3] {
+pub(crate) fn wide_negate(mut limbs: [u64; 3]) -> [u64; 3] {
     let mut carry = 1u64;
     for limb in &mut limbs {
         let (value, overflow) = (!*limb).overflowing_add(carry);

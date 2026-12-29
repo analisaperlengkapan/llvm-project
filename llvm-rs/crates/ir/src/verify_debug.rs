@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 use llvm_rust_support::{ClearForReuse, Error, FastHashMap, FastHashSet};
 
 use crate::constant::ConstKind;
-use crate::debug::{DebugKind, DebugLocation, DebugRecord, DebugRecordKind};
+use crate::debug::{self, DebugKind, DebugLocation, DebugRecord, DebugRecordKind};
 use crate::function::{BlockId, FuncId, Function};
 use crate::inst::{Attribute, InstId, InstKind, MetadataAttachment, metadata_kind_rank};
 use crate::module::{GlobalKind, Metadata, MetadataId, MetadataOperand, Module};
@@ -29,7 +29,7 @@ const TAG_ARRAY_TYPE: u32 = 0x01;
 const TAG_CLASS_TYPE: u32 = 0x02;
 const TAG_ENUMERATION_TYPE: u32 = 0x04;
 const TAG_IMPORTED_DECLARATION: u32 = 0x08;
-const TAG_MEMBER: u32 = 0x0d;
+pub(crate) const TAG_MEMBER: u32 = 0x0d;
 const TAG_POINTER_TYPE: u32 = 0x0f;
 const TAG_REFERENCE_TYPE: u32 = 0x10;
 const TAG_STRING_TYPE: u32 = 0x12;
@@ -66,7 +66,7 @@ const ATE_SIGNED: u32 = 0x05;
 const ATE_SIGNED_CHAR: u32 = 0x06;
 const ATE_UNSIGNED: u32 = 0x07;
 const ATE_UNSIGNED_CHAR: u32 = 0x08;
-const ATE_SIGNED_FIXED: u32 = 0x0d;
+const ATE_SIGNED_FIXED: u32 = debug::DW_ATE_SIGNED_FIXED;
 const ATE_UNSIGNED_FIXED: u32 = 0x0e;
 
 // `DINode::DIFlags` (llvm/include/llvm/IR/DebugInfoFlags.def).
@@ -81,7 +81,7 @@ const FLAG_TYPE_PASS_BY_REFERENCE: u32 = 1 << 23;
 const FLAG_ALL_CALLS_DESCRIBED: u32 = 1 << 29;
 
 /// `DISubprogram::SPFlagDefinition`.
-const SP_FLAG_DEFINITION: u32 = 1 << 3;
+pub(crate) const SP_FLAG_DEFINITION: u32 = 1 << 3;
 
 // DWARF expression operators.
 const OP_LLVM_FRAGMENT: u64 = 0x1000;
@@ -1586,8 +1586,7 @@ impl<'m> DebugVerifier<'m> {
             encoding,
             kind: fixed_kind,
             factor,
-            numerator,
-            denominator,
+            ratio,
             ..
         } = kind
         else {
@@ -1602,7 +1601,7 @@ impl<'m> DebugVerifier<'m> {
             self.fail("invalid kind", [node(id)]);
         } else if *fixed_kind == RATIONAL && *factor != 0 {
             self.fail("factor should be 0 for rationals", [node(id)]);
-        } else if *fixed_kind != RATIONAL && (*numerator != 0 || *denominator != 0) {
+        } else if *fixed_kind != RATIONAL && ratio.iter().any(|value| !value.is_zero()) {
             self.fail(
                 "numerator and denominator should be 0 for non-rationals",
                 [node(id)],
@@ -2854,7 +2853,9 @@ impl<'m> DebugVerifier<'m> {
 /// ID, so `!dbg` first and kinds the module named after the fixed ones.
 /// Attachments are almost always in order already; only then is a copy
 /// sorted.
-fn by_kind(attachments: &[MetadataAttachment]) -> impl Iterator<Item = &MetadataAttachment> {
+pub(crate) fn by_kind(
+    attachments: &[MetadataAttachment],
+) -> impl Iterator<Item = &MetadataAttachment> {
     let sorted = attachments
         .windows(2)
         .all(|pair| metadata_kind_rank(&pair[0].kind) <= metadata_kind_rank(&pair[1].kind));
