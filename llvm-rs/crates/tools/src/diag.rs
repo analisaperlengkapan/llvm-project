@@ -77,23 +77,18 @@ pub fn render_source_error(program: &str, buffer: &str, source: &str, error: &Er
     out
 }
 
-/// LLVM's `printSourceLine`: the line with tabs expanded, then a newline.
+/// LLVM's `printSourceLine`: the line with tabs expanded, then a newline. A
+/// column is a byte, as in LLVM.
 fn push_expanded(out: &mut String, line: &[u8]) {
-    let text = String::from_utf8_lossy(line);
     let mut out_col = 0;
-    for ch in text.chars() {
-        if ch == '\t' {
-            loop {
-                out.push(' ');
-                out_col += 1;
-                if out_col % TAB_STOP == 0 {
-                    break;
-                }
-            }
-        } else {
-            out.push(ch);
-            out_col += 1;
+    for (index, part) in line.split(|&byte| byte == b'\t').enumerate() {
+        if index > 0 {
+            let spaces = TAB_STOP - out_col % TAB_STOP;
+            out.extend(std::iter::repeat_n(' ', spaces));
+            out_col += spaces;
         }
+        out.push_str(&String::from_utf8_lossy(part));
+        out_col += part.len();
     }
     out.push('\n');
 }
@@ -134,6 +129,18 @@ mod tests {
         assert_eq!(
             render_source_error("llvm-as", "<stdin>", source, &error),
             "llvm-as: <stdin>:1:16: error: expected type\ndefine void @f(\n               ^\n"
+        );
+    }
+    /// A tab goes to the next column of 8 bytes, not characters. A line that
+    /// is not ASCII has no caret line.
+    #[test]
+    fn tabs_after_other_text_than_ascii_count_bytes() {
+        let source = "@g = global i32 1 ; \u{e9}\tz\t\u{e9}\u{e9}\tb\n";
+        let error = Error::parse_at("redefinition of global '@g'", Span::point(0));
+        assert_eq!(
+            render_source_error("", "t.ll", source, &error),
+            "t.ll:1:1: error: redefinition of global '@g'\n\
+             @g = global i32 1 ; \u{e9}  z       \u{e9}\u{e9}    b\n"
         );
     }
 }
