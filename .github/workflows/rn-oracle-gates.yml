@@ -40,8 +40,9 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # Never cancel: a run may be building the oracle for the cache.
-  cancel-in-progress: false
+  # Only the newest commit of a branch or pull request matters. A cancelled run
+  # seldom builds the oracle: the daily sync has done that.
+  cancel-in-progress: true
 
 jobs:
   # Finds the upstream commit, and builds its oracle if the cache has none, so

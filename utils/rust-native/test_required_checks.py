@@ -129,6 +129,12 @@ class RequiredChecks(unittest.TestCase):
         shards = re.search(r"shard: \[(.*)\]", jobs_of("oracle-gates")["scaling"])[1].split(", ")
         self.assertEqual(shards, [f"{k}/{len(shards)}" for k in range(1, len(shards) + 1)])
 
+    def test_a_newer_commit_cancels_them(self):
+        for check in required_checks():
+            concurrency = block(workflow_of(check).read_text(), "concurrency", 0)
+            self.assertIn("group: ${{ github.workflow }}-${{ github.ref }}", concurrency, check)
+            self.assertIn("cancel-in-progress: true", concurrency, check)
+
     def test_the_sync_starts_and_awaits_them(self):
         # GITHUB_TOKEN's pushes start no workflow, so the sync starts each.
         checks = required_checks()

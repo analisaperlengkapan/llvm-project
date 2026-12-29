@@ -1,4 +1,4 @@
-# Fast gate for every push and PR on the rust-native branches (rule R2):
+# Fast gate for every pull request and every push to rust-native (rule R2):
 # tree audit (R1), fmt, clippy -D warnings, tests, determinism.
 # Gates that need the C++ oracle run in rn-oracle-gates.yml.
 name: rn-ci
@@ -8,7 +8,7 @@ permissions:
 
 on:
   push:
-    branches: [rust-native, 'rn/**']
+    branches: [rust-native]
   pull_request:
     branches: [rust-native]
   # rn-upstream-sync starts it after its pushes, which start no workflows.
