@@ -1,4 +1,5 @@
-//! What a function, its attachments and its calls may have, with what C++ llvm-as prints. It numbers metadata nodes in the order
+//! What a function, its attachments and the calls of some intrinsics may
+//! have, with what C++ llvm-as prints. It numbers metadata nodes in the order
 //! that it made them, so the numbers are left out.
 
 use llvm_rust_ir::{parse_module, verify_module};
@@ -175,6 +176,50 @@ const REJECTED: &[(&str, &str)] = &[
         "define void @g(ptr %p) personality ptr null {\n  %x = invoke token %p() to label %a unwind label %b\na:\n  ret void\nb:\n  %l = landingpad { ptr, i32 } cleanup\n  ret void\n}\n",
         "Return type cannot be token for indirect call!\n",
     ),
+    (
+        "define void @f(float %a, double %d) {\n  %x = call float @llvm.experimental.constrained.fadd.f32(float %a, float %a, metadata !\"round.x\", metadata !\"fpexcept.strict\")\n  ret void\n}\n",
+        "invalid rounding mode argument\n  %x = call float @llvm.experimental.constrained.fadd.f32(float %a, float %a, metadata !\"round.x\", metadata !\"fpexcept.strict\")\n",
+    ),
+    (
+        "define void @f(float %a, double %d) {\n  %x = call float @llvm.experimental.constrained.fadd.f32(float %a, float %a, metadata !{}, metadata !\"fpexcept.strict\")\n  ret void\n}\n",
+        "invalid rounding mode argument\n  %x = call float @llvm.experimental.constrained.fadd.f32(float %a, float %a, metadata !_, metadata !\"fpexcept.strict\")\n",
+    ),
+    (
+        "define void @f(float %a, double %d) {\n  %x = call float @llvm.experimental.constrained.fadd.f32(float %a, float %a, metadata !\"round.x\", metadata !\"x\")\n  ret void\n}\n",
+        "invalid exception behavior argument\n  %x = call float @llvm.experimental.constrained.fadd.f32(float %a, float %a, metadata !\"round.x\", metadata !\"x\")\n",
+    ),
+    (
+        "define void @f(float %a, double %d) {\n  %x = call float @llvm.experimental.constrained.ceil.f32(float %a, metadata !\"x\")\n  ret void\n}\n",
+        "invalid exception behavior argument\n  %x = call float @llvm.experimental.constrained.ceil.f32(float %a, metadata !\"x\")\n",
+    ),
+    (
+        "define void @f(float %a, double %d) {\n  %x = call i1 @llvm.experimental.constrained.fcmp.f32(float %a, float %a, metadata !\"true\", metadata !\"fpexcept.strict\")\n  ret void\n}\n",
+        "invalid predicate for constrained FP comparison intrinsic\n  %x = call i1 @llvm.experimental.constrained.fcmp.f32(float %a, float %a, metadata !\"true\", metadata !\"fpexcept.strict\")\n",
+    ),
+    (
+        "define void @f(float %a, double %d) {\n  %x = call i1 @llvm.experimental.constrained.fcmps.f32(float %a, float %a, metadata !\"oeq\", metadata !\"x\")\n  ret void\n}\n",
+        "invalid exception behavior argument\n  %x = call i1 @llvm.experimental.constrained.fcmps.f32(float %a, float %a, metadata !\"oeq\", metadata !\"x\")\n",
+    ),
+    (
+        "define void @f(float %a, double %d) {\n  %x = call double @llvm.experimental.constrained.fptrunc.f64.f32(float %a, metadata !\"round.dynamic\", metadata !\"fpexcept.strict\")\n  ret void\n}\n",
+        "Intrinsic first argument's type must be larger than result type\n  %x = call double @llvm.experimental.constrained.fptrunc.f64.f32(float %a, metadata !\"round.dynamic\", metadata !\"fpexcept.strict\")\n",
+    ),
+    (
+        "define void @f(float %a, double %d) {\n  %x = call float @llvm.experimental.constrained.fpext.f32.f64(double %d, metadata !\"fpexcept.strict\")\n  ret void\n}\n",
+        "Intrinsic first argument's type must be smaller than result type\n  %x = call float @llvm.experimental.constrained.fpext.f32.f64(double %d, metadata !\"fpexcept.strict\")\n",
+    ),
+    (
+        "define void @f(float %a, double %d) {\n  %x = call float @llvm.fptrunc.round.f32.f64(double %d, metadata !\"round.dynamic\")\n  ret void\n}\n",
+        "unsupported rounding mode argument\n  %x = call float @llvm.fptrunc.round.f32.f64(double %d, metadata !\"round.dynamic\")\n",
+    ),
+    (
+        "define void @f(float %a, double %d) {\n  %x = call float @llvm.fptrunc.round.f32.f64(double %d, metadata !\"round.x\")\n  ret void\n}\n",
+        "unsupported rounding mode argument\n  %x = call float @llvm.fptrunc.round.f32.f64(double %d, metadata !\"round.x\")\n",
+    ),
+    (
+        "define void @f(float %a, double %d) {\n  %x = call float @llvm.fptrunc.round.f32.f64(double %d, metadata !{!\"a\"})\n  ret void\n}\n",
+        "invalid value for llvm.fptrunc.round metadata operand (the operand should be a string)\n!_ = !{!\"a\"}\n",
+    ),
 ];
 
 #[rustfmt::skip]
@@ -188,4 +233,12 @@ const ACCEPTED: &[&str] = &[
     "declare !kcfi_type !0 !kcfi_type !0 void @f()\n!0 = !{i32 1}\n",
     "define void @f() !reqd_work_group_size !0 {\n  ret void\n}\n!0 = !{i64 0, i64 -1, i64 -1}\n",
     "define void @g(ptr %p) {\n  %x = call i32 %p()\n  ret void\n}\n",
+    "define void @f(float %a, double %d) {\n  %x = call float @llvm.experimental.constrained.fadd.f32(float %a, float %a, metadata !\"round.dynamic\", metadata !\"fpexcept.ignore\")\n  ret void\n}\n",
+    "define void @f(float %a, double %d) {\n  %x = call float @llvm.experimental.constrained.fadd.f32(float %a, float %a, metadata !\"round.tonearest\", metadata !\"fpexcept.ignore\")\n  ret void\n}\n",
+    "define void @f(float %a, double %d) {\n  %x = call float @llvm.experimental.constrained.fadd.f32(float %a, float %a, metadata !\"round.tonearestaway\", metadata !\"fpexcept.ignore\")\n  ret void\n}\n",
+    "define void @f(float %a, double %d) {\n  %x = call float @llvm.experimental.constrained.fadd.f32(float %a, float %a, metadata !\"round.downward\", metadata !\"fpexcept.ignore\")\n  ret void\n}\n",
+    "define void @f(float %a, double %d) {\n  %x = call float @llvm.experimental.constrained.fadd.f32(float %a, float %a, metadata !\"round.upward\", metadata !\"fpexcept.ignore\")\n  ret void\n}\n",
+    "define void @f(float %a, double %d) {\n  %x = call float @llvm.experimental.constrained.fadd.f32(float %a, float %a, metadata !\"round.towardzero\", metadata !\"fpexcept.ignore\")\n  ret void\n}\n",
+    "define void @f(float %a, double %d) {\n  %x = call i1 @llvm.experimental.constrained.fcmp.f32(float %a, float %a, metadata !\"une\", metadata !\"fpexcept.maytrap\")\n  ret void\n}\n",
+    "define void @f(float %a, double %d) {\n  %x = call float @llvm.fptrunc.round.f32.f64(double %d, metadata !\"round.tonearest\")\n  ret void\n}\n",
 ];

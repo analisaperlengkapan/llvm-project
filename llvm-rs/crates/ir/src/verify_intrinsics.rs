@@ -5,12 +5,12 @@
 use llvm_rust_support::Error;
 
 use crate::constant::ConstKind;
-use crate::inst::CallData;
+use crate::inst::{CallData, FcmpPred};
 use crate::intrinsic_types::Intrinsic;
-use crate::module::Module;
+use crate::module::{Metadata, Module};
 use crate::ty::{Type, TypeId};
 use crate::value::{Operand, OperandKind};
-use crate::verify::{VerifyError, with_arg_dump, without_dump};
+use crate::verify::{Dump, VerifyError, push_dumps, with_arg_dump, without_dump};
 
 /// How the names of the intrinsics below start.
 const CHECKED: &[&str] = &[
@@ -26,7 +26,12 @@ const CHECKED: &[&str] = &[
     "llvm.ucmp.",
     "llvm.amdgcn.mfma.scale.",
     "llvm.amdgcn.wmma.",
+    CONSTRAINED,
+    "llvm.fptrunc.round",
 ];
+
+/// The operations with a rounding mode and an exception behaviour.
+const CONSTRAINED: &str = "llvm.experimental.constrained.";
 
 /// Checks a call whose arguments already match its function type.
 pub(crate) fn verify_intrinsic_call(
@@ -83,9 +88,25 @@ pub(crate) fn verify_intrinsic_call(
         "llvm.amdgcn.wmma.f32.16x16x128.f8f6f4"
         | "llvm.amdgcn.wmma.scale.f32.16x16x128.f8f6f4"
         | "llvm.amdgcn.wmma.scale16.f32.16x16x128.f8f6f4" => call.scaled_matrices(&WMMA_SCALE),
-        _ => None,
+        "llvm.fptrunc.round" => call.fptrunc_round(),
+        name => name
+            .strip_prefix(CONSTRAINED)
+            .and_then(|operation| call.constrained(operation)),
     };
     errors.extend(error);
+}
+
+/// `convertStrToRoundingMode`.
+fn is_rounding_mode(text: &str) -> bool {
+    matches!(
+        text,
+        "round.dynamic"
+            | "round.tonearest"
+            | "round.tonearestaway"
+            | "round.downward"
+            | "round.upward"
+            | "round.towardzero"
+    )
 }
 
 /// The integer that an operand is, if it is a constant one.
@@ -170,6 +191,79 @@ impl Call<'_> {
                 "stepvector only supported for vectors of integers with a bitwidth of at least 8.",
             )
         })
+    }
+
+    /// The text of a metadata argument that is a string.
+    fn string(&self, index: usize) -> Option<&str> {
+        let OperandKind::Metadata(id) = self.data.args.get(index)?.kind() else {
+            return None;
+        };
+        match self.module.metadata(id) {
+            Metadata::String(text) => std::str::from_utf8(text.as_ref()).ok(),
+            _ => None,
+        }
+    }
+
+    fn fptrunc_round(&self) -> Option<VerifyError> {
+        let OperandKind::Metadata(mode) = self.data.args.get(1)?.kind() else {
+            return None;
+        };
+        if !matches!(self.module.metadata(mode), Metadata::String(_)) {
+            let mut error = Error::verify(
+                "invalid value for llvm.fptrunc.round metadata operand \
+                 (the operand should be a string)",
+            );
+            push_dumps(&mut error, &[Dump::Metadata(mode)]);
+            return Some(error);
+        }
+        let mode = self.string(1).unwrap_or_default();
+        (!is_rounding_mode(mode) || mode == "round.dynamic")
+            .then(|| Error::verify("unsupported rounding mode argument"))
+    }
+
+    /// `Verifier::visitConstrainedFPIntrinsic`.
+    fn constrained(&self, operation: &str) -> Option<VerifyError> {
+        let is_compare = matches!(operation, "fcmp" | "fcmps");
+        if is_compare
+            && !self.string(2).is_some_and(|predicate| {
+                !matches!(
+                    FcmpPred::parse(predicate),
+                    None | Some(FcmpPred::True | FcmpPred::False)
+                )
+            })
+        {
+            return Some(Error::verify(
+                "invalid predicate for constrained FP comparison intrinsic",
+            ));
+        }
+        let width = |ty: TypeId| match self.module.types.get(ty) {
+            Type::Vector { elem, .. } => self.module.type_store_size(*elem),
+            _ => self.module.type_store_size(ty),
+        };
+        let from = width(self.data.args.first()?.ty);
+        let to = width(self.data.ret_ty);
+        if operation == "fptrunc" && from <= to {
+            return Some(Error::verify(
+                "Intrinsic first argument's type must be larger than result type",
+            ));
+        }
+        if operation == "fpext" && from >= to {
+            return Some(Error::verify(
+                "Intrinsic first argument's type must be smaller than result type",
+            ));
+        }
+        let exceptions = self.data.args.len().checked_sub(1)?;
+        if !matches!(
+            self.string(exceptions),
+            Some("fpexcept.ignore" | "fpexcept.maytrap" | "fpexcept.strict")
+        ) {
+            return Some(Error::verify("invalid exception behavior argument"));
+        }
+        // An operation that rounds has two metadata arguments.
+        let mode = exceptions.checked_sub(1)?;
+        let rounds = !is_compare && matches!(self.arg_type(mode)?, Type::Metadata);
+        (rounds && !self.string(mode).is_some_and(is_rounding_mode))
+            .then(|| Error::verify("invalid rounding mode argument"))
     }
 
     fn sponentry(&self) -> Option<VerifyError> {
