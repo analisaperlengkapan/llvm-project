@@ -896,6 +896,71 @@ def dbg_addr_wide_expression(n):
     return s + "!9 = !DILocation(line: 1, column: 1, scope: !4)\n"
 
 
+SUMMARY_FLAGS = (
+    "flags: (linkage: external, visibility: default, notEligibleToImport: 0, "
+    "live: 0, dsoLocal: 0, canAutoHide: 0, importType: definition, "
+    "noRenameOnPromotion: 0)"
+)
+
+
+def summary_variable(number, name):
+    return (
+        f'^{number} = gv: (name: "{name}", summaries: (variable: (module: ^0, '
+        f"{SUMMARY_FLAGS}, varFlags: (readonly: 0, writeonly: 0, constant: 0))))\n"
+    )
+
+
+SUMMARY_MODULE = '^0 = module: (path: "m.o", hash: (0, 0, 0, 0, 0))\n'
+
+
+@shape(4000)
+def summary_types(n):
+    # A summary with n types of each kind, all of which one function names.
+    tests = ", ".join(f"^{k + 3}" for k in range(2 * n))
+    s = "@v = global i32 0\ndefine void @f() {\n  ret void\n}\n" + SUMMARY_MODULE
+    s += summary_variable(1, "v")
+    s += f'^2 = gv: (name: "f", summaries: (function: (module: ^0, {SUMMARY_FLAGS}, '
+    s += f"insts: 1, typeIdInfo: (typeTests: ({tests})))))\n"
+    s += "".join(
+        f'^{k + 3} = typeid: (name: "t{k}", summary: (typeTestRes: '
+        "(kind: allOnes, sizeM1BitWidth: 7)))\n"
+        for k in range(n)
+    )
+    return s + "".join(
+        f'^{k + n + 3} = typeidCompatibleVTable: (name: "v{k}", '
+        "summary: ((offset: 16, ^1)))\n"
+        for k in range(n)
+    )
+
+
+@shape(4000)
+def summary_numbers_given_again(n):
+    # One number for n variables and one for n types; each entry of a function
+    # refers to both, so finding what it means must not search the others.
+    s = "".join(f"@v{k} = global i32 0\n" for k in range(n))
+    s += "".join(f"define void @f{k}() {{\n  ret void\n}}\n" for k in range(n))
+    s += SUMMARY_MODULE
+    for k in range(n):
+        s += summary_variable(1, f"v{k}")
+        s += f'^{k + 3} = gv: (name: "f{k}", summaries: (function: (module: ^0, '
+        s += f"{SUMMARY_FLAGS}, insts: 1, refs: (^1), "
+        s += "typeIdInfo: (typeTests: (^2)))))\n"
+        s += f'^2 = typeidCompatibleVTable: (name: "t{k}", summary: ((offset: 16, ^1)))\n'
+    return s
+
+
+@shape(4000)
+def summary_entries_by_guid(n):
+    # One function calls n functions that the module does not have, and refers
+    # to n more: each is an entry with only a GUID, with a number of its own.
+    s = "define void @f() {\n  ret void\n}\n" + SUMMARY_MODULE
+    s += "".join(f"^{k + 1} = gv: (guid: {k + 5})\n" for k in range(2 * n))
+    calls = ", ".join(f"(callee: ^{k + 1})" for k in range(n))
+    refs = ", ".join(f"^{k + n + 1}" for k in range(n))
+    s += f'^{2 * n + 1} = gv: (name: "f", summaries: (function: (module: ^0, '
+    return s + f"{SUMMARY_FLAGS}, insts: 1, calls: ({calls}), refs: ({refs}))))\n"
+
+
 @shape(4000)
 def debug_fragments_behind_typedefs(n):
     # Records with a fragment of one variable, whose type is n typedefs away
