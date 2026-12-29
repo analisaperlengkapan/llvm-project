@@ -1592,8 +1592,8 @@ impl<'a> Lexer<'a> {
             let start = self.pos;
             let byte = self.bytes[self.pos];
             match byte {
-                // As in LLLexer, a line end is white space.
-                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+                // As in LLLexer, a line end or a NUL is white space.
+                b' ' | b'\t' | b'\r' | b'\n' | b'\0' => self.pos += 1,
                 // As in LLLexer, either line end ends the comment.
                 b';' => {
                     while self
@@ -1904,6 +1904,7 @@ fn is_number_char(byte: u8) -> bool {
         b' ' | b'\t'
             | b'\r'
             | b'\n'
+            | b'\0'
             | b','
             | b'('
             | b')'
