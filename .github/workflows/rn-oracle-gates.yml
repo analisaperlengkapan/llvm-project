@@ -1,20 +1,23 @@
 # Gates that need the same-revision C++ oracle (ADR-0003): differential
 # corpus, lit ledger ratchet, perf guard and the rustc llvm-wrapper check.
 #
-# Runs on a free GitHub-hosted runner (public repository: 4 vCPU, 16 GB RAM,
-# 6 h per job). The oracle depends only on the upstream commit rust-native is
-# based on, so it is built once per upstream sync (45 minutes on 4 vCPU,
-# usually by the daily rn-upstream-sync job) and restored from the Actions
-# cache on every other run (.github/actions/rn-oracle).
+# The gates run side by side on free GitHub-hosted runners (public repository:
+# 4 vCPU, 16 GB RAM, 6 h per job). `oracle-gates`, the check that the
+# rust-native ruleset requires before a merge, passes when all of them did.
+# utils/rust-native/test_required_checks.py keeps a new job from being left out.
 #
-# The perf guard compares the base and head revisions in this job by
+# The oracle depends only on the upstream commit rust-native is based on, so it
+# is built once per upstream sync (45 minutes on 4 vCPU, usually by the daily
+# rn-upstream-sync job) and restored from the Actions cache on every other run
+# (.github/actions/rn-oracle).
+#
+# The perf guard compares the base and head revisions in one job by
 # instructions executed (cachegrind), peak heap (DHAT) and peak RSS
 # (ADR-0011), not wall time: wall time on a shared VM varies by more than the
-# thresholds. It never skips, because
-# the rust-native ruleset requires this job before a merge: a dispatch without
-# the `base` input compares with the first parent on rust-native, and with the
-# merge base with rust-native on any other branch. Wall-time comparisons with
-# C++ LLVM are made with `cargo xtask bench` on a quiet machine
+# thresholds. It never skips: a dispatch without the `base` input compares
+# with the first parent on rust-native, and with the merge base with
+# rust-native on any other branch. Wall-time comparisons with C++ LLVM are made
+# with `cargo xtask bench` on a quiet machine
 # (docs/rust-native/BENCHMARKING.md).
 name: rn-oracle-gates
 
@@ -41,37 +44,77 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  oracle-gates:
+  # Finds the upstream commit, and builds its oracle if the cache has none, so
+  # that the jobs below do not each build it.
+  oracle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    outputs:
+      base: ${{ steps.base.outputs.sha }}
+    steps:
+      - name: The upstream commit this tree is based on
+        id: base
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # GitHub answers in seconds; a shallow clone has to fetch history.
+          for try in 1 2 3; do
+            sha=$(gh api "repos/$GITHUB_REPOSITORY/compare/llvm:main...$GITHUB_SHA?per_page=1" --jq .merge_base_commit.sha) && break
+            sleep 10
+          done
+          if ! [[ $sha =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::GitHub did not name the merge base of $GITHUB_SHA and llvm/llvm-project main: $sha"
+            exit 1
+          fi
+          echo "sha=$sha" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          sparse-checkout: .github
+      - name: Look for the oracle in the cache
+        id: oracle
+        uses: ./.github/actions/rn-oracle
+        with:
+          base: ${{ steps.base.outputs.sha }}
+          lookup-only: 'true'
+      - name: Drop the sparse checkout
+        if: steps.oracle.outputs.cached != 'true'
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.oracle.outputs.cached != 'true'
+        with:
+          fetch-depth: 1
+      - name: Build the oracle
+        if: steps.oracle.outputs.cached != 'true'
+        uses: ./.github/actions/rn-oracle
+        with:
+          base: ${{ steps.base.outputs.sha }}
+
+  correctness:
+    needs: oracle
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h /
       - name: Fetch history back to the upstream merge base
-        id: base
+        env:
+          BASE: ${{ needs.oracle.outputs.base }}
         run: |
           # Straight from llvm/llvm-project: this fork's main mirror may lag.
           sha=$(bash utils/rust-native/ci-fetch-base.sh https://github.com/llvm/llvm-project.git main refs/remotes/upstream/main)
           git branch -f main refs/remotes/upstream/main
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          if [ "$sha" != "$BASE" ]; then
+            echo "::error::The oracle is of upstream $BASE, but this tree is based on $sha."
+            exit 1
+          fi
       - name: Tree audit (R1)
         run: python3 utils/rust-native/audit_tree.py
       - name: Tools and the oracle for this upstream commit
         uses: ./.github/actions/rn-oracle
         with:
-          base: ${{ steps.base.outputs.sha }}
-
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            build/llvm-rs-target
-          key: rn-gates-${{ hashFiles('llvm-rs/Cargo.lock', 'llvm-rs/rust-toolchain.toml') }}
+          base: ${{ needs.oracle.outputs.base }}
       - name: Differential corpus
         working-directory: llvm-rs
         run: cargo xtask diff
@@ -82,10 +125,31 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build/sweep
-          key: rn-sweep-${{ steps.base.outputs.sha }}
+          key: rn-sweep-${{ needs.oracle.outputs.base }}
       - name: IR sweep ratchet (every IR file in llvm/test)
         working-directory: llvm-rs
         run: cargo xtask sweep --check
+      # Not blocking: rustc pins its own LLVM, so upstream API changes can
+      # break its C++ wrapper until rustc catches up, and nothing on this
+      # branch can fix that (R1). A failure is a warning for M5 planning.
+      - name: rustc llvm-wrapper compiles against the oracle
+        continue-on-error: true
+        run: |
+          python3 utils/rust-native/check_rustc_wrapper.py --rust-ref main ||
+            { echo "::warning::rustc's llvm-wrapper (rust-lang/rust main) no longer compiles against this upstream LLVM"; exit 1; }
+
+  perf-guard:
+    needs: oracle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+      - name: Tools and the oracle for this upstream commit
+        uses: ./.github/actions/rn-oracle
+        with:
+          base: ${{ needs.oracle.outputs.base }}
       - name: Perf guard (ADR-0011, instructions and heap 1%, peak RSS 3%, vs the base revision)
         working-directory: llvm-rs
         env:
@@ -93,6 +157,8 @@ jobs:
           # push: the previous tip; workflow_dispatch: the `base` input.
           BASE: ${{ github.event.pull_request.base.sha || github.event.before || inputs.base }}
           GH_TOKEN: ${{ github.token }}
+          # For the report: this clone has no upstream history.
+          RN_UPSTREAM_BASE: ${{ needs.oracle.outputs.base }}
         run: |
           head=$(git rev-parse HEAD)
           if [ -z "$BASE" ] || [ "$BASE" = 0000000000000000000000000000000000000000 ]; then
@@ -120,14 +186,44 @@ jobs:
           if [ -f build/perf-guard-report/perf-guard.md ]; then
             cat build/perf-guard-report/perf-guard.md >> "$GITHUB_STEP_SUMMARY"
           fi
+
+  # The probe compares llvm-rs with itself, so it needs no oracle.
+  scaling:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      # Every shard reports its problems.
+      fail-fast: false
+      matrix:
+        shard: [1/3, 2/3, 3/3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+      - name: Install valgrind and the pinned Rust toolchain
+        working-directory: llvm-rs
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q valgrind
+          rustup show active-toolchain || rustup toolchain install
       - name: Scaling probe (every tool linear in its input, N vs 8N)
         working-directory: llvm-rs
-        run: cargo xtask scale --check
-      # Not blocking: rustc pins its own LLVM, so upstream API changes can
-      # break its C++ wrapper until rustc catches up, and nothing on this
-      # branch can fix that (R1). A failure is a warning for M5 planning.
-      - name: rustc llvm-wrapper compiles against the oracle
-        continue-on-error: true
+        run: cargo xtask scale --check --shard ${{ matrix.shard }}
+
+  # The required check. GitHub takes a skipped job for a passed one, so this
+  # one runs whatever became of the others, also when the run is cancelled.
+  oracle-gates:
+    needs: [oracle, correctness, perf-guard, scaling]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Every gate passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
-          python3 utils/rust-native/check_rustc_wrapper.py --rust-ref main ||
-            { echo "::warning::rustc's llvm-wrapper (rust-lang/rust main) no longer compiles against this upstream LLVM"; exit 1; }
+          echo "$RESULTS"
+          [ -n "$RESULTS" ]
+          for result in $RESULTS; do
+            [ "$result" = success ]
+          done
