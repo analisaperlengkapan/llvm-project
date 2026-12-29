@@ -761,6 +761,19 @@ entry:
             "i15",
             "atomic memory access' operand must have a power-of-two size",
         ),
+        // divergence D-0049: C++ fails an assertion for these.
+        (
+            "i24",
+            "atomic memory access' operand must have a power-of-two size",
+        ),
+        (
+            "[0 x i8]",
+            "cmpxchg operand must have integer or pointer type",
+        ),
+        (
+            "<vscale x 1 x i8>",
+            "cmpxchg operand must have integer or pointer type",
+        ),
     ];
     for (ty, message) in sizes {
         let source = format!(
@@ -1178,9 +1191,12 @@ entry:
 fn partition_names_preserve_arbitrary_bytes() {
     let source = r#"
 @g = global i32 0, partition "p\FF"
+
+declare void @f() partition "é\FE"
 "#;
     let printed = roundtrip(source);
     assert!(printed.contains(r#"partition "p\FF""#), "{printed}");
+    assert!(printed.contains(r#"partition "\C3\A9\FE""#), "{printed}");
 }
 
 #[test]

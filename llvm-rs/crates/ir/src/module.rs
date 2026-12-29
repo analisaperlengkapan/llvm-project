@@ -363,6 +363,14 @@ impl Metadata {
             _ => {}
         }
     }
+
+    /// Whether it is an `MDNode`, and no string or value.
+    pub(crate) const fn is_node(&self) -> bool {
+        matches!(
+            self,
+            Self::Node { .. } | Self::Debug(_) | Self::Location { .. }
+        )
+    }
 }
 
 /// What [`Module::upgrade_debug_info`] did, for the tool to report as C++
@@ -1829,7 +1837,8 @@ impl Module {
                 });
             }
         }
-        let rank = |id: MetadataId| order.get(id).unwrap_or(id.index());
+        // An expression in another node has no order. It is there before that.
+        let rank = |id: MetadataId| order.get(id).unwrap_or(0);
         let merged = merge_equal_nodes(&mut self.metadata, &left, rank);
         if merged.is_empty() && !is_remapped {
             return;

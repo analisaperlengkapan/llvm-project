@@ -931,17 +931,23 @@ needs no test.
 ## D-0047: a label where an instruction takes any value
 
 - **Input:** `llvm-as` on `%y = freeze label %b8`, where `%b8` is the ninth
-  block of the function, and on the same operand of `select`, `phi` and `resume`
-  and in the brackets of `cleanuppad` and `catchpad`.
-- **C++** (oracle at upstream b2a02fa0943d, assertions on): accepts all but the
-  last, and writes the number of the block where that of a value belongs. C++
-  llvm-dis rejects that bitcode, `Never resolved value found in function` or
-  `Invalid phi record`. If a value has the number, it reads that one instead:
-  `%y = freeze i32 %x`, or `resume ptr null`. For `cleanuppad` and `catchpad`
-  the verifier takes the instruction for the end of a block and fails an
-  assertion in `PredIterator`.
+  block of the function, and on the same operand of `select`, `phi`, `va_arg` and
+  `resume` and in the brackets of `cleanuppad` and `catchpad`.
+- **C++** (oracle at upstream b2a02fa0943d, assertions on): accepts these, and
+  writes the number of the block where that of a value belongs. C++
+  llvm-dis rejects that bitcode, `Never resolved value found in function`,
+  `Invalid phi record` or `Invalid va_arg record`. If a value has the number, it
+  reads that one instead: `%y = freeze i32 %x`, `resume ptr null`, or
+  `cleanuppad within none [ptr @f]`. Where the verifier walks the predecessors of
+  the block, as for one with a `phi` or for that of the pad, it takes the
+  instruction for the end of a block and fails an assertion in `PredIterator`. It
+  rejects a label in `catchpad`, `Argument operand must be alloca or constant.`,
+  and one of the entry block, as in `freeze label %0`: `Entry block to function
+  must not have predecessors!`.
 - **Rust:** rejects the module: `basic block used as a value`.
-- **Reason:** ADR-0010 exception 2, and exception 1 for the last.
+- **Reason:** ADR-0010 exception 2, and exception 1 where C++ fails an assertion.
+  None of the exceptions names the last two cases, which both reject with
+  different messages.
 - **Upstream:** not reported yet. Found in the review of the older differences.
 
 ## D-0048: aliases and constants that others share
@@ -961,23 +967,27 @@ needs no test.
   2^20 steps and 64 more for each alias. For the aliases after that, it looks at
   each value once. It then reports the first error of an alias only, and accepts
   two aliases of one alias in a constant.
-- **Reason:** ADR-0010 exception 3.
+- **Reason:** ADR-0010 exception 3. C++ needs well under a second for 2^20 steps,
+  so this also concerns modules between that and what C++ cannot finish: 3,000
+  aliases above a chain of 1,500 are enough.
 - **Upstream:** not reported yet. Found in the review of the older differences.
 
 ## D-0049: `cmpxchg` of a type without an alignment
 
 - **Input:** `llvm-as` on `cmpxchg ptr %p, i24 %c, i24 %n seq_cst seq_cst`, whose
-  size is no power of two, or on the same with `[0 x i8]`.
+  size is no power of two, or on the same with `[0 x i8]` or
+  `<vscale x 1 x i8>`.
 - **C++** (oracle at upstream b2a02fa0943d, assertions on): `parseCmpXchg` makes an
-  `Align` of the size and fails an assertion: `Alignment is not a power of 2` or
-  `Value must not be 0`. For `[0 x i8]` it does even if the instruction has an
-  alignment.
+  `Align` of the size, even if the instruction has an alignment. It fails an
+  assertion, `Alignment is not a power of 2` or `Value must not be 0`, or ends
+  with `LLVM ERROR: cannot implicitly convert a scalable size to a fixed-width
+  size`.
 - **Rust:** rejects the module: `atomic alignment cannot be inferred for this
-  operand type`. With an alignment, the verifier rejects the type: `cmpxchg
+  operand type`. With an alignment or a scalable type, the verifier rejects the
+  type: `atomic memory access' operand must have a power-of-two size` or `cmpxchg
   operand must have integer or pointer type`.
 - **Reason:** ADR-0010 exception 1.
 - **Upstream:** not reported yet. Found in the review of the older differences.
-
 
 ## D-0050: a member of a type that becomes another one
 
@@ -994,12 +1004,33 @@ needs no test.
   where `!2` turns out to be `!0` only once `!4` is read.
 - **C++** (oracle at upstream b2a02fa0943d): writes the bitcode and crashes in
   `MetadataTracking::untrack` when it deletes the context, or does so while it
-  reads the module. If there are two members of one name in such a type, it can
-  keep the second one.
-- **Rust:** writes the same bitcode and ends. Of two members of one name, it keeps
-  the first.
+  reads the module.
+- **Rust:** writes the same bitcode and ends.
 - **Reason:** ADR-0010 exception 1.
 - **Upstream:** not reported yet. Found in the review of the metadata merges.
+
+## D-0051: an alias of itself with an offset
+
+- **Input:** `llvm-as` on `@a = alias i8, getelementptr (i8, ptr @a, i64 1)`.
+- **C++** (oracle at upstream b2a02fa0943d): `Verifier::visitAliaseeSubExpr` calls
+  itself for the same alias until the stack overflows, and `llvm-as` crashes.
+- **Rust:** rejects the module: `Aliases cannot form a cycle`, as both do for
+  `@a = alias i8, ptr @a`.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in the review of the older differences.
+
+## D-0052: an argument with an empty name
+
+- **Input:** `llvm-as` on `define void @f(i32 %"", i32 %"")`, or on `ret i32 %0` in
+  `define i32 @f(i32 %"")`.
+- **C++** (oracle at upstream b2a02fa0943d, assertions on): `parseArgumentList`
+  notes no number for such an argument, and `PerFunctionState` reads one behind
+  the end of `UnnamedArgNums`. What follows depends on the memory there: the first
+  function fails the assertion `Invalid value ID`, and in the second one `%0` is
+  undefined.
+- **Rust:** gives the argument the next number, as if it had no name.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in the review of the older differences.
 
 ## Closed
 

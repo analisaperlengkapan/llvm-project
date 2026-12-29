@@ -1409,7 +1409,6 @@ fn print_metadata(
     Ok(())
 }
 
-/// `!name = !{!0, !1}`, without the line's end.
 /// A comdat has a name even if that is a number.
 fn quote_comdat_name(name: &str) -> String {
     if !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -4302,7 +4301,7 @@ fn print_function(
     }
     if let Some(partition) = function.partition() {
         out.push_str(" partition ");
-        write_quoted_bytes(out, partition.as_bytes());
+        write_quoted_bytes(out, &encode_name_bytes(partition));
     }
     if let Some(comdat) = function.comdat() {
         out.push_str(" comdat");

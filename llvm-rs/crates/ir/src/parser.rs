@@ -9753,6 +9753,7 @@ impl<'a> Parser<'a> {
             self.parse_metadata_node_with_resolution(distinct)?;
             return Err(self.metadata_redefinition());
         }
+        let is_forward = self.metadata_slots.get(number).is_some();
         let id = self.metadata_ref(number)?;
         if !self.at_ident("distinct")
             && !matches!(self.peek_kind(), TokenKind::MetaStr(_))
@@ -9812,7 +9813,16 @@ impl<'a> Parser<'a> {
             let (metadata, _) = self.parse_metadata_node_with_resolution(false)?;
             self.note_metadata_definition(id);
             if let Some(hash) = hash_debug_entry(&metadata) {
-                if let Some(existing) = self.cached_debug_node(hash, &metadata) {
+                // Of two members of a type that is there twice, C++ LLVM keeps
+                // the one that got its type first: `merge_equal_nodes` has to
+                // see when that was.
+                let is_forward_type = is_forward
+                    && matches!(
+                        &metadata,
+                        Metadata::Debug(node) if matches!(node.kind, DebugKind::CompositeType { .. })
+                    );
+                if !is_forward_type && let Some(existing) = self.cached_debug_node(hash, &metadata)
+                {
                     self.redirect_number(number, id, existing);
                     *self.module.metadata.get_mut(id) = Metadata::Node {
                         distinct: false,
@@ -9979,13 +9989,10 @@ impl<'a> Parser<'a> {
     }
 
     fn add_inline_node(&mut self, metadata: Metadata, resolved: bool) -> MetadataId {
-        let is_tuple = matches!(metadata, Metadata::Node { .. });
         let id = self.module.add_metadata(metadata);
-        if is_tuple {
-            // It is older than the node that it is in, and than a later one
-            // with the same operands.
-            self.note_metadata_definition(id);
-        }
+        // It is older than the node that it is in, and than a later one that is
+        // equal to it.
+        self.note_metadata_definition(id);
         if resolved {
             self.mark_metadata_resolved(id);
         }
@@ -12689,6 +12696,8 @@ impl<'a> Parser<'a> {
         let mut varargs = false;
         // LLParser::parseArgumentList's CurValID, for declarations too.
         let mut next_arg_id = 0u32;
+        let mut declared_names = FastHashSet::default();
+        let mut redefined_argument = None;
         if !self.at_punct(')') {
             loop {
                 if self.eat_ellipsis() {
@@ -12726,18 +12735,28 @@ impl<'a> Parser<'a> {
                     None => next_arg_id = next_arg_id.wrapping_add(1),
                 }
                 self.check_argument_type(ty, type_loc)?;
+                let mut declared_name = None;
                 let (local_symbol, local_key) = if is_declaration {
-                    (param_name.map(|(name, _)| self.module.intern(&name)), None)
+                    let is_named = matches!(&param_name, Some((name, false)) if !name.is_empty());
+                    let name = param_name.map(|(name, _)| self.module.intern(&name));
+                    declared_name = name.filter(|_| is_named);
+                    (name, None)
                 } else {
                     let (symbol, name, numeric) = self.local_symbol(param_name)?;
                     (Some(symbol), Some((name, numeric)))
                 };
                 let local_id = function.add_param(local_symbol, ty, param_attrs);
-                if let Some((name, numeric)) = local_key {
-                    if numeric {
-                        function.set_local_name_is_slot(local_id, true);
+                let is_redefinition = match local_key {
+                    Some((name, numeric)) => {
+                        if numeric {
+                            function.set_local_name_is_slot(local_id, true);
+                        }
+                        self.local_bind(name, numeric, local_id).is_some()
                     }
-                    self.local_bind(name, numeric, local_id);
+                    None => declared_name.is_some_and(|name| !declared_names.insert(name)),
+                };
+                if is_redefinition && redefined_argument.is_none() {
+                    redefined_argument = local_symbol.map(|name| (name, type_loc));
                 }
                 param_types.push(ty);
                 if !self.eat_punct(',') {
@@ -12847,6 +12866,12 @@ impl<'a> Parser<'a> {
             return Err(Error::parse_at(
                 format!("redefinition of function '@{name}'"),
                 span,
+            ));
+        }
+        if let Some((name, type_loc)) = redefined_argument {
+            return Err(Error::parse_at(
+                format!("redefinition of argument '%{}'", self.module.name(name)),
+                type_loc,
             ));
         }
         if is_declaration {
@@ -13011,7 +13036,9 @@ impl<'a> Parser<'a> {
                             }
                             "partition" => {
                                 self.advance();
-                                function.set_partition(Some(self.expect_rc_string()?));
+                                let bytes = self.expect_string_bytes()?;
+                                let partition = decode_name_bytes(&bytes);
+                                function.set_partition(Some(Arc::from(partition)));
                             }
                             "gc" => {
                                 self.advance();
@@ -15034,8 +15061,12 @@ impl<'a> Parser<'a> {
         let token = self.take();
         let span = token.span;
         let quoted = token.quoted;
-        // A label, whatever its name.
-        if self.at_punct(':') && self.peek().span.start == span.end {
+        // A label, whatever its name. A bracket or a sigil starts none.
+        let may_be_label = !matches!(
+            token.kind,
+            TokenKind::Punct(_) | TokenKind::Global(_) | TokenKind::Local(_)
+        );
+        if may_be_label && self.at_punct(':') && self.peek().span.start == span.end {
             // C++ reads the `c` before a string apart.
             let (message, start) = match token.kind {
                 TokenKind::CStr(_) => ("expected string", token.span.start + 1),
@@ -19501,7 +19532,9 @@ impl<'a> Parser<'a> {
         let mut name = None;
         if self.eat_ident("name") {
             self.expect_punct(':')?;
-            name = Some(decode_name_bytes(&self.expect_string_bytes()?));
+            // No global has a name that is not UTF-8.
+            let bytes = self.expect_string_bytes()?;
+            name = Some(String::from_utf8_lossy(&bytes).into_owned());
         } else if self.eat_ident("guid") {
             self.expect_punct(':')?;
             guid = Some(self.expect_uint64()?);

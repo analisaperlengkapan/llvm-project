@@ -35,10 +35,11 @@ enum OdrMember {
 }
 
 /// Finds the nodes of `ids` that are equal to another one: pairs of the node to
-/// drop and the one to keep, which is the one of the lowest `rank`. Makes a
-/// node distinct that has itself as an operand after that.
+/// drop and the one to keep. Makes a node distinct that has itself as an operand
+/// after that.
 ///
-/// `ids` are the nodes that are left, and have each other as operands.
+/// `rank` is the order in which the nodes were defined. `ids` are the nodes that
+/// are left, and have each other as operands.
 pub(crate) fn merge_equal_nodes(
     metadata: &mut Arena<Metadata>,
     ids: &[MetadataId],
@@ -47,8 +48,8 @@ pub(crate) fn merge_equal_nodes(
     if !may_have_equal_nodes(metadata, ids) {
         return Vec::new();
     }
-    let mut classes = Classes::new(metadata, ids);
-    classes.close(rank);
+    let mut classes = Classes::new(metadata, ids, rank);
+    classes.close();
     let Classes {
         dropped,
         self_references,
@@ -215,6 +216,9 @@ struct Classes<'a> {
     /// The nodes that can be equal to another one: not the distinct ones, and
     /// not the ones that were dropped.
     is_uniqued: Vec<bool>,
+    /// When the nodes that have it as an operand get the one that it is in the
+    /// end: when it was defined, or when another node took its place.
+    settled: Vec<usize>,
     queue: VecDeque<MetadataId>,
     is_queued: Vec<bool>,
     dropped: Vec<MetadataId>,
@@ -222,7 +226,11 @@ struct Classes<'a> {
 }
 
 impl<'a> Classes<'a> {
-    fn new(metadata: &'a Arena<Metadata>, ids: &[MetadataId]) -> Self {
+    fn new(
+        metadata: &'a Arena<Metadata>,
+        ids: &[MetadataId],
+        rank: impl Fn(MetadataId) -> usize,
+    ) -> Self {
         let count = metadata.len();
         let mut this = Self {
             metadata,
@@ -238,6 +246,11 @@ impl<'a> Classes<'a> {
             uses: Vec::new(),
             hashes: vec![0; count],
             is_uniqued: vec![false; count],
+            // A string or a value is there from the start.
+            settled: metadata
+                .iter()
+                .map(|(id, node)| if node.is_node() { rank(id) } else { 0 })
+                .collect(),
             queue: VecDeque::with_capacity(ids.len()),
             is_queued: vec![false; count],
             dropped: Vec::new(),
@@ -295,12 +308,8 @@ impl<'a> Classes<'a> {
     /// Notes an operand, and returns its part of the hash.
     fn add_use(&mut self, user: MetadataId, place: usize, child: MetadataId) -> u64 {
         let weight = mix(!(place as u64)) | 1;
-        let is_node = matches!(
-            self.metadata.get(child),
-            Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. }
-        );
         // Strings and values are unique.
-        if is_node {
+        if self.metadata.get(child).is_node() {
             let class = &mut self.classes[child.index()];
             let index = self.uses.len() as u32;
             self.uses.push(Use {
@@ -337,7 +346,7 @@ impl<'a> Classes<'a> {
         MetadataId::from_raw(self.classes[self.class(id) as usize].representative)
     }
 
-    fn close(&mut self, rank: impl Fn(MetadataId) -> usize) {
+    fn close(&mut self) {
         let mut seen: FastHashMap<u64, MetadataId> = FastHashMap::default();
         let mut members: FastHashMap<OdrMember, MetadataId> = FastHashMap::default();
         while let Some(id) = self.queue.pop_front() {
@@ -354,7 +363,7 @@ impl<'a> Classes<'a> {
                 && self.hashes[other.index()] == hash
                 && self.are_equal(id, other)
             {
-                self.merge(id, other, &rank);
+                self.merge(id, other, false);
                 continue;
             }
             if let Some(member) = self.odr_member(id)
@@ -363,7 +372,7 @@ impl<'a> Classes<'a> {
                 && self.is_uniqued[other.index()]
                 && self.odr_member(other) == Some(member)
             {
-                self.merge(id, other, &rank);
+                self.merge(id, other, true);
             }
         }
     }
@@ -406,12 +415,60 @@ impl<'a> Classes<'a> {
         }
     }
 
-    fn merge(&mut self, a: MetadataId, b: MetadataId, rank: impl Fn(MetadataId) -> usize) {
-        let (keep, drop) = if (rank(a), a) <= (rank(b), b) {
+    /// The operands that have to be the same in two nodes that are one, and the
+    /// scope, which has to be there in a member before that has an equal one.
+    fn key_of(&self, id: MetadataId, as_member: bool) -> (Option<MetadataId>, Vec<MetadataId>) {
+        let mut children = Vec::new();
+        match self.metadata.get(id) {
+            Metadata::Debug(node) if as_member => match node.kind {
+                DebugKind::DerivedType { scope, .. } => return (scope, children),
+                DebugKind::Subprogram {
+                    scope,
+                    template_params,
+                    ..
+                } => {
+                    children.extend(template_params);
+                    return (scope, children);
+                }
+                _ => {}
+            },
+            node => node.push_children(&mut children),
+        }
+        (None, children)
+    }
+
+    /// When each of two nodes gets the last of the operands that make it equal
+    /// to the other one. C++ LLVM looks for that one again then. An operand that
+    /// is the same in both does not keep them apart, not even if it is defined
+    /// later.
+    fn completed(&self, nodes: [MetadataId; 2], as_members: bool) -> [usize; 2] {
+        let keys = nodes.map(|id| self.key_of(id, as_members));
+        let mut last = [0, 1].map(|side| {
+            let scope = keys[side].0.map_or(0, |scope| self.settled[scope.index()]);
+            self.settled[nodes[side].index()].max(scope)
+        });
+        for (&a, &b) in keys[0].1.iter().zip(&keys[1].1) {
+            if a != b {
+                last[0] = last[0].max(self.settled[a.index()]);
+                last[1] = last[1].max(self.settled[b.index()]);
+            }
+        }
+        last
+    }
+
+    /// Makes two nodes one: the one that was complete first, as it is the one
+    /// that C++ LLVM finds when it looks for the other. They can differ if they
+    /// are members of a type with an identifier.
+    fn merge(&mut self, a: MetadataId, b: MetadataId, as_members: bool) {
+        let completed = self.completed([a, b], as_members);
+        let defined = [a, b].map(|id| (self.settled[id.index()], id));
+        let (keep, drop) = if (completed[0], defined[0]) <= (completed[1], defined[1]) {
             (a, b)
         } else {
             (b, a)
         };
+        let replaced = completed[0].max(completed[1]);
+        self.settled[drop.index()] = replaced;
         self.is_uniqued[drop.index()] = false;
         self.dropped.push(drop);
         let (into, from) = {

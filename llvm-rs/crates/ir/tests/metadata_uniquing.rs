@@ -87,6 +87,89 @@ fn members_of_an_identified_type_are_one_by_name() {
     );
 }
 
+/// Of two members of one name, the one stays that knew its type first.
+#[test]
+fn the_member_that_was_complete_first_stays() {
+    // A node in a tuple is there before the tuple.
+    let in_a_tuple = r#"!0 = !{!DIDerivedType(tag: DW_TAG_member, name: "m", scope: !3, baseType: !5)}
+!2 = !DIDerivedType(tag: DW_TAG_member, name: "m", scope: !3, baseType: !6)
+!3 = !DICompositeType(tag: DW_TAG_structure_type, identifier: "S")
+!5 = !DIBasicType(name: "five")
+!6 = !DIBasicType(name: "six")
+"#;
+    check(
+        &format!("!n = !{{!0, !2, !3}}\n{in_a_tuple}"),
+        r#"!n = !{!0, !1, !2}
+
+!0 = !{!1}
+!1 = !DIDerivedType(tag: DW_TAG_member, name: "m", scope: !2, baseType: !3)
+!2 = !DICompositeType(tag: DW_TAG_structure_type, identifier: "S")
+!3 = !DIBasicType(name: "five")
+"#,
+    );
+    check(
+        &format!("!n = !{{!2, !0, !3}}\n{in_a_tuple}"),
+        r#"!n = !{!0, !3, !1}
+
+!0 = !DIDerivedType(tag: DW_TAG_member, name: "m", scope: !1, baseType: !2)
+!1 = !DICompositeType(tag: DW_TAG_structure_type, identifier: "S")
+!2 = !DIBasicType(name: "five")
+!3 = !{!0}
+"#,
+    );
+    // `!3` is first, but `!5` becomes `!1` only after `!4` is there.
+    check(
+        r#"!n = !{!1, !3, !4, !5}
+!3 = !DIDerivedType(tag: DW_TAG_member, name: "m", scope: !5, baseType: !6)
+!1 = !DICompositeType(tag: DW_TAG_structure_type, identifier: "S")
+!4 = !DIDerivedType(tag: DW_TAG_member, name: "m", scope: !1, baseType: !7)
+!5 = !DICompositeType(tag: DW_TAG_structure_type, identifier: "S")
+!6 = !DIBasicType(name: "first")
+!7 = !DIBasicType(name: "second")
+"#,
+        r#"!n = !{!0, !1, !1, !0}
+
+!0 = !DICompositeType(tag: DW_TAG_structure_type, identifier: "S")
+!1 = !DIDerivedType(tag: DW_TAG_member, name: "m", scope: !0, baseType: !2)
+!2 = !DIBasicType(name: "second")
+"#,
+    );
+    // `!11` becomes `!10` at once, although `!12` is not there yet.
+    check(
+        r#"!n = !{!10, !11}
+!10 = !DICompositeType(tag: DW_TAG_structure_type, name: "s", elements: !12, identifier: "S")
+!1 = !DIDerivedType(tag: DW_TAG_member, name: "m", scope: !11, baseType: !5, size: 32)
+!11 = !DICompositeType(tag: DW_TAG_structure_type, name: "s", elements: !12, identifier: "S")
+!4 = !DIDerivedType(tag: DW_TAG_member, name: "m", scope: !10, baseType: !5, size: 64)
+!5 = !DIBasicType(name: "int", size: 32)
+!12 = !{!1, !4}
+"#,
+        r#"!n = !{!0, !0}
+
+!0 = !DICompositeType(tag: DW_TAG_structure_type, name: "s", elements: !1, identifier: "S")
+!1 = !{!2, !2}
+!2 = !DIDerivedType(tag: DW_TAG_member, name: "m", scope: !0, baseType: !3, size: 32)
+!3 = !DIBasicType(name: "int", size: 32)
+"#,
+    );
+    // An expression in a type is there before the type.
+    check(
+        r#"!n = !{!1, !4}
+!6 = !DIBasicType(name: "b")
+!10 = !DICompositeType(tag: DW_TAG_array_type, baseType: !6, dataLocation: !DIExpression(DW_OP_push_object_address, DW_OP_deref), identifier: "S")
+!1 = !DIDerivedType(tag: DW_TAG_member, name: "m", scope: !11, baseType: null)
+!11 = !DICompositeType(tag: DW_TAG_array_type, baseType: !6, dataLocation: !DIExpression(DW_OP_push_object_address, DW_OP_deref), identifier: "S")
+!4 = !DIDerivedType(tag: DW_TAG_member, name: "m", scope: !10, baseType: null, size: 32)
+"#,
+        r#"!n = !{!0, !0}
+
+!0 = !DIDerivedType(tag: DW_TAG_member, name: "m", scope: !1, baseType: null)
+!1 = !DICompositeType(tag: DW_TAG_array_type, baseType: !2, identifier: "S", dataLocation: !DIExpression(DW_OP_push_object_address, DW_OP_deref))
+!2 = !DIBasicType(name: "b")
+"#,
+    );
+}
+
 /// divergence D-0050: C++ prints this, and then crashes.
 #[test]
 fn the_scope_of_a_member_can_merge_after_the_member() {

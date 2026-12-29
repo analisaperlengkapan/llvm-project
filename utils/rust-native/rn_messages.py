@@ -61,7 +61,8 @@ def disassemble(tool: str, bitcode: Path) -> bytes:
     result = run([tool, str(bitcode), "-o", "-"])
     if result.returncode != 0:
         return b"llvm-dis: " + result.stderr
-    lines = result.stdout.split(b"\n")
+    # A summary has the path of its module.
+    lines = result.stdout.replace(os.fsencode(bitcode), b"case.bc").split(b"\n")
     skip = (b"; ModuleID", b"source_filename")
     return b"\n".join(line for line in lines if not line.startswith(skip))
 

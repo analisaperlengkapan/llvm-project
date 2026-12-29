@@ -1061,9 +1061,21 @@ fn text_that_crashes_cxx() {
         ),
         // C++ fails an assertion.
         (
-            "define void @f() personality ptr null {\na:\n  br label %b\nb:\n  %y = cleanuppad within none [label %a]\n  ret void\n}\n",
+            "define void @f() personality ptr null {\na:\n  br label %b\nb:\n  %y = cleanuppad within none [label %b]\n  ret void\n}\n",
             "basic block used as a value",
-            "%a]",
+            "%b]",
+        ),
+        // C++ llvm-dis rejects the bitcode.
+        (
+            "define void @f() {\na:\n  br label %b\nb:\n  %y = va_arg label %b, i32\n  ret void\n}\n",
+            "basic block used as a value",
+            "%b, i32",
+        ),
+        // C++ rejects the module, as its entry block has a use.
+        (
+            "define void @f() {\n  %y = freeze label %0\n  ret void\n}\n",
+            "basic block used as a value",
+            "%0\n",
         ),
     ]);
 }
@@ -1136,6 +1148,52 @@ fn aliases_and_constants_that_others_share() {
     );
     assert!((4400..1 << 20).contains(&found.len()), "{}", found.len());
     assert_eq!(errors(&(levels + twice)).len(), found.len());
+
+    // A long chain does not cost the aliases after it their errors, not even if
+    // it starts at an alias that has two others below it.
+    let mut chain = String::from(
+        "@a0 = global i8 0\n@l = alias i8, ptr @a0\n@r = alias i8, ptr @a0\n\
+         @k0 = alias i8, getelementptr (i8, ptr @l, i64 ptrtoint (ptr @r to i64))\n",
+    );
+    for level in 1..=2000 {
+        let below = level - 1;
+        chain.push_str(&format!(
+            "@k{level} = alias i8, getelementptr (i8, ptr @k{below}, i64 1)\n"
+        ));
+    }
+    assert_eq!(errors(&(chain + twice)), ["Aliases cannot form a cycle"]);
+}
+
+/// divergence D-0052: C++ reads the numbers of these arguments from behind the
+/// end of an array.
+#[test]
+fn arguments_with_an_empty_name_have_numbers() {
+    let source = "define i32 @f(i32 %\"\", i32 %\"\") {\n  %a = add i32 %0, %1\n  ret i32 %a\n}\n";
+    let module = parse_module(source).expect(source);
+    verify_module(&module).expect(source);
+    let text = print_module(&module);
+    assert!(text.contains("define i32 @f(i32 %0, i32 %1)"), "{text}");
+}
+
+/// divergence D-0051: C++ overflows the stack.
+#[test]
+fn an_alias_of_itself_with_an_offset() {
+    let sources = [
+        ("@a = alias i8, getelementptr (i8, ptr @a, i64 1)\n", 1),
+        (
+            "@a = alias i8, getelementptr (i8, ptr @b, i64 1)\n\
+             @b = alias i8, getelementptr (i8, ptr @a, i64 1)\n",
+            2,
+        ),
+    ];
+    for (source, count) in sources {
+        let module = parse_module(source).expect(source);
+        let errors = verify_module(&module).expect_err(source);
+        assert_eq!(errors.len(), count, "{errors:?}");
+        for error in errors {
+            assert_eq!(error.message, "Aliases cannot form a cycle");
+        }
+    }
 }
 
 /// divergence D-0042: the text of a type is up to 64 KiB of a message.

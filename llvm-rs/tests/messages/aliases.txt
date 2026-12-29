@@ -1039,3 +1039,12 @@ ok
 2:35: error: expected partition string
 @a = alias i32, ptr @g, partition 5
                                   ^
+>>> chain of offsets that ends in a cycle
+@a = alias i8, getelementptr (i8, ptr @b, i64 1)
+@b = alias i8, ptr @a
+<<<
+assembly parsed, but does not verify as correct!
+Aliases cannot form a cycle
+ptr @a
+Aliases cannot form a cycle
+ptr @b

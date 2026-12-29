@@ -249,8 +249,8 @@ struct Below {
     error: Option<&'static str>,
     /// How many times it meets an alias.
     aliases: u64,
-    /// Whether it meets aliases in more than one operand of a value: only then
-    /// can it meet one twice.
+    /// Whether it can meet an alias twice: it meets aliases in more than one
+    /// operand of a value, and no visit showed that they are different ones.
     branches: bool,
 }
 
@@ -312,7 +312,9 @@ impl AliasChecks {
         errors: &mut Vec<VerifyError>,
     ) -> Option<()> {
         let is_available = module.globals[id].linkage == Linkage::AvailableExternally;
-        let below = &self.below[usize::from(is_available)];
+        let known = &mut self.below[usize::from(is_available)];
+        let before = errors.len();
+        let mut branching = Vec::new();
         let mut visited = FastHashSet::default();
         visited.insert(id);
         let mut stack = vec![OperandKind::Const(aliasee)];
@@ -331,14 +333,24 @@ impl AliasChecks {
                 errors.push(on_global(id, message));
                 continue;
             }
-            let nothing_below = value
-                .value
-                .and_then(|value| below.get(&value))
-                .is_some_and(|below| below.error.is_none() && below.aliases == 0);
+            let below = value.value.and_then(|value| known.get(&value));
+            let nothing_below =
+                below.is_some_and(|below| below.error.is_none() && below.aliases == 0);
             if !nothing_below {
+                if below.is_some_and(|below| below.branches) {
+                    branching.extend(value.value);
+                }
                 let first = stack.len();
                 value.for_each_operand(module, |operand| stack.push(operand));
                 stack[first..].reverse();
+            }
+        }
+        // It met no alias twice, so none of these values does.
+        if errors.len() == before {
+            for value in branching {
+                if let Some(below) = known.get_mut(&value) {
+                    below.branches = false;
+                }
             }
         }
         Some(())
