@@ -10837,3 +10837,52 @@ define void @f(i32 %x) !dbg !5 {
         assert!(printed.contains(part), "{part}: {printed}");
     }
 }
+
+/// Nodes are equal when what they refer to is, whichever way and in whichever
+/// order that was written, at any depth. LLVM has only one of them.
+#[test]
+fn equal_nodes_above_merged_nodes_are_one() {
+    let two_ways = "!1 = !{!DIExpression(DW_OP_deref /* a */)}\n!2 = !{!DIExpression(6)}\n";
+    let numbered =
+        "!1 = !{!3}\n!2 = !{!DIBasicType(name: \"a\")}\n!3 = !DIBasicType(name: \"a\")\n";
+    let pointers = "\
+!1 = !{!3}
+!2 = !{!4}
+!3 = !DIDerivedType(tag: DW_TAG_pointer_type, baseType: !5)
+!4 = !DIDerivedType(tag: DW_TAG_pointer_type, baseType: !6)
+!5 = !DIBasicType(name: \"a\")
+!6 = !DIBasicType(name: \"a\")
+";
+    let mut chain = String::new();
+    for (first, end) in [(1, "DW_OP_deref "), (2, "DW_OP_deref")] {
+        for link in (first..first + 40).step_by(4) {
+            chain += &format!(
+                "!{link} = !{{!{0}}}\n!{0} = !GenericDINode(tag: 3, operands: {{!{1}}})\n",
+                link + 2,
+                link + 4,
+            );
+        }
+        chain += &format!("!{} = !{{!DIExpression({end})}}\n", first + 40);
+    }
+    for source in [two_ways, numbered, pointers, &chain] {
+        let source = format!("!n = !{{!1, !2}}\n{source}");
+        let printed = print_module(&parse_module(&source).expect("parse"));
+        assert!(printed.contains("!n = !{!0, !0}\n"), "{source}{printed}");
+    }
+
+    // A distinct node is another one, and so is each node of two cycles.
+    for (source, roots) in [
+        (
+            "!1 = distinct !{!DIExpression( DW_OP_deref)}\n!2 = distinct !{!DIExpression(6)}\n",
+            "!n = !{!0, !1}\n",
+        ),
+        (
+            "!1 = !{!1, !DIExpression( DW_OP_deref)}\n!2 = !{!2, !DIExpression(6)}\n",
+            "!n = !{!0, !1}\n",
+        ),
+    ] {
+        let source = format!("!n = !{{!1, !2}}\n{source}");
+        let printed = print_module(&parse_module(&source).expect("parse"));
+        assert!(printed.contains(roots), "{source}{printed}");
+    }
+}
