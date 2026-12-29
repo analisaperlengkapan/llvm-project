@@ -13,7 +13,7 @@ use llvm_rust_ir::inst::{alignment, metadata_kind_rank};
 use llvm_rust_ir::summary::{
     AllocInfo, CallsiteInfo, GlobalSummary, ImportType, MibInfo, ModuleSummary, RefKind,
     SummaryCall, SummaryFlags, SummaryKind, SummaryModule, SummaryRef, TypeIdCompatibleVtable,
-    TypeIdSummary, ValueSummary, WpdByArg, WpdResolution, global_guid, type_id_guid,
+    TypeIdSummary, TypeNameIndex, ValueSummary, WpdByArg, WpdResolution, global_guid, type_id_guid,
 };
 use llvm_rust_ir::ty::INVALID_TYPE;
 use llvm_rust_ir::{
@@ -649,8 +649,8 @@ fn read_bitcode_named_impl(
         saw_module_strtab: false,
         summary_type_ids: Vec::new(),
         summary_type_id_vtables: Vec::new(),
-        summary_type_id_vtable_index: FastHashMap::default(),
-        summary_type_id_index: FastHashMap::default(),
+        summary_type_id_vtable_index: TypeNameIndex::default(),
+        summary_type_id_index: TypeNameIndex::default(),
         function_attr_list_cache: FastHashMap::default(),
         i1: None,
         switch_range_values: 0,
@@ -1132,8 +1132,8 @@ struct Reader {
     summary_type_id_vtables: Vec<TypeIdCompatibleVtable>,
     /// The position of each vtable name, so many vtable records do not each
     /// scan every earlier table.
-    summary_type_id_vtable_index: FastHashMap<String, usize>,
-    summary_type_id_index: FastHashMap<String, usize>,
+    summary_type_id_vtable_index: TypeNameIndex,
+    summary_type_id_index: TypeNameIndex,
     /// The function-slot attributes of each attribute list, so globals that
     /// share a wide list do not each scan it.
     function_attr_list_cache: FastHashMap<u64, Option<Arc<Vec<Attribute>>>>,
@@ -1371,8 +1371,9 @@ impl Reader {
             let operands = &record.operands;
             match record.code {
                 FS_VERSION => version = operands.first().copied().unwrap_or(0),
-                // `ModuleSummaryIndex::setFlags` only sets bits.
-                FS_FLAGS => self.summary_flags |= operands.first().copied().unwrap_or(0),
+                // `ModuleSummaryIndex::setFlags` only sets bits, and not the one
+                // that is reserved.
+                FS_FLAGS => self.summary_flags |= operands.first().copied().unwrap_or(0) & !4,
                 FS_BLOCK_COUNT => {
                     block_count = block_count.wrapping_add(operands.first().copied().unwrap_or(0));
                 }
@@ -1857,6 +1858,10 @@ impl Reader {
         let mut index = std::mem::take(&mut self.summary_index);
         for value in index.scanned_values..self.values.len() {
             let name = match self.values[value] {
+                // See `add_named_ifuncs`.
+                ValueRef::Global(id) if self.module.globals[id].kind == GlobalKind::IFunc => {
+                    continue;
+                }
                 ValueRef::Global(id) => self.module.globals[id].name,
                 ValueRef::Function(id) => self.module.functions[id].name,
                 ValueRef::Constant(_) => continue,
@@ -1875,11 +1880,44 @@ impl Reader {
         Ok(())
     }
 
+    /// Adds an entry for each ifunc that a summary names. The index has none for
+    /// the others.
+    fn add_named_ifuncs(&mut self) -> Result<()> {
+        let is_ifunc = |value: &ValueRef| match *value {
+            ValueRef::Global(id) => self.module.globals[id].kind == GlobalKind::IFunc,
+            _ => false,
+        };
+        let ifuncs = (0..).zip(&self.values);
+        let ifuncs: Vec<u64> = ifuncs
+            .filter(|(_, value)| is_ifunc(value))
+            .map(|(value, _)| value)
+            .collect();
+        if ifuncs.is_empty() {
+            return Ok(());
+        }
+        let mut index = std::mem::take(&mut self.summary_index);
+        let summaries = index.entries.iter().flat_map(|entry| &entry.summaries);
+        let named: FastHashSet<u64> = summaries.flat_map(ValueSummary::value_guids).collect();
+        for value in ifuncs {
+            if named.contains(&self.summary_guid(value)?) {
+                self.summary_entry(
+                    &mut index.entries,
+                    &mut index.by_value,
+                    &mut index.by_guid,
+                    value,
+                )?;
+            }
+        }
+        self.summary_index = index;
+        Ok(())
+    }
+
     /// Gives the module the index its summary blocks filled, with the modules
     /// of a combined index sorted by path.
     fn finish_summary(&mut self) -> Result<()> {
         if self.summary_index.combined == Some(false) {
             self.add_named_summary_entries()?;
+            self.add_named_ifuncs()?;
         }
         let index = std::mem::take(&mut self.summary_index);
         let Some(combined) = index.combined else {
@@ -1905,7 +1943,7 @@ impl Reader {
         };
         let mut type_ids = std::mem::take(&mut self.summary_type_ids);
         for type_id in &mut type_ids {
-            type_id.sort_resolutions();
+            type_id.merge_resolutions();
         }
         self.module.summary = Some(ModuleSummary {
             modules,
@@ -1943,7 +1981,8 @@ impl Reader {
             by_guid.insert(value_guid, index);
             index
         };
-        if entries[index].name.is_none() {
+        // The last global with a GUID names the entry.
+        if name.is_some() {
             entries[index].name = name;
         }
         by_value.insert(value_id, index);
@@ -2073,26 +2112,26 @@ impl Reader {
 
     fn read_type_id_vtable(&mut self, operands: &[u64]) -> Result<()> {
         let name = self.strtab_string(operands, 0)?;
+        let mut entries = Vec::with_capacity(operands.len().saturating_sub(2) / 2);
         let mut slot = 2;
         while slot + 1 < operands.len() {
-            let offset = operands.at(slot)?;
             let value_guid = self.summary_guid(operands.at(slot + 1)?)?;
-            let table = match self.summary_type_id_vtable_index.get(&name).copied() {
-                Some(index) => &mut self.summary_type_id_vtables[index],
-                None => {
-                    let index = self.summary_type_id_vtables.len();
-                    self.summary_type_id_vtables.push(TypeIdCompatibleVtable {
-                        guid: type_id_guid(&name),
-                        name: name.clone(),
-                        entries: Vec::new(),
-                    });
-                    self.summary_type_id_vtable_index
-                        .insert(name.clone(), index);
-                    &mut self.summary_type_id_vtables[index]
-                }
-            };
-            table.entries.push((offset, value_guid));
+            entries.push((operands.at(slot)?, value_guid));
             slot += 2;
+        }
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let guid = type_id_guid(&name);
+        let tables = &mut self.summary_type_id_vtables;
+        let index = &mut self.summary_type_id_vtable_index;
+        match index.find(guid, tables.len(), |index| tables[index].name == name) {
+            Ok(index) => tables[index].entries.append(&mut entries),
+            Err(_) => tables.push(TypeIdCompatibleVtable {
+                guid,
+                name,
+                entries,
+            }),
         }
         Ok(())
     }
@@ -2102,7 +2141,6 @@ impl Reader {
             return Err(Error::bitcode("truncated type id summary"));
         }
         let name = self.strtab_string(operands, 0)?;
-        let index = self.summary_type_id_index.get(&name).copied();
         let mut type_id = TypeIdSummary {
             guid: type_id_guid(&name),
             name,
@@ -2157,18 +2195,18 @@ impl Reader {
             });
         }
         // getOrInsertTypeIdSummary: a second record of a name changes the first.
-        match index {
-            Some(index) => {
-                let first = &mut self.summary_type_ids[index];
+        let types = &mut self.summary_type_ids;
+        let index = &mut self.summary_type_id_index;
+        match index.find(type_id.guid, types.len(), |index| {
+            types[index].name == type_id.name
+        }) {
+            Ok(index) => {
+                let first = &mut types[index];
                 let mut wpd = std::mem::take(&mut first.wpd);
                 wpd.append(&mut type_id.wpd);
                 *first = TypeIdSummary { wpd, ..type_id };
             }
-            None => {
-                self.summary_type_id_index
-                    .insert(type_id.name.clone(), self.summary_type_ids.len());
-                self.summary_type_ids.push(type_id);
-            }
+            Err(_) => types.push(type_id),
         }
         Ok(())
     }
@@ -12561,8 +12599,8 @@ mod tests {
             saw_module_strtab: false,
             summary_type_ids: Vec::new(),
             summary_type_id_vtables: Vec::new(),
-            summary_type_id_vtable_index: FastHashMap::default(),
-            summary_type_id_index: FastHashMap::default(),
+            summary_type_id_vtable_index: TypeNameIndex::default(),
+            summary_type_id_index: TypeNameIndex::default(),
             function_attr_list_cache: FastHashMap::default(),
             i1: None,
             switch_range_values: 0,

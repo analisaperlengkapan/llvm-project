@@ -17,12 +17,17 @@ pub fn buffer_name(path: Option<&str>) -> &str {
     }
 }
 
+/// Renders what `reportFatalUsageError` prints before it ends the program.
+pub fn render_fatal_usage(error: &Error) -> String {
+    format!("LLVM ERROR: {}\n", error.message)
+}
+
 /// Renders a source error as `prog: file:line:col: error: message` followed
 /// by the source line and the caret line. `program` is `argv[0]` as given.
 /// The result ends with a newline.
 pub fn render_source_error(program: &str, buffer: &str, source: &str, error: &Error) -> String {
     if error.kind == ErrorKind::FatalUsage {
-        return format!("LLVM ERROR: {}\n", error.message);
+        return render_fatal_usage(error);
     }
     let mut out = String::new();
     if !program.is_empty() {

@@ -8,10 +8,13 @@
 
 use std::collections::HashSet;
 
-use llvm_rust_bitcode::{NUL_IN_ATTRIBUTE, read_bitcode, write_bitcode};
+use llvm_rust_bitcode::{
+    ANONYMOUS_FUNCTION, NO_VALUE_INFO, NUL_IN_ATTRIBUTE, read_bitcode, write_bitcode,
+};
 use llvm_rust_ir::{
     Module, parse_module, parse_module_without_debug_info_upgrade, print_module, verify_module,
 };
+use llvm_rust_support::{Error, ErrorKind};
 
 use crate::parallel::parse_in_parts;
 
@@ -113,6 +116,8 @@ pub fn roundtrip(data: &[u8]) {
     let bytes = match write_bitcode(&mut module) {
         // Divergence D-0030: bitcode ends such a string at its NUL.
         Err(error) if error.message.contains(NUL_IN_ATTRIBUTE) => return,
+        // C++ llvm-as ends the same way.
+        Err(error) if lacks_a_summary(&error) => return,
         bytes => bytes,
     };
     let mut first = read_back(bytes, "the parsed module");
@@ -120,7 +125,13 @@ pub fn roundtrip(data: &[u8]) {
         panic!("the module read back from bitcode does not verify: {errors:?}\n{text}");
     }
     let first_text = print_module(&first);
-    let second = read_back(write_bitcode(&mut first), "the module read back once");
+    let bytes = match write_bitcode(&mut first) {
+        // Reading bitcode gives every function an entry, with a summary or
+        // not: an index without entries is written once, in C++ too.
+        Err(error) if lacks_a_summary(&error) => return,
+        bytes => bytes,
+    };
+    let second = read_back(bytes, "the module read back once");
     let second_text = print_module(&second);
     assert!(
         second_text == first_text,
@@ -133,6 +144,13 @@ pub fn roundtrip(data: &[u8]) {
 fn parse(data: &[u8]) -> Option<Module> {
     let text = core::str::from_utf8(data).ok()?;
     parse_module(text).ok()
+}
+
+/// Whether writing bitcode stopped at a function that the module's summary
+/// does not cover, or at one without a name.
+fn lacks_a_summary(error: &Error) -> bool {
+    error.kind == ErrorKind::FatalUsage
+        && (error.message.ends_with(NO_VALUE_INFO) || error.message == ANONYMOUS_FUNCTION)
 }
 
 fn print_again(text: &str) -> String {

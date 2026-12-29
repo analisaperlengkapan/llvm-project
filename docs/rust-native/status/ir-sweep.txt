@@ -2,11 +2,11 @@
 # Every IR file in llvm/test that llvm-rs and C++ LLVM treat differently.
 # upstream b2a02fa0943d
 # 49437 files, and 193 on which C++ gives no answer
-# same: 46079 (93.2%)
-# text: 1842 (3.7%)
-# message: 753 (1.5%)
-# accepts: 178 (0.4%)
-# rejects: 585 (1.2%)
+# same: 46088 (93.2%)
+# text: 1846 (3.7%)
+# message: 747 (1.5%)
+# accepts: 177 (0.4%)
+# rejects: 579 (1.2%)
 # crash: 0 (0.0%)
 rejects Analysis/BasicAA/size-overflow.ll
 rejects Analysis/BasicAA/smaller-index-size-overflow.ll
@@ -161,10 +161,8 @@ text Assembler/pisa-intrinsics-attributes.ll
 text Assembler/pisa-intrinsics.ll
 rejects Assembler/pisa-kernel-calling-conv.ll
 message Assembler/prefalign-error2.ll
-message Assembler/summary-parsing-error.ll
 message Assembler/symbolic-addrspace.ll
 message Assembler/target-type-properties.ll
-message Assembler/thinlto-bad-summary-5.ll
 message Assembler/thinlto-bad-summary1.ll
 message Assembler/thinlto-bad-summary2.ll
 message Assembler/thinlto-bad-summary3.ll
@@ -174,7 +172,6 @@ rejects Assembler/thinlto-memprof-summary.ll
 rejects Assembler/thinlto-sectioninfo.ll
 message Assembler/thinlto-summary-escaped-names.ll
 rejects Assembler/thinlto-summary.ll
-message Assembler/thinlto-vtable-skip.ll
 text Assembler/thinlto-vtable-summary.ll
 message Assembler/unnamed-comdat.ll
 rejects Bindings/llvm-c/freeze.ll
@@ -2946,16 +2943,12 @@ rejects Transforms/LowerAtomic/atomic-load-store-elementwise.ll
 rejects Transforms/LowerConstantIntrinsics/constant-intrinsics.ll
 text Transforms/LowerConstantIntrinsics/objectsize_basic.ll
 rejects Transforms/LowerIFunc/lower-ifunc.ll
-rejects Transforms/LowerTypeTests/cfi-icall-alias.ll
-accepts Transforms/LowerTypeTests/cfi-jumptable-hotness-summary.ll
-rejects Transforms/LowerTypeTests/export-alias.ll
-message Transforms/LowerTypeTests/export-cross-dso-cfi.ll
-rejects Transforms/LowerTypeTests/export-icall.ll
-message Transforms/LowerTypeTests/export-rename-local.ll
-rejects Transforms/LowerTypeTests/export-symver.ll
-message Transforms/LowerTypeTests/function-arm-thumb.ll
+text Transforms/LowerTypeTests/cfi-icall-alias.ll
+text Transforms/LowerTypeTests/export-alias.ll
+text Transforms/LowerTypeTests/export-icall.ll
+text Transforms/LowerTypeTests/export-symver.ll
 message Transforms/LowerTypeTests/function-thumb-bti.ll
-rejects Transforms/LowerTypeTests/pr37625.ll
+text Transforms/LowerTypeTests/pr37625.ll
 rejects Transforms/LowerTypeTests/promoted-internal.ll
 rejects Transforms/MemCpyOpt/nonlocal-memcpy-memcpy.ll
 text Transforms/MemCpyOpt/preserve-tbaa.ll
@@ -3081,8 +3074,6 @@ message Transforms/Util/DeclareRuntimeLibcalls/long-double-module-flag.ll
 rejects Transforms/Util/strip-nonlinetable-debuginfo-irlayers.ll
 text Transforms/VectorCombine/binop-scalarize.ll
 text Transforms/VectorCombine/pr88796.ll
-text Transforms/WholeProgramDevirt/Inputs/devirt-bad-index.ll
-rejects Transforms/WholeProgramDevirt/Inputs/devirt-single-impl2-index.ll
 text Transforms/WholeProgramDevirt/devirt-single-impl2.ll
 message Verifier/2002-04-13-RetTypes.ll
 message Verifier/2007-12-21-InvokeParamAttrs.ll

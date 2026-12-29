@@ -1,6 +1,6 @@
 //! ThinLTO module summary read from bitcode.
 
-use llvm_rust_support::Symbol;
+use llvm_rust_support::{FastHashMap, Symbol};
 
 use crate::linkage::{Linkage, Visibility};
 use crate::names::encode_name_bytes;
@@ -69,6 +69,41 @@ pub struct ValueSummary {
     pub callsites: Vec<CallsiteInfo>,
 }
 
+impl ValueSummary {
+    /// The values that a per-module summary refers to, by GUID.
+    pub fn value_guids(&self) -> impl Iterator<Item = u64> + '_ {
+        let (vtable_funcs, aliasee) = match &self.kind {
+            SummaryKind::Function { .. } => (&[][..], None),
+            SummaryKind::Variable { vtable_funcs, .. } => (&vtable_funcs[..], None),
+            SummaryKind::Alias { aliasee } => (&[][..], *aliasee),
+        };
+        let calls = self.calls.iter().map(|call| call.guid);
+        calls
+            .chain(self.refs.iter().map(|to| to.guid))
+            .chain(vtable_funcs.iter().map(|&(guid, _)| guid))
+            .chain(aliasee)
+    }
+
+    /// The types that the summary names, by GUID.
+    pub fn type_guids(&self) -> impl Iterator<Item = u64> + '_ {
+        let calls = [
+            &self.type_test_assume_vcalls,
+            &self.type_checked_load_vcalls,
+        ];
+        let constant_calls = [
+            &self.type_test_assume_const_vcalls,
+            &self.type_checked_load_const_vcalls,
+        ];
+        let calls = calls.into_iter().flatten().map(|call| call.0);
+        let constant_calls = constant_calls.into_iter().flatten().map(|call| call.0);
+        self.type_tests
+            .iter()
+            .copied()
+            .chain(calls)
+            .chain(constant_calls)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AllocInfo {
     pub versions: Vec<u8>,
@@ -129,6 +164,38 @@ pub fn type_id_guid(name: &str) -> u64 {
     guid(&encode_name_bytes(name))
 }
 
+/// Finds the entry of a name among entries that each have a different one, by
+/// its GUID, which they hold already.
+#[derive(Clone, Debug, Default)]
+pub struct TypeNameIndex {
+    entries: FastHashMap<u64, usize>,
+}
+
+impl TypeNameIndex {
+    /// The entry whose name has `guid` and is the one that `is_name` accepts,
+    /// or `Err` after `new` was made the entry of that name. Names that share
+    /// a GUID take the next free keys.
+    pub fn find(
+        &mut self,
+        guid: u64,
+        new: usize,
+        is_name: impl Fn(usize) -> bool,
+    ) -> core::result::Result<usize, usize> {
+        use std::collections::hash_map::Entry;
+        let mut key = guid;
+        loop {
+            match self.entries.entry(key) {
+                Entry::Vacant(entry) => {
+                    entry.insert(new);
+                    return Err(new);
+                }
+                Entry::Occupied(entry) if is_name(*entry.get()) => return Ok(*entry.get()),
+                Entry::Occupied(_) => key = key.wrapping_add(1),
+            }
+        }
+    }
+}
+
 impl TypeIdSummary {
     /// Puts the resolutions in the order of C++'s maps: by offset, and by
     /// their arguments. Of two with one key, the last stays.
@@ -136,6 +203,26 @@ impl TypeIdSummary {
         self.wpd.reverse();
         self.wpd.sort_by_key(|wpd| wpd.offset);
         self.wpd.dedup_by_key(|wpd| wpd.offset);
+        self.sort_arguments();
+    }
+
+    /// [`Self::sort_resolutions`] for bitcode, where a resolution adds its
+    /// arguments to those that an earlier one for its offset has.
+    pub fn merge_resolutions(&mut self) {
+        self.wpd.sort_by_key(|wpd| wpd.offset);
+        self.wpd.dedup_by(|wpd, kept| {
+            let same = wpd.offset == kept.offset;
+            if same {
+                kept.kind = wpd.kind;
+                kept.single_impl_name = wpd.single_impl_name.take();
+                kept.by_arg.append(&mut wpd.by_arg);
+            }
+            same
+        });
+        self.sort_arguments();
+    }
+
+    fn sort_arguments(&mut self) {
         for wpd in &mut self.wpd {
             wpd.by_arg.reverse();
             wpd.by_arg.sort_by(|a, b| a.args.cmp(&b.args));

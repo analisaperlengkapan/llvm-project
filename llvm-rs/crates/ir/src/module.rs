@@ -677,6 +677,14 @@ impl ThreadLocal {
     }
 }
 
+/// What an alias stands for: see [`Module::aliasee_objects`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AliaseeObject {
+    Function(FuncId),
+    /// A variable or an ifunc.
+    Global(GlobalId),
+}
+
 /// A value whose use-list order is preserved in bitcode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UseListTarget {
@@ -7667,6 +7675,98 @@ impl Module {
         (function.is_declaration || name.starts_with("llvm.")).then(|| {
             crate::summary::global_guid(name, function.linkage, self.source_filename.as_deref())
         })
+    }
+
+    /// `GlobalValue::getGUIDOrFallback` for a global variable, alias or ifunc:
+    /// a definition without an attachment has the hash of its name, too.
+    pub fn global_guid(&self, id: GlobalId) -> u64 {
+        self.assigned_global_guid(id).unwrap_or_else(|| {
+            let global = &self.globals[id];
+            let name = self.name(global.name);
+            crate::summary::global_guid(name, global.linkage, self.source_filename.as_deref())
+        })
+    }
+
+    /// `GlobalValue::getGUIDOrFallback` for a function.
+    pub fn function_guid(&self, id: FuncId) -> u64 {
+        self.assigned_function_guid(id).unwrap_or_else(|| {
+            let function = &self.functions[id];
+            let name = self.name(function.name);
+            crate::summary::global_guid(name, function.linkage, self.source_filename.as_deref())
+        })
+    }
+
+    /// `GlobalAlias::getAliaseeObject` for each of `aliases`: the function,
+    /// variable or ifunc behind it, `None` if the aliasee names none or two. A
+    /// chain of aliases is followed once.
+    pub fn aliasee_objects(&self, aliases: &[GlobalId]) -> Vec<Option<AliaseeObject>> {
+        let mut known: FastHashMap<GlobalId, Option<AliaseeObject>> = FastHashMap::default();
+        let mut chain = Vec::new();
+        let mut objects = Vec::with_capacity(aliases.len());
+        for &alias in aliases {
+            let mut next = AliaseeObject::Global(alias);
+            let object = loop {
+                let AliaseeObject::Global(id) = next else {
+                    break Some(next);
+                };
+                if self.globals[id].kind != GlobalKind::Alias {
+                    break Some(next);
+                }
+                if let Some(&object) = known.get(&id) {
+                    break object;
+                }
+                // What a cycle of aliases finds.
+                known.insert(id, None);
+                chain.push(id);
+                match self.globals[id]
+                    .init
+                    .and_then(|init| self.base_object(init))
+                {
+                    Some(object) => next = object,
+                    None => break None,
+                }
+            };
+            for id in chain.drain(..) {
+                known.insert(id, object);
+            }
+            objects.push(object);
+        }
+        objects
+    }
+
+    /// findBaseObject of Globals.cpp, but for the aliases on the way.
+    fn base_object(&self, constant: ConstId) -> Option<AliaseeObject> {
+        let mut found = None;
+        let mut stack = vec![constant];
+        let mut visited: FastHashSet<ConstId> = FastHashSet::default();
+        while let Some(constant) = stack.pop() {
+            if !visited.insert(constant) {
+                continue;
+            }
+            let mut operand = |operand: &Operand| match operand.kind() {
+                OperandKind::Function(id) => Some(AliaseeObject::Function(id)),
+                OperandKind::Global(id) => Some(AliaseeObject::Global(id)),
+                OperandKind::Const(id) => {
+                    stack.push(id);
+                    None
+                }
+                _ => None,
+            };
+            let objects = match &self.constant(constant).kind {
+                ConstKind::Function(id) => [Some(AliaseeObject::Function(*id)), None],
+                ConstKind::Global(id) => [Some(AliaseeObject::Global(*id)), None],
+                ConstKind::Expr(ConstExpr::Cast { value, .. }) => [operand(value), None],
+                ConstKind::Expr(ConstExpr::Gep(gep)) => [operand(&gep.ptr), None],
+                ConstKind::Expr(ConstExpr::Binary { lhs, rhs, .. }) => [operand(lhs), operand(rhs)],
+                _ => [None, None],
+            };
+            for object in objects.into_iter().flatten() {
+                if found.replace(object).is_some() {
+                    return None;
+                }
+            }
+        }
+        found
     }
 
     /// Returns true when the global was written as an unnamed slot.

@@ -802,17 +802,13 @@ fn print_summary(module: &Module, out: &mut String, previous_blank: bool) {
         slots.entry(entry.guid).or_insert(next);
     }
 
-    let mut vtable_slots = FastHashMap::default();
     let mut vtables: Vec<_> = summary.type_id_vtables.iter().collect();
     vtables.sort_by(|a, b| a.name.cmp(&b.name));
     let vtable_base = summary.modules.len() as u32 + slots.len() as u32;
-    for (offset, vtable) in vtables.iter().enumerate() {
-        vtable_slots.insert(vtable.name.clone(), vtable_base + offset as u32);
-    }
 
     let mut type_ids: Vec<&TypeIdSummary> = summary.type_ids.iter().collect();
     type_ids.sort_by_key(|type_id| type_id.guid);
-    let type_id_base = vtable_base + vtable_slots.len() as u32;
+    let type_id_base = vtable_base + vtables.len() as u32;
     let mut type_slots = FastHashMap::default();
     for (offset, type_id) in type_ids.iter().enumerate() {
         type_slots.insert(type_id.guid, type_id_base + offset as u32);
@@ -856,8 +852,15 @@ fn print_summary(module: &Module, out: &mut String, previous_blank: bool) {
         index = end;
     }
 
-    for vtable in vtables {
-        let slot = vtable_slots.get(&vtable.name).copied().unwrap_or(0);
+    for type_id in &type_ids {
+        let slot = type_slots.get(&type_id.guid).copied().unwrap_or(0);
+        let _ = write!(out, "^{slot} = typeid: (name: ");
+        write_quoted_bytes(out, &encode_name_bytes(&type_id.name));
+        write_type_id_summary(out, type_id);
+        let _ = writeln!(out, ") ; guid = {}", type_id.guid);
+    }
+
+    for (slot, vtable) in (vtable_base..).zip(vtables) {
         let _ = write!(out, "^{slot} = typeidCompatibleVTable: (name: ");
         write_quoted_bytes(out, &encode_name_bytes(&vtable.name));
         out.push_str(", summary: (");
@@ -874,14 +877,6 @@ fn print_summary(module: &Module, out: &mut String, previous_blank: bool) {
             );
         }
         let _ = writeln!(out, ")) ; guid = {}", vtable.guid);
-    }
-
-    for type_id in &type_ids {
-        let slot = type_slots.get(&type_id.guid).copied().unwrap_or(0);
-        let _ = write!(out, "^{slot} = typeid: (name: ");
-        write_quoted_bytes(out, &encode_name_bytes(&type_id.name));
-        write_type_id_summary(out, type_id);
-        let _ = writeln!(out, ") ; guid = {}", type_id.guid);
     }
 
     let mut slot = type_id_base + type_slots.len() as u32;
