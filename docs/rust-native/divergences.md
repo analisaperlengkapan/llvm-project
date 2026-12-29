@@ -1032,6 +1032,18 @@ needs no test.
 - **Reason:** ADR-0010 exception 1.
 - **Upstream:** not reported yet. Found in the review of the older differences.
 
+## D-0054: constant vectors with very many lanes in all
+
+- **Input:** `llvm-as` on `@v = global <4294967295 x i8> splat (i8 1)`, or a module
+  that applies n constant operations to a vector of n lanes.
+- **C++** (oracle at upstream b2a02fa0943d): makes every lane of every result, so
+  its memory grows with the square of the input, or with a number in it.
+- **Rust:** the folds of one module make up to 2^25 lanes, not counting the first
+  256 of each vector. After that a `splat` in text is an error, `the vectors of
+  this module are too large`, and another expression stays as it is.
+- **Reason:** ADR-0010 exception 3.
+- **Upstream:** not reported yet. Found while porting `ConstantFold.cpp`.
+
 ## Closed
 
 None yet.

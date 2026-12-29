@@ -12,6 +12,7 @@ pub mod debug;
 mod debug_fields;
 mod dwarf_names;
 mod float;
+mod fold;
 pub mod function;
 pub mod inline_asm;
 pub mod inst;

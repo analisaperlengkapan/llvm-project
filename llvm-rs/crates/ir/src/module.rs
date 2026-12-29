@@ -990,8 +990,8 @@ pub struct Module {
     aggregate_keys: FastHashMap<AggregateKey, ConstId>,
     /// Strings by the hash of their type and bytes.
     string_keys: FastHashMap<u64, ConstId>,
-    /// Folded element-wise bitcasts of vectors, by source and target type.
-    vector_bitcasts: FastHashMap<(ConstId, TypeId), ConstId>,
+    /// What the folds of constant expressions remember.
+    pub(crate) folds: crate::fold::FoldState,
     last_constant: Option<(ConstantKey, ConstId)>,
     small_int32: Vec<Option<ConstId>>,
     pub named_types: Vec<TypeId>,
@@ -5227,8 +5227,6 @@ impl Module {
         }
     }
 
-    /// Replaces identity constant expressions with their operand. Old bitcode
-    /// carries these after pointer types are canonicalized.
     /// Rewrites every operand in `fid` that refers to local `old` so it refers
     /// to `new` instead.
     pub fn replace_local_uses(&mut self, fid: FuncId, old: LocalId, new: LocalId) {
@@ -5256,204 +5254,6 @@ impl Module {
                     *operand = Operand::local(operand.ty, new);
                 }
             });
-        }
-    }
-
-    pub fn fold_trivial_constants(&mut self) {
-        fn folds_to_zero(
-            constants: &ConstantPool,
-            root: ConstId,
-            visiting: &mut FastHashSet<ConstId>,
-            results: &mut FastHashMap<ConstId, bool>,
-        ) -> bool {
-            enum Frame {
-                Eval(ConstId),
-                Finish(ConstId),
-                GepSource(ConstId),
-                GepIndex(ConstId, usize),
-            }
-            let mut stack = vec![Frame::Eval(root)];
-            let mut values: Vec<bool> = Vec::new();
-            while let Some(frame) = stack.pop() {
-                match frame {
-                    Frame::Eval(id) => {
-                        if let Some(&value) = results.get(&id) {
-                            values.push(value);
-                            continue;
-                        }
-                        if !visiting.insert(id) {
-                            results.insert(id, false);
-                            values.push(false);
-                            continue;
-                        }
-                        match &constants[id].kind {
-                            ConstKind::Int(0) => {
-                                visiting.remove(&id);
-                                results.insert(id, true);
-                                values.push(true);
-                            }
-                            ConstKind::Expr(ConstExpr::Cast {
-                                op: CastOp::BitCast,
-                                value,
-                            }) => match value.kind() {
-                                OperandKind::Const(source) => {
-                                    stack.push(Frame::Finish(id));
-                                    stack.push(Frame::Eval(source));
-                                }
-                                _ => {
-                                    visiting.remove(&id);
-                                    results.insert(id, false);
-                                    values.push(false);
-                                }
-                            },
-                            ConstKind::Expr(ConstExpr::Gep(gep)) if gep.inrange.is_none() => {
-                                match operand_const_id(gep.ptr) {
-                                    Some(source) => {
-                                        stack.push(Frame::GepSource(id));
-                                        stack.push(Frame::Eval(source));
-                                    }
-                                    None => {
-                                        visiting.remove(&id);
-                                        results.insert(id, false);
-                                        values.push(false);
-                                    }
-                                }
-                            }
-                            _ => {
-                                visiting.remove(&id);
-                                results.insert(id, false);
-                                values.push(false);
-                            }
-                        }
-                    }
-                    Frame::Finish(id) => {
-                        let value = values.pop().unwrap_or(false);
-                        visiting.remove(&id);
-                        results.insert(id, value);
-                        values.push(value);
-                    }
-                    Frame::GepSource(id) => {
-                        if !values.pop().unwrap_or(false) {
-                            visiting.remove(&id);
-                            results.insert(id, false);
-                            values.push(false);
-                        } else {
-                            stack.push(Frame::GepIndex(id, 0));
-                        }
-                    }
-                    Frame::GepIndex(id, next) => {
-                        if !values.pop().unwrap_or(false) {
-                            visiting.remove(&id);
-                            results.insert(id, false);
-                            values.push(false);
-                            continue;
-                        }
-                        let ConstKind::Expr(ConstExpr::Gep(gep)) = &constants[id].kind else {
-                            visiting.remove(&id);
-                            results.insert(id, false);
-                            values.push(false);
-                            continue;
-                        };
-                        if next == gep.indices.len() {
-                            visiting.remove(&id);
-                            results.insert(id, true);
-                            values.push(true);
-                        } else if let Some(index) = operand_const_id(gep.indices[next].value) {
-                            stack.push(Frame::GepIndex(id, next + 1));
-                            stack.push(Frame::Eval(index));
-                        } else {
-                            visiting.remove(&id);
-                            results.insert(id, false);
-                            values.push(false);
-                        }
-                    }
-                }
-            }
-            values.pop().unwrap_or(false)
-        }
-
-        fn trivial_source(
-            constants: &ConstantPool,
-            id: ConstId,
-            zero_results: &mut FastHashMap<ConstId, bool>,
-        ) -> Option<ConstId> {
-            let source = match &constants[id].kind {
-                ConstKind::Expr(ConstExpr::Cast {
-                    op: CastOp::BitCast,
-                    value,
-                }) => match value.kind() {
-                    OperandKind::Const(source) => source,
-                    _ => return None,
-                },
-                ConstKind::Expr(ConstExpr::Gep(gep))
-                    if gep.inrange.is_none()
-                        && gep.indices.iter().all(|index| {
-                            operand_const_id(index.value).is_some_and(|index| {
-                                folds_to_zero(
-                                    constants,
-                                    index,
-                                    &mut FastHashSet::default(),
-                                    zero_results,
-                                )
-                            })
-                        }) =>
-                {
-                    match gep.ptr.kind() {
-                        OperandKind::Const(source) => source,
-                        _ => return None,
-                    }
-                }
-                _ => return None,
-            };
-            (source != id && constants[source].ty == constants[id].ty).then_some(source)
-        }
-
-        let ids: Vec<ConstId> = self.constants.iter().map(|(id, _)| id).collect();
-        let mut resolved: FastHashMap<ConstId, ConstId> = FastHashMap::default();
-        let mut zero_results: FastHashMap<ConstId, bool> = FastHashMap::default();
-        for id in ids {
-            if resolved.contains_key(&id) {
-                continue;
-            }
-            // Nearly every constant folds to nothing: settle those without a
-            // chain walk, which costs a set and a path apiece. A chain that
-            // reaches one later finds it the same way.
-            let Some(first) = trivial_source(&self.constants, id, &mut zero_results) else {
-                continue;
-            };
-            let mut path = vec![id];
-            let mut seen: FastHashSet<ConstId> = FastHashSet::default();
-            seen.insert(id);
-            let mut current = first;
-            let mut cycle = false;
-            loop {
-                if let Some(&target) = resolved.get(&current) {
-                    current = target;
-                    break;
-                }
-                if !seen.insert(current) {
-                    cycle = true;
-                    break;
-                }
-                match trivial_source(&self.constants, current, &mut zero_results) {
-                    Some(source) => {
-                        path.push(current);
-                        current = source;
-                    }
-                    None => break,
-                }
-            }
-            if cycle {
-                resolved.insert(id, current);
-                continue;
-            }
-            let kind = self.constants[current].kind.clone();
-            for entry in path {
-                if entry != current {
-                    self.constants[entry].kind = kind.clone();
-                }
-                resolved.insert(entry, current);
-            }
         }
     }
 
@@ -8261,647 +8061,6 @@ impl Module {
         id
     }
 
-    /// `ConstantFoldExtractElementInstruction` for a vector whose lanes are
-    /// known; one built by an expression stays.
-    fn fold_extract_element(
-        &mut self,
-        ty: TypeId,
-        vector: ConstId,
-        index: ConstId,
-    ) -> Option<ConstId> {
-        let kind = &self.constant(vector).kind;
-        let index = &self.constant(index).kind;
-        if matches!(kind, ConstKind::Poison)
-            || matches!(index, ConstKind::Undef | ConstKind::Poison)
-        {
-            return Some(self.const_poison(ty));
-        }
-        if matches!(kind, ConstKind::Undef) {
-            return Some(self.const_undef(ty));
-        }
-        let index = match *index {
-            ConstKind::Int(index) => index,
-            ConstKind::ZeroInitializer => 0,
-            _ => return None,
-        };
-        let Type::Vector { len, scalable, .. } = *self.types.get(self.constant(vector).ty) else {
-            return None;
-        };
-        if index >= u128::from(len) {
-            return (!scalable).then(|| self.const_poison(ty));
-        }
-        match kind {
-            ConstKind::Aggregate(elements) => elements.get(index as usize).copied(),
-            ConstKind::ZeroInitializer | ConstKind::Null => Some(self.const_null_value(ty)),
-            _ => None,
-        }
-    }
-
-    /// Whether `bitcast (bitcast (src to mid) to dst)` may become one
-    /// `bitcast (src to dst)`: case 18 of `CastInst::isEliminableCastPair`
-    /// without a data layout, as `foldConstantCastPair` calls it. A pointer
-    /// that goes through a byte to an integer or to another address space
-    /// keeps both casts.
-    fn bitcast_pair_folds(&self, src: TypeId, dst: TypeId) -> bool {
-        let scalar = |ty: TypeId| match self.types.get(ty) {
-            Type::Vector { elem, .. } => self.types.get(*elem),
-            other => other,
-        };
-        let (src, dst) = (scalar(src), scalar(dst));
-        match (src, dst) {
-            (Type::Pointer(src_as), Type::Pointer(dst_as)) => src_as == dst_as,
-            (Type::Pointer(_), _) | (_, Type::Pointer(_)) => {
-                matches!(src, Type::Byte(_)) || matches!(dst, Type::Byte(_))
-            }
-            _ => true,
-        }
-    }
-
-    fn fold_const_expr(&mut self, ty: TypeId, expr: &ConstExpr) -> Option<ConstId> {
-        match expr {
-            ConstExpr::Binary {
-                op,
-                lhs,
-                rhs,
-                flags: 0,
-            } => {
-                let lhs = operand_const_id(*lhs)?;
-                let rhs = operand_const_id(*rhs)?;
-                let lhs_kind = self.constant(lhs).kind.clone();
-                let rhs_kind = self.constant(rhs).kind.clone();
-                if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Or | BinOp::Xor)
-                    && matches!(rhs_kind, ConstKind::Int(0))
-                {
-                    return Some(lhs);
-                }
-                if *op == BinOp::Mul && matches!(rhs_kind, ConstKind::Int(1)) {
-                    return Some(lhs);
-                }
-                let bits = self.types.get(ty).int_bits()?;
-                if bits == 0 || bits > 128 {
-                    return None;
-                }
-                let mask = int_mask(bits);
-                let lv = match lhs_kind {
-                    ConstKind::Int(value) => value & mask,
-                    _ => return None,
-                };
-                let rv = match rhs_kind {
-                    ConstKind::Int(value) => value & mask,
-                    _ => return None,
-                };
-                if *op == BinOp::And && rv == mask {
-                    return Some(lhs);
-                }
-                let value = match op {
-                    BinOp::Add => lv.wrapping_add(rv),
-                    BinOp::Sub => lv.wrapping_sub(rv),
-                    BinOp::Mul => lv.wrapping_mul(rv),
-                    BinOp::And => lv & rv,
-                    BinOp::Or => lv | rv,
-                    BinOp::Xor => lv ^ rv,
-                    BinOp::Shl | BinOp::LShr | BinOp::AShr => {
-                        if rv >= u128::from(bits) {
-                            return None;
-                        }
-                        let shift = rv as u32;
-                        match op {
-                            BinOp::Shl => lv << shift,
-                            BinOp::LShr => lv >> shift,
-                            _ => (sign_extend(lv, bits) >> shift) as u128,
-                        }
-                    }
-                    BinOp::UDiv | BinOp::URem => {
-                        if rv == 0 {
-                            return None;
-                        }
-                        if *op == BinOp::UDiv { lv / rv } else { lv % rv }
-                    }
-                    BinOp::SDiv | BinOp::SRem => {
-                        if rv == 0 {
-                            return None;
-                        }
-                        let left = sign_extend(lv, bits);
-                        let right = sign_extend(rv, bits);
-                        if *op == BinOp::SDiv {
-                            left.checked_div(right)? as u128
-                        } else {
-                            left.checked_rem(right)? as u128
-                        }
-                    }
-                    _ => return None,
-                };
-                Some(self.const_int(ty, value & mask))
-            }
-            ConstExpr::Cast { op, value } => {
-                let value = operand_const_id(*value)?;
-                if matches!(op, CastOp::BitCast) && self.constant(value).ty == ty {
-                    return Some(value);
-                }
-                // ConstantFoldCastInstruction, before any opcode: poison
-                // stays poison, undef stays undef (zero for the extensions
-                // and integer conversions), and a null value casts to the
-                // null value of the target, except through addrspacecast.
-                // The parser builds an all-zero aggregate as
-                // `zeroinitializer`, so one look at the kind is enough.
-                match self.constant(value).kind {
-                    ConstKind::Poison => return Some(self.const_poison(ty)),
-                    ConstKind::Undef => {
-                        return Some(
-                            if matches!(
-                                op,
-                                CastOp::ZExt | CastOp::SExt | CastOp::UIToFP | CastOp::SIToFP
-                            ) {
-                                self.const_null_value(ty)
-                            } else {
-                                self.const_undef(ty)
-                            },
-                        );
-                    }
-                    ConstKind::Int(0)
-                    | ConstKind::Float(0)
-                    | ConstKind::Float128(0)
-                    | ConstKind::Null
-                    | ConstKind::ZeroInitializer
-                        if *op != CastOp::AddrSpaceCast =>
-                    {
-                        return Some(self.const_null_value(ty));
-                    }
-                    _ => {}
-                }
-                // Look at the kind, do not copy it: a vector has many elements,
-                // and a chain of casts meets it at every level.
-                let int = match self.constant(value).kind {
-                    ConstKind::Int(value) => Some(value),
-                    _ => None,
-                };
-                match op {
-                    CastOp::Trunc | CastOp::ZExt => {
-                        let bits = self.types.get(ty).int_bits()?;
-                        if bits == 0 || bits > 128 {
-                            return None;
-                        }
-                        let value = int?;
-                        Some(self.const_int(ty, value & int_mask(bits)))
-                    }
-                    CastOp::SExt => {
-                        let bits = self.types.get(ty).int_bits()?;
-                        let source_bits = self.types.get(self.constant(value).ty).int_bits()?;
-                        if bits == 0 || bits > 128 || source_bits == 0 || source_bits > 128 {
-                            return None;
-                        }
-                        let value = int?;
-                        Some(self.const_int(
-                            ty,
-                            (sign_extend(value & int_mask(source_bits), source_bits) as u128)
-                                & int_mask(bits),
-                        ))
-                    }
-                    CastOp::IntToPtr if int == Some(0) => Some(self.const_null(ty)),
-                    CastOp::PtrToInt if matches!(self.constant(value).kind, ConstKind::Null) => {
-                        Some(self.const_int(ty, 0))
-                    }
-                    CastOp::BitCast => {
-                        if let ConstKind::Expr(ConstExpr::Cast {
-                            op: CastOp::BitCast,
-                            value: inner,
-                        }) = self.constant(value).kind
-                            && let Some(inner_id) = operand_const_id(inner)
-                            && self.bitcast_pair_folds(self.constant(inner_id).ty, ty)
-                            // Case 18 also allows a pointer to a pointer
-                            // vector of several lanes, which castIsValid
-                            // rejects; LLVM then fails an assertion in
-                            // ConstantExpr::getCast. Keep the pair instead:
-                            // divergence D-0001 (docs/rust-native/divergences.md).
-                            && crate::verify::cast_is_valid(
-                                self,
-                                CastOp::BitCast,
-                                self.constant(inner_id).ty,
-                                ty,
-                            )
-                        {
-                            if self.constant(inner_id).ty == ty {
-                                return Some(inner_id);
-                            }
-                            return Some(self.add_constant(Constant::new(
-                                ty,
-                                ConstKind::Expr(ConstExpr::Cast {
-                                    op: CastOp::BitCast,
-                                    value: inner,
-                                }),
-                            )));
-                        }
-                        self.fold_bitcast_value(ty, value)
-                    }
-                    _ => None,
-                }
-            }
-            ConstExpr::ShuffleVector { lhs, rhs, mask } => {
-                let lhs_id = operand_const_id(*lhs)?;
-                let rhs_id = operand_const_id(*rhs)?;
-                let mask_id = operand_const_id(*mask)?;
-                let Type::Vector {
-                    len: dest_len,
-                    scalable,
-                    ..
-                } = *self.types.get(ty)
-                else {
-                    return None;
-                };
-                if scalable {
-                    return None;
-                }
-                let lhs_ty = self.constant(lhs_id).ty;
-                let rhs_ty = self.constant(rhs_id).ty;
-                let Type::Vector { len: lhs_len, .. } = *self.types.get(lhs_ty) else {
-                    return None;
-                };
-                let Type::Vector { len: rhs_len, .. } = *self.types.get(rhs_ty) else {
-                    return None;
-                };
-                let mask_kind = self.constant(mask_id).kind.clone();
-                let mask_indices: Vec<Option<u128>> = match mask_kind {
-                    ConstKind::Aggregate(elements) => {
-                        let mut indices = Vec::with_capacity(elements.len());
-                        for element in elements {
-                            match self.constant(element).kind {
-                                ConstKind::Int(value) => indices.push(Some(value)),
-                                ConstKind::Undef | ConstKind::Poison => indices.push(None),
-                                _ => return None,
-                            }
-                        }
-                        indices
-                    }
-                    ConstKind::ZeroInitializer => vec![Some(0); dest_len as usize],
-                    ConstKind::Undef => return Some(self.const_undef(ty)),
-                    ConstKind::Poison => return Some(self.const_poison(ty)),
-                    _ => return None,
-                };
-                if mask_indices.len() != dest_len as usize {
-                    return None;
-                }
-                let dest_elem = self.types.vector_element(ty)?;
-                let index_ty = self.types.int(32);
-                let mut elements = Vec::with_capacity(dest_len as usize);
-                for index in mask_indices {
-                    let Some(index) = index else {
-                        elements.push(self.const_undef(dest_elem));
-                        continue;
-                    };
-                    let (source, source_index) = if index < u128::from(lhs_len) {
-                        (lhs_id, index)
-                    } else if index < u128::from(lhs_len) + u128::from(rhs_len) {
-                        (rhs_id, index - u128::from(lhs_len))
-                    } else {
-                        elements.push(self.const_poison(dest_elem));
-                        continue;
-                    };
-                    let source_ty = self.constant(source).ty;
-                    let source_kind = self.constant(source).kind.clone();
-                    match source_kind {
-                        ConstKind::Aggregate(values) => {
-                            if let Some(value) = values.get(source_index as usize) {
-                                elements.push(*value);
-                            } else {
-                                elements.push(self.const_poison(dest_elem));
-                            }
-                        }
-                        ConstKind::Undef => elements.push(self.const_undef(dest_elem)),
-                        ConstKind::Poison => elements.push(self.const_poison(dest_elem)),
-                        _ => {
-                            let index_const = self.const_int(index_ty, source_index);
-                            let expr = ConstExpr::ExtractElement {
-                                vector: Operand::constant(source_ty, source),
-                                index: Operand::constant(index_ty, index_const),
-                            };
-                            elements.push(
-                                self.add_constant(Constant::new(dest_elem, ConstKind::Expr(expr))),
-                            );
-                        }
-                    }
-                }
-                Some(self.const_aggregate(ty, elements))
-            }
-            ConstExpr::ExtractElement { vector, index } => {
-                let vector = operand_const_id(*vector)?;
-                let index = operand_const_id(*index)?;
-                self.fold_extract_element(ty, vector, index)
-            }
-            ConstExpr::Gep(gep) => {
-                let base = operand_const_id(gep.ptr)?;
-                if gep.inrange.is_none()
-                    && gep.indices.iter().all(|index| {
-                        operand_const_id(index.value).is_some_and(|index| {
-                            matches!(self.constant(index).kind, ConstKind::Int(0))
-                        })
-                    })
-                {
-                    return Some(base);
-                }
-                match self.constant(base).kind {
-                    ConstKind::Undef => Some(self.const_undef(ty)),
-                    ConstKind::Poison => Some(self.const_poison(ty)),
-                    ConstKind::Null | ConstKind::ZeroInitializer
-                        if gep.inrange.is_none()
-                            && gep.indices.iter().all(|index| {
-                                operand_const_id(index.value).is_some_and(|id| {
-                                    matches!(self.constant(id).kind, ConstKind::Int(0))
-                                        || is_zero_aggregate(self, id)
-                                })
-                            }) =>
-                    {
-                        Some(self.const_null(ty))
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
-    }
-
-    /// The scalar class and vector shape a bitcast sees in `ty`.
-    fn bitcast_shape(&self, ty: TypeId) -> (BitcastScalar, Option<(u32, bool)>) {
-        let (scalar, shape) = match self.types.get(ty) {
-            Type::Vector {
-                elem,
-                len,
-                scalable,
-            } => (*elem, Some((*len, *scalable))),
-            _ => (ty, None),
-        };
-        let class = match self.types.get(scalar) {
-            Type::Int(bits) => BitcastScalar::Int(*bits),
-            Type::Byte(bits) => BitcastScalar::Byte(*bits),
-            Type::Float(kind) => BitcastScalar::Float(*kind),
-            Type::Pointer(_) => BitcastScalar::Pointer,
-            _ => BitcastScalar::Other,
-        };
-        (class, shape)
-    }
-
-    /// The bits of an integer, byte or floating-point constant, or of the
-    /// one element of a splat of floating-point or byte values (LLVM keeps
-    /// those as ConstantFP and ConstantByte vectors, integer splats as data
-    /// vectors).
-    fn bitcast_source_bits(&self, value: ConstId, splat: bool) -> Option<u128> {
-        let element = if splat {
-            let ConstKind::Aggregate(elements) = &self.constant(value).kind else {
-                return None;
-            };
-            let first = *elements.first()?;
-            if elements.iter().any(|element| *element != first) {
-                return None;
-            }
-            first
-        } else {
-            value
-        };
-        match self.constant(element).kind {
-            ConstKind::Int(bits) | ConstKind::Float128(bits) => Some(bits),
-            ConstKind::Float(bits) => Some(u128::from(bits)),
-            _ => None,
-        }
-    }
-
-    /// A constant of scalar type `ty` (integer, byte or floating point) with
-    /// these bits.
-    fn bitcast_scalar_of_bits(&mut self, ty: TypeId, bits: u128) -> Option<ConstId> {
-        match *self.types.get(ty) {
-            Type::Int(width) | Type::Byte(width) => {
-                Some(self.const_int(ty, bits & int_mask(width)))
-            }
-            Type::Float(kind @ (FloatKind::X86Fp80 | FloatKind::Fp128 | FloatKind::PpcFp128)) => {
-                Some(self.const_float128(ty, bits & int_mask(kind.bits())))
-            }
-            Type::Float(kind) => {
-                Some(self.const_float_bits(ty, (bits & int_mask(kind.bits())) as u64))
-            }
-            _ => None,
-        }
-    }
-
-    /// Whether `value` is all ones (`isAllOnesValue`): an integer, byte or
-    /// floating-point value with every bit set, or a vector of them.
-    fn bitcast_all_ones(&self, value: ConstId) -> bool {
-        let constant = self.constant(value);
-        // No value above 128 bits is all ones: it does not fit its kind.
-        let width = |ty: TypeId| match self.types.get(ty) {
-            Type::Int(bits) | Type::Byte(bits) => (*bits <= 128).then_some(*bits),
-            Type::Float(kind) => Some(kind.bits()),
-            _ => None,
-        };
-        match &constant.kind {
-            ConstKind::Int(bits) | ConstKind::Float128(bits) => {
-                width(constant.ty).is_some_and(|width| *bits & int_mask(width) == int_mask(width))
-            }
-            ConstKind::Float(bits) => width(constant.ty)
-                .is_some_and(|width| u128::from(*bits) & int_mask(width) == int_mask(width)),
-            ConstKind::Aggregate(elements) => {
-                matches!(self.types.get(constant.ty), Type::Vector { .. })
-                    && elements.first().is_some_and(|first| {
-                        elements.iter().all(|element| element == first)
-                            && self.bitcast_all_ones(*first)
-                    })
-            }
-            _ => false,
-        }
-    }
-
-    /// `getAllOnesValue` for an integer, byte or floating-point type or a
-    /// fixed vector of one. None above 128 bits, the widest value a
-    /// constant holds: the expression stays, and C++ folds it.
-    fn bitcast_all_ones_value(&mut self, ty: TypeId) -> Option<ConstId> {
-        let (scalar, _) = self.bitcast_shape(ty);
-        if matches!(scalar, BitcastScalar::Int(bits) | BitcastScalar::Byte(bits) if bits > 128) {
-            return None;
-        }
-        match *self.types.get(ty) {
-            Type::Vector {
-                elem,
-                len,
-                scalable: false,
-            } => {
-                let element = self.bitcast_scalar_of_bits(elem, u128::MAX)?;
-                Some(self.const_aggregate(ty, vec![element; len as usize]))
-            }
-            _ => self.bitcast_scalar_of_bits(ty, u128::MAX),
-        }
-    }
-
-    /// One element of an element-wise vector bitcast, as
-    /// foldMaybeUndesirableCast folds it: poison, undef and null first.
-    fn fold_bitcast_element(&mut self, ty: TypeId, value: ConstId) -> Option<ConstId> {
-        match self.constant(value).kind {
-            ConstKind::Poison => Some(self.const_poison(ty)),
-            ConstKind::Undef => Some(self.const_undef(ty)),
-            ConstKind::Int(0)
-            | ConstKind::Float(0)
-            | ConstKind::Float128(0)
-            | ConstKind::Null
-            | ConstKind::ZeroInitializer => Some(self.const_null_value(ty)),
-            _ => self.fold_bitcast_value(ty, value),
-        }
-    }
-
-    /// ConstantFoldCastInstruction for a bitcast, after poison, undef, null
-    /// values and casts of casts: vectors of the same element count cast
-    /// element by element, then FoldBitCast. None keeps the expression; an
-    /// element that does not fold keeps the whole vector's expression,
-    /// where LLVM builds a vector of expressions.
-    fn fold_bitcast_value(&mut self, ty: TypeId, value: ConstId) -> Option<ConstId> {
-        let source_ty = self.constant(value).ty;
-        if source_ty == ty {
-            return Some(value);
-        }
-        let (source, source_shape) = self.bitcast_shape(source_ty);
-        let (target, target_shape) = self.bitcast_shape(ty);
-        if let (Some(source_shape), Some(target_shape)) = (source_shape, target_shape)
-            && source_shape == target_shape
-        {
-            let (len, scalable) = target_shape;
-            let Type::Vector { elem, .. } = *self.types.get(ty) else {
-                return None;
-            };
-            if scalable {
-                return None;
-            }
-            let ConstKind::Aggregate(elements) = &self.constant(value).kind else {
-                return None;
-            };
-            if elements.len() != len as usize {
-                return None;
-            }
-            // Casts back and forth between two types meet the same two
-            // vectors again: without this, n casts of n lanes cost n * n.
-            if let Some(&folded) = self.vector_bitcasts.get(&(value, ty)) {
-                return Some(folded);
-            }
-            let elements = elements.clone();
-            let mut folded = Vec::with_capacity(elements.len());
-            let mut last: Option<(ConstId, ConstId)> = None;
-            for element in elements {
-                let result = match last {
-                    Some((from, to)) if from == element => to,
-                    _ => self.fold_bitcast_element(elem, element)?,
-                };
-                last = Some((element, result));
-                folded.push(result);
-            }
-            let folded = self.const_aggregate(ty, folded);
-            self.vector_bitcasts.insert((value, ty), folded);
-            return Some(folded);
-        }
-        // FoldBitCast.
-        if target != BitcastScalar::Pointer && self.bitcast_all_ones(value) {
-            return self.bitcast_all_ones_value(ty);
-        }
-        // A scalar cast to a vector becomes a cast of a one-element vector,
-        // which folds when the target has one element too.
-        let to_vector = |module: &mut Self| -> Option<ConstId> {
-            let one = module.types.intern(Type::Vector {
-                elem: source_ty,
-                len: 1,
-                scalable: false,
-            });
-            let vector = module.const_aggregate(one, vec![value]);
-            Some(module.add_constant(Constant::new(
-                ty,
-                ConstKind::Expr(ConstExpr::Cast {
-                    op: CastOp::BitCast,
-                    value: Operand::constant(one, vector),
-                }),
-            )))
-        };
-        let same_width = |width: u32, scalar: BitcastScalar| match scalar {
-            BitcastScalar::Int(bits) | BitcastScalar::Byte(bits) => bits == width,
-            BitcastScalar::Float(kind) => kind.bits() == width,
-            _ => false,
-        };
-        let target_scalar = target_shape.is_none();
-        // FoldBitCast reads ConstantInt, ConstantByte and ConstantFP values
-        // (and splats of the last two); anything else, an expression above
-        // all, stays as it is.
-        let bits = self.bitcast_source_bits(value, source_shape.is_some())?;
-        match source {
-            // ConstantInt: integer splats are data vectors, so only a scalar.
-            BitcastScalar::Int(width) if source_shape.is_none() => {
-                if !target_scalar {
-                    return to_vector(self);
-                }
-                let fits = match target {
-                    BitcastScalar::Byte(bits) => bits == width,
-                    BitcastScalar::Float(kind) => {
-                        kind != FloatKind::PpcFp128 && kind.bits() == width
-                    }
-                    _ => false,
-                };
-                if fits {
-                    self.bitcast_scalar_of_bits(ty, bits)
-                } else {
-                    None
-                }
-            }
-            BitcastScalar::Byte(width) => {
-                if source_shape.is_none() && !target_scalar {
-                    return to_vector(self);
-                }
-                let fits = match target {
-                    BitcastScalar::Int(bits) => bits == width,
-                    BitcastScalar::Float(kind) => {
-                        kind != FloatKind::PpcFp128 && kind.bits() == width
-                    }
-                    _ => false,
-                };
-                // Only a scalar target is left: a vector of the same width
-                // has the same element count, cast above.
-                if fits && target_scalar {
-                    self.bitcast_scalar_of_bits(ty, bits)
-                } else {
-                    None
-                }
-            }
-            BitcastScalar::Float(kind) => {
-                if source_shape.is_none()
-                    && target_scalar
-                    && matches!(target, BitcastScalar::Float(_))
-                {
-                    // Half and bfloat share a width, and so do fp128 and
-                    // ppc_fp128. llvm-rs keeps a ppc_fp128's two doubles in
-                    // the other order from its APInt, so they swap halves.
-                    let BitcastScalar::Float(target_kind) = target else {
-                        return None;
-                    };
-                    let mut bits = bits;
-                    if kind == FloatKind::PpcFp128 {
-                        bits = bits.rotate_left(64);
-                    }
-                    if target_kind == FloatKind::PpcFp128 {
-                        bits = bits.rotate_left(64);
-                    }
-                    return self.bitcast_scalar_of_bits(ty, bits);
-                }
-                if source_shape.is_none() && !target_scalar {
-                    return to_vector(self);
-                }
-                // C++ keeps a scalar ppc_fp128 as it is (`isPPC_FP128Ty` is
-                // false for a vector of one).
-                let mut bits = bits;
-                if kind == FloatKind::PpcFp128 {
-                    source_shape?;
-                    bits = bits.rotate_left(64);
-                }
-                let fits = matches!(target, BitcastScalar::Int(_) | BitcastScalar::Byte(_))
-                    && same_width(kind.bits(), target);
-                if fits && target_scalar {
-                    self.bitcast_scalar_of_bits(ty, bits)
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    }
-
     /// Reserves a constant slot without uniquing it.
     ///
     /// Bitcode reader uses this for function-local constants: they can refer to
@@ -9322,7 +8481,6 @@ mod tests {
             });
             id = module.add_constant(Constant::new(ty, kind));
         }
-        module.fold_trivial_constants();
         assert_eq!(module.constant(id).kind, ConstKind::Int(0));
     }
 
@@ -9354,7 +8512,6 @@ mod tests {
                 }],
             }))),
         ));
-        module.fold_trivial_constants();
         assert_eq!(module.constant(gep).kind, ConstKind::Null);
     }
 
@@ -9781,7 +8938,6 @@ mod tests {
                 value: Operand::constant(i32_ty, zero),
             }),
         );
-        module.fold_trivial_constants();
         assert!(
             matches!(module.constants[gep].kind, ConstKind::Global(id) if id == global),
             "{:?}",
@@ -9825,7 +8981,6 @@ mod tests {
             ));
         }
         module.constants[index] = module.constants[current].clone();
-        module.fold_trivial_constants();
         assert!(
             matches!(module.constants[gep].kind, ConstKind::Global(id) if id == global),
             "{:?}",
@@ -10577,8 +9732,8 @@ fn int_flags_from_const(op: BinOp, flags: u32) -> IntFlags {
 /// the types of such a cycle reach the same types, so they get one answer,
 /// from Tarjan's strongly connected components. The walk keeps its own
 /// stack, as types nest without limit.
-#[derive(Debug, Default)]
-struct ScalableTypes {
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ScalableTypes {
     /// Per type: `UNSEEN`, `NO`, `YES`, or while the walk has it open, its
     /// preorder number.
     state: Vec<u32>,
@@ -10593,7 +9748,7 @@ impl ScalableTypes {
     const NO: u32 = u32::MAX;
     const YES: u32 = u32::MAX - 1;
 
-    fn contains(&mut self, types: &TypeTable, root: TypeId) -> bool {
+    pub(crate) fn contains(&mut self, types: &TypeTable, root: TypeId) -> bool {
         if self.state.len() < types.len() {
             self.state.resize(types.len(), Self::UNSEEN);
         }
@@ -10658,7 +9813,7 @@ impl ScalableTypes {
     }
 }
 
-fn is_removed_const_expr(expr: &ConstExpr) -> bool {
+pub(crate) fn is_removed_const_expr(expr: &ConstExpr) -> bool {
     match expr {
         ConstExpr::Cmp { .. } | ConstExpr::Select { .. } | ConstExpr::Unary { op: 0, .. } => true,
         ConstExpr::Binary { op, .. } => !is_supported_binop(*op),
@@ -10671,7 +9826,7 @@ fn is_supported_binop(op: BinOp) -> bool {
     matches!(op, BinOp::Add | BinOp::Sub | BinOp::Xor)
 }
 
-fn is_supported_cast_op(op: CastOp) -> bool {
+pub(crate) fn is_supported_cast_op(op: CastOp) -> bool {
     matches!(
         op,
         CastOp::Trunc
@@ -11550,42 +10705,11 @@ pub(crate) fn operand_const_id(operand: Operand) -> Option<ConstId> {
     }
 }
 
-/// What a bitcast sees in a type's scalar.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BitcastScalar {
-    Int(u32),
-    Byte(u32),
-    Float(FloatKind),
-    Pointer,
-    Other,
-}
-
-fn int_mask(bits: u32) -> u128 {
+pub(crate) fn int_mask(bits: u32) -> u128 {
     if bits >= 128 {
         u128::MAX
     } else {
         (1u128 << bits) - 1
-    }
-}
-
-fn sign_extend(value: u128, bits: u32) -> i128 {
-    if bits == 0 {
-        return 0;
-    }
-    if bits >= 128 {
-        return value as i128;
-    }
-    let shift = 128 - bits;
-    ((value << shift) as i128) >> shift
-}
-
-fn is_zero_aggregate(module: &Module, id: ConstId) -> bool {
-    match &module.constant(id).kind {
-        ConstKind::ZeroInitializer => true,
-        ConstKind::Aggregate(elements) => elements
-            .iter()
-            .all(|elem| matches!(module.constant(*elem).kind, ConstKind::Int(0))),
-        _ => false,
     }
 }
 
