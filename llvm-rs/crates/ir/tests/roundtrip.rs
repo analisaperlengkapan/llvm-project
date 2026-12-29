@@ -10798,3 +10798,91 @@ fn data_layouts_are_checked_like_data_layout_parse() {
         Some("unknown function pointer alignment type '\u{e9}'")
     );
 }
+
+/// Equal texts of an expression are parsed once. A bracket in a comment does
+/// not end the text: what follows it used to be lost.
+#[test]
+fn a_comment_does_not_end_an_expression() {
+    let source = "\
+define void @f(i32 %x) !dbg !5 {
+  #dbg_value(i32 %x, !8, !DIExpression(DW_OP_deref /* ) */), !9)
+  #dbg_value(i32 %x, !8, !DIExpression(DW_OP_deref /* ) */, DW_OP_stack_value), !9)
+  ret void, !dbg !9
+}
+!llvm.dbg.cu = !{!0}
+!llvm.module.flags = !{!3}
+!0 = distinct !DICompileUnit(language: DW_LANG_C, file: !1, emissionKind: FullDebug)
+!1 = !DIFile(filename: \"a.c\", directory: \"/\")
+!3 = !{i32 2, !\"Debug Info Version\", i32 3}
+!5 = distinct !DISubprogram(name: \"f\", scope: !1, file: !1, type: !6, unit: !0, spFlags: DISPFlagDefinition)
+!6 = !DISubroutineType(types: !{null})
+!7 = !DIBasicType(name: \"int\", size: 32, encoding: DW_ATE_signed)
+!8 = !DILocalVariable(name: \"x\", scope: !5, type: !7)
+!9 = !DILocation(line: 1, scope: !5)
+!n = !{!10, !11, !12}
+!10 = !{!DIExpression(/* ) */ DW_OP_deref), !DIExpression(/* ) */ DW_OP_plus_uconst, 8)}
+!11 = !{!DIExpression(/* ) */), !DIExpression(/* ) */ DW_OP_stack_value)}
+!12 = !{!DIExpression(DW_OP_deref ; )
+), !DIExpression(DW_OP_deref ; )
+, DW_OP_stack_value)}
+";
+    let printed = print_module(&parse_module(source).expect("parse"));
+    for part in [
+        ", !DIExpression(DW_OP_deref), !",
+        ", !DIExpression(DW_OP_deref, DW_OP_stack_value), !",
+        "!{!DIExpression(DW_OP_deref), !DIExpression(DW_OP_plus_uconst, 8)}",
+        "!{!DIExpression(), !DIExpression(DW_OP_stack_value)}",
+        "!{!DIExpression(DW_OP_deref), !DIExpression(DW_OP_deref, DW_OP_stack_value)}",
+    ] {
+        assert!(printed.contains(part), "{part}: {printed}");
+    }
+}
+
+/// Nodes are equal when what they refer to is, whichever way and in whichever
+/// order that was written, at any depth. LLVM has only one of them.
+#[test]
+fn equal_nodes_above_merged_nodes_are_one() {
+    let two_ways = "!1 = !{!DIExpression(DW_OP_deref /* a */)}\n!2 = !{!DIExpression(6)}\n";
+    let numbered =
+        "!1 = !{!3}\n!2 = !{!DIBasicType(name: \"a\")}\n!3 = !DIBasicType(name: \"a\")\n";
+    let pointers = "\
+!1 = !{!3}
+!2 = !{!4}
+!3 = !DIDerivedType(tag: DW_TAG_pointer_type, baseType: !5)
+!4 = !DIDerivedType(tag: DW_TAG_pointer_type, baseType: !6)
+!5 = !DIBasicType(name: \"a\")
+!6 = !DIBasicType(name: \"a\")
+";
+    let mut chain = String::new();
+    for (first, end) in [(1, "DW_OP_deref "), (2, "DW_OP_deref")] {
+        for link in (first..first + 40).step_by(4) {
+            chain += &format!(
+                "!{link} = !{{!{0}}}\n!{0} = !GenericDINode(tag: 3, operands: {{!{1}}})\n",
+                link + 2,
+                link + 4,
+            );
+        }
+        chain += &format!("!{} = !{{!DIExpression({end})}}\n", first + 40);
+    }
+    for source in [two_ways, numbered, pointers, &chain] {
+        let source = format!("!n = !{{!1, !2}}\n{source}");
+        let printed = print_module(&parse_module(&source).expect("parse"));
+        assert!(printed.contains("!n = !{!0, !0}\n"), "{source}{printed}");
+    }
+
+    // A distinct node is another one, and so is each node of two cycles.
+    for (source, roots) in [
+        (
+            "!1 = distinct !{!DIExpression( DW_OP_deref)}\n!2 = distinct !{!DIExpression(6)}\n",
+            "!n = !{!0, !1}\n",
+        ),
+        (
+            "!1 = !{!1, !DIExpression( DW_OP_deref)}\n!2 = !{!2, !DIExpression(6)}\n",
+            "!n = !{!0, !1}\n",
+        ),
+    ] {
+        let source = format!("!n = !{{!1, !2}}\n{source}");
+        let printed = print_module(&parse_module(&source).expect("parse"));
+        assert!(printed.contains(roots), "{source}{printed}");
+    }
+}

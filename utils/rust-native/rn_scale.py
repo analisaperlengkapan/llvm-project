@@ -1761,6 +1761,30 @@ def nested_metadata(n):
     )
 
 
+@shape(1000, rust_only=True)
+def metadata_above_merged_nodes(n):
+    """Two equal chains of N nodes that differ only in how the last expression
+    is written, and N equal pairs of tuples above equal types."""
+    s = ""
+    for first, end in ((0, "DW_OP_deref "), (n + 1, "DW_OP_deref")):
+        for k in range(first, first + n):
+            s += (
+                f"!{k} = !{{!{k + 1}}}\n" if (k - first) % 2
+                else f"!{k} = !GenericDINode(tag: 3, operands: {{!{k + 1}}})\n"
+            )
+        s += f"!{first + n} = !{{!DIExpression({end})}}\n"
+    pairs = range(2 * n + 2, 8 * n + 2, 3)
+    for k in pairs:
+        s += (
+            f"!{k} = !{{!{k + 1}}}\n"
+            f"!{k + 1} = !DIDerivedType(tag: DW_TAG_pointer_type, baseType: !{k + 2})\n"
+            f'!{k + 2} = !DIBasicType(name: "t{(k - pairs.start) // 6}")\n'
+        )
+    s += f"!named = !{{!0, !{n + 1}}}\n"
+    s += "!pairs = !{" + ", ".join(f"!{k}" for k in pairs) + "}\n"
+    return s
+
+
 @shape(4000, rust_only=True)
 def nested_constants(n):
     """N of each constant expression, each an operand of the next."""
