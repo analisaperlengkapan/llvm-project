@@ -2854,7 +2854,9 @@ impl<'m> DebugVerifier<'m> {
 /// ID, so `!dbg` first and kinds the module named after the fixed ones.
 /// Attachments are almost always in order already; only then is a copy
 /// sorted.
-fn by_kind(attachments: &[MetadataAttachment]) -> impl Iterator<Item = &MetadataAttachment> {
+pub(crate) fn by_kind(
+    attachments: &[MetadataAttachment],
+) -> impl Iterator<Item = &MetadataAttachment> {
     let sorted = attachments
         .windows(2)
         .all(|pair| metadata_kind_rank(&pair[0].kind) <= metadata_kind_rank(&pair[1].kind));

@@ -211,7 +211,16 @@ pub(crate) fn dump_texts(module: &Module, request: DumpRequest) -> DumpTexts {
                     };
                     write_type(&mut text, &module.types, function.local_type(local));
                     text.push_str(" %");
-                    write_local_name(&mut text, module, function, local);
+                    let unnamed = |local| {
+                        function.local_slot(local).is_none() && function.local_name(local).is_none()
+                    };
+                    if unnamed(local) {
+                        // The parameters of a declaration have no numbers.
+                        let number = (0..local).filter(|&before| unnamed(before)).count();
+                        write_u64(&mut text, number as u64);
+                    } else {
+                        write_local_name(&mut text, module, function, local);
+                    }
                     lines.push(text);
                 }
                 Dump::Function(func) => {

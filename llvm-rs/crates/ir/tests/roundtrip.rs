@@ -4367,18 +4367,21 @@ entry:
 #[test]
 fn numbered_metadata_call_argument_prints_as_reference() {
     let source = r#"
-declare void @g(metadata)
+declare void @llvm.unknown(metadata)
 
 !0 = !{i32 1}
 
 define void @f() {
 entry:
-  call void @g(metadata !0)
+  call void @llvm.unknown(metadata !0)
   ret void
 }
 "#;
     let printed = roundtrip(source);
-    assert!(printed.contains("call void @g(metadata !0)"), "{printed}");
+    assert!(
+        printed.contains("call void @llvm.unknown(metadata !0)"),
+        "{printed}"
+    );
 }
 
 #[test]

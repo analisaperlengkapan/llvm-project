@@ -2589,11 +2589,10 @@ lpad:
   resume { ptr, i32 } %lp
 }
 "#;
+    // No invoke that verifies takes metadata: this is for -disable-verify.
     let mut module = parse_module(source).expect("parse invoke metadata");
-    verify_module(&module).expect("verify invoke metadata");
     let bytes = write_bitcode(&mut module).expect("write invoke metadata");
     let read = read_bitcode(&bytes).expect("read invoke metadata");
-    verify_module(&read).expect("verify read invoke metadata");
     let printed = print_module(&read);
     assert!(printed.contains("metadata !\"tag\""), "{printed}");
 }

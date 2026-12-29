@@ -19,6 +19,7 @@ use crate::value::{Operand, OperandKind};
 use crate::verify_attrs::{
     AttrCheckCache, Call, ELEMENTTYPE, verify_call_attributes, verify_function_attributes,
 };
+use crate::verify_debug::by_kind;
 use crate::verify_intrinsics::verify_intrinsic_call;
 
 /// Verification error type.
@@ -315,6 +316,14 @@ fn verify_function_entry(
         checked,
         errors,
     );
+    // visitFunction ends at its first failed check, but it goes on after
+    // verifyFunctionMetadata.
+    let value_error = function_value_error(module, id, ret, &params);
+    if value_error.is_none() && !function.metadata().is_empty() {
+        errors.extend(function_metadata_error(module, function));
+        errors.extend(function_attachment_error(id, function));
+    }
+    errors.extend(value_error);
     if function.is_declaration {
         if function.comdat().is_some() {
             errors.push(Error::verify(format!(
@@ -337,6 +346,248 @@ fn verify_function_entry(
         )));
     }
     verify_function(module, id, function, ret, checked, errors);
+}
+
+/// The first of the types that only an intrinsic may take or return, and
+/// what to call it.
+#[inline]
+fn intrinsic_only_type(module: &Module, types: &[TypeId]) -> Option<(usize, &'static str)> {
+    types
+        .iter()
+        .enumerate()
+        .find_map(|(index, &ty)| match module.types.get(ty) {
+            Type::Metadata => Some((index, "metadata")),
+            // Type::isTokenLikeTy
+            Type::Token => Some((index, "token")),
+            Type::Target { name, .. } if **name == *"amdgpu.stridemark" => Some((index, "token")),
+            _ => None,
+        })
+}
+
+/// What only an intrinsic may take or return, in another function.
+fn function_value_error(
+    module: &Module,
+    id: FuncId,
+    ret: TypeId,
+    params: &[TypeId],
+) -> Option<VerifyError> {
+    let param = intrinsic_only_type(module, params);
+    // A function type does not return metadata.
+    if param.is_none() && intrinsic_only_type(module, &[ret]).is_none()
+        || module
+            .name(module.functions.get(id).name)
+            .starts_with("llvm.")
+    {
+        return None;
+    }
+    let (message, param) = match param {
+        Some((index, what)) => (
+            format!("Function takes {what} but isn't an intrinsic"),
+            Some(Dump::Param(id, index as LocalId)),
+        ),
+        None => (
+            "Function returns a token but isn't an intrinsic".to_string(),
+            None,
+        ),
+    };
+    let mut error = Error::verify(message);
+    let dumps: Vec<Dump> = param.into_iter().chain([Dump::Function(id)]).collect();
+    push_dumps(&mut error, &dumps);
+    Some(error)
+}
+
+/// What only a call of an intrinsic may pass or return, in another call.
+fn call_value_error(module: &Module, data: &CallData) -> Option<VerifyError> {
+    let Type::Function { ret, params, .. } = module.types.get(data.fn_ty) else {
+        return None;
+    };
+    let param = intrinsic_only_type(module, params);
+    if param.is_none() && intrinsic_only_type(module, &[*ret]).is_none() {
+        return None;
+    }
+    let callee = match data.callee.kind() {
+        OperandKind::Function(id) => module.functions.try_get(id),
+        _ => None,
+    };
+    if callee.is_some_and(|callee| module.name(callee.name).starts_with("llvm.")) {
+        return None;
+    }
+    if let Some((_, what)) = param {
+        return Some(Error::verify(format!(
+            "Function has {what} parameter but isn't an intrinsic"
+        )));
+    }
+    // A function of another type is not what C++ calls the called function.
+    callee
+        .is_none_or(|callee| callee.ty != data.fn_ty)
+        .then(|| {
+            without_dump(Error::verify(
+                "Return type cannot be token for indirect call!",
+            ))
+        })
+}
+
+/// `Verifier::verifyFunctionMetadata`: what the attachments of a function or
+/// a declaration must have in them.
+fn function_metadata_error(module: &Module, function: &Function) -> Option<VerifyError> {
+    by_kind(function.metadata()).find_map(|attachment| {
+        let (count, operands) = metadata_operand_prefix(module, attachment.node)?;
+        let message = match attachment.kind.as_str() {
+            "prof" => profile_error(module, count, &operands)?,
+            "kcfi_type" => kcfi_type_error(module, count, &operands)?,
+            "reqd_work_group_size" => work_group_error(module, count, &operands)?,
+            _ => return None,
+        };
+        let mut error = Error::verify(message);
+        // verifyUnknownProfileMetadata does not print the node for these.
+        if message != UNKNOWN_PROFILE_NAME && message != UNKNOWN_PROFILE_EMPTY {
+            push_dumps(&mut error, &[Dump::Metadata(attachment.node)]);
+        }
+        Some(error)
+    })
+}
+
+const UNKNOWN_PROFILE_NAME: &str =
+    "'unknown' !prof should have an additional operand of type string";
+const UNKNOWN_PROFILE_EMPTY: &str = "the 'unknown' !prof operand should not be an empty string";
+
+fn profile_error(
+    module: &Module,
+    count: usize,
+    operands: &[MetadataOperand; 3],
+) -> Option<&'static str> {
+    if count < 2 {
+        return Some("!prof annotations should have no less than 2 operands");
+    }
+    let name = metadata_string(module, &operands[0]);
+    if name == Some(b"unknown") {
+        if count != 2 {
+            return Some("'unknown' !prof should have a single additional operand");
+        }
+        return match metadata_string(module, &operands[1]) {
+            None => Some(UNKNOWN_PROFILE_NAME),
+            Some(b"") => Some(UNKNOWN_PROFILE_EMPTY),
+            Some(_) => None,
+        };
+    }
+    if matches!(operands[0], MetadataOperand::Null) {
+        return Some("first operand should not be null");
+    }
+    match name {
+        None => return Some("expected string with name of the !prof annotation"),
+        Some(b"function_entry_count") => {}
+        Some(_) => return Some("first operand should be 'function_entry_count'"),
+    }
+    if matches!(operands[1], MetadataOperand::Null) {
+        return Some("second operand should not be null");
+    }
+    metadata_constant(module, &operands[1])
+        .is_none()
+        .then_some("expected integer argument to function_entry_count")
+}
+
+fn kcfi_type_error(
+    module: &Module,
+    count: usize,
+    operands: &[MetadataOperand; 3],
+) -> Option<&'static str> {
+    if count != 1 {
+        return Some("!kcfi_type must have exactly one operand");
+    }
+    if matches!(operands[0], MetadataOperand::Null) {
+        return Some("!kcfi_type operand must not be null");
+    }
+    let Some((ty, value)) = metadata_constant(module, &operands[0]) else {
+        return Some("expected a constant operand for !kcfi_type");
+    };
+    match module.types.get(ty) {
+        Type::Int(bits) if matches!(module.constant(value).kind, ConstKind::Int(_)) => {
+            (*bits != 32).then_some("expected a 32-bit integer constant operand for !kcfi_type")
+        }
+        _ => Some("expected a constant integer operand for !kcfi_type"),
+    }
+}
+
+fn work_group_error(
+    module: &Module,
+    count: usize,
+    operands: &[MetadataOperand; 3],
+) -> Option<&'static str> {
+    if count != 3 {
+        return Some("reqd_work_group_size must have exactly three operands");
+    }
+    let mut product = 1u64;
+    for operand in operands {
+        let value = match metadata_constant(module, operand) {
+            Some((ty, value)) if matches!(module.types.get(ty), Type::Int(_)) => {
+                module.constant(value).kind.clone()
+            }
+            _ => ConstKind::Undef,
+        };
+        let ConstKind::Int(value) = value else {
+            return Some("reqd_work_group_size operands must be integer constants");
+        };
+        let Ok(size) = u64::try_from(value) else {
+            return Some("reqd_work_group_size operands must fit in 64 bits");
+        };
+        match product.checked_mul(size) {
+            Some(next) => product = next,
+            None => return Some("reqd_work_group_size product must fit in 64 bits"),
+        }
+    }
+    None
+}
+
+/// The text of an `MDString`.
+fn metadata_string<'a>(module: &'a Module, operand: &MetadataOperand) -> Option<&'a [u8]> {
+    match operand {
+        MetadataOperand::Inline(id) | MetadataOperand::Node(id) => match module.metadata(*id) {
+            Metadata::String(text) => Some(text.as_ref()),
+            _ => None,
+        },
+        MetadataOperand::Null => None,
+    }
+}
+
+/// The type and the value of a `ConstantAsMetadata`.
+fn metadata_constant(module: &Module, operand: &MetadataOperand) -> Option<(TypeId, ConstId)> {
+    match operand {
+        MetadataOperand::Inline(id) | MetadataOperand::Node(id) => match module.metadata(*id) {
+            Metadata::Value { ty, value } => Some((*ty, *value)),
+            _ => None,
+        },
+        MetadataOperand::Null => None,
+    }
+}
+
+/// The attachments that a function may not have, or only one of. `!dbg` is
+/// checked with the debug info.
+fn function_attachment_error(id: FuncId, function: &Function) -> Option<VerifyError> {
+    let mut attachments = by_kind(function.metadata());
+    if function.is_declaration {
+        return attachments
+            .any(|attachment| attachment.kind == "prof")
+            .then(|| {
+                let mut error =
+                    Error::verify("function declaration may not have a !prof attachment");
+                push_dumps(&mut error, &[Dump::Function(id)]);
+                error
+            });
+    }
+    let mut before = "";
+    let second = attachments.find(|attachment| {
+        let kind = attachment.kind.as_str();
+        std::mem::replace(&mut before, kind) == kind && matches!(kind, "prof" | "kcfi_type")
+    })?;
+    let mut error = Error::verify(format!(
+        "function must have a single !{} attachment",
+        second.kind
+    ));
+    push_dumps(
+        &mut error,
+        &[Dump::Function(id), Dump::Metadata(second.node)],
+    );
+    Some(error)
 }
 
 pub fn verify_module_tail(
@@ -887,20 +1138,6 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
     let mut scope_lists = ScopeListErrors::default();
     for (_, function) in module.functions.iter() {
         verify_attachments(module, function.metadata().iter().map(|a| a.node), errors);
-        if !function.is_declaration {
-            for kind in ["prof", "kcfi_type"] {
-                let count = function
-                    .metadata()
-                    .iter()
-                    .filter(|attachment| attachment.kind == kind)
-                    .count();
-                if count > 1 {
-                    errors.push(Error::verify(format!(
-                        "function must have a single !{kind} attachment"
-                    )));
-                }
-            }
-        }
         // Verifier::verifyNoAliasScopeDecl checks the declarations' lists
         // after the function's instructions.
         let mut scope_declarations = Vec::new();
@@ -2570,10 +2807,15 @@ fn verify_instruction(
                     tail: *tail,
                 };
                 if verify_call_attributes(module, &call, checked, errors) {
-                    verify_masked_memory_alignment(module, data, errors);
-                    verify_intrinsic_call(module, data, errors);
-                    verify_inline_asm_call(module, function, inst_id, inst, checked, errors);
-                    verify_call_result(module, data, errors);
+                    // visitCallBase ends at its first failed check.
+                    if let Some(error) = call_value_error(module, data) {
+                        errors.push(error);
+                    } else {
+                        verify_masked_memory_alignment(module, data, errors);
+                        verify_intrinsic_call(module, data, errors);
+                        verify_inline_asm_call(module, function, inst_id, inst, checked, errors);
+                        verify_call_result(module, data, errors);
+                    }
                 }
             }
             for bundle in operand_bundles {
@@ -2699,9 +2941,14 @@ fn verify_instruction(
                     tail: TailKind::None,
                 };
                 if verify_call_attributes(module, &call, checked, errors) {
-                    verify_intrinsic_call(module, data, errors);
-                    verify_inline_asm_call(module, function, inst_id, inst, checked, errors);
-                    verify_call_result(module, data, errors);
+                    // visitCallBase ends at its first failed check.
+                    if let Some(error) = call_value_error(module, data) {
+                        errors.push(error);
+                    } else {
+                        verify_intrinsic_call(module, data, errors);
+                        verify_inline_asm_call(module, function, inst_id, inst, checked, errors);
+                        verify_call_result(module, data, errors);
+                    }
                 }
                 if let OperandKind::Function(id) = callee.kind()
                     && let Some(target) = module.functions.try_get(id)
