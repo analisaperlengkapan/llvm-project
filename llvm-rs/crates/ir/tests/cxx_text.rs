@@ -420,3 +420,41 @@ fn nodes_in_nodes_are_older_than_a_cycle() {
 !6 = distinct !{!6}"
     );
 }
+
+/// `LLParser::parseMemoryAttr`.
+#[test]
+fn the_memory_attribute_is_read_token_by_token() {
+    const KIND_OR_LOCATION: &str = "expected memory location (argmem, inaccessiblemem, errnomem) \
+                                    or access kind (none, read, write, readwrite)";
+    const KIND: &str = "expected access kind (none, read, write, readwrite)";
+    for (args, message, at) in [
+        ("(? argmem: read)", KIND_OR_LOCATION, "?"),
+        ("(foo: read)", KIND_OR_LOCATION, "foo"),
+        ("(read,)", KIND_OR_LOCATION, ")"),
+        ("()", KIND_OR_LOCATION, ")"),
+        ("(argmem: ?)", KIND, "?"),
+        ("(argmem:)", KIND, ")"),
+        ("(argmem read)", "expected ':' after location", "read"),
+        ("(read write)", "unterminated memory attribute", "write"),
+        ("(read ?)", "unterminated memory attribute", "?"),
+        (
+            "(argmem: read, none)",
+            "default access kind must be specified first",
+            ")",
+        ),
+        (
+            "(target_mem1: read, target_mem: write)",
+            "target memory default access kind must be specified first",
+            ")",
+        ),
+        (" read", "expected '('", "read"),
+    ] {
+        check_errors(&[(&format!("declare void @f() memory{args}\n"), message, at)]);
+    }
+    for source in [
+        "declare void @f() memory(read, target_mem: none, target_mem0:write)\n",
+        "declare void @f() memory(none, read, argmem :readwrite)\n",
+    ] {
+        parse_module(source).expect(source);
+    }
+}

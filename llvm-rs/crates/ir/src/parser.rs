@@ -12738,15 +12738,9 @@ impl<'a> Parser<'a> {
             return Ok(Attribute(crate::attrs::allockind_text(mask)));
         }
         if name.as_ref() == "memory" {
-            if !self.at_punct('(') {
-                return Err(self.error("expected '('"));
-            }
             let mut text = String::with_capacity(name.len() + 16);
             text.push_str(&name);
-            self.consume_balanced_text(&mut text)?;
-            if crate::attrs::parse_memory_attribute_parts(&text).is_none() {
-                return Err(self.error(format!("invalid memory attribute `{text}`")));
-            }
+            self.parse_memory_args(&mut text)?;
             return Ok(Attribute(text));
         }
         if is_type_attribute(name.as_ref()) {
@@ -12943,33 +12937,8 @@ impl<'a> Parser<'a> {
         Ok((value, span))
     }
 
-    fn consume_balanced_text(&mut self, out: &mut String) -> Result<()> {
-        self.expect_punct('(')?;
-        out.push('(');
-        let mut depth = 1usize;
-        loop {
-            if self.at_eof() {
-                return Err(self.error("unterminated attribute argument list"));
-            }
-            let token = self.take();
-            match token.kind {
-                TokenKind::Punct('(') => depth += 1,
-                TokenKind::Punct(')') => {
-                    depth -= 1;
-                    if depth == 0 {
-                        out.push(')');
-                        return Ok(());
-                    }
-                }
-                _ => {}
-            }
-            push_attr_arg(out, &token.kind);
-        }
-    }
-
-    // The argument lists of LLParser::parseEnumAttribute. C++ treats line
-    // ends as white space there; the text keeps consume_balanced_text's
-    // spelling, which the printer and the bitcode writer read.
+    // The argument lists of LLParser::parseEnumAttribute, whose text in the
+    // spelling of push_attr_arg the printer and the bitcode writer read.
 
     /// Whether the next token is one of `words`.
     fn at_attr_word(&self, words: &[&str]) -> bool {
@@ -13003,6 +12972,46 @@ impl<'a> Parser<'a> {
         self.advance();
         write_u64(text, value);
         Ok((value, span))
+    }
+
+    /// LLParser::parseMemoryAttr.
+    fn parse_memory_args(&mut self, text: &mut String) -> Result<()> {
+        const TARGET_LOCATIONS: &[&str] = &["target_mem0", "target_mem1"];
+        const LOCATIONS: &[&str] = &["argmem", "inaccessiblemem", "errnomem"];
+        const ACCESS_KINDS: &[&str] = &["none", "read", "write", "readwrite"];
+        self.expect_attr_punct('(', "expected '('", text)?;
+        let mut has_location = false;
+        let mut has_target_location = false;
+        loop {
+            let is_target = self.at_attr_word(TARGET_LOCATIONS);
+            let is_all_targets = self.at_attr_word(&["target_mem"]);
+            let is_location = is_target || is_all_targets || self.at_attr_word(LOCATIONS);
+            if is_location {
+                self.take_attr_arg(text);
+                self.expect_attr_punct(':', "expected ':' after location", text)?;
+            }
+            if !self.at_attr_word(ACCESS_KINDS) {
+                return Err(self.error(if is_location {
+                    "expected access kind (none, read, write, readwrite)"
+                } else {
+                    "expected memory location (argmem, inaccessiblemem, errnomem) \
+                     or access kind (none, read, write, readwrite)"
+                }));
+            }
+            self.take_attr_arg(text);
+            has_target_location |= is_target;
+            if is_all_targets && has_target_location {
+                return Err(self.error("target memory default access kind must be specified first"));
+            }
+            if has_location && !is_location {
+                return Err(self.error("default access kind must be specified first"));
+            }
+            has_location |= is_location;
+            if !self.at_punct(',') {
+                return self.expect_attr_punct(')', "unterminated memory attribute", text);
+            }
+            self.take_attr_arg(text);
+        }
     }
 
     /// LLParser::parseDenormalFPEnvAttr.
@@ -21625,5 +21634,32 @@ define void @f(ptr %p) {
         let (message, at) = error_site("define void @f(<4294967297 x i8> %v) {\n  ret void\n}\n");
         assert_eq!(message, "size too large for vector");
         assert!(at.starts_with("4294967297 x"), "{at:?}");
+    }
+    /// No construct takes a token that is none: wherever it is, the module
+    /// does not parse.
+    #[test]
+    fn an_invalid_token_is_an_error_everywhere() {
+        let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus");
+        let mut places = 0;
+        for entry in std::fs::read_dir(corpus).expect("the corpus") {
+            let path = entry.expect("an entry").path();
+            let Ok(source) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            if source.len() > 6000 || parse_module(&source).is_err() {
+                continue;
+            }
+            for token in Lexer::new(&source).tokenize().expect("tokens") {
+                let (before, after) = source.split_at(token.span.start as usize);
+                let source = format!("{before} ? {after}");
+                assert!(
+                    parse_module(&source).is_err(),
+                    "{}: {before} ?",
+                    path.display()
+                );
+                places += 1;
+            }
+        }
+        assert!(places > 1000, "{places}");
     }
 }
