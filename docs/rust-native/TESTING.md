@@ -214,7 +214,8 @@ Everything else runs them, the ledgers in `status/` included. The check fails
 when a gate was skipped for any other reason.
 
 The weekly `rn-ruleset-audit` needs `RN_RULESET_TOKEN` with repository
-Administration read access: `github.token` cannot read ruleset bypass lists.
+Administration write access: GitHub shows the bypass list only to who may
+change the ruleset, which `github.token` never may.
 Without the secret the audit fails closed and reports the unreadable field.
 
 ## Generated status files

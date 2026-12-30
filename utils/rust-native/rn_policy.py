@@ -5,7 +5,8 @@
 """Check the rules of AGENTS.md that no compiler or test sees.
 
   rn_policy.py --check   (`cargo xtask ci` runs it)
-    R3   every source file of a crate belongs to a component of port-map.toml,
+    R3   every source file of a crate in llvm-rs, but for the developer tools
+         in DEVELOPER_CRATES, belongs to a component of port-map.toml,
          the paths there exist, and no component is started before its
          milestone, unless an open or closed one needs a part of it
          (`needed_by`)
@@ -16,8 +17,8 @@
 
   rn_policy.py --live-rulesets   (rn-ruleset-audit, weekly)
     the rulesets on GitHub are those in rulesets/. Needs `gh`; what it cannot
-    read is a failure, too. Who can bypass a ruleset needs a token with
-    Administration read (RN_RULESET_TOKEN in the workflow).
+    read is a failure, too. GitHub shows who can bypass a ruleset only to a
+    token that may change it (RN_RULESET_TOKEN in the workflow).
 """
 
 from __future__ import annotations
@@ -34,6 +35,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PORT_MAP = "docs/rust-native/port-map.toml"
 BASE = os.environ.get("RN_BASE") or "origin/rust-native"
+# Crates in llvm-rs that port nothing, so that R3 does not concern them.
+DEVELOPER_CRATES = {"xtask", "fuzz"}
 
 
 class PolicyError(Exception):
@@ -83,7 +86,10 @@ def check_port_map(root: Path) -> list[str]:
             failures.append(f"{name}: is started, but M{current[1]} is open and the component is of {needed}. If "
                             "M{0} needs a part of it, say so with needed_by = \"M{0}\"".format(current[1]))
     named = [path for component in components for path in component["rust"]]
-    for path in sorted((root / "llvm-rs/crates").glob("*/src/**/*.rs")):
+    crates = [path.parent for pattern in ("*/Cargo.toml", "crates/*/Cargo.toml")
+              for path in sorted((root / "llvm-rs").glob(pattern))]
+    for path in (path for crate in crates if crate.name not in DEVELOPER_CRATES
+                 for path in sorted(crate.glob("src/**/*.rs"))):
         file = path.relative_to(root).as_posix()
         if not is_under(file, named):
             failures.append(f"R3: no component of port-map.toml has {file}")
@@ -160,7 +166,10 @@ def check_actions(root: Path) -> list[str]:
     files = [path for path in (root / ".github").rglob("*") if path.suffix in (".yml", ".yaml")]
     for path in sorted(files):
         for action in re.findall(r"^[ -]*uses: *[\"']?([^\s\"'#]+)", path.read_text(encoding="utf-8"), re.MULTILINE):
-            if not action.startswith("./") and not re.search(r"@(sha256:[0-9a-f]{64}|[0-9a-f]{40})$", action):
+            if action.startswith("./"):
+                if not any((root / action / name).is_file() for name in ("action.yml", "action.yaml")):
+                    failures.append(f"{path.relative_to(root)}: there is no action {action}")
+            elif not re.search(r"@(sha256:[0-9a-f]{64}|[0-9a-f]{40})$", action):
                 failures.append(f"{path.relative_to(root)}: {action} is not pinned to a full commit hash")
     return failures
 
@@ -207,7 +216,7 @@ def check_live_rulesets(root: Path) -> list[str]:
             # closed, still compare the fields that this token can see, and
             # tell the administrator which secret supplies the full response.
             failures.append(f"{path.name}: the API did not return bypass_actors; "
-                            "set RN_RULESET_TOKEN to a token with Administration read")
+                            "set RN_RULESET_TOKEN to a token with Administration write")
             want = {key: value for key, value in want.items() if key != "bypass_actors"}
         failures += differences(want, live, path.name)
     if failures:

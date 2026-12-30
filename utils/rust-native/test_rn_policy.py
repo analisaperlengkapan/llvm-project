@@ -96,12 +96,25 @@ class PortMap(Policy):
 
     def test_a_source_file_without_a_component(self):
         # A new crate is new work, and has to say of which milestone it is.
+        self.write("llvm-rs/crates/codegen/Cargo.toml")
         self.write("llvm-rs/crates/codegen/src/isel.rs")
         self.fails(policy.check_port_map, "llvm-rs/crates/codegen/src/isel.rs")
 
     def test_a_crate_that_is_one_file(self):
+        self.write("llvm-rs/crates/codegen/Cargo.toml")
         self.write("llvm-rs/crates/codegen/src/lib.rs")
         self.fails(policy.check_port_map, "llvm-rs/crates/codegen/src/lib.rs")
+
+    def test_a_crate_outside_crates(self):
+        self.write("llvm-rs/rustc-backend/Cargo.toml")
+        self.write("llvm-rs/rustc-backend/src/a/b.rs")
+        self.fails(policy.check_port_map, "llvm-rs/rustc-backend/src/a/b.rs")
+
+    def test_developer_tools_port_nothing(self):
+        for crate in ("xtask", "fuzz"):
+            self.write(f"llvm-rs/{crate}/Cargo.toml", "[dependencies]\n")
+            self.write(f"llvm-rs/{crate}/src/main.rs")
+        self.assertEqual(policy.check_port_map(self.root), [])
 
     def test_a_name_that_only_starts_alike_is_another(self):
         self.write("llvm-rs/crates/ir/src/ab.rs")
@@ -233,9 +246,11 @@ class Subjects(Policy):
 
 class Actions(Policy):
     def test_every_way_to_name_an_action(self):
+        self.write(".github/actions/a/action.yml")
         for step, pinned in ((f"      - uses: actions/checkout@{HASH} # v7", True),
                              (f"        uses: actions/checkout@{HASH}", True),
                              ("        uses: ./.github/actions/a", True),
+                             ("        uses: ./.github/actions/gone", False),
                              ("      - uses: actions/checkout@v7", False),
                              ("        uses: actions/checkout@v7", False),
                              ('      - uses: "actions/checkout@main"', False),

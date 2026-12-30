@@ -128,6 +128,13 @@ after
                                             "`[g](h.md)`\n```\n[i](j.md)\n```\n")
         self.fails("docs/rust-native/a.md", "b.md leads nowhere")
 
+    def test_links_with_parentheses_and_titles(self):
+        self.write("docs/rust-native/a(b).md", "")
+        self.write("docs/rust-native/c.md", '[a](a(b).md) [b](a(c).md) [c](TESTING.md "title") ([d](a(b).md))')
+        self.fails("docs/rust-native/c.md", "a(c).md leads nowhere")
+        self.write("docs/rust-native/c.md", '[c](gone.md "title")')
+        self.fails("docs/rust-native/c.md", "gone.md leads nowhere")
+
     def test_links_from_the_root_of_the_repository(self):
         self.write("docs/rust-native/a.md", "[a](/AGENTS.md) [b](/docs/rust-native/a.md#b) [c](//x.org/y) [d](/etc/passwd)\n")
         self.fails("docs/rust-native/a.md", "/etc/passwd leads nowhere")

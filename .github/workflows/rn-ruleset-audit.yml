@@ -6,9 +6,9 @@
 # utils/rust-native/apply-rulesets.sh, or a ruleset that could not be read. It
 # is no required check: a pull request that changes a file differs until then.
 #
-# GITHUB_TOKEN may not see who can bypass a ruleset. Set the repository secret
-# RN_RULESET_TOKEN to a token with repository Administration read (a GitHub App
-# installation token is enough). Without it the audit fails closed, so an
+# GITHUB_TOKEN may not see who can bypass a ruleset: GitHub shows that only to
+# who may change it. Set the repository secret RN_RULESET_TOKEN to a token with
+# Administration write for this repository alone. Without it the audit fails closed, so an
 # unreadable bypass list cannot pass as verified.
 name: rn-ruleset-audit
 
