@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CORPUS = "llvm-rs/tests/corpus"
@@ -39,7 +40,8 @@ def git(*args: str) -> str | None:
 def lost(files: list[str], root: Path) -> set[str]:
     """The fixtures among the files that the differential would run no more."""
     fixtures = {file for file in files if re.fullmatch(rf"{CORPUS}/([^/]+\.(ll|bc)|v2/[^/]+\.ll)", file)}
-    return {fixture for fixture in fixtures if not (root / fixture).is_file()} - REMOVED.keys()
+    explained = {fixture for fixture, reason in REMOVED.items() if reason.strip()}
+    return {fixture for fixture in fixtures if not (root / fixture).is_file()} - explained
 
 
 class Differential(unittest.TestCase):
@@ -103,6 +105,12 @@ class Differential(unittest.TestCase):
         for name, new in (("a.ll", "a.ll.off"), ("b.bc", "v2/b.bc"), ("v2/c.ll", "c.ll")):
             (self.root / CORPUS / name).rename(self.root / CORPUS / new)
         self.assertEqual(lost(files, self.root), set(files[:3]))
+
+    def test_a_lost_fixture_needs_a_reason(self):
+        gone = f"{CORPUS}/gone.ll"
+        for reason, result in (("", {gone}), (" ", {gone}), ("same as a.ll", set())):
+            with self.subTest(reason), mock.patch.dict(REMOVED, {gone: reason}):
+                self.assertEqual(lost([gone], self.root), result)
 
     def test_no_fixture_of_the_base_is_lost(self):
         base = git("merge-base", "HEAD", "origin/rust-native")
