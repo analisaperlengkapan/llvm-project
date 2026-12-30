@@ -26,7 +26,7 @@ Rules for all milestones:
 - Effort figures assume one developer working with agents. They are orders of
   magnitude to plan with, not dates.
 - **Open milestone:** M1. The owner closes a milestone by changing this line.
-  `status/progress.md` (generated) says which conditions of its exit gate hold.
+  `status/progress.md` (generated) has the state of each condition of its exit gate.
 
 ## Overview
 
@@ -89,7 +89,7 @@ in parallel with M3–M5.
   - lit `Assembler/`, `Bitcode/`, `Verifier/`: every test that exercises
     `llvm-as`/`llvm-dis` passes, or is an XFAIL with a reason in the ledger;
   - differential corpus 100% against the same-revision oracle;
-  - 24 h of fuzzing of each target without a panic;
+  - 24 h of fuzzing of each target without a finding;
   - ADR-0007 tool gates on the bench corpus: ≥2.0x wall, ≤0.5x peak RSS.
 - **Kill / re-scope:** if parity requires reproducing C++ internals that
   contradict the arena model (ADR-0002), write an ADR before continuing. If RSS

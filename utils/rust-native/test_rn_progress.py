@@ -39,7 +39,7 @@ ROADMAP = """\
   - lit `Assembler/`: every test
     passes;
   - differential corpus 100%;
-  - 24 h of fuzzing without a panic;
+  - 24 h of fuzzing of each target without a finding;
   - ADR-0007 tool gates.
 - **Kill / re-scope:**
   - not a condition either.
@@ -143,11 +143,11 @@ class ProgressTest(unittest.TestCase):
     def test_conditions_are_those_of_the_roadmap(self):
         self.assertEqual(progress.exit_gate(ROADMAP, "M1"), [
             "lit `Assembler/`: every test passes", "differential corpus 100%",
-            "24 h of fuzzing without a panic", "ADR-0007 tool gates"])
+            "24 h of fuzzing of each target without a finding", "ADR-0007 tool gates"])
 
     def test_a_new_or_a_lost_condition_is_an_error(self):
         for old, new in (("  - ADR-0007", "  - no leaks;\n  - ADR-0007"),
-                         ("  - 24 h of fuzzing without a panic;\n", "")):
+                         ("  - 24 h of fuzzing of each target without a finding;\n", "")):
             with self.subTest(new=new), self.assertRaises(progress.ProgressError):
                 progress.judge(self.root, ROADMAP.replace(old, new), "M1")
 

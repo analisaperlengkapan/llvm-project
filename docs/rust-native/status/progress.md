@@ -14,7 +14,7 @@ neither. The conditions are those of [ROADMAP.md](../ROADMAP.md); rules R1 to R8
 | --- | --- | --- |
 | lit `Assembler/`, `Bitcode/`, `Verifier/`: every test that exercises `llvm-as`/`llvm-dis` passes, or is an XFAIL with a reason in the ledger | **open** | of 1,174 tests, 912 pass, 1 XFAIL in LLVM itself, 228 fail and 33 did not run (`lit-ledger.json`) |
 | differential corpus 100% against the same-revision oracle | **enforced** | each pull request has to pass `cargo xtask diff` on the whole corpus (required check `oracle-gates`) |
-| 24 h of fuzzing of each target without a panic | **not measured** | no file records how long each target ran without a finding |
+| 24 h of fuzzing of each target without a finding | **not measured** | no file records how long each target ran without a finding |
 | ADR-0007 tool gates on the bench corpus: ≥2.0x wall, ≤0.5x peak RSS | **not measured** | `perf-baseline.json` is older than the protocol of ADR-0011; `cargo xtask bench --update` replaces it |
 
 ## Milestones
