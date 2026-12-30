@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr, InlineAsmData};
 use crate::debug::{self, DebugKind, DebugLocation, DebugNode, DebugRecord, DebugRecordKind};
-use crate::function::{BlockId, FuncId, Function, LOCAL_SLOT_PREFIX, LocalId};
+use crate::function::{Block, BlockId, FuncId, Function, LOCAL_SLOT_PREFIX, LocalId};
 use crate::inst::{
     Attribute, BinOp, CallData, CastOp, CmpXchgData, FastMath, FcmpPred, IcmpPred, InsertValueData,
     InstId, InstKind, Instruction, IntFlags, LandingPadClause, OperandBundle, SyncScope, TailKind,
@@ -4843,7 +4843,15 @@ fn block_predecessors(
     let mut predecessors = vec![Vec::new(); function.blocks.len()];
     let mut statepoints = FastHashMap::default();
     let mut statepoint_invokes = FastHashMap::default();
+    // The order is that in which the branches were made. The reader puts a
+    // block for the constants of a phi before the phi, but makes it last.
+    let made = |block: &Block| block.insts.last().map(|inst| inst.index());
+    let mut last_made = None;
+    let mut in_order = true;
     for (block_id, block) in function.blocks_in_order() {
+        let block_made = made(block);
+        in_order &= last_made <= block_made;
+        last_made = block_made;
         for &inst_id in &block.insts {
             if let InstKind::Call { data, .. } | InstKind::Invoke { data, .. } =
                 &function.insts[inst_id].kind
@@ -4917,16 +4925,9 @@ fn block_predecessors(
             }
         }
     }
-    // The order is that in which the branches were made. The reader puts a
-    // block for the constants of a phi before the phi, but makes it last.
-    let made = |block: BlockId| function.blocks[block].insts.last().map(|inst| inst.index());
-    if !function
-        .blocks_in_order()
-        .map(|(id, _)| made(id))
-        .is_sorted()
-    {
+    if !in_order {
         for list in &mut predecessors {
-            list.sort_by_key(|block| made(*block));
+            list.sort_by_key(|block| made(&function.blocks[*block]));
         }
     }
     for (block_id, block) in function.blocks_in_order() {

@@ -172,7 +172,16 @@ impl Module {
         let mut stack = Vec::new();
         let mut long = LongVectors::default();
         for root in slots.clone() {
-            stack.push(ConstId::from_raw(root));
+            let id = ConstId::from_raw(root);
+            // Most constants have no operands: nothing folds or is wrong.
+            if !matches!(
+                self.constant(id).kind,
+                ConstKind::Aggregate(_) | ConstKind::Expr(_)
+            ) {
+                states[(root - slots.start) as usize] = State::Done;
+                continue;
+            }
+            stack.push(id);
             while let Some(&id) = stack.last() {
                 let slot = (id.raw() - slots.start) as usize;
                 match states[slot] {
@@ -455,8 +464,11 @@ impl Module {
         any || !self.folds.invalid.is_empty()
     }
 
+    #[inline]
     pub(crate) fn needs_instructions(&self, id: ConstId) -> NeedsInstructions {
-        if let Some(problem) = self.folds.invalid.get(&id) {
+        if !self.has_unusable_constants() {
+            NeedsInstructions::No
+        } else if let Some(problem) = self.folds.invalid.get(&id) {
             NeedsInstructions::Invalid(problem)
         } else if self.folds.removed.contains_key(&id) {
             NeedsInstructions::Yes
@@ -482,6 +494,7 @@ impl Module {
     }
 
     /// Whether [`Module::initializer_problem`] has an answer for any constant.
+    #[inline]
     pub fn has_unusable_constants(&self) -> bool {
         !self.folds.removed.is_empty() || !self.folds.invalid.is_empty()
     }

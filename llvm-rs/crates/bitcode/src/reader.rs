@@ -7615,12 +7615,7 @@ impl Reader {
         local_base: u32,
     ) -> Result<(ConstKind, Option<(u32, u32)>)> {
         let mut pending = None;
-        // `getValueFwdRef` for the operand at `index`: its type is that of the
-        // value, whatever the record says.
-        let operand = |reader: &mut Self, index: usize| -> Result<Operand> {
-            let value = record.operands.at(index)?;
-            Ok(reader.constant_operand(value, ty, locals, local_base))
-        };
+        let scope = (ty, locals, local_base);
         let kind = match code {
             CST_NULL => match self.module.types.get(ty) {
                 Type::Void | Type::Function { .. } | Type::Label => {
@@ -7726,15 +7721,17 @@ impl Reader {
                 } else {
                     "Invalid byte const record"
                 };
+                // A negative value is sign-extended in the record.
+                let unused = match (self.module.types.get(ty), code) {
+                    (Type::Int(bits), CST_INTEGER) | (Type::Byte(bits), CST_BYTE) => {
+                        128 - (*bits).min(128)
+                    }
+                    _ if self.is_integer_constant_type(code, ty) => 0,
+                    _ => return Err(Error::bitcode(error)),
+                };
                 let operand = record.operands.first();
-                let operand = operand.filter(|_| self.is_integer_constant_type(code, ty));
                 let operand = operand.ok_or_else(|| Error::bitcode(error))?;
                 let value = decode_signed(*operand) as u128;
-                // A negative value is sign-extended in the record.
-                let unused = match self.module.types.get(ty) {
-                    Type::Int(bits) | Type::Byte(bits) => 128 - (*bits).min(128),
-                    _ => 0,
-                };
                 ConstKind::Int(value << unused >> unused)
             }
             CST_WIDE_INTEGER | CST_WIDE_BYTE => {
@@ -7816,7 +7813,7 @@ impl Reader {
                 }
                 self.type_at(record.operands.at(0)?)
                     .map_err(|_| Error::bitcode("Invalid dso_local record"))?;
-                let value = operand(self, 1)?;
+                let value = self.record_operand(record, scope, 1)?;
                 ConstKind::Expr(ConstExpr::DsoLocalEquivalent { value })
             }
             CST_NO_CFI_VALUE => {
@@ -7825,7 +7822,7 @@ impl Reader {
                 }
                 self.type_at(record.operands.at(0)?)
                     .map_err(|_| Error::bitcode("Invalid no_cfi record"))?;
-                let value = operand(self, 1)?;
+                let value = self.record_operand(record, scope, 1)?;
                 ConstKind::Expr(ConstExpr::NoCfi { value })
             }
             CST_CE_BINOP => {
@@ -7835,8 +7832,8 @@ impl Reader {
                 let Some(op) = self.constant_binop(record.operands.at(0)?, ty) else {
                     return Ok((ConstKind::Poison, None));
                 };
-                let lhs = operand(self, 1)?;
-                let rhs = operand(self, 2)?;
+                let lhs = self.record_operand(record, scope, 1)?;
+                let rhs = self.record_operand(record, scope, 2)?;
                 // Other operations have no flags, whatever the record says.
                 let flags = match op {
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl => 0b11,
@@ -7860,7 +7857,7 @@ impl Reader {
                 {
                     return Ok((ConstKind::Poison, None));
                 }
-                let value = operand(self, 1)?;
+                let value = self.record_operand(record, scope, 1)?;
                 ConstKind::Expr(ConstExpr::Unary {
                     op: record.operands.at(0)? as u32,
                     value,
@@ -7871,9 +7868,9 @@ impl Reader {
                     return Err(Error::bitcode("Invalid select constexpr record"));
                 }
                 ConstKind::Expr(ConstExpr::Select {
-                    cond: operand(self, 0)?,
-                    true_value: operand(self, 1)?,
-                    false_value: operand(self, 2)?,
+                    cond: self.record_operand(record, scope, 0)?,
+                    true_value: self.record_operand(record, scope, 1)?,
+                    false_value: self.record_operand(record, scope, 2)?,
                 })
             }
             CST_CE_CMP => {
@@ -7890,8 +7887,8 @@ impl Reader {
                     }
                     _ => false,
                 };
-                let lhs = operand(self, 1)?;
-                let rhs = operand(self, 2)?;
+                let lhs = self.record_operand(record, scope, 1)?;
+                let rhs = self.record_operand(record, scope, 2)?;
                 let pred = u32::from(record.operands.at(3)? as u8);
                 let pred = if is_float {
                     pred
@@ -7914,7 +7911,7 @@ impl Reader {
                 };
                 self.type_at(record.operands.at(1)?)
                     .map_err(|_| Error::bitcode("Invalid cast constexpr record"))?;
-                let value = operand(self, 2)?;
+                let value = self.record_operand(record, scope, 2)?;
                 ConstKind::Expr(ConstExpr::Cast { op, value })
             }
             CST_CE_EXTRACTELT => {
@@ -7933,8 +7930,8 @@ impl Reader {
                     2
                 };
                 ConstKind::Expr(ConstExpr::ExtractElement {
-                    vector: operand(self, 1)?,
-                    index: operand(self, index)?,
+                    vector: self.record_operand(record, scope, 1)?,
+                    index: self.record_operand(record, scope, index)?,
                 })
             }
             CST_CE_INSERTELT => {
@@ -7951,9 +7948,9 @@ impl Reader {
                     2
                 };
                 ConstKind::Expr(ConstExpr::InsertElement {
-                    vector: operand(self, 0)?,
-                    value: operand(self, 1)?,
-                    index: operand(self, index)?,
+                    vector: self.record_operand(record, scope, 0)?,
+                    value: self.record_operand(record, scope, 1)?,
+                    index: self.record_operand(record, scope, index)?,
                 })
             }
             CST_CE_SHUFFLEVEC | CST_CE_SHUFVEC_EX => {
@@ -7968,9 +7965,9 @@ impl Reader {
                     return Err(Error::bitcode("Invalid shufflevector constexpr record"));
                 }
                 ConstKind::Expr(ConstExpr::ShuffleVector {
-                    lhs: operand(self, first)?,
-                    rhs: operand(self, first + 1)?,
-                    mask: operand(self, first + 2)?,
+                    lhs: self.record_operand(record, scope, first)?,
+                    rhs: self.record_operand(record, scope, first + 1)?,
+                    mask: self.record_operand(record, scope, first + 2)?,
                 })
             }
             CST_PTRAUTH | CST_PTRAUTH2 => {
@@ -7978,7 +7975,7 @@ impl Reader {
                 if record.operands.len() < count {
                     return Err(Error::bitcode("Invalid ptrauth record"));
                 }
-                let operands = (0..count).map(|index| operand(self, index));
+                let operands = (0..count).map(|index| self.record_operand(record, scope, index));
                 ConstKind::Expr(ConstExpr::Ptrauth {
                     operands: operands.collect::<Result<_>>()?,
                 })
@@ -8172,6 +8169,18 @@ impl Reader {
             ptr: ptr.value,
             indices: operands,
         }))))
+    }
+
+    /// `getValueFwdRef` for the operand at `index` of a constant's record: its
+    /// type is that of the value, whatever the record says.
+    fn record_operand(
+        &mut self,
+        record: &Record,
+        (ty, locals, local_base): (TypeId, Option<&[ConstId]>, u32),
+        index: usize,
+    ) -> Result<Operand> {
+        let value = record.operands.at(index)?;
+        Ok(self.constant_operand(value, ty, locals, local_base))
     }
 
     /// An operand of a constant. C++ reads it when something uses the
