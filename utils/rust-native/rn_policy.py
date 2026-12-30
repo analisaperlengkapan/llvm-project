@@ -536,7 +536,7 @@ CHECKS = (check_port_map, check_dependencies, check_toolchain, check_subjects, c
 def main(root: Path = REPO_ROOT) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--check", action="store_true", required=True, help="check this tree")
-    args = parser.parse_args()
+    parser.parse_args()
     failures = []
     for check in CHECKS:
         try:

@@ -207,12 +207,13 @@ What a pull request has to pass before a merge, and the gates each check runs.
 | `fuzz` | `rn-fuzz.yml` | `cargo xtask fuzz` |
 <!-- END GENERATED: required-checks -->
 
-`gate` always checks the documents, policy, progress and tree audit. Its Rust
-job, and the gates of the other two, skip when a pull request changes only
-prose: Markdown in `docs/rust-native/` and `.claude/`, and `AGENTS.md`,
-`CLAUDE.md` and `README.md` (`utils/rust-native/rn_changed.py`). Everything else
-runs them, the ledgers in `status/` included. The check fails when a gate was
-skipped for any other reason.
+`gate` always checks the documents, policy, progress, tree audit and Python
+gate tests. Its Rust job, and the gates of the other two, skip when a pull
+request changes only prose: Markdown in `docs/rust-native/` and `.claude/`,
+and `AGENTS.md`, `CLAUDE.md` and `README.md`
+(`utils/rust-native/rn_changed.py`). Everything else runs them, the ledgers in
+`status/` included. The check fails when a gate was skipped for any other
+reason.
 
 An administrator applies the ruleset with
 `utils/rust-native/apply-rulesets.sh rust-native`, and can inspect it in
