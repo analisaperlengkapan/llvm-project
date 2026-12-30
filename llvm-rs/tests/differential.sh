@@ -68,22 +68,8 @@ canonicalize_ll() {
     cp "$step" "$output"
 }
 
-oracle_accepts_text() {
-    local oracle=$1 input=$2 tag=$3
-    "$oracle/llvm-as" "$input" -o "$TMP/$tag.bc" 2>/dev/null &&
-        "$oracle/llvm-dis" "$TMP/$tag.bc" -o "$TMP/$tag.ll" 2>/dev/null &&
-        "$oracle/llvm-as" "$TMP/$tag.ll" -o "$TMP/$tag-self.bc" 2>/dev/null
-}
-
-oracle_accepts_bitcode() {
-    local oracle=$1 input=$2 tag=$3
-    "$oracle/llvm-dis" "$input" -o "$TMP/$tag.ll" 2>/dev/null &&
-        "$oracle/llvm-as" "$TMP/$tag.ll" -o "$TMP/$tag-self.bc" 2>/dev/null
-}
-
 PASS=0
 FAIL=0
-SKIP=0
 
 note_fail() {
     echo "FAIL $*"
@@ -107,13 +93,11 @@ run_case() {
 
     if [[ "$input" == *.bc ]]; then
         if ! "$oracle/llvm-dis" "$input" -o "$cpp_ll" 2>/dev/null; then
-            echo "SKIP $label $name: oracle cannot read fixture"
-            SKIP=$((SKIP + 1))
+            note_fail "oracle cannot read fixture: $label $name"
             return
         fi
         if ! "$oracle/llvm-as" "$cpp_ll" -o "$TMP/$name-self.bc" 2>/dev/null; then
-            echo "SKIP $label $name: oracle cannot reassemble fixture"
-            SKIP=$((SKIP + 1))
+            note_fail "oracle cannot reassemble fixture: $label $name"
             return
         fi
         if ! "$BIN_DIR"/llvm-dis-rust "${rust_flags[@]}" "$input" -o "$rust_ll"; then
@@ -150,8 +134,7 @@ run_case() {
         fi
     else
         if ! "$oracle/llvm-as" "$input" -o "$cpp_bc" 2>/dev/null; then
-            echo "SKIP $label $name: oracle cannot assemble fixture"
-            SKIP=$((SKIP + 1))
+            note_fail "oracle cannot assemble fixture: $label $name"
             return
         fi
         if ! "$BIN_DIR"/llvm-as-rust "${rust_flags[@]}" "$input" -o "$rust_bc"; then
@@ -197,18 +180,8 @@ run_case() {
 
 # LLVM 23 or newer is the only differential oracle.
 for input in tests/corpus/*.ll tests/corpus/*.bc; do
-    [ -e "$input" ] || continue
-    accepted=1
-    if [[ "$input" == *.ll ]]; then
-        oracle_accepts_text "$PREFERRED_BIN" "$input" base-check || accepted=0
-    else
-        oracle_accepts_bitcode "$PREFERRED_BIN" "$input" base-check || accepted=0
-    fi
-    if [ "$accepted" -eq 0 ]; then
-        note_fail "oracle rejects fixture: $input"
-    else
-        run_case "$input" "$PREFERRED_BIN" "" ""
-    fi
+    [ -s "$input" ] || { note_fail "no fixture, or an empty one: $input"; continue; }
+    run_case "$input" "$PREFERRED_BIN" "" ""
 done
 
 if ! llvm_complete "$V2_BIN"; then
@@ -216,7 +189,7 @@ if ! llvm_complete "$V2_BIN"; then
     FAIL=$((FAIL + 1))
 else
     for input in tests/corpus/v2/*.ll; do
-        [ -e "$input" ] || continue
+        [ -s "$input" ] || { note_fail "no fixture, or an empty one: $input"; continue; }
         run_case "$input" "$V2_BIN" "" "(v2)"
     done
 fi
@@ -230,5 +203,5 @@ else
 fi
 
 echo "SUMMARY oracle=$PREFERRED_BIN ($PREFERRED_MAJOR) v2=${V2_BIN:-none}"
-echo "SUMMARY PASS=$PASS FAIL=$FAIL SKIP=$SKIP"
+echo "SUMMARY PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]

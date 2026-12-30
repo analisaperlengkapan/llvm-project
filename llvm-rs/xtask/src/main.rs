@@ -6,7 +6,7 @@
 //! drives LLVM's Python-based lit and git.
 
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader};
@@ -54,6 +54,9 @@ usage: cargo xtask <command> [args]
                   cargo-fuzz and the nightly in fuzz/rust-toolchain.toml
   audit           tree layout and rule R1 (audit_tree.py)
   upstream-delta [args]  upstream commits to port (upstream_delta.py; --write)
+  progress [args]  how far the open milestone is, from docs/rust-native/status
+                  (rn_progress.py; --check/--update). Every command above that
+                  records a status file (--update, --write) updates it, too
 ";
 
 /// Tools the oracle must provide for lit, the differential check and the benchmarks.
@@ -87,11 +90,16 @@ fn main() -> ExitCode {
         "fuzz" => fuzz(&rest),
         "audit" => python("audit_tree.py", &rest),
         "upstream-delta" => python("upstream_delta.py", &rest),
+        "progress" => python("rn_progress.py", &rest),
         "help" | "-h" | "--help" => {
             print!("{USAGE}");
             Ok(())
         }
         other => Err(format!("unknown command `{other}`\n{USAGE}")),
+    };
+    let result = match result {
+        Ok(()) if records_status(&command, &rest) => python("rn_progress.py", &["--update".into()]),
+        result => result,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -103,6 +111,11 @@ fn main() -> ExitCode {
 }
 
 type Result<T = ()> = std::result::Result<T, String>;
+
+/// Whether a command writes a file that status/progress.md depends on.
+fn records_status(command: &OsStr, args: &[OsString]) -> bool {
+    command != "progress" && args.iter().any(|arg| arg == "--update" || arg == "--write")
+}
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -185,6 +198,10 @@ fn ci() -> Result {
         .args(["-m", "unittest", "discover", "-q", "-p", "test_*.py", "-s"])
         .arg(repo_root().join("utils/rust-native")))?;
     python("audit_tree.py", &[])?;
+    // No gate: see rn_progress.py.
+    if python("rn_progress.py", &["--check".into()]).is_err() {
+        println!("::warning::docs/rust-native/status/progress.md is out of date");
+    }
     println!("xtask ci: all gates passed");
     Ok(())
 }
@@ -1155,6 +1172,21 @@ fn new_campaign_dir(artifacts: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commands_that_record_a_status_file_update_the_report() {
+        let records = |command: &str, args: &[&str]| {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            records_status(OsStr::new(command), &args)
+        };
+        assert!(records("lit", &["--update"]));
+        assert!(records("sweep", &["--update"]));
+        assert!(records("bench", &["--rounds", "31", "--update"]));
+        assert!(records("upstream-delta", &["--write"]));
+        assert!(!records("lit", &["--check"]));
+        assert!(!records("upstream-delta", &[]));
+        assert!(!records("progress", &["--update"]));
+    }
 
     #[test]
     fn the_base_builds_with_the_heads_profiles() {

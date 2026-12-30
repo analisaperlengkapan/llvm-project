@@ -91,6 +91,7 @@ cargo xtask perf-guard <base-rev>                  # perf guard (ADR-0011): inst
 cargo xtask scale --check                          # every tool linear: N vs 8N per construct
 cargo xtask bench                                  # wall time + RSS vs same-revision C++
 cargo xtask upstream-delta                         # upstream changes to port
+cargo xtask progress                               # the open milestone's exit gate, condition by condition
 cargo xtask fuzz all --keep-going                  # fuzz targets (R7), nightly + cargo-fuzz
 ```
 

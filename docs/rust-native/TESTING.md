@@ -171,7 +171,7 @@ numbered metadata nodes; other nodes that print alike are findings. A wrong
 name of `llvm.*.neon.bfdot` can become an old one, which the next parser
 upgrades, in C++ too: the comparison starts from the upgraded text then.
 
-The M1 exit gate asks for 24 hours without a finding.
+The M1 exit gate asks for 24 hours without a finding for each target.
 
 Still to come:
 - differential fuzzing: generated IR (`llvm-stress` from the oracle, mutated
@@ -201,3 +201,4 @@ A reported miscompile blocks the pass.
 | `status/perf-baseline.{json,md}` | `cargo xtask bench --update` |
 | `status/m0-rebaseline.md` | M0 record of the differential and lit re-baseline |
 | `status/upstream-backlog.md` | `cargo xtask upstream-delta --write` |
+| `status/progress.md` | `cargo xtask progress --update`, and each command above |

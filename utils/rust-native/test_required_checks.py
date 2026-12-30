@@ -30,6 +30,10 @@ MAY_FAIL = {
     "rustc llvm-wrapper compiles against the oracle",
 }
 
+# Conditions that steps of a required job may have, by job. Any other could
+# skip a gate, and the job would pass without it.
+MAY_SKIP = {"oracle": {"steps.oracle.outputs.cached != 'true'"}}
+
 
 def block(text: str, key: str, indent: int) -> str:
     """The lines under `key:` at `indent` in a YAML file, without comments."""
@@ -72,6 +76,10 @@ def jobs_of(check: str) -> dict[str, str]:
 class RequiredChecks(unittest.TestCase):
     def test_every_gate_is_required(self):
         self.assertEqual(required_checks(), ["gate", "oracle-gates", "fuzz"])
+        ruleset = json.loads(RULESET.read_text())
+        self.assertEqual(ruleset["enforcement"], "active")
+        self.assertEqual(ruleset["conditions"]["ref_name"], {"include": ["refs/heads/rust-native"], "exclude": []})
+        self.assertEqual(ruleset["bypass_actors"], [])
 
     def test_they_run_on_every_pull_request(self):
         # A job that a filter or a condition skips never reports, or reports
@@ -120,10 +128,22 @@ class RequiredChecks(unittest.TestCase):
                 steps = re.split(r"(?m)^      - ", block(job, "steps", 4))[1:]
                 self.assertTrue(steps, name)
                 for step in steps:
+                    for condition in re.findall(r"(?m)^(?: {8})?if: *(.*)$", step):
+                        self.assertIn(condition, {"always()"} | MAY_SKIP.get(name, set()), f"{name}: {step[:80]}")
                     title = re.match(r"name: (.*)", step)
                     if title and title[1] in MAY_FAIL:
                         continue
                     self.assertNotRegex(step, r"continue-on-error|\|\| true\b", f"{name}: {step[:80]}")
+
+    def test_every_gate_of_rule_r2_is_a_step_of_one(self):
+        for check, commands in {
+            "gate": ["ci"],
+            "oracle-gates": ["diff", "lit --check", "sweep --check", "perf-guard", "scale --check"],
+            "fuzz": ["fuzz all"],
+        }.items():
+            steps = "\n".join(jobs_of(check).values())
+            for command in commands:
+                self.assertRegex(steps, rf"(?m)^ +(run: )?cargo xtask {command}( |$)", check)
 
     def test_every_shape_is_in_a_shard(self):
         shards = re.search(r"shard: \[(.*)\]", jobs_of("oracle-gates")["scaling"])[1].split(", ")
