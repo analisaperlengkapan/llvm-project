@@ -345,6 +345,23 @@ class Actions(Policy):
                    "jobs:\n  call:\n    uses: ./.github/workflows/shared.yml\n")
         self.assertEqual(policy.check_actions(self.root), [])
 
+    def test_workflow_call_inside_a_filter_is_not_a_trigger(self):
+        for workflow in (
+            "on: {\n  push: {branches: [workflow_call]},\n}\n",
+            "on:\n  push:\n    branches:\n      - workflow_call\n",
+        ):
+            with self.subTest(workflow=workflow):
+                self.write(".github/workflows/shared.yml", workflow)
+                self.write(".github/workflows/a.yaml",
+                           "jobs:\n  call:\n    uses: ./.github/workflows/shared.yml\n")
+                self.fails(policy.check_actions, "there is no reusable workflow")
+
+    def test_workflow_call_in_a_block_mapping_is_valid(self):
+        self.write(".github/workflows/shared.yml", "on:\n  push:\n  workflow_call:\n")
+        self.write(".github/workflows/a.yaml",
+                   "jobs:\n  call:\n    uses: ./.github/workflows/shared.yml\n")
+        self.assertEqual(policy.check_actions(self.root), [])
+
     def test_a_local_workflow_file_is_not_a_step_action(self):
         self.write(".github/workflows/shared.yml", "on: workflow_call\n")
         self.write(".github/workflows/a.yaml",

@@ -237,8 +237,90 @@ def flow_collection(text: str) -> str:
     return text
 
 
-def has_workflow_call(text: str) -> bool:
-    return re.search(r"(?<![\w-])workflow_call(?![\w-])", text) is not None
+def strip_quotes(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        return value[1:-1]
+    return value
+
+
+def split_top_level(text: str, separator: str) -> list[str]:
+    """Split at a separator that is outside flow collections and quotes."""
+    parts = []
+    start = 0
+    stack = []
+    quote = None
+    escaped = False
+    for index, char in enumerate(text):
+        if quote:
+            if quote == '"' and escaped:
+                escaped = False
+            elif quote == '"' and char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+            continue
+        if char in "'\"":
+            quote = char
+        elif char in "[{":
+            stack.append(char)
+        elif char in "]}":
+            if stack:
+                stack.pop()
+        elif char == separator and not stack:
+            parts.append(text[start:index])
+            start = index + 1
+    parts.append(text[start:])
+    return parts
+
+
+def flow_events(value: str) -> set[str]:
+    """Top-level event names in a flow sequence or mapping."""
+    value = value.strip()
+    if not value or value[0] not in "[{":
+        return set()
+    collection = flow_collection(value)
+    if not collection or collection[0] != value[0] or collection[-1] not in "]}":
+        return set()
+    events = set()
+    for entry in split_top_level(collection[1:-1], ","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        if value[0] == "[":
+            # A sequence entry is an event name; a mapping entry is not one.
+            if len(split_top_level(entry, ":")) == 1:
+                events.add(strip_quotes(entry))
+        else:
+            events.add(strip_quotes(split_top_level(entry, ":")[0]))
+    return events
+
+
+def block_events(tail: str, on_indent: int) -> set[str]:
+    """Top-level event names in a block sequence or mapping after `on:`."""
+    entries = []
+    for line in tail.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        content = line.strip()
+        if indent <= on_indent and not (indent == on_indent and content.startswith("- ")):
+            break
+        entries.append((indent, content))
+    if not entries:
+        return set()
+    base = entries[0][0]
+    sequence = entries[0][1].startswith("- ")
+    events = set()
+    for indent, content in entries:
+        if sequence:
+            if indent == base and content.startswith("- "):
+                item = content[2:].strip()
+                if len(split_top_level(item, ":")) == 1:
+                    events.add(strip_quotes(item))
+        elif indent == base:
+            events.add(strip_quotes(split_top_level(content, ":")[0]))
+    return events
 
 
 def local_workflow_ok(root: Path, target: Path) -> bool:
@@ -251,26 +333,19 @@ def local_workflow_ok(root: Path, target: Path) -> bool:
     on = re.search(r"""^(?:on|["']on["'])[ \t]*:[ \t]*(.*)$""", text, re.MULTILINE)
     if not on:
         return False
+    line_start = text.rfind("\n", 0, on.start()) + 1
+    on_indent = len(text[line_start:on.start()]) - len(text[line_start:on.start()].lstrip())
     rest = on[1].strip()
     if rest:
         if rest[0] in "[{":
-            return has_workflow_call(flow_collection(text[on.start(1):].lstrip()))
-        return has_workflow_call(rest)
-    tail = text[on.end():]
-    stripped = tail.lstrip()
-    if stripped.startswith(("[", "{")):
-        return has_workflow_call(flow_collection(stripped))
-    following = tail.splitlines()
-    for line in following:
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        if not line.startswith((" ", "	")) and not line.lstrip().startswith("- "):
-            break
-        if re.match(r"""^[ 	]+["']?workflow_call["']?\s*:""", line):
-            return True
-        if re.match(r"""^[ 	]*-\s*["']?workflow_call["']?\s*$""", line):
-            return True
-    return False
+            events = flow_events(text[on.start(1):].lstrip())
+        else:
+            events = {strip_quotes(rest)}
+    else:
+        tail = text[on.end():]
+        stripped = tail.lstrip()
+        events = flow_events(stripped) if stripped.startswith(("[", "{")) else block_events(tail, on_indent)
+    return "workflow_call" in events
 
 
 def check_actions(root: Path) -> list[str]:
