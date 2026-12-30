@@ -211,6 +211,36 @@ def job_uses_lines(path: Path, lines: list[str]) -> set[int]:
     return result
 
 
+def flow_collection(text: str) -> str:
+    """The value from `[` or `{` through its matching bracket, across lines."""
+    stack = []
+    quote = None
+    escaped = False
+    for index, char in enumerate(text):
+        if quote:
+            if quote == '"' and escaped:
+                escaped = False
+            elif quote == '"' and char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+            continue
+        if char in "'\"":
+            quote = char
+        elif char in "[{":
+            stack.append(char)
+        elif char in "]}":
+            if stack and ((stack[-1] == "[" and char == "]") or (stack[-1] == "{" and char == "}")):
+                stack.pop()
+                if not stack:
+                    return text[:index + 1]
+    return text
+
+
+def has_workflow_call(text: str) -> bool:
+    return re.search(r"(?<![\w-])workflow_call(?![\w-])", text) is not None
+
+
 def local_workflow_ok(root: Path, target: Path) -> bool:
     """A reusable workflow is directly under .github/workflows and opts in."""
     if target.suffix not in (".yml", ".yaml") or not target.is_file():
@@ -223,8 +253,14 @@ def local_workflow_ok(root: Path, target: Path) -> bool:
         return False
     rest = on[1].strip()
     if rest:
-        return re.search(r"(?<![\w-])workflow_call(?![\w-])", rest) is not None
-    following = text[on.end():].splitlines()
+        if rest[0] in "[{":
+            return has_workflow_call(flow_collection(text[on.start(1):].lstrip()))
+        return has_workflow_call(rest)
+    tail = text[on.end():]
+    stripped = tail.lstrip()
+    if stripped.startswith(("[", "{")):
+        return has_workflow_call(flow_collection(stripped))
+    following = tail.splitlines()
     for line in following:
         if not line.strip() or line.lstrip().startswith("#"):
             continue
