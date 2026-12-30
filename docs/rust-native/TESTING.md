@@ -201,3 +201,4 @@ A reported miscompile blocks the pass.
 | `status/perf-baseline.{json,md}` | `cargo xtask bench --update` |
 | `status/m0-rebaseline.md` | M0 record of the differential and lit re-baseline |
 | `status/upstream-backlog.md` | `cargo xtask upstream-delta --write` |
+| `status/progress.md` | `cargo xtask progress --update`, and each command above |

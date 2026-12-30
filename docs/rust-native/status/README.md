@@ -10,9 +10,7 @@ them by hand; regenerate them.
 | `ir-sweep.txt` | `cargo xtask sweep --update` | every IR file in `llvm/test` that llvm-rs and C++ LLVM treat differently, and how |
 | `perf-baseline.json`, `perf-baseline.md` | `cargo xtask bench --update` | tool timings, instructions, peak heap and peak RSS vs `build/oracle-perf` (ADR-0011); the Markdown file appears with the first update under that ADR |
 | `upstream-backlog.md` | `cargo xtask upstream-delta --write` | upstream commits touching ported components since their `synced_upstream` |
-| `progress.json`, `progress.md` | `python3 utils/rust-native/rn_progress.py --update` | deterministic milestone progress report from `progress-model.toml`, the ledgers and the port map |
+| `progress.md` | `cargo xtask progress --update`, and every command above | which conditions of the open milestone's exit gate are met, open or not measured, from the files above, the port map and the roadmap; its git history is the progress over time |
 | `m0-rebaseline.md` | M0 (one-off record) | what changed when the oracle became the in-tree build |
 
-Each file records the upstream base commit it was produced against. Two M1
-gate inputs, `differential.json` and `fuzz.json`, are not produced yet; the
-progress report marks them unmeasured instead of estimating them.
+Each file records the upstream base commit it was produced against.

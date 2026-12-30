@@ -25,9 +25,8 @@ Rules for all milestones:
 - Performance gates refer to ADR-0007. Correctness gates refer to TESTING.md.
 - Effort figures assume one developer working with agents. They are orders of
   magnitude to plan with, not dates.
-
-Current progress is generated in `status/progress.md` by
-`utils/rust-native/rn_progress.py`; do not hand-write percentages (R4).
+- `status/progress.md` (generated) says which conditions of the open
+  milestone's exit gate hold.
 
 ## Overview
 
