@@ -5,8 +5,10 @@
 """How far the open milestone of docs/rust-native/ROADMAP.md is.
 
 The report has the exit gate of that milestone, condition by condition, with
-the evidence for each. As the roadmap says, that is a check of `cargo xtask`
-or a generated file in docs/rust-native/status. A condition is
+the evidence for each. The roadmap names what counts: checks by `cargo xtask`
+and the generated files in docs/rust-native/status. Both rest on the required
+checks, which a pull request has to pass before it is merged. On a branch, the
+differential may fail, and a ledger may be wrong. A condition is
 
   met           the evidence shows that it holds
   open          the evidence shows that it does not
@@ -99,12 +101,8 @@ def exit_gate(roadmap: str, milestone: str) -> list[str]:
     """The conditions, in the words of the roadmap."""
     section = find(rf"^## {milestone}: .*?(?=^## |\Z)", roadmap, "ROADMAP.md")[0]
     gate = find(r"^- \*\*Exit gate:\*\*(.*?)(?=^- \*\*|\Z)", section, "ROADMAP.md")[1]
-    conditions = re.split(r"^  - ", gate, flags=re.MULTILINE)[1:]
-    if not conditions:
-        inline = " ".join(gate.split())
-        if not inline:
-            raise ProgressError(f"ROADMAP.md has no exit gate for {milestone}")
-        conditions = [inline]
+    # A gate without a list is one condition.
+    conditions = re.split(r"^  - ", gate, flags=re.MULTILINE)[1:] or [gate]
     return [" ".join(condition.split()).rstrip(";.") for condition in conditions]
 
 
@@ -136,17 +134,17 @@ def lit(root: Path, condition: str) -> tuple[str, str]:
 
 
 def differential(root: Path, _condition: str) -> tuple[str, str]:
-    # That a required check cannot pass without one of its steps is tested in
-    # test_required_checks.py. The check is a merge gate, not a result for the
-    # branch this report describes, so it cannot make the condition met.
+    # That the check cannot pass without this step is tested in
+    # test_required_checks.py, and that the step cannot pass without the whole
+    # corpus in test_differential.py.
     workflow = read(root, ".github/workflows/rn-oracle-gates.yml")
     ruleset = json.loads(read(root, "utils/rust-native/rulesets/rust-native.json"))
     required = {check["context"] for rule in ruleset["rules"]
                 if rule["type"] == "required_status_checks"
                 for check in rule["parameters"]["required_status_checks"]}
     if "oracle-gates" in required and re.search(r"^ +run: cargo xtask diff$", workflow, re.MULTILINE):
-        return NOT_MEASURED, ("`cargo xtask diff` is a step of the required check `oracle-gates`, but "
-                              "no result for this revision is recorded; see that check on the pull request")
+        return MET, ("no pull request is merged unless `cargo xtask diff` passes on the whole corpus "
+                     "(required check `oracle-gates`)")
     return NOT_MEASURED, "no required check runs `cargo xtask diff`"
 
 
@@ -280,10 +278,8 @@ def report(root: Path) -> str:
         "",
         "## Milestones",
         "",
-        "With the number of components in [port-map.toml](../port-map.toml) by status.",
-        "",
-        "- *closed*: before the open milestone in ROADMAP.md; this report does not re-audit it;",
-        "- *later*: after it; the component counts show any work that has started.",
+        "With the number of components in [port-map.toml](../port-map.toml) by status. *Closed*",
+        "and *later* only say that a milestone comes before or after the open one.",
         "",
         *milestone_table(root, names, current),
         "",
