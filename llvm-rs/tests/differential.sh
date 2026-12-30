@@ -180,7 +180,7 @@ run_case() {
 
 # LLVM 23 or newer is the only differential oracle.
 for input in tests/corpus/*.ll tests/corpus/*.bc; do
-    [ -e "$input" ] || continue
+    [ -s "$input" ] || { note_fail "no fixture, or an empty one: $input"; continue; }
     run_case "$input" "$PREFERRED_BIN" "" ""
 done
 
@@ -189,7 +189,7 @@ if ! llvm_complete "$V2_BIN"; then
     FAIL=$((FAIL + 1))
 else
     for input in tests/corpus/v2/*.ll; do
-        [ -e "$input" ] || continue
+        [ -s "$input" ] || { note_fail "no fixture, or an empty one: $input"; continue; }
         run_case "$input" "$V2_BIN" "" "(v2)"
     done
 fi
