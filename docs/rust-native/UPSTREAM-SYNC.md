@@ -131,10 +131,9 @@ On a free 4-vCPU runner, on 2026-12-08:
   If the ratchet passed, the job starts `rn-ci` and `rn-oracle-gates` on the
   branch, because a pull request opened with `GITHUB_TOKEN` starts no
   workflows. The perf guard there compares with the `rust-native` commit
-  the merge started from. Once their jobs pass, about 40 minutes later, the
-  job merges the pull request (`utils/rust-native/wait-for-merge.sh
-  --merge`): the `rust-native` ruleset (see "Branch protection" below)
-  accepts nothing earlier. It then starts `rn-ci`, `rn-oracle-gates` and
+  the merge started from. Once their jobs pass, the job merges the pull
+  request (`utils/rust-native/wait-for-merge.sh --merge`): the `rust-native`
+  ruleset (see "Branch protection" below) accepts nothing earlier. It then starts `rn-ci`, `rn-oracle-gates` and
   `rn-rustc-integration` on `rust-native`. If the checks take longer than
   90 minutes, the job stops waiting with a warning. Auto-merge, which the
   job also turns on, then merges the pull request later, and CI on
@@ -200,7 +199,9 @@ On a free 4-vCPU runner, on 2026-12-08:
 
   Checks count only when GitHub Actions reports them. A commit status with
   the same name from another source does not satisfy the ruleset. The
-  required checks are job names. A pull request that renames the `gate` or
+  required checks are job names. `oracle-gates` is the last job of its
+  workflow and passes when all the others did, so a new job there needs no
+  change to the ruleset. A pull request that renames the `gate` or
   `oracle-gates` job also updates `rulesets/rust-native.json`, and the
   script runs again when it merges. Otherwise every pull request waits for
   a check that never comes.

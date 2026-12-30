@@ -4,7 +4,8 @@
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 """The checks that the rust-native ruleset requires cannot be passed by not
 running them: each is a job that runs on every pull request, in full, and
-fails when a step of it fails.
+fails when a step of it fails, or a job that does so for all others of its
+workflow.
 
 Run by `cargo xtask ci`, or directly:
     python3 -m unittest discover -s utils/rust-native -p 'test_*.py'
@@ -12,6 +13,8 @@ Run by `cargo xtask ci`, or directly:
 
 import json
 import re
+import subprocess
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -60,6 +63,12 @@ def workflow_of(check: str) -> Path:
     return found[0]
 
 
+def jobs_of(check: str) -> dict[str, str]:
+    """The jobs of the workflow of a required check, with their text."""
+    jobs = block(workflow_of(check).read_text(), "jobs", 0)
+    return {name: block(jobs, name, 2) for name in re.findall(r"(?m)^  ([\w-]+):", jobs)}
+
+
 class RequiredChecks(unittest.TestCase):
     def test_every_gate_is_required(self):
         self.assertEqual(required_checks(), ["gate", "oracle-gates", "fuzz"])
@@ -72,19 +81,59 @@ class RequiredChecks(unittest.TestCase):
             trigger = block(block(text, "on", 0), "pull_request", 2)
             self.assertIn("branches: [rust-native]", trigger, check)
             self.assertNotRegex(trigger, r"paths|types|branches-ignore", check)
-            job = block(block(text, "jobs", 0), check, 2)
-            self.assertNotRegex(job, r"(?m)^    if:", check)
-            self.assertNotRegex(job, r"(?m)^    name:", check)
+            jobs = jobs_of(check)
+            self.assertNotRegex(jobs[check], r"(?m)^    name:", check)
+            for name, job in jobs.items():
+                condition = block(job, "if", 4).strip()
+                self.assertEqual(condition, "${{ always() }}" if self.waits(jobs, check, name) else "", name)
+
+    @staticmethod
+    def waits(jobs: dict[str, str], check: str, name: str) -> bool:
+        """Whether this job is a required check that stands for other jobs."""
+        return name == check and len(jobs) > 1
+
+    def test_one_that_stands_for_other_jobs_needs_all_of_them_to_pass(self):
+        standing = [check for check in required_checks() if len(jobs_of(check)) > 1]
+        self.assertEqual(standing, ["oracle-gates"])
+        for check in standing:
+            jobs = jobs_of(check)
+            needs = re.findall(r"[\w-]+", block(jobs[check], "needs", 4))
+            self.assertEqual(sorted([*needs, check]), sorted(jobs))
+            self.assertIn("RESULTS: ${{ join(needs.*.result, ' ') }}", jobs[check])
+            script = textwrap.dedent(jobs[check].split("run: |\n", 1)[1])
+            for results, passes in [
+                ("success success", True),
+                ("success", True),
+                ("", False),
+                ("failure success", False),
+                ("success skipped", False),
+                ("cancelled success", False),
+            ]:
+                run = subprocess.run(["bash", "-e", "-c", script], env={"RESULTS": results},
+                                     stdout=subprocess.DEVNULL)
+                self.assertEqual(run.returncode == 0, passes, results)
 
     def test_a_failing_step_fails_them(self):
         for check in required_checks():
-            job = block(block(workflow_of(check).read_text(), "jobs", 0), check, 2)
-            self.assertNotRegex(job, r"(?m)^    continue-on-error:", check)
-            for step in re.split(r"(?m)^      - ", block(job, "steps", 4))[1:]:
-                name = re.match(r"name: (.*)", step)
-                if name and name[1] in MAY_FAIL:
-                    continue
-                self.assertNotRegex(step, r"continue-on-error|\|\| true\b", f"{check}: {step[:80]}")
+            for name, job in jobs_of(check).items():
+                self.assertNotRegex(job, r"(?m)^    continue-on-error:", name)
+                steps = re.split(r"(?m)^      - ", block(job, "steps", 4))[1:]
+                self.assertTrue(steps, name)
+                for step in steps:
+                    title = re.match(r"name: (.*)", step)
+                    if title and title[1] in MAY_FAIL:
+                        continue
+                    self.assertNotRegex(step, r"continue-on-error|\|\| true\b", f"{name}: {step[:80]}")
+
+    def test_every_shape_is_in_a_shard(self):
+        shards = re.search(r"shard: \[(.*)\]", jobs_of("oracle-gates")["scaling"])[1].split(", ")
+        self.assertEqual(shards, [f"{k}/{len(shards)}" for k in range(1, len(shards) + 1)])
+
+    def test_a_newer_commit_cancels_them(self):
+        for check in required_checks():
+            concurrency = block(workflow_of(check).read_text(), "concurrency", 0)
+            self.assertIn("group: ${{ github.workflow }}-${{ github.ref }}", concurrency, check)
+            self.assertIn("cancel-in-progress: true", concurrency, check)
 
     def test_the_sync_starts_and_awaits_them(self):
         # GITHUB_TOKEN's pushes start no workflow, so the sync starts each.

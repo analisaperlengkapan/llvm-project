@@ -1,7 +1,7 @@
 {
  "schema": 1,
  "generated_by": "utils/rust-native/rn_lit.py",
- "upstream_base": "455dffc4a42de003a29b5eceb34d0b7d7f028368",
+ "upstream_base": "2128de9fadc74a90a18a2c069d8ebc61ec52046b",
  "substitutions": {
   "llvm-as": "llvm-as-rust",
   "llvm-dis": "llvm-dis-rust"

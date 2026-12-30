@@ -117,6 +117,31 @@ class ScalingProbe(unittest.TestCase):
             small, large = generate(2000), generate(16000)
             self.assertEqual(len(large), 8 * len(small), name)
 
+    def test_the_shards_have_every_shape_once(self):
+        def listed(*options: str) -> list[str]:
+            stdout = io.StringIO()
+            argv = ["rn_scale.py", "--rust-bin", "bin", "--list", *options]
+            with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(stdout):
+                self.assertEqual(rn_scale.main(), 0)
+            return [line.split()[0] for line in stdout.getvalue().splitlines()]
+
+        self.assertEqual(listed(), list(rn_scale.SHAPES))
+        shards = [listed("--shard", f"{k}/3") for k in (1, 2, 3)]
+        self.assertCountEqual(sum(shards, []), rn_scale.SHAPES)
+        self.assertLessEqual(len(shards[0]) - len(shards[2]), 1)
+
+    def test_a_shard_without_shapes_does_not_pass(self):
+        for options in (["--shard", "0/3"], ["--shard", "4/3"], ["--shard", "1"],
+                        ["--shard", "2/2", "--shape", "functions"]):
+            argv = ["rn_scale.py", "--rust-bin", "bin", "--list", *options]
+            with (
+                mock.patch.object(sys, "argv", argv),
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit) as stop,
+            ):
+                rn_scale.main()
+            self.assertEqual(stop.exception.code, 2, options)
+
     def test_linear_tools_pass_without_a_second_measurement(self):
         runs = []
 
