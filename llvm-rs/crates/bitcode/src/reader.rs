@@ -263,6 +263,7 @@ const CST_CSTRING: u64 = 9;
 const CST_DATA: u64 = 22;
 const CST_BLOCKADDRESS: u64 = 21;
 const CST_INLINEASM: u64 = 30;
+const CST_INLINEASM_OLD: u64 = 18;
 const CST_INLINEASM_OLD2: u64 = 23;
 const CST_INLINEASM_OLD3: u64 = 28;
 const CST_CE_BINOP: u64 = 10;
@@ -923,9 +924,10 @@ const INVALID_METADATA_VALUE: &str = "Invalid value reference from metadata";
 /// of constants there are.
 #[derive(Default)]
 struct InitializerChecks {
-    /// The number of the value, and the order in which C++ comes to it:
-    /// variables, aliases and functions, the last one of each first, and a
-    /// personality before a prefix and a prologue.
+    /// The number of the value, and the order in which C++ comes to it if
+    /// there is one block of constants: variables, aliases and functions, the
+    /// last one of each first, and a personality before a prefix and a
+    /// prologue. (C++ turns the order of those that wait round at each block.)
     waiting: BinaryHeap<Reverse<(u32, (u8, Reverse<u32>, u8))>>,
     /// How many of the pending globals, personalities, prefixes and prologues
     /// are in `waiting` or done.
@@ -7639,7 +7641,7 @@ impl Reader {
             },
             CST_UNDEF => ConstKind::Undef,
             CST_POISON => ConstKind::Poison,
-            CST_INLINEASM | CST_INLINEASM_OLD2 | CST_INLINEASM_OLD3 => {
+            CST_INLINEASM | CST_INLINEASM_OLD | CST_INLINEASM_OLD2 | CST_INLINEASM_OLD3 => {
                 let error = || Error::bitcode("Invalid inlineasm record");
                 let operands = &record.operands;
                 // The function type, which old records do not have, the flags,
@@ -7694,9 +7696,13 @@ impl Reader {
                     asm,
                     constraints,
                     sideeffect: flags & 1 != 0,
-                    alignstack: flags & 2 != 0,
-                    inteldialect: flags & 4 != 0,
-                    unwind: code != CST_INLINEASM_OLD2 && flags & 8 != 0,
+                    alignstack: match code {
+                        // It was the last flag.
+                        CST_INLINEASM_OLD => flags >> 1 != 0,
+                        _ => flags & 2 != 0,
+                    },
+                    inteldialect: code != CST_INLINEASM_OLD && flags & 4 != 0,
+                    unwind: matches!(code, CST_INLINEASM | CST_INLINEASM_OLD3) && flags & 8 != 0,
                 }))
             }
             CST_BLOCKADDRESS => {
@@ -8112,12 +8118,22 @@ impl Reader {
                 ));
                 next = 5;
             } else {
-                // The numbers of words of both limits, then these words. No
-                // target has such pointers, so the range is dropped.
-                next = 4 + (first as u32 as usize) + (first >> 32) as usize;
+                // The numbers of words of both limits, then these words.
+                let upper = 4 + first as u32 as usize;
+                next = upper + (first >> 32) as usize;
                 if record.len() < next {
                     return Err(error());
                 }
+                let unused = 128_u32.checked_sub(bit_width as u32);
+                let limit = |words: &[u64]| {
+                    let words = words.iter().take(2).rev();
+                    let value = words.fold(0, |value: u128, word| {
+                        value << 64 | u128::from(decode_signed(*word) as u64)
+                    });
+                    // Wider pointers than that do not exist.
+                    unused.map(|unused| (value << unused) as i128 >> unused)
+                };
+                inrange = limit(record.slice(4..upper)?).zip(limit(record.slice(upper..next)?));
             }
         }
         let pointers = |reader: &Self, ty: TypeId| {
@@ -9699,14 +9715,7 @@ impl Reader {
                 }
             }
         } else {
-            let mut index = 3;
-            while index + 1 < record.operands.len() {
-                let case = self.resolve_const_state(record.operands.at(index)? as u32, state)?;
-                index += 1;
-                let block = self.block_at(state, record.operands.at(index)? as usize)?;
-                index += 1;
-                cases.push((case, block));
-            }
+            cases = self.switch_cases(record, 3, value_ty, state)?;
         }
         Ok((
             InstKind::Switch {
@@ -11338,15 +11347,7 @@ impl Reader {
                     self.decode_value_as(record, 1, inst_id, state, value_ty)?;
                 let default = self.block_at(state, record.operands.at(index)? as usize)?;
                 index += 1;
-                let mut cases = Vec::new();
-                while index + 1 < record.operands.len() {
-                    let case =
-                        self.resolve_const_state(record.operands.at(index)? as u32, state)?;
-                    index += 1;
-                    let block = self.block_at(state, record.operands.at(index)? as usize)?;
-                    index += 1;
-                    cases.push((case, block));
-                }
+                let cases = self.switch_cases(record, index, value_ty, state)?;
                 Ok((
                     InstKind::Switch {
                         value,
@@ -11594,6 +11595,31 @@ impl Reader {
             ));
         }
         Ok(indices)
+    }
+
+    /// The pairs of a value and a block from operand `index` on.
+    fn switch_cases(
+        &mut self,
+        record: &Record,
+        mut index: usize,
+        ty: TypeId,
+        state: &FuncState,
+    ) -> Result<Vec<(ConstId, BlockId)>> {
+        let mut cases = Vec::with_capacity(record.operands.len().saturating_sub(index) / 2);
+        while index + 1 < record.operands.len() {
+            let case = self
+                .resolve_const_state(record.operands.at(index)? as u32, state)
+                .ok()
+                .filter(|case| {
+                    let case = self.module.constant(*case);
+                    case.ty == ty && matches!(case.kind, ConstKind::Int(_))
+                })
+                .ok_or_else(|| Error::bitcode("Invalid switch record"))?;
+            let block = self.block_at(state, record.operands.at(index + 1)? as usize)?;
+            cases.push((case, block));
+            index += 2;
+        }
+        Ok(cases)
     }
 
     fn resolve_const_state(&mut self, value: u32, state: &FuncState) -> Result<ConstId> {
@@ -13027,6 +13053,12 @@ mod tests {
                 "Invalid cmp constexpr record",
             ),
             (CST_INLINEASM, ptr, &[], "Invalid inlineasm record"),
+            (
+                CST_INLINEASM_OLD,
+                ptr,
+                &[0, 5, 0],
+                "Invalid inlineasm record",
+            ),
             (CST_INLINEASM_OLD2, ptr, &[0], "Invalid inlineasm record"),
             (
                 CST_INLINEASM_OLD2,
