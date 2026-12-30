@@ -46,4 +46,8 @@ jobs:
           key: rn-ci-${{ hashFiles('llvm-rs/Cargo.lock', 'llvm-rs/rust-toolchain.toml') }}
       - name: cargo xtask ci
         working-directory: llvm-rs
+        env:
+          # A pull request compares with the fetched base; a push with the
+          # tip before it, not with the origin ref that fetch-history updated.
+          RN_BASE: ${{ github.event_name == 'push' && github.event.before || 'origin/rust-native' }}
         run: cargo xtask ci

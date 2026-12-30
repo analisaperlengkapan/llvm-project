@@ -191,6 +191,13 @@ class RequiredChecks(unittest.TestCase):
         sync = (WORKFLOWS / "rn-upstream-sync.yml").read_text()
         self.assertEqual(set(re.findall(r"rn-fuzz\.yml .*-f seconds=(\d+)", sync)), {"300"})
 
+    def test_the_gate_checks_a_push_against_the_tip_before_it(self):
+        text = workflow_of("gate").read_text()
+        self.assertIn(
+            "RN_BASE: ${{ github.event_name == 'push' && github.event.before || 'origin/rust-native' }}",
+            text,
+        )
+
     def test_a_newer_commit_cancels_them(self):
         for check in required_checks():
             concurrency = block(workflow_of(check).read_text(), "concurrency", 0)

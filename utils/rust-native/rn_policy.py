@@ -11,7 +11,7 @@
          (`needed_by`)
     R5   no crate depends on one from outside llvm-rs, but for tests
     R6   the toolchain is a stable release, and the documented one
-    R8   the subjects of the commits since origin/rust-native
+    R8   the subjects of the commits since RN_BASE (origin/rust-native by default)
     and every GitHub action is pinned to a full commit hash
 
   rn_policy.py --live-rulesets   (rn-ruleset-audit, weekly)
@@ -32,7 +32,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PORT_MAP = "docs/rust-native/port-map.toml"
-BASE = "origin/rust-native"
+BASE = os.environ.get("RN_BASE") or os.environ.get("GITHUB_BASE_SHA") or "origin/rust-native"
 
 
 class PolicyError(Exception):
@@ -129,15 +129,25 @@ def is_titled(subject: str, parents: int) -> bool:
                 or parents > 1 and subject.startswith("Merge "))
 
 
+def has_ref(git: tuple[str, ...], name: str) -> bool:
+    return subprocess.run([*git, "rev-parse", "--quiet", "--verify", name],
+                          stdout=subprocess.DEVNULL).returncode == 0
+
+
 def check_subjects(root: Path) -> list[str]:
     """R8, for what this branch adds. What it merges from `main` is LLVM's."""
     git = ("git", "-C", str(root))
-    if subprocess.run([*git, "rev-parse", "--quiet", "--verify", BASE], stdout=subprocess.DEVNULL).returncode:
+    if not has_ref(git, BASE):
         if os.environ.get("CI"):
             raise PolicyError(f"no {BASE} to compare with")
         print(f"rn_policy: no {BASE}, so R8 is not checked")
         return []
-    log = output(*git, "log", "--format=%h%x09%p%x09%s", f"{BASE}..HEAD", "--not", "main")
+    revs = [f"{BASE}..HEAD"]
+    # A local clone need not have a local `main` branch; origin/rust-native is
+    # enough for R8, and the fetched upstream main is an optional exclusion.
+    if has_ref(git, "main"):
+        revs += ["--not", "main"]
+    log = output(*git, "log", "--format=%h%x09%p%x09%s", *revs)
     commits = [line.split("\t", 2) for line in log.splitlines()]
     return [f"R8: {commit} is not titled `llvm-rs(<crate>): ...` or `rust-native: ...`: {subject}"
             for commit, parents, subject in commits if not is_titled(subject, len(parents.split()))]
@@ -191,9 +201,10 @@ def check_live_rulesets(root: Path) -> list[str]:
             continue
         live = api(f"rulesets/{ids[want['name']]}")
         if "bypass_actors" not in live:
-            print(f"rn_policy: {path.name}: this token may not see who can bypass the ruleset")
-            del want["bypass_actors"]
-        failures += differences(want, live, path.name)
+            failures.append(f"{path.name}: the API did not return bypass_actors; "
+                            "use a token that may read them")
+        else:
+            failures += differences(want, live, path.name)
     if failures:
         failures.append("an administrator applies the files with utils/rust-native/apply-rulesets.sh, "
                         "and deletes or adds a file for a ruleset that has none")

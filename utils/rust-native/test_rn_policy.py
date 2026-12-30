@@ -175,8 +175,8 @@ class Toolchain(Policy):
 
 class Subjects(Policy):
     def git(self, *args: str):
-        subprocess.run(["git", "-C", self.root, "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
-                       check=True, stdout=subprocess.DEVNULL)
+        return subprocess.run(["git", "-C", self.root, "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+                              check=True, stdout=subprocess.PIPE)
 
     def commit(self, subject: str):
         self.git("commit", "-q", "--allow-empty", "-m", subject)
@@ -207,6 +207,22 @@ class Subjects(Policy):
         self.git("init", "-q", "-b", "main")
         with mock.patch.dict(os.environ, {"CI": "true"}), self.assertRaises(policy.PolicyError):
             policy.check_subjects(self.root)
+
+    def test_a_local_clone_without_main_checks_the_base_it_has(self):
+        self.git("init", "-q", "-b", "topic")
+        self.commit("rust-native: base")
+        self.git("update-ref", "refs/remotes/origin/rust-native", "HEAD")
+        self.commit("bad subject")
+        with mock.patch.object(policy, "BASE", "origin/rust-native"):
+            self.fails(policy.check_subjects, "bad subject")
+
+    def test_a_push_compares_with_the_tip_before_it(self):
+        self.git("init", "-q", "-b", "rust-native")
+        self.commit("rust-native: base")
+        before = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        self.commit("bad subject")
+        with mock.patch.object(policy, "BASE", before):
+            self.fails(policy.check_subjects, "bad subject")
 
 
 class Actions(Policy):
@@ -246,8 +262,12 @@ class LiveRulesets(Policy):
         parameters["required_status_checks"].reverse()
         parameters["do_not_enforce_on_create"] = False
         self.assertEqual(self.compare(live), [])
-        del live["bypass_actors"]  # A token without the right to see it.
-        self.assertEqual(self.compare(live), [])
+
+    def test_a_token_that_cannot_see_bypass_actors_is_an_error(self):
+        live = copy.deepcopy(RULESET)
+        del live["bypass_actors"]
+        failures = self.compare(live)
+        self.assertIn("bypass_actors", " ".join(failures))
 
     def test_every_difference(self):
         def change(edit):
