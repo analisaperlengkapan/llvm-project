@@ -16,8 +16,8 @@ use std::process::{Command, ExitCode, Stdio};
 const USAGE: &str = "\
 usage: cargo xtask <command> [args]
 
-  ci              fmt --check, clippy -D warnings, tests, determinism, tree audit,
-                  docs, manifests, policy and milestone scope (with unit tests)
+  ci              fmt --check, clippy -D warnings, tests, determinism, tree audit
+                  (with its unit tests), documents, policy, progress report
   oracle [assert|perf]  configure and build the C++ oracle (build/oracle-assert,
                   build/oracle-perf; both by default). RN_ORACLE_LINK_JOBS
                   sets parallel links (default 12; use 2 on a 16 GB machine)
@@ -57,9 +57,8 @@ usage: cargo xtask <command> [args]
   progress [args]  how far the open milestone is, from docs/rust-native/status
                   (rn_progress.py; --check/--update). Every command above that
                   records a status file (--update, --write) updates it, too
-  docs [--check|--update]  generated docs, links, commands, manifests and
-                  status/scope.md (rn_docs.py; --update also writes the branch
-                  budget)
+  docs --check|--update  the documents against what they describe: generated
+                  tables, links, commands and status files (rn_docs.py)
 ";
 
 /// Tools the oracle must provide for lit, the differential check and the benchmarks.
@@ -204,7 +203,6 @@ fn ci() -> Result {
     python("audit_tree.py", &[])?;
     python("rn_docs.py", &["--check".into()])?;
     python("rn_policy.py", &["--check".into()])?;
-    python("rn_scope.py", &["--check".into()])?;
     python("rn_progress.py", &["--check".into()])?;
     println!("xtask ci: all gates passed");
     Ok(())

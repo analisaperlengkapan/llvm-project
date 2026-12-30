@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+# Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+# See https://llvm.org/LICENSE.txt for license information.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+"""Unit tests for rn_docs.py, on a small repository. That the documents of this
+one are right is for `rn_docs.py --check`, which `cargo xtask ci` runs, too."""
+
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+import rn_docs
+
+XTASK = '''\
+const USAGE: &str = "\\
+usage: cargo xtask <command> [args]
+
+  ci              everything
+  lit [args]      the tests
+  fuzz <target>   random input
+                  hidden   is no command
+";
+fn main() {
+    let result = match command.to_str().unwrap_or("") {
+        "ci" => ci(),
+        "lit" => lit(&rest),
+        "fuzz" => fuzz(&rest),
+        "help" | "-h" | "--help" => {}
+        other => Err(other),
+    };
+    match result {
+        "other" => {}
+    }
+}
+'''
+RULESET = {"rules": [{"type": "deletion"}, {"type": "required_status_checks", "parameters": {
+    "required_status_checks": [{"context": "gate"}, {"context": "tests"}]}}]}
+TESTS = """\
+jobs:
+  tests:
+    steps:
+      # cargo xtask scale is not run.
+      - run: python3 utils/rust-native/rn_changed.py >> "$GITHUB_OUTPUT"
+      - run: python3 utils/rust-native/gen.py --check
+      - run: |
+          cargo xtask lit --check 2>&1
+          cargo xtask fuzz all --seconds "$S"
+          cargo xtask lit --check
+"""
+STATUS = "| File | Producer |\n| --- | --- |\n| `a.json`, `perf-baseline.md` | `cargo xtask lit` |\n"
+
+
+class Docs(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        subprocess.run(["git", "init", "-q", self.root], check=True)
+        self.write("AGENTS.md", "Run `cargo xtask ci`, see [the tests](docs/rust-native/TESTING.md#x).\n")
+        self.write("llvm-rs/xtask/src/main.rs", XTASK)
+        self.write("utils/rust-native/rulesets/rust-native.json", json.dumps(RULESET))
+        self.write("utils/rust-native/gen.py", "")
+        self.write(".github/workflows/rn-ci.yml", "jobs:\n  gate:\n    steps:\n      - run: cargo xtask ci\n")
+        self.write(".github/workflows/rn-tests.yml", TESTS)
+        self.write("docs/rust-native/status/README.md", STATUS)
+        self.write("docs/rust-native/status/a.json", "{}")
+        self.write("docs/rust-native/adr/0001-one.md", "# 0001: One\n\n- Status: Accepted\n")
+        for path, name, _ in rn_docs.GENERATED:
+            self.write(path, f"before\n<!-- BEGIN GENERATED: {name} -->\n\n<!-- END GENERATED: {name} -->\nafter\n")
+        rn_docs.update(self.root)
+
+    def write(self, path: str, text: str):
+        file = self.root / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text)
+
+    def fails(self, *parts: str):
+        """There is one failure, with these parts."""
+        failures = rn_docs.check(self.root)
+        self.assertEqual(len(failures), 1, failures)
+        for part in parts:
+            self.assertIn(part, failures[0])
+
+    def test_right_documents_pass(self):
+        self.assertEqual(rn_docs.check(self.root), [])
+
+    def test_the_tables(self):
+        self.assertEqual((self.root / "docs/rust-native/TESTING.md").read_text(), """\
+before
+<!-- BEGIN GENERATED: required-checks -->
+| Required check | Workflow | Runs |
+| --- | --- | --- |
+| `gate` | `rn-ci.yml` | `cargo xtask ci` |
+| `tests` | `rn-tests.yml` | `python3 utils/rust-native/gen.py --check`, `cargo xtask lit --check`, `cargo xtask fuzz all` |
+<!-- END GENERATED: required-checks -->
+after
+""")
+        self.assertIn("\n| [0001](0001-one.md) | One | Accepted |\n",
+                      (self.root / "docs/rust-native/adr/README.md").read_text())
+
+    def test_a_new_adr_makes_the_index_old(self):
+        self.write("docs/rust-native/adr/0002-two.md", "# 0002: Two\n\n- Status: Proposed\n")
+        self.fails("adr/README.md", "adr-index is out of date")
+        rn_docs.update(self.root)
+        self.assertEqual(rn_docs.check(self.root), [])
+
+    def test_a_gate_that_a_workflow_no_longer_runs_makes_the_table_old(self):
+        self.write(".github/workflows/rn-tests.yml", TESTS.replace("gen.py --check", "gen.py"))
+        self.fails("TESTING.md", "required-checks is out of date")
+
+    def test_what_no_table_can_be_made_from(self):
+        for path, text in (("docs/rust-native/adr/0001-one.md", "# 0002: One\n\n- Status: Accepted\n"),
+                           ("docs/rust-native/adr/0001-one.md", "# 0001: One\n"),
+                           ("docs/rust-native/adr/README.md", "no block\n"),
+                           (".github/workflows/rn-ci.yml", "jobs:\n  other:\n"),
+                           (".github/workflows/rn-ci.yml", "jobs:\n  gate:\n    steps: []\n"),
+                           ("llvm-rs/xtask/src/main.rs", "fn main() {}\n")):
+            with self.subTest(path, text=text):
+                self.setUp()
+                self.write(path, text)
+                with self.assertRaises(rn_docs.DocsError):
+                    rn_docs.check(self.root)
+
+    def test_links(self):
+        self.write("docs/rust-native/a.md", "[a](b.md) [b](TESTING.md) [c](https://x.org/y) [d](#e) [f](../../AGENTS.md)\n"
+                                            "`[g](h.md)`\n```\n[i](j.md)\n```\n")
+        self.fails("docs/rust-native/a.md", "b.md leads nowhere")
+
+    def test_commands_and_scripts(self):
+        self.write(".claude/skills/a/SKILL.md", "`cargo xtask lit --check`, `cargo xtask help`, `cargo xtask <command>`")
+        self.assertEqual(rn_docs.check(self.root), [])
+        self.write(".claude/skills/a/SKILL.md", "`cargo xtask scope`")
+        self.fails("SKILL.md", "`cargo xtask scope`")
+        self.write(".claude/skills/a/SKILL.md", "utils/rust-native/gen.py and utils/rust-native/gone.sh")
+        self.fails("SKILL.md", "utils/rust-native/gone.sh")
+
+    def test_a_command_without_help(self):
+        self.write("llvm-rs/xtask/src/main.rs", XTASK.replace('"ci" =>', '"ci" => ci(),\n        "hidden" =>'))
+        self.fails("USAGE", "hidden")
+
+    def test_status_files_and_their_list_are_the_same(self):
+        self.write("docs/rust-native/status/b.md", "")
+        self.fails("status/README.md", "b.md")
+        (self.root / "docs/rust-native/status/b.md").unlink()
+        (self.root / "docs/rust-native/status/a.json").unlink()
+        self.fails("status/README.md", "lists a.json")
+
+
+if __name__ == "__main__":
+    unittest.main()

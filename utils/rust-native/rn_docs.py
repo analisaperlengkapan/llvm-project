@@ -2,214 +2,183 @@
 # Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 # See https://llvm.org/LICENSE.txt for license information.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-"""Generate and check the generated parts of docs/rust-native.
+"""Keep the documents of this branch true to what they describe.
 
-The data comes from:
-  - gates.toml:      gate/command matrix and the AGENTS command list;
-  - status-files.toml: the status/README.md table;
-  - adr/*.md:        the ADR index.
+  rn_docs.py --check     (`cargo xtask ci` runs it) fails when
+    - a generated table is out of date: the ADR index from the ADRs, and the
+      required checks in TESTING.md from the ruleset and the workflows;
+    - a relative link leads nowhere;
+    - a document names a `cargo xtask` command or a script that does not exist;
+    - `cargo xtask help` does not name a command;
+    - status/README.md does not list exactly the files in status/.
+  rn_docs.py --update    writes the generated tables
 
-Prose outside a `<!-- BEGIN GENERATED: name -->` block is never rewritten.
-`--check` also runs the branch-scope freshness check and the manifest checks,
-and checks relative Markdown links and `cargo xtask` commands, so a document
-cannot point at a command, file or stale status report.
-
-  rn_docs.py [--update | --check]
+A table is generated only from the files that decide what it says. There is no
+list to keep by hand for it, which could be wrong in the same way as the table.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
-import rn_branch
-import rn_manifest
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DOCS = REPO_ROOT / "docs/rust-native"
-UTILS = REPO_ROOT / "utils/rust-native"
-STATUS = DOCS / "status"
+DOCS = "docs/rust-native"
+TOOLS = "utils/rust-native"
+XTASK = "llvm-rs/xtask/src/main.rs"
+# The documents this branch owns; the others are LLVM's (rule R1).
+OWNED = ("AGENTS.md", "CLAUDE.md", ".claude", DOCS, "llvm-rs")
+# Files that status/README.md lists before the first run that writes them.
+NOT_WRITTEN_YET = {"perf-baseline.md"}
 
 
 class DocsError(Exception):
-    pass
+    """A file does not have what a check needs."""
 
 
-def display(path: Path) -> str:
+def read(root: Path, path: str) -> str:
     try:
-        return str(path.relative_to(REPO_ROOT))
-    except ValueError:
-        return str(path)
-
-
-def read(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8")
+        return (root / path).read_text(encoding="utf-8")
     except FileNotFoundError:
-        raise DocsError(f"{display(path)} is missing") from None
+        raise DocsError(f"{path} is missing") from None
 
 
-def toml(path: Path) -> dict:
-    try:
-        with path.open("rb") as handle:
-            return tomllib.load(handle)
-    except (FileNotFoundError, tomllib.TOMLDecodeError) as error:
-        raise DocsError(f"{path.relative_to(REPO_ROOT)}: {error}") from None
-
-
-def begin(name: str) -> str:
-    return f"<!-- BEGIN GENERATED: {name} -->"
-
-
-def end(name: str) -> str:
-    return f"<!-- END GENERATED: {name} -->"
-
-
-def replace_block(path: Path, name: str, content: str) -> str:
-    text = read(path)
-    start = text.find(begin(name))
-    if start < 0 or text.find(end(name), start) < 0:
-        raise DocsError(f"{display(path)} has no generated block {name!r}")
-    after = start + len(begin(name))
-    finish = text.find(end(name), after)
-    return text[:after] + "\n" + content.rstrip("\n") + "\n" + text[finish:]
-
-
-def status_table() -> str:
-    data = toml(UTILS / "status-files.toml")
-    rows = ["| File | Producer | Content |", "| --- | --- | --- |"]
-    for row in data["file"]:
-        rows.append(f"| `{row['name']}` | `{row['producer']}` | {row['content']} |")
-    return "\n".join(rows)
-
-
-def adr_index() -> str:
+def adr_index(root: Path) -> str:
     rows = ["| ADR | Title | Status |", "| --- | --- | --- |"]
-    for path in sorted((DOCS / "adr").glob("[0-9][0-9][0-9][0-9]-*.md")):
-        text = read(path)
-        heading = re.search(r"^# (\d{4}): (.+)$", text, re.MULTILINE)
+    for path in sorted((root / DOCS / "adr").glob("[0-9]*.md")):
+        text = path.read_text(encoding="utf-8")
+        title = re.match(r"# (\d{4}): (.+)\n", text)
         status = re.search(r"^- Status: (.+)$", text, re.MULTILINE)
-        if not heading or not status:
-            raise DocsError(f"adr/{path.name} has no '# NNNN: title' or '- Status:'")
-        rows.append(f"| [{heading[1]}]({path.name}) | {heading[2].strip()} | {status[1].strip()} |")
+        if not title or not status or not path.name.startswith(f"{title[1]}-"):
+            raise DocsError(f"{DOCS}/adr/{path.name} needs `# NNNN: Title`, with the number of its name, and `- Status:`")
+        rows.append(f"| [{title[1]}]({path.name}) | {title[2]} | {status[1]} |")
     return "\n".join(rows)
 
 
-def gate_table() -> str:
-    data = toml(UTILS / "gates.toml")
-    rows = ["| Gate | Workflow / job | Commands | Required |", "| --- | --- | --- | --- |"]
-    for gate in data["gate"]:
-        commands = "<br>".join(f"`{command}`" for command in gate["commands"])
-        rows.append(f"| `{gate['name']}` | `{Path(gate['workflow']).name}` / `{gate['job']}` | "
-                    f"{commands} | {'yes' if gate['required'] else 'no'} |")
+def required_checks(root: Path) -> str:
+    rules = json.loads(read(root, f"{TOOLS}/rulesets/rust-native.json"))["rules"]
+    checks = [check["context"] for rule in rules if rule["type"] == "required_status_checks"
+              for check in rule["parameters"]["required_status_checks"]]
+    workflows = {path.name: path.read_text(encoding="utf-8")
+                 for path in sorted((root / ".github/workflows").glob("rn-*.yml"))}
+    rows = ["| Required check | Workflow | Runs |", "| --- | --- | --- |"]
+    for check in checks:
+        found = [name for name, text in workflows.items() if re.search(rf"^  {re.escape(check)}:$", text, re.MULTILINE)]
+        if len(found) != 1:
+            raise DocsError(f"the required check {check} is a job of {len(found)} workflows")
+        commands = re.findall(r"^[ -]+(?:run: )?(cargo xtask [a-z-]+(?: all| --check)?"
+                              rf"|python3 {TOOLS}/(?!rn_changed)\w+\.py(?: --check)?)(?= |$)",
+                              workflows[found[0]], re.MULTILINE)
+        if not commands:
+            raise DocsError(f"no command of a gate in {found[0]}")
+        runs = ", ".join(f"`{command}`" for command in dict.fromkeys(commands))
+        rows.append(f"| `{check}` | `{found[0]}` | {runs} |")
     return "\n".join(rows)
 
 
-def command_block() -> str:
-    data = toml(UTILS / "gates.toml")
-    lines = []
-    for command in data["command"]:
-        lines.append(f"{command['run']:<52} # {command['description']}")
-    return "\n".join(lines)
+# The documents with a generated table, its name there, and what makes it.
+GENERATED = [
+    (f"{DOCS}/adr/README.md", "adr-index", adr_index),
+    (f"{DOCS}/TESTING.md", "required-checks", required_checks),
+]
 
 
-GENERATED = {
-    "status-files": (STATUS / "README.md", status_table),
-    "adr-index": (DOCS / "adr/README.md", adr_index),
-    "gate-matrix": (DOCS / "TESTING.md", gate_table),
-    "agents-commands": (REPO_ROOT / "AGENTS.md", command_block),
-}
+def with_table(text: str, path: str, name: str, table: str) -> str:
+    begin, end = f"<!-- BEGIN GENERATED: {name} -->\n", f"\n<!-- END GENERATED: {name} -->"
+    if text.count(begin) != 1 or text.count(end) != 1 or text.index(begin) > text.index(end):
+        raise DocsError(f"{path} needs one block `BEGIN GENERATED: {name}` to `END GENERATED: {name}`")
+    return text[:text.index(begin)] + begin + table + text[text.index(end):]
 
 
-def update() -> None:
-    rn_branch.write()
-    for name, (path, render) in GENERATED.items():
-        path.write_text(replace_block(path, name, render()), encoding="utf-8")
-        print(f"rn_docs: updated {path.relative_to(REPO_ROOT)} ({name})")
+def update(root: Path) -> None:
+    for path, name, render in GENERATED:
+        (root / path).write_text(with_table(read(root, path), path, name, render(root)), encoding="utf-8")
 
 
-def check_generated() -> list[str]:
+def check_generated(root: Path) -> list[str]:
+    return [f"{path}: the table {name} is out of date; run `cargo xtask docs --update`"
+            for path, name, render in GENERATED
+            if with_table(read(root, path), path, name, render(root)) != read(root, path)]
+
+
+def documents(root: Path) -> dict[str, str]:
+    """The Markdown files of this branch, also before `git add`."""
+    listed = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *OWNED],
+        check=True, stdout=subprocess.PIPE, text=True).stdout.split("\0")
+    return {path: read(root, path) for path in sorted(set(listed))
+            if path.endswith(".md") and (root / path).is_file()}
+
+
+def check_links(root: Path, texts: dict[str, str]) -> list[str]:
     failures = []
-    for name, (path, render) in GENERATED.items():
-        expected = replace_block(path, name, render())
-        if expected != read(path):
-            failures.append(f"{path.relative_to(REPO_ROOT)}: generated block {name} is out of date")
+    for path, text in texts.items():
+        prose = re.sub(r"^ *```.*?^ *```$|`[^`\n]*`", "", text, flags=re.MULTILINE | re.DOTALL)
+        for target in re.findall(r"\]\(([^()\s]+)\)", prose):
+            file = target.partition("#")[0]
+            if file and not re.match(r"[a-z]+:", file) and not ((root / path).parent / file).exists():
+                failures.append(f"{path}: the link {target} leads nowhere")
     return failures
 
 
-LINK = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
-XTASK = re.compile(r"\bcargo xtask ([a-z-]+)")
-KNOWN = {"help", "oracle", "diff", "lit", "sweep", "perf-guard", "scale", "dist", "bench",
-         "upstream-delta", "progress", "docs", "fuzz", "ci"}
+def xtask_commands(root: Path) -> set[str]:
+    source = read(root, XTASK)
+    dispatch = re.search(r"^    let result = match command.*?^    };$", source, re.MULTILINE | re.DOTALL)
+    commands = set(re.findall(r'^        "([a-z-]+)"', dispatch[0] if dispatch else "", re.MULTILINE))
+    if not commands:
+        raise DocsError(f"{XTASK} has no `let result = match command` with the commands")
+    return commands
 
 
-def check_links() -> list[str]:
-    failures = []
-    for path in sorted(DOCS.rglob("*.md")):
-        for target in LINK.findall(read(path)):
-            target = target.split("#", 1)[0].strip()
-            if not target or target.startswith(("http://", "https://", "mailto:", "/")):
-                continue
-            if target.startswith("<") or " " in target:
-                continue
-            resolved = (path.parent / target).resolve()
-            if not resolved.exists():
-                failures.append(f"{path.relative_to(REPO_ROOT)}: broken link {target}")
+def check_commands(root: Path, texts: dict[str, str]) -> list[str]:
+    commands = xtask_commands(root)
+    usage = re.search(r'const USAGE: &str = "(.*?)^";', read(root, XTASK), re.MULTILINE | re.DOTALL)
+    if not usage:
+        raise DocsError(f"{XTASK} has no USAGE")
+    helped = set(re.findall(r"^  ([a-z-]+)", usage[1], re.MULTILINE)) | {"help"}
+    failures = [f"{XTASK}: USAGE does not name the command {command}" for command in sorted(commands - helped)]
+    for path, text in texts.items():
+        for command in sorted(set(re.findall(r"\bcargo xtask ([a-z][a-z-]*)", text)) - commands):
+            failures.append(f"{path}: there is no command `cargo xtask {command}`")
+        for script in sorted(set(re.findall(rf"\b{TOOLS}/[\w-]+\.(?:py|sh)\b", text))):
+            if not (root / script).is_file():
+                failures.append(f"{path}: there is no script {script}")
     return failures
 
 
-def check_commands() -> list[str]:
-    failures = []
-    for path in sorted(DOCS.rglob("*.md")):
-        text = read(path)
-        for match in XTASK.finditer(text):
-            if match.group(1) not in KNOWN:
-                failures.append(f"{path.relative_to(REPO_ROOT)}: unknown command cargo xtask "
-                                f"{match.group(1)}")
-        for script in re.findall(r"utils/rust-native/([\w-]+\.py)", text):
-            if not (UTILS / script).is_file():
-                failures.append(f"{path.relative_to(REPO_ROOT)}: missing script utils/rust-native/{script}")
-    return failures
+def check_status_files(root: Path) -> list[str]:
+    path = f"{DOCS}/status/README.md"
+    rows = re.findall(r"^\| (`.+?`) \| ", read(root, path), re.MULTILINE)
+    listed = {name for row in rows for name in re.findall(r"`([^`]+)`", row)}
+    present = {file.name for file in (root / DOCS / "status").iterdir()} - {"README.md"}
+    return [*(f"{path}: does not say what makes {name}" for name in sorted(present - listed)),
+            *(f"{path}: lists {name}, which is not there" for name in sorted(listed - present - NOT_WRITTEN_YET))]
 
 
-def check_all() -> list[str]:
-    failures = check_generated() + check_links() + check_commands()
-    for label, checker in (("scope", rn_branch.check), ("manifest", rn_manifest.check)):
-        try:
-            failures += [f"{label}: {failure}" for failure in checker()]
-        except (rn_branch.BranchError, rn_manifest.ManifestError,
-                OSError, subprocess.CalledProcessError) as error:
-            failures.append(f"{label}: {error}")
-    return failures
+def check(root: Path) -> list[str]:
+    texts = documents(root)
+    return [*check_generated(root), *check_links(root, texts), *check_commands(root, texts), *check_status_files(root)]
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(root: Path = REPO_ROOT) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--update", action="store_true", help="rewrite generated blocks and status/scope.md")
-    mode.add_argument("--check", action="store_true",
-                      help="fail if docs, links, commands, manifests or status/scope.md are stale")
-    args = parser.parse_args(argv)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--check", action="store_true", help="fail if a document is wrong")
+    mode.add_argument("--update", action="store_true", help="write the generated tables")
+    args = parser.parse_args()
     try:
         if args.update:
-            update()
-            return 0
-        failures = check_all()
+            update(root)
+        failures = check(root)
     except DocsError as error:
-        print(f"rn_docs: {error}", file=sys.stderr)
-        return 2
-    if failures:
-        print("rn_docs: documentation check FAILED:", file=sys.stderr)
-        for failure in failures:
-            print(f"  - {failure}", file=sys.stderr)
-        print("rn_docs: fix the listed files; `cargo xtask docs --update` regenerates docs/scope.md.", file=sys.stderr)
-        return 1
-    print("rn_docs: generated blocks, links, commands, manifests and scope are current")
-    return 0
+        failures = [str(error)]
+    for failure in failures:
+        print(f"rn_docs: {failure}", file=sys.stderr)
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":

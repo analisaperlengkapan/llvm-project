@@ -2,15 +2,21 @@
 # Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 # See https://llvm.org/LICENSE.txt for license information.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-"""Check the repository rules that a normal compile cannot see.
+"""Check the rules of AGENTS.md that no compiler or test sees.
 
-  R5  no external crates in the core workspace;
-  R6  stable Rust for the core, nightly only outside it;
-  R8  commit subjects have the required prefix (when RN_BASE is set);
-      GitHub actions are pinned to full commit SHAs.
+  rn_policy.py --check   (`cargo xtask ci` runs it)
+    R3   every source file of a crate belongs to a component of port-map.toml,
+         the paths there exist, and no component is started before its
+         milestone, unless an open or closed one needs a part of it
+         (`needed_by`)
+    R5   no crate depends on one from outside llvm-rs, but for tests
+    R6   the toolchain is a stable release, and the documented one
+    R8   the subjects of the commits since origin/rust-native
+    and every GitHub action is pinned to a full commit hash
 
-  rn_policy.py --check
-  rn_policy.py --ruleset-live   compare the live ruleset (needs a token)
+  rn_policy.py --live-rulesets   (rn-ruleset-audit, weekly)
+    the rulesets on GitHub are those in rulesets/. Needs `gh`; what it cannot
+    read is a failure, too.
 """
 
 from __future__ import annotations
@@ -22,167 +28,194 @@ import re
 import subprocess
 import sys
 import tomllib
-import urllib.request
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-WORKSPACE = REPO_ROOT / "llvm-rs"
-RULESET = REPO_ROOT / "utils/rust-native/rulesets/rust-native.json"
-PINNED = re.compile(r"@[0-9a-f]{40}(?:\s|$)")
-USE = re.compile(r"(?m)^\s*uses:\s*([^\s#]+)")
-HEX40 = re.compile(r"^[0-9a-f]{40}$")
+PORT_MAP = "docs/rust-native/port-map.toml"
+BASE = "origin/rust-native"
 
 
 class PolicyError(Exception):
-    pass
+    """A rule cannot be checked."""
 
 
 def toml(path: Path) -> dict:
     try:
-        with path.open("rb") as handle:
-            return tomllib.load(handle)
-    except (FileNotFoundError, tomllib.TOMLDecodeError) as error:
-        raise PolicyError(f"{path.relative_to(REPO_ROOT)}: {error}") from None
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        raise PolicyError(f"{path}: {error}") from None
 
 
-def check_r5(failures: list[str]) -> None:
-    root = toml(WORKSPACE / "Cargo.toml")
-    for name, value in root.get("workspace", {}).get("dependencies", {}).items():
-        if not isinstance(value, dict) or "path" not in value:
-            failures.append(f"R5: workspace dependency {name} is not a path dependency")
-    for manifest in sorted((WORKSPACE / "crates").glob("*/Cargo.toml")) + [WORKSPACE / "xtask/Cargo.toml"]:
-        dependencies = toml(manifest).get("dependencies", {})
-        for name, value in dependencies.items():
-            if isinstance(value, dict) and (value.get("workspace") is True or "path" in value):
-                continue
-            failures.append(f"R5: {manifest.relative_to(REPO_ROOT)} depends on external crate {name}")
-
-
-def check_r6(failures: list[str]) -> None:
-    toolchain = toml(WORKSPACE / "rust-toolchain.toml")["toolchain"]
-    if toolchain.get("channel") != "1.100.0":
-        failures.append(f"R6: core toolchain is {toolchain.get('channel')!r}, expected 1.100.0")
-    root = toml(WORKSPACE / "Cargo.toml")
-    if root.get("workspace", {}).get("package", {}).get("rust-version") != "1.100":
-        failures.append("R6: workspace rust-version is not 1.100")
-
-
-def commit_subjects(base: str) -> list[str]:
-    """Subjects authored after ``base``, excluding upstream's imported history.
-
-    A sync branch merges the C++ tree, so ``base..HEAD`` also contains every
-    imported LLVM commit (``clang: ...``). The local ``main`` ref is the
-    upstream tip fetched by CI; omitting it leaves only fork commits: the sync
-    merge, status commits and PR commits.
-    """
-    command = ["git", "-C", str(REPO_ROOT), "log", "--format=%s", f"{base}..HEAD"]
-    if subprocess.run(["git", "-C", str(REPO_ROOT), "rev-parse", "--verify", "--quiet", "main"],
-                      stdout=subprocess.DEVNULL).returncode == 0:
-        command += ["--not", "main"]
-    return subprocess.run(command, check=True, stdout=subprocess.PIPE,
-                          text=True).stdout.splitlines()
-
-
-def check_r8(failures: list[str]) -> None:
-    base = os.environ.get("RN_BASE") or os.environ.get("GITHUB_BASE_SHA")
-    if not base:
-        print("rn_policy: RN_BASE is not set; skipping commit-subject check")
-        return
-    subjects = commit_subjects(base)
-    allowed = re.compile(r"^(llvm-rs\([^)]+\):|rust-native:|Merge |Revert )")
-    for subject in subjects:
-        if subject and not allowed.match(subject):
-            failures.append(f"R8: commit subject has no llvm-rs(<crate>): or rust-native: prefix: {subject}")
-
-
-def check_pins(failures: list[str]) -> None:
-    for path in sorted((REPO_ROOT / ".github").rglob("*.yml")):
-        for target in USE.findall(path.read_text()):
-            if target.startswith("./"):
-                continue
-            if not PINNED.search(target):
-                failures.append(f"actions: {path.relative_to(REPO_ROOT)}: {target} is not pinned to a full SHA")
-
-
-def required_rule(ruleset: dict) -> tuple[set[str], bool] | None:
-    for rule in ruleset.get("rules", []):
-        if rule.get("type") == "required_status_checks":
-            parameters = rule.get("parameters", {})
-            names = {check.get("context") for check in parameters.get("required_status_checks", [])}
-            return names, bool(parameters.get("strict_required_status_checks_policy"))
-    return None
-
-
-def ruleset_problem(expected: dict, live: dict) -> str | None:
-    if live.get("enforcement") != expected.get("enforcement"):
-        return (f"live ruleset enforcement is {live.get('enforcement')!r}; "
-                f"expected {expected.get('enforcement')!r}")
-    want = required_rule(expected)
-    got = required_rule(live)
-    if want is None or got is None:
-        return "a ruleset has no required_status_checks rule"
-    if got != want:
-        return (f"live ruleset differs from utils/rust-native/rulesets/rust-native.json: "
-                f"required={sorted(got[0])}, strict={got[1]}; "
-                f"expected required={sorted(want[0])}, strict={want[1]}")
-    return None
-
-
-def live_ruleset() -> int:
-    repository = os.environ.get("GITHUB_REPOSITORY")
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    if not repository or not token:
-        print("rn_policy: no GITHUB_REPOSITORY/token; live ruleset check skipped")
-        return 0
-    headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+def output(*command: str) -> str:
     try:
-        request = urllib.request.Request(f"https://api.github.com/repos/{repository}/rulesets", headers=headers)
-        with urllib.request.urlopen(request, timeout=30) as response:
-            rulesets = json.load(response)
-        expected = json.loads(RULESET.read_text())
-        current = next((item for item in rulesets if item.get("name") == expected.get("name")), None)
-        if current is None:
-            print(f"rn_policy: live ruleset {expected.get('name')!r} not found")
-            return 1
-        request = urllib.request.Request(
-            f"https://api.github.com/repos/{repository}/rulesets/{current['id']}", headers=headers)
-        with urllib.request.urlopen(request, timeout=30) as response:
-            live = json.load(response)
-    except Exception as error:  # network and permission errors are both non-fatal here
-        print(f"rn_policy: cannot read live rulesets: {error}")
-        return 0
-
-    problem = ruleset_problem(expected, live)
-    if problem:
-        print(f"rn_policy: {problem}")
-        return 1
-    print(f"rn_policy: live ruleset {live.get('name')!r} matches the checked-in required checks")
-    return 0
+        return subprocess.run(command, check=True, capture_output=True, text=True).stdout
+    except subprocess.CalledProcessError as error:
+        raise PolicyError(f"{' '.join(command[:4])} failed: {error.stderr.strip()}") from None
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--check", action="store_true", help="check R5, R6, R8 and action pins")
-    parser.add_argument("--ruleset-live", action="store_true", help="compare the live ruleset when a token is available")
-    args = parser.parse_args(argv)
-    if args.ruleset_live:
-        return live_ruleset()
-    failures: list[str] = []
-    try:
-        check_r5(failures)
-        check_r6(failures)
-        check_r8(failures)
-        check_pins(failures)
-    except (PolicyError, subprocess.CalledProcessError) as error:
-        print(f"rn_policy: {error}", file=sys.stderr)
-        return 2
+def is_under(path: str, roots: list[str]) -> bool:
+    return any(path == root or path.startswith(f"{root}/") for root in roots)
+
+
+def check_port_map(root: Path) -> list[str]:
+    failures = []
+    roadmap = (root / "docs/rust-native/ROADMAP.md").read_text(encoding="utf-8")
+    current = re.search(r"^- \*\*Open milestone:\*\* M(\d+)", roadmap, re.MULTILINE)
+    if not current:
+        raise PolicyError("ROADMAP.md has no `- **Open milestone:** M<number>`")
+    components = toml(root / PORT_MAP)["component"]
+    ids = [component["id"] for component in components]
+    failures += [f"R3: two components have the id {name}" for name in sorted({i for i in ids if ids.count(i) > 1})]
+    for component in components:
+        name = f"R3: {component['id']}"
+        rust, synced = component["rust"], component["synced_upstream"]
+        failures += [f"{name}: there is no {path}" for key in ("cpp", "tests", "rust") for path in component[key]
+                     if not (root / path).exists()]
+        if component["status"] == "planned":
+            if rust or synced != "none":
+                failures.append(f"{name}: is planned, but has Rust paths or a synced_upstream")
+            continue
+        if not rust or not re.fullmatch(r"[0-9a-f]{40}", synced):
+            failures.append(f"{name}: is {component['status']}, but has no Rust path or no full hash in synced_upstream")
+        needed = component.get("needed_by", component["milestone"])
+        if int(needed.removeprefix("M")) > int(current[1]):
+            failures.append(f"{name}: is started, but M{current[1]} is open and the component is of {needed}. If "
+                            "M{0} needs a part of it, say so with needed_by = \"M{0}\"".format(current[1]))
+    named = [path for component in components for path in component["rust"]]
+    for path in sorted((root / "llvm-rs/crates").glob("*/src/**/*.rs")):
+        file = path.relative_to(root).as_posix()
+        # The root of a crate only has its modules.
+        if path.parent.name == "src" and path.name == "lib.rs":
+            continue
+        if not is_under(file, named):
+            failures.append(f"R3: no component of port-map.toml has {file}")
+    return failures
+
+
+def check_dependencies(root: Path) -> list[str]:
+    workspace = root / "llvm-rs"
+    manifest = toml(workspace / "Cargo.toml")
+    shared = manifest["workspace"].get("dependencies", {})
+    failures = [f"R5: llvm-rs/Cargo.toml has [{key}], which can replace a crate by another"
+                for key in ("patch", "replace") if key in manifest]
+    members = sorted({path for member in manifest["workspace"]["members"] for path in workspace.glob(member)})
+    for member in members:
+        file = member / "Cargo.toml"
+        crate = toml(file)
+        for table in (crate, *crate.get("target", {}).values()):
+            for key in ("dependencies", "build-dependencies"):
+                for name, dependency in table.get(key, {}).items():
+                    folder = member
+                    if isinstance(dependency, dict) and dependency.get("workspace"):
+                        dependency, folder = shared.get(name), workspace
+                    path = dependency.get("path") if isinstance(dependency, dict) else None
+                    if path is None or not (folder / path).resolve().is_relative_to(workspace.resolve()):
+                        failures.append(f"R5: {file.relative_to(root)}: {name} in [{key}] is not a crate of llvm-rs")
+    return failures
+
+
+def check_toolchain(root: Path) -> list[str]:
+    channel = toml(root / "llvm-rs/rust-toolchain.toml")["toolchain"]["channel"]
+    if not re.fullmatch(r"\d+\.\d+\.\d+", channel):
+        return [f"R6: the toolchain {channel} is not a stable release"]
+    failures = []
+    version = toml(root / "llvm-rs/Cargo.toml")["workspace"]["package"]["rust-version"]
+    if version != channel.rpartition(".")[0]:
+        failures.append(f"R6: rust-version is {version}, but the toolchain is {channel}")
+    if f"**R6: Stable Rust {channel}**" not in (root / "AGENTS.md").read_text(encoding="utf-8"):
+        failures.append(f"R6: AGENTS.md does not name the toolchain {channel}")
+    return failures
+
+
+def is_titled(subject: str, parents: int) -> bool:
+    return bool(re.match(r'(llvm-rs\([\w,-]+\)|rust-native): \S|Revert "', subject)
+                or parents > 1 and subject.startswith("Merge "))
+
+
+def check_subjects(root: Path) -> list[str]:
+    """R8, for what this branch adds. What it merges from `main` is LLVM's."""
+    git = ("git", "-C", str(root))
+    if subprocess.run([*git, "rev-parse", "--quiet", "--verify", BASE], stdout=subprocess.DEVNULL).returncode:
+        if os.environ.get("CI"):
+            raise PolicyError(f"no {BASE} to compare with")
+        print(f"rn_policy: no {BASE}, so R8 is not checked")
+        return []
+    log = output(*git, "log", "--format=%h%x09%p%x09%s", f"{BASE}..HEAD", "--not", "main")
+    commits = [line.split("\t", 2) for line in log.splitlines()]
+    return [f"R8: {commit} is not titled `llvm-rs(<crate>): ...` or `rust-native: ...`: {subject}"
+            for commit, parents, subject in commits if not is_titled(subject, len(parents.split()))]
+
+
+def check_actions(root: Path) -> list[str]:
+    failures = []
+    files = [path for path in (root / ".github").rglob("*") if path.suffix in (".yml", ".yaml")]
+    for path in sorted(files):
+        for action in re.findall(r"^[ -]*uses: *[\"']?([^\s\"'#]+)", path.read_text(encoding="utf-8"), re.MULTILINE):
+            if not action.startswith("./") and not re.search(r"@(sha256:[0-9a-f]{64}|[0-9a-f]{40})$", action):
+                failures.append(f"{path.relative_to(root)}: {action} is not pinned to a full commit hash")
+    return failures
+
+
+def differences(want: object, have: object, place: str) -> list[str]:
+    """What the live value lacks or has in another way. Keys that only the
+    live one has are GitHub's defaults, but a rule more or less is not."""
+    if isinstance(want, dict) and isinstance(have, dict):
+        return [difference for key, value in want.items() for difference in (
+            differences(value, have[key], f"{place}.{key}") if key in have else [f"{place}.{key} is missing"])]
+    if isinstance(want, list) and isinstance(have, list):
+        if all(isinstance(item, dict) and "type" in item for item in [*want, *have]):
+            return differences_of_rules(want, have, place)
+        want, have = (sorted(map(json.dumps, items)) for items in (want, have))
+    return [] if want == have else [f"{place} is {have}, not {want}"]
+
+
+def differences_of_rules(want: list, have: list, place: str) -> list[str]:
+    wanted, live = ({rule["type"]: rule for rule in rules} for rules in (want, have))
+    extra = [f"{place} has the rule {name}, which the file has not" for name in sorted(live.keys() - wanted.keys())]
+    return extra + differences(wanted, live, place)
+
+
+def check_live_rulesets(root: Path) -> list[str]:
+    repository = os.environ.get("GITHUB_REPOSITORY") or "{owner}/{repo}"
+
+    def api(path: str) -> list | dict:
+        return json.loads(output("gh", "api", f"repos/{repository}/{path}"))
+
+    ids = {ruleset["name"]: ruleset["id"] for ruleset in api("rulesets?per_page=100")}
+    failures = []
+    for path in sorted((root / "utils/rust-native/rulesets").glob("*.json")):
+        want = json.loads(path.read_text(encoding="utf-8"))
+        if want["name"] not in ids:
+            failures.append(f"{path.name}: GitHub has no such ruleset")
+            continue
+        live = api(f"rulesets/{ids[want['name']]}")
+        if "bypass_actors" not in live:
+            print(f"rn_policy: {path.name}: this token may not see who can bypass the ruleset")
+            del want["bypass_actors"]
+        failures += differences(want, live, path.name)
     if failures:
-        print("rn_policy: FAILED:", file=sys.stderr)
-        for failure in failures:
-            print(f"  - {failure}", file=sys.stderr)
-        return 1
-    print("rn_policy: R5, R6, R8 and action pins are consistent")
-    return 0
+        failures.append("an administrator applies the files with utils/rust-native/apply-rulesets.sh")
+    return failures
+
+
+CHECKS = (check_port_map, check_dependencies, check_toolchain, check_subjects, check_actions)
+
+
+def main(root: Path = REPO_ROOT) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--check", action="store_true", help="check this tree")
+    mode.add_argument("--live-rulesets", action="store_true", help="compare the rulesets on GitHub")
+    args = parser.parse_args()
+    failures = []
+    for check in CHECKS if args.check else (check_live_rulesets,):
+        try:
+            failures += check(root)
+        except PolicyError as error:
+            failures.append(str(error))
+    for failure in failures:
+        print(f"rn_policy: {failure}", file=sys.stderr)
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":

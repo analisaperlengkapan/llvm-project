@@ -1,7 +1,10 @@
-# Compare the checked-in rust-native ruleset with the live GitHub ruleset.
-# This is a scheduled report, not a required check: reading the live ruleset
-# needs an administration-capable token, which a normal pull request token may
-# not have. A permission or network failure is reported and skipped.
+# Weekly, and on demand: the rulesets on GitHub are the files in
+# utils/rust-native/rulesets/. Someone can change either without the other, and
+# a required check that is only in the file stops nothing.
+#
+# A failure is a difference, which an administrator repairs with
+# utils/rust-native/apply-rulesets.sh, or a ruleset that could not be read. It
+# is no required check: a pull request that changes a file differs until then.
 name: rn-ruleset-audit
 
 permissions:
@@ -9,7 +12,7 @@ permissions:
 
 on:
   schedule:
-    - cron: "37 5 * * 1"
+    - cron: '37 5 * * 1'
   workflow_dispatch:
 
 jobs:
@@ -20,7 +23,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
-      - name: Compare the live ruleset
+          sparse-checkout: utils/rust-native
+      - name: The live rulesets are the files
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 utils/rust-native/rn_policy.py --ruleset-live
+        run: python3 utils/rust-native/rn_policy.py --live-rulesets
