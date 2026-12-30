@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 233,
-   "PASS": 1091,
+   "FAIL": 232,
+   "PASS": 1092,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 229,
-   "PASS": 911,
+   "FAIL": 228,
+   "PASS": 912,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -2919,7 +2919,7 @@
    "rust": false
   },
   "Bitcode/invalid-type-for-null-constant.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Bitcode/invalid-weak-external.ll": {

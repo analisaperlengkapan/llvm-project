@@ -4945,7 +4945,10 @@ fn fuzz_regressions_are_rejected_with_their_diagnostics() {
         ("short-br-record.bc", "Abbrev record with no operands"),
         ("short-call-record.bc", "Invalid record"),
         ("short-cast-record.bc", "Invalid record"),
-        ("short-constant-record.bc", "Invalid record"),
+        (
+            "short-constant-record.bc",
+            "Constant GEP record must have at least two elements",
+        ),
         (
             "size-not-a-multiple-of-four.bc",
             "Invalid bitcode signature",
@@ -5086,6 +5089,122 @@ fn removed_constant_expressions_are_expanded_in_order() {
     // counter, in the order of the instructions, the phis among them. From
     // `rn_typed_bitcode.py`; the `.ll` file is the C++ oracle's.
     compare_with_cxx_output("typed_pointer_removed_constexprs_in_order");
+}
+
+#[test]
+fn constants_that_llvm_cannot_create_read_as_in_cxx() {
+    // An operation that is no constant expression any more becomes
+    // instructions in a function, with the vectors, arrays and structs that
+    // hold it, and poison in metadata. A constant that holds itself and a
+    // vector with too few elements are no errors while nothing uses them.
+    // From `rn_typed_bitcode.py`; the `.ll` file is the C++ oracle's.
+    compare_with_cxx_output("typed_pointer_old_constants");
+}
+
+#[test]
+fn users_of_constants_that_llvm_cannot_create_read_as_in_cxx() {
+    // The new instructions are in the order in which C++ reads the operands,
+    // for `store` the pointer first. The edge to a phi is one of indirectbr,
+    // catchret and cleanupret, too. A debug record has the last instruction
+    // that was there when it was read, which can be a new one. From
+    // `rn_typed_bitcode.py`; the `.ll` files are the C++ oracle's.
+    for name in ["users", "edges", "names", "debug_value"] {
+        compare_with_cxx_output(&format!("typed_pointer_old_constant_{name}"));
+    }
+}
+
+#[test]
+fn a_user_that_is_no_place_for_instructions_is_an_error() {
+    for (name, expected) in [
+        ("switch_case", "Invalid switch record"),
+        ("landingpad", "Invalid landingpad record"),
+        ("cleanuppad", "Invalid catchpad/cleanuppad record"),
+        ("catchpad", "Invalid catchpad/cleanuppad record"),
+    ] {
+        let error = fixture_error(&format!("typed_pointer_unusable_constant_{name}"));
+        assert_eq!(error, expected, "{name}");
+    }
+}
+
+#[test]
+fn a_used_constant_without_a_value_is_an_error() {
+    // C++ runs out of memory or comes to llvm_unreachable: divergence D-0055.
+    assert_eq!(
+        fixture_error("typed_pointer_old_constant_cycle"),
+        "cyclic constant reference"
+    );
+    let in_wrapper = "a constant expression has an operand that is an instruction now";
+    for (wrapper, expected) in [
+        ("no_cfi", in_wrapper),
+        ("dso_local_equivalent", in_wrapper),
+        ("ptrauth", in_wrapper),
+        ("wrong_array", "Incorrect element in an aggregate constant"),
+    ] {
+        let error = fixture_error(&format!("typed_pointer_old_constant_in_{wrapper}"));
+        assert_eq!(error, expected, "{wrapper}");
+    }
+}
+
+#[test]
+fn the_value_of_a_debug_record_is_computed_after_the_phis() {
+    // C++ puts it before them, and its verifier aborts: divergence D-0057.
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let bytes = fs::read(fixtures.join("typed_pointer_old_constant_debug_value_and_phi.bc"));
+    let read = read_bitcode(&bytes.expect("fixture")).expect("read");
+    verify_module(&read).expect("the phi is the first instruction");
+    let text = print_module(&read);
+    let block = "  %2 = phi i32 [ 1, %0 ]\n  %constexpr = mul i32 1, 2\n  ret void\n";
+    assert!(text.contains(block), "{text}");
+}
+
+#[test]
+fn old_inline_assembly_reads_as_in_cxx() {
+    // The three records without a function type. From `rn_typed_bitcode.py`;
+    // the `.ll` file is the C++ oracle's.
+    compare_with_cxx_output("typed_pointer_old_inline_asm");
+}
+
+#[test]
+fn every_phi_has_one_entry_for_a_new_block_on_a_repeated_edge() {
+    // C++ leaves two in a phi without such a constant: divergence D-0056.
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let bytes = fs::read(fixtures.join("typed_pointer_old_constant_repeated_edge.bc"));
+    let read = read_bitcode(&bytes.expect("fixture")).expect("read");
+    verify_module(&read).expect("one entry for each predecessor");
+    let text = print_module(&read);
+    for phi in [
+        "phi i32 [ 1, %phi.constexpr ]\n",
+        "phi i32 [ %constexpr, %phi.constexpr ]\n",
+    ] {
+        assert!(text.contains(phi), "{text}");
+    }
+}
+
+/// The message for the fixture `name`.bc.
+fn fixture_error(name: &str) -> String {
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let bytes = fs::read(fixtures.join(format!("{name}.bc"))).expect("fixture");
+    read_bitcode(&bytes).expect_err(name).message.to_string()
+}
+
+#[test]
+fn an_initializer_cannot_use_a_constant_that_llvm_cannot_create() {
+    for (name, expected) in [
+        (
+            "old_constant_in_initializer",
+            "Value referenced by initializer is an unsupported constant expression of type mul",
+        ),
+        (
+            "short_vector_in_initializer",
+            "Invalid number of elements in vector initializer",
+        ),
+    ] {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("tests/fixtures/typed_pointer_{name}.bc"));
+        let bytes = fs::read(path).expect("fixture");
+        let error = read_bitcode(&bytes).expect_err(name);
+        assert_eq!(error.message, expected);
+    }
 }
 
 /// Reads the fixture `name`.bc and expects the text of `name`.ll.
@@ -6135,7 +6254,7 @@ entry:
 }
 
 #[test]
-fn deep_removed_constant_graph_round_trips_without_recursion() {
+fn deep_removed_constant_graph_is_an_error_without_recursion() {
     let source = r#"@deep = global double 0.0
 define void @f(i32 %x) {
 entry:
@@ -6161,8 +6280,12 @@ entry:
     module.globals[id].ty = ty;
     module.globals[id].init = Some(value);
     let bytes = write_bitcode(&mut module).expect("write");
-    let read = read_bitcode(&bytes).expect("read");
-    assert_eq!(read.globals[id].init, Some(value));
+    // As in C++: an initializer cannot hold an operation LLVM has removed.
+    let error = read_bitcode(&bytes).expect_err("a removed operation");
+    assert_eq!(
+        error.message,
+        "Value referenced by initializer is an unsupported constant expression of type fneg"
+    );
 }
 
 #[test]
