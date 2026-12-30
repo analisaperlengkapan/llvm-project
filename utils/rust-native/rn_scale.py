@@ -1641,6 +1641,13 @@ def phi_removed_constexprs(n):
     return rn_typed_bitcode.phi_removed_constexprs(n)
 
 
+@shape(4000)
+def nested_removed_constexprs(n):
+    """An array of N removed constexprs, each an operand of the next: each
+    becomes one instruction, without recursion."""
+    return rn_typed_bitcode.nested_removed_constexprs(n)
+
+
 @shape(1000)
 def memcpy_declaration_merges(n):
     """N memcpy spellings with an alignment operand that upgrade to one."""
