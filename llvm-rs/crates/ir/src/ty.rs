@@ -912,11 +912,21 @@ fn write_leaf_type(out: &mut String, ty: &Type) -> bool {
 
 /// Writes a type directly into `out`, bypassing `core::fmt`.
 ///
+/// Types that name others twice can have a text of any length:
+/// [`write_type_within`] is for types that the caller knows nothing about.
+pub fn write_type(out: &mut String, table: &TypeTable, id: TypeId) {
+    write_type_at_depth(out, table, id, 0, usize::MAX);
+}
+
+/// [`write_type`] until `out` is longer than `limit`; what follows is wrong
+/// then. No single step writes more than the type table holds.
+///
 /// Printing is on the hot path for `llvm-dis`; the `Display` implementation
 /// stays for diagnostics, but the printer uses this to avoid format machinery
 /// for the common scalar cases.
-pub fn write_type(out: &mut String, table: &TypeTable, id: TypeId) {
-    write_type_at_depth(out, table, id, 0);
+#[inline]
+pub(crate) fn write_type_within(out: &mut String, table: &TypeTable, id: TypeId, limit: usize) {
+    write_type_at_depth(out, table, id, 0, limit);
 }
 
 /// How deep [`write_type`] recurses before it continues on an explicit
@@ -988,7 +998,10 @@ fn needs_attribute_key(table: &TypeTable, id: TypeId) -> bool {
     false
 }
 
-fn write_type_at_depth(out: &mut String, table: &TypeTable, id: TypeId, depth: u32) {
+fn write_type_at_depth(out: &mut String, table: &TypeTable, id: TypeId, depth: u32, limit: usize) {
+    if out.len() > limit {
+        return;
+    }
     let ty = table.get(id);
     if write_leaf_type(out, ty) {
         return;
@@ -997,12 +1010,14 @@ fn write_type_at_depth(out: &mut String, table: &TypeTable, id: TypeId, depth: u
         // The stack is reused; should a walk ever start inside another, it
         // takes its own.
         TYPE_TEXT_STACK.with(|cell| match cell.try_borrow_mut() {
-            Ok(mut stack) => write_nested_type(out, table, id, &mut stack),
-            Err(_) => write_nested_type(out, table, id, &mut Vec::new()),
+            Ok(mut stack) => write_nested_type(out, table, id, &mut stack, limit),
+            Err(_) => write_nested_type(out, table, id, &mut Vec::new(), limit),
         });
         return;
     }
-    let child = |out: &mut String, child: TypeId| write_type_at_depth(out, table, child, depth + 1);
+    let child = |out: &mut String, child: TypeId| {
+        write_type_at_depth(out, table, child, depth + 1, limit);
+    };
     match ty {
         Type::Array { elem, len } => {
             out.push('[');
@@ -1086,10 +1101,13 @@ fn write_nested_type(
     table: &TypeTable,
     id: TypeId,
     stack: &mut Vec<TypeTextItem>,
+    limit: usize,
 ) {
     stack.clear();
     stack.push(TypeTextItem::Type(id));
-    while let Some(item) = stack.pop() {
+    while out.len() <= limit
+        && let Some(item) = stack.pop()
+    {
         write_type_item(out, table, item, stack);
     }
 }
@@ -1367,7 +1385,7 @@ mod tests {
             let mut recursive = String::new();
             write_type(&mut recursive, &types, id);
             let mut walked = String::new();
-            write_nested_type(&mut walked, &types, id, &mut Vec::new());
+            write_nested_type(&mut walked, &types, id, &mut Vec::new(), usize::MAX);
             assert_eq!(recursive, walked);
         }
         let mut out = String::new();

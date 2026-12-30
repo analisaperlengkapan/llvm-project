@@ -284,6 +284,7 @@ fn run(argv0: &str) -> std::result::Result<(), Failure> {
     }
     // Streaming pays a seek per block-size patch; keep small outputs in memory.
     let stream_output = source.len() >= 32 * 1024 * 1024;
+    let input_len = source.len();
     drop(source);
     module.cache_metadata_liveness();
     if !args.flag("disable-verify") {
@@ -304,11 +305,11 @@ fn run(argv0: &str) -> std::result::Result<(), Failure> {
         if !buffer.is_empty() && !buffer.contains('\n') {
             text.push_str(&format!("; ModuleID = '{buffer}'\n"));
         }
-        print_module_chunks(&module, &mut |chunk| {
+        print_module_chunks(&module, input_len, &mut |chunk| {
             text.push_str(chunk);
             Ok(())
         })
-        .map_err(|error| format!("{}\n", io_message(&error)))?;
+        .map_err(|error| format!("{argv0}: error: {}\n", io_message(&error)))?;
         eprint!("{text}");
     }
     if args.flag("disable-output") {

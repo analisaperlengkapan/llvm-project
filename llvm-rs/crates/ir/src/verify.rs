@@ -764,6 +764,7 @@ fn render_dumps(module: &Module, errors: &mut [VerifyError]) {
     } else {
         crate::print::dump_texts(module, wanted)
     };
+    let mut left = crate::print::TEXT_LIMIT;
     for error in errors {
         if error.notes.is_empty() {
             continue;
@@ -772,7 +773,12 @@ fn render_dumps(module: &Module, errors: &mut [VerifyError]) {
         let mut line_start = String::new();
         for note in notes {
             if let Some(ty) = note.strip_prefix(TYPE_MARK) {
-                line_start = ty.to_string();
+                if let Ok(ty) = ty.parse()
+                    && left > 0
+                {
+                    line_start = format!(" {}", module.types.display(ty));
+                    left = left.saturating_sub(line_start.len());
+                }
                 continue;
             }
             let Some(dump) = Dump::parse(&note) else {
@@ -783,7 +789,7 @@ fn render_dumps(module: &Module, errors: &mut [VerifyError]) {
                 continue;
             };
             let first = error.notes.len();
-            texts.push_text(dump, &mut error.notes);
+            texts.push_text(dump, &mut left, &mut error.notes);
             if let Some(line) = error.notes.get_mut(first) {
                 line.insert_str(0, &line_start);
                 line_start.clear();
@@ -2715,7 +2721,7 @@ fn verify_instruction(
                 if !atomic_memory_type_ok(module, *ty) {
                     let message = "atomic load operand must have integer, byte, pointer, \
                                    floating point, or vector type!";
-                    errors.push(with_type(module, message, *ty));
+                    errors.push(with_type(message, *ty));
                 } else {
                     errors.extend(atomic_size_error(module, *ty));
                 }
@@ -2743,7 +2749,7 @@ fn verify_instruction(
                 if !atomic_memory_type_ok(module, value.ty) {
                     let message = "atomic store operand must have integer, byte, pointer, \
                                    floating point, or vector type!";
-                    errors.push(with_type(module, message, value.ty));
+                    errors.push(with_type(message, value.ty));
                 } else {
                     errors.extend(atomic_size_error(module, value.ty));
                 }
@@ -2845,7 +2851,7 @@ fn verify_instruction(
             }
             if !cmpxchg_type_ok(module, cmp.ty) {
                 let message = "cmpxchg operand must have integer or pointer type";
-                errors.push(with_type(module, message, cmp.ty));
+                errors.push(with_type(message, cmp.ty));
             } else {
                 errors.extend(atomic_size_error(module, cmp.ty));
             }
@@ -3809,15 +3815,15 @@ fn atomic_size_error(module: &Module, ty: TypeId) -> Option<VerifyError> {
     } else {
         return None;
     };
-    Some(with_type(module, message, ty))
+    Some(with_type(message, ty))
 }
 
 /// An error that C++ reports with a type and then the instruction, on the same
 /// line.
-fn with_type(module: &Module, message: &str, ty: TypeId) -> VerifyError {
+fn with_type(message: &str, ty: TypeId) -> VerifyError {
     let mut error = Error::verify(message);
-    let ty = module.types.display(ty);
-    error.notes.push(format!("{TYPE_MARK} {ty}"));
+    // Its text can be long, and many messages can have the same type.
+    error.notes.push(format!("{TYPE_MARK}{ty}"));
     error
 }
 

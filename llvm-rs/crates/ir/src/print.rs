@@ -27,9 +27,12 @@ use crate::summary::{
     GlobalSummary, RefKind, SummaryCall, SummaryFlags, SummaryKind, SummaryRef, TypeIdSummary,
     WpdByArg, WpdResolution,
 };
-use crate::ty::{FloatKind, Type, TypeId, TypeTable, write_i128, write_type, write_u64};
+use crate::ty::{
+    FloatKind, MESSAGE_TYPE_LIMIT, Type, TypeId, TypeTable, write_i128, write_type_within,
+    write_u64,
+};
 
-fn write_optional_calling_conv(out: &mut String, calling_conv: u32) {
+fn write_optional_calling_conv(out: &mut Text, calling_conv: u32) {
     if let Some(vlen) = crate::riscv_vls_cc_vlen(calling_conv) {
         out.push_str("riscv_vls_cc(");
         write_u64(out, u64::from(vlen));
@@ -49,14 +52,152 @@ fn write_optional_calling_conv(out: &mut String, calling_conv: u32) {
 use crate::value::{Operand, OperandKind};
 use crate::verify::Dump;
 
+/// How long the text of any module may get, whatever it was read from.
+pub(crate) const TEXT_LIMIT: usize = 1 << 28;
+
+/// The module text on its way out, and how long it may get.
+///
+/// Bitcode numbers its types and constants, so a file of a few hundred bytes
+/// can name each of them twice in the next one. The text spells them out, and
+/// then doubles with each of them (divergence D-0053). Everything that can
+/// repeat a part of the input in the text stops once the text is full, and
+/// [`Text::hand_on`] then reports that.
+struct Text {
+    text: String,
+    /// How long `text` may get before it is handed on.
+    limit: usize,
+    /// The most that one such piece may have.
+    piece: usize,
+    /// How much all pieces may still have together.
+    left: usize,
+    /// How long one type may get. The rest of it is left out.
+    type_limit: usize,
+}
+
+impl std::ops::Deref for Text {
+    type Target = String;
+
+    #[inline]
+    fn deref(&self) -> &String {
+        &self.text
+    }
+}
+
+impl std::ops::DerefMut for Text {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut String {
+        &mut self.text
+    }
+}
+
+impl Text {
+    /// The text of a module that was read from `input_len` bytes. It may have
+    /// 1024 bytes for each of them: a call can name a function in a few bits,
+    /// and C++ names of a few kilobytes are common. A line of it is not much
+    /// longer than what it was read from, and has to fit in memory.
+    fn of_input(input_len: usize) -> Self {
+        let left = input_len.saturating_mul(1024).max(TEXT_LIMIT);
+        let piece = input_len.saturating_mul(256).max(TEXT_LIMIT);
+        Self {
+            text: String::new(),
+            limit: piece,
+            piece,
+            left,
+            type_limit: usize::MAX,
+        }
+    }
+
+    /// Text that nothing bounds but memory.
+    fn unlimited() -> Self {
+        Self::of_input(usize::MAX)
+    }
+
+    /// The text of values in messages, where types end as in any message.
+    fn of_messages() -> Self {
+        Self {
+            type_limit: MESSAGE_TYPE_LIMIT,
+            ..Self::of_input(0)
+        }
+    }
+
+    #[inline]
+    fn is_full(&self) -> bool {
+        self.text.len() > self.limit
+    }
+
+    /// Gives the text so far to `emit`, and starts again with none.
+    fn hand_on(
+        &mut self,
+        emit: &mut dyn FnMut(&str) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        self.check()?;
+        self.left -= self.text.len();
+        self.limit = self.piece.min(self.left);
+        emit(&self.text)?;
+        self.text.clear();
+        Ok(())
+    }
+
+    /// Takes the text of one value for a message, which begins at `start`:
+    /// the first part of it if the text is full.
+    fn take_message(&mut self, start: usize) -> String {
+        let mut end = self.text.len().min(self.limit).max(start);
+        while !self.text.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.text.truncate(end);
+        let message = self.text.split_off(start);
+        self.left = self.left.saturating_sub(message.len());
+        self.limit = self.piece.min(self.left);
+        message
+    }
+
+    fn check(&self) -> std::io::Result<()> {
+        if self.is_full() {
+            return Err(std::io::Error::other(TEXT_TOO_LARGE));
+        }
+        Ok(())
+    }
+}
+
+/// The error of [`print_module_chunks`] for a module whose text is much larger
+/// than what it was read from.
+pub const TEXT_TOO_LARGE: &str = "the text of the module is too large";
+
+/// Writes a type, or its start if the text is full.
+#[inline]
+fn write_type(out: &mut Text, table: &TypeTable, id: TypeId) {
+    let start = out.len();
+    let limit = out.limit.min(start.saturating_add(out.type_limit));
+    write_type_within(out, table, id, limit);
+    if out.len() - start > out.type_limit {
+        shorten_type(out, start);
+    }
+}
+
+/// Ends the type from `start` on as [`crate::ty::TypeDisplay`] does.
+#[cold]
+fn shorten_type(out: &mut Text, start: usize) {
+    let mut end = start + out.type_limit - 3;
+    while !out.is_char_boundary(end) {
+        end -= 1;
+    }
+    out.truncate(end);
+    out.push_str("...");
+}
+
 /// Prints a module in canonical textual form.
+///
+/// The text of a small module can be too large for any machine:
+/// [`print_module_within`] is for input that is not trusted.
 pub fn print_module(module: &Module) -> String {
     let instruction_count: usize = module
         .functions
         .iter()
         .map(|(_, function)| function.insts.len())
         .sum();
-    let mut result = String::with_capacity(
+    let mut result = Text::unlimited();
+    result.reserve(
         instruction_count.saturating_mul(48)
             + module.metadata.len().saturating_mul(96)
             + module.globals.len().saturating_mul(64)
@@ -65,7 +206,16 @@ pub fn print_module(module: &Module) -> String {
     );
     print_module_into(module, &mut result, &mut |_| Ok(()), false, None)
         .expect("writing to String cannot fail");
-    result
+    result.text
+}
+
+/// Prints a module that was read from `input_len` bytes, unless its text is
+/// much larger than that.
+pub fn print_module_within(module: &Module, input_len: usize) -> std::io::Result<String> {
+    let mut result = Text::of_input(input_len);
+    print_module_into(module, &mut result, &mut |_| Ok(()), false, None)?;
+    result.check()?;
+    Ok(result.text)
 }
 
 /// The parts of the module's text that the verifier prints after a message,
@@ -84,6 +234,8 @@ struct Capture {
     /// The declarations wanted, and each with the comment above it.
     wanted_declarations: FastHashSet<FuncId>,
     declaration_texts: FastHashMap<FuncId, String>,
+    /// The functions that hold what is wanted: the others are not printed.
+    functions: FastHashSet<FuncId>,
 }
 
 /// The values the verifier prints after its messages: instructions (and
@@ -132,23 +284,28 @@ pub(crate) struct DumpTexts {
 
 impl DumpTexts {
     /// Appends the lines C++ prints for `dump`: for an instruction with an
-    /// argument, the argument and then the instruction.
-    pub(crate) fn push_text(&self, dump: Dump, notes: &mut Vec<String>) {
+    /// argument, the argument and then the instruction. Many messages can
+    /// name one value, so all of them share the `left` bytes.
+    pub(crate) fn push_text(&self, dump: Dump, left: &mut usize, notes: &mut Vec<String>) {
+        let mut push = |text: &String| {
+            let mut end = text.len().min(*left);
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            *left -= end;
+            notes.push(text[..end].to_string());
+        };
         match dump {
-            Dump::Number(value) => notes.push(value.to_string()),
-            Dump::Declaration(func) => notes.extend(self.declarations.get(&func).cloned()),
+            Dump::Number(value) => push(&value.to_string()),
+            Dump::Declaration(func) => self.declarations.get(&func).into_iter().for_each(push),
             Dump::Inst(func, inst, arg) => {
-                if let Some(text) = arg.and_then(|index| self.args.get(&(func, inst, index))) {
-                    notes.push(text.clone());
-                }
-                if let Some(text) = self.insts.get(&(func, inst)) {
-                    notes.push(text.clone());
-                }
+                let arg = arg.and_then(|index| self.args.get(&(func, inst, index)));
+                let inst = self.insts.get(&(func, inst));
+                arg.into_iter().chain(inst).for_each(push);
             }
             other => {
-                if let Some(lines) = self.others.get(&other) {
-                    notes.extend(lines.iter().cloned());
-                }
+                let lines = self.others.get(&other);
+                lines.into_iter().flatten().for_each(push);
             }
         }
     }
@@ -157,29 +314,33 @@ impl DumpTexts {
 /// Prints every requested value as C++'s `VerifierSupport::Write` does,
 /// numbered as in the whole module.
 pub(crate) fn dump_texts(module: &Module, request: DumpRequest) -> DumpTexts {
+    let functions = request.insts.iter().map(|(func, _)| *func);
     let mut capture = Capture {
+        functions: functions
+            .chain(request.declarations.iter().copied())
+            .collect(),
         wanted: request.insts,
         wanted_args: request.args,
         wanted_declarations: request.declarations,
         ..Capture::default()
     };
     if !capture.wanted.is_empty() || !capture.wanted_declarations.is_empty() {
-        let mut out = String::new();
-        // Each function's text is dropped once printed; only the captures stay.
+        let mut out = Text::of_messages();
         let _ = print_module_into(module, &mut out, &mut |_| Ok(()), true, Some(&mut capture));
     }
     let mut others = FastHashMap::default();
     if !request.others.is_empty() {
         let (_, ids) = metadata_numbering(module);
         let mut block_slots: FastHashMap<FuncId, Vec<Option<usize>>> = FastHashMap::default();
+        let mut text = Text::of_messages();
         for dump in request.others {
-            let mut text = String::new();
+            text.clear();
             let mut lines = Vec::with_capacity(1);
             match dump {
                 Dump::Inst(..) | Dump::Declaration(_) | Dump::Number(_) => continue,
                 Dump::Metadata(id) => {
                     write_metadata_dump(module, id, &ids, &mut text);
-                    lines.push(text);
+                    lines.push(text.take_message(0));
                 }
                 Dump::Record(func, inst, index) => {
                     let Some(record) = module.functions.try_get(func).and_then(|function| {
@@ -191,7 +352,7 @@ pub(crate) fn dump_texts(module: &Module, request: DumpRequest) -> DumpTexts {
                         continue;
                     };
                     write_debug_record(module, record, &ids, &mut text);
-                    lines.push(text);
+                    lines.push(text.take_message(0));
                 }
                 Dump::Block(func, block) => {
                     let Some(function) = module.functions.try_get(func) else {
@@ -203,7 +364,7 @@ pub(crate) fn dump_texts(module: &Module, request: DumpRequest) -> DumpTexts {
                         .or_insert_with(|| block_slot_numbers(function));
                     text.push_str("label %");
                     write_block_label(&mut text, module, function, block, slots);
-                    lines.push(text);
+                    lines.push(text.take_message(0));
                 }
                 Dump::Param(func, local) => {
                     let Some(function) = module.functions.try_get(func) else {
@@ -221,7 +382,7 @@ pub(crate) fn dump_texts(module: &Module, request: DumpRequest) -> DumpTexts {
                     } else {
                         write_local_name(&mut text, module, function, local);
                     }
-                    lines.push(text);
+                    lines.push(text.take_message(0));
                 }
                 Dump::Function(func) => {
                     let Some(function) = module.functions.try_get(func) else {
@@ -230,7 +391,7 @@ pub(crate) fn dump_texts(module: &Module, request: DumpRequest) -> DumpTexts {
                     write_pointer_operand_type(&mut text, function.addrspace);
                     text.push('@');
                     write_function_name(&mut text, module, func);
-                    lines.push(text);
+                    lines.push(text.take_message(0));
                 }
                 Dump::Global(global) => {
                     let Some(data) = module.globals.try_get(global) else {
@@ -239,13 +400,13 @@ pub(crate) fn dump_texts(module: &Module, request: DumpRequest) -> DumpTexts {
                     write_pointer_operand_type(&mut text, data.addrspace);
                     text.push('@');
                     write_global_name(&mut text, module, global);
-                    lines.push(text);
+                    lines.push(text.take_message(0));
                 }
                 Dump::Constant(id) => {
                     write_type(&mut text, &module.types, module.constant(id).ty);
                     text.push(' ');
                     write_constant(module, id, &mut text);
-                    lines.push(text);
+                    lines.push(text.take_message(0));
                 }
                 Dump::NamedMetadata(index) => {
                     let Some((name, nodes)) = module.named_metadata.get(index as usize) else {
@@ -254,7 +415,7 @@ pub(crate) fn dump_texts(module: &Module, request: DumpRequest) -> DumpTexts {
                     // `NamedMDNode::print` ends its line, and `Write` ends
                     // another.
                     write_named_metadata(module, *name, nodes, &ids, &mut text);
-                    lines.push(text);
+                    lines.push(text.take_message(0));
                     lines.push(String::new());
                 }
             }
@@ -271,19 +432,19 @@ pub(crate) fn dump_texts(module: &Module, request: DumpRequest) -> DumpTexts {
 
 /// `ptr ` or `ptr addrspace(N) `: the type `printAsOperand` puts before a
 /// global value.
-fn write_pointer_operand_type(out: &mut String, addrspace: u32) {
-    out.push_str("ptr ");
+fn write_pointer_operand_type(out: &mut Text, addrspace: u32) {
+    out.push_str("ptr");
     if addrspace != 0 {
-        out.truncate(out.len() - 1);
         out.push_str(" addrspace(");
         write_u64(out, u64::from(addrspace));
-        out.push_str(") ");
+        out.push(')');
     }
+    out.push(' ');
 }
 
 /// `Metadata::print`: a numbered node as `!N = <node>`, anything else
 /// (a string, a value, an expression) as it is written as an operand.
-fn write_metadata_dump(module: &Module, id: MetadataId, ids: &MetadataNumbers, out: &mut String) {
+fn write_metadata_dump(module: &Module, id: MetadataId, ids: &MetadataNumbers, out: &mut Text) {
     let numbered = match module.metadata(id) {
         Metadata::Debug(node) => !matches!(
             node.kind,
@@ -307,11 +468,15 @@ fn write_metadata_dump(module: &Module, id: MetadataId, ids: &MetadataNumbers, o
 /// function body. Long runs of globals and metadata nodes are flushed every
 /// [`CHUNK_BYTES`] too: the metadata of a module with debug information can
 /// be larger than all of its functions together.
+///
+/// The module was read from `input_len` bytes. A text that is much larger
+/// than that is an error ([`TEXT_TOO_LARGE`]).
 pub fn print_module_chunks(
     module: &Module,
+    input_len: usize,
     emit: &mut dyn FnMut(&str) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    let mut chunk = String::new();
+    let mut chunk = Text::of_input(input_len);
     print_module_into(module, &mut chunk, emit, true, None)
 }
 
@@ -324,20 +489,19 @@ const CHUNK_BYTES: usize = 512 * 1024;
 /// sections looks at the trailing newlines of `out`, and so sees the same
 /// text as the unchunked printer.
 fn flush_full(
-    out: &mut String,
+    out: &mut Text,
     emit: &mut dyn FnMut(&str) -> std::io::Result<()>,
     chunked: bool,
 ) -> std::io::Result<()> {
     if chunked && out.len() >= CHUNK_BYTES {
-        emit(out)?;
-        out.clear();
+        out.hand_on(emit)?;
     }
     Ok(())
 }
 
 fn print_module_into(
     module: &Module,
-    out: &mut String,
+    out: &mut Text,
     emit: &mut dyn FnMut(&str) -> std::io::Result<()>,
     chunked: bool,
     capture: Option<&mut Capture>,
@@ -345,10 +509,16 @@ fn print_module_into(
     let program_addrspace = module.program_address_space();
     let mut emitted_blank = false;
     let ordered_functions = module.ordered_functions();
-    let globals = module.ordered_globals();
-    let aliases = module.ordered_aliases();
-    let ifuncs = module.ordered_ifuncs();
-    let named_types = ordered_named_types(module);
+    let captures_only = capture.is_some();
+    let printed = |ids: Vec<GlobalId>| if captures_only { Vec::new() } else { ids };
+    let globals = printed(module.ordered_globals());
+    let aliases = printed(module.ordered_aliases());
+    let ifuncs = printed(module.ordered_ifuncs());
+    let named_types = if captures_only {
+        Vec::new()
+    } else {
+        ordered_named_types(module)
+    };
     let (ordered_metadata, metadata_ids) = metadata_numbering(module);
     // A blank line comes before each section, so none ends the text: what
     // the module has but does not print must not count.
@@ -432,10 +602,11 @@ fn print_module_into(
             continue;
         }
         let (fields, packed) = module.types.struct_body(id).unwrap_or((&[], false));
-        let body = struct_body(module, fields, packed);
         out.push('%');
         crate::ty::write_struct_name(out, name);
-        let _ = writeln!(out, " = type {body}");
+        out.push_str(" = type ");
+        write_struct_body(out, module, fields, packed);
+        out.push('\n');
     }
     if !named_types.is_empty() {
         out.push('\n');
@@ -669,8 +840,7 @@ fn print_module_into(
     }
     if chunked && !out.is_empty() {
         emitted_blank = out.ends_with("\n\n");
-        emit(out)?;
-        out.clear();
+        out.hand_on(emit)?;
     }
 
     let mut first_function = true;
@@ -679,6 +849,23 @@ fn print_module_into(
         group_comments_text.into_iter().map(Some).collect();
     for id in ordered_functions {
         let function = &module.functions[id];
+        if let Some(capture) = &cache.capture
+            && !capture.wanted_declarations.contains(&id)
+        {
+            // Messages show instructions of this function, but not the rest.
+            if capture.functions.contains(&id) {
+                capture_instructions(
+                    module,
+                    id,
+                    function,
+                    &group_map,
+                    &mut cache,
+                    program_addrspace,
+                    out,
+                );
+            }
+            continue;
+        }
         if !first_function {
             out.push('\n');
         }
@@ -723,19 +910,21 @@ fn print_module_into(
             chunked,
             out,
         )?;
-        if let Some(capture) = cache.capture.as_deref_mut()
-            && capture.wanted_declarations.contains(&id)
-        {
-            let text = out[start..].trim_end().to_string();
+        if let Some(capture) = cache.capture.as_deref_mut() {
+            let mut text = out.take_message(start);
+            text.truncate(text.trim_end().len());
             capture.declaration_texts.insert(id, text);
+            out.clear();
         }
         if chunked && !out.is_empty() {
             emitted_blank = out.ends_with("\n\n");
-            emit(out)?;
-            out.clear();
+            out.hand_on(emit)?;
         }
     }
 
+    if captures_only {
+        return Ok(());
+    }
     if !group_texts.is_empty() {
         if out.is_empty() {
             if !emitted_blank {
@@ -764,13 +953,12 @@ fn print_module_into(
     )?;
     print_summary(module, out, emitted_blank);
     if chunked && !out.is_empty() {
-        emit(out)?;
-        out.clear();
+        out.hand_on(emit)?;
     }
     Ok(())
 }
 
-fn print_summary(module: &Module, out: &mut String, previous_blank: bool) {
+fn print_summary(module: &Module, out: &mut Text, previous_blank: bool) {
     let Some(summary) = &module.summary else {
         return;
     };
@@ -897,7 +1085,7 @@ fn print_summary(module: &Module, out: &mut String, previous_blank: bool) {
 }
 
 fn write_value_summary(
-    out: &mut String,
+    out: &mut Text,
     value: &crate::summary::ValueSummary,
     slots: &FastHashMap<u64, u32>,
     type_slots: &FastHashMap<u64, u32>,
@@ -1073,7 +1261,7 @@ fn write_value_summary(
 }
 
 fn write_type_id_info(
-    out: &mut String,
+    out: &mut Text,
     value: &crate::summary::ValueSummary,
     type_slots: &FastHashMap<u64, u32>,
 ) {
@@ -1156,7 +1344,7 @@ fn write_type_id_info(
 }
 
 fn write_non_const_vcalls(
-    out: &mut String,
+    out: &mut Text,
     tag: &str,
     calls: &[(u64, u64)],
     type_slots: &FastHashMap<u64, u32>,
@@ -1172,7 +1360,7 @@ fn write_non_const_vcalls(
 }
 
 fn write_const_vcalls(
-    out: &mut String,
+    out: &mut Text,
     tag: &str,
     calls: &[(u64, u64, Vec<u64>)],
     type_slots: &FastHashMap<u64, u32>,
@@ -1199,7 +1387,7 @@ fn write_const_vcalls(
     out.push(')');
 }
 
-fn write_vfunc_id(out: &mut String, guid: u64, offset: u64, type_slots: &FastHashMap<u64, u32>) {
+fn write_vfunc_id(out: &mut Text, guid: u64, offset: u64, type_slots: &FastHashMap<u64, u32>) {
     match type_slots.get(&guid) {
         Some(slot) => {
             let _ = write!(out, "vFuncId: (^{slot}, offset: {offset})");
@@ -1220,7 +1408,7 @@ fn alloc_type_name(kind: u8) -> &'static str {
     }
 }
 
-fn write_summary_ref(out: &mut String, reference: &SummaryRef, slots: &FastHashMap<u64, u32>) {
+fn write_summary_ref(out: &mut Text, reference: &SummaryRef, slots: &FastHashMap<u64, u32>) {
     match reference.kind {
         RefKind::Normal => {}
         RefKind::ReadOnly => out.push_str("readonly "),
@@ -1229,7 +1417,7 @@ fn write_summary_ref(out: &mut String, reference: &SummaryRef, slots: &FastHashM
     let _ = write!(out, "^{}", slots.get(&reference.guid).copied().unwrap_or(0));
 }
 
-fn write_summary_call(out: &mut String, call: &SummaryCall, slots: &FastHashMap<u64, u32>) {
+fn write_summary_call(out: &mut Text, call: &SummaryCall, slots: &FastHashMap<u64, u32>) {
     let _ = write!(
         out,
         "(callee: ^{}",
@@ -1251,7 +1439,7 @@ fn write_summary_call(out: &mut String, call: &SummaryCall, slots: &FastHashMap<
     out.push(')');
 }
 
-fn write_type_id_summary(out: &mut String, type_id: &TypeIdSummary) {
+fn write_type_id_summary(out: &mut Text, type_id: &TypeIdSummary) {
     out.push_str(", summary: (typeTestRes: (kind: ");
     out.push_str(match type_id.kind {
         0 => "unsat",
@@ -1290,7 +1478,7 @@ fn write_type_id_summary(out: &mut String, type_id: &TypeIdSummary) {
     out.push(')');
 }
 
-fn write_wpd_resolution(out: &mut String, wpd: &WpdResolution) {
+fn write_wpd_resolution(out: &mut Text, wpd: &WpdResolution) {
     let _ = write!(out, "(offset: {}, wpdRes: (kind: ", wpd.offset);
     out.push_str(match wpd.kind {
         0 => "indir",
@@ -1317,7 +1505,7 @@ fn write_wpd_resolution(out: &mut String, wpd: &WpdResolution) {
     out.push_str("))");
 }
 
-fn write_wpd_by_arg(out: &mut String, by_arg: &WpdByArg) {
+fn write_wpd_by_arg(out: &mut Text, by_arg: &WpdByArg) {
     out.push_str("args: (");
     for (index, arg) in by_arg.args.iter().enumerate() {
         if index != 0 {
@@ -1342,7 +1530,7 @@ fn write_wpd_by_arg(out: &mut String, by_arg: &WpdByArg) {
     out.push(')');
 }
 
-fn write_summary_flags(out: &mut String, flags: SummaryFlags) {
+fn write_summary_flags(out: &mut Text, flags: SummaryFlags) {
     let _ = write!(
         out,
         "linkage: {}, visibility: {}, notEligibleToImport: {}, live: {}, dsoLocal: {}, canAutoHide: {}, importType: {}, noRenameOnPromotion: {}",
@@ -1375,7 +1563,7 @@ fn print_metadata(
     ordered: &[MetadataId],
     ids: &MetadataNumbers,
     has_previous: bool,
-    out: &mut String,
+    out: &mut Text,
     emit: &mut dyn FnMut(&str) -> std::io::Result<()>,
     chunked: bool,
 ) -> std::io::Result<()> {
@@ -1422,7 +1610,7 @@ fn write_named_metadata(
     name: Symbol,
     nodes: &[MetadataId],
     ids: &MetadataNumbers,
-    out: &mut String,
+    out: &mut Text,
 ) {
     out.push('!');
     write_metadata_identifier(out, module.name(name));
@@ -1442,7 +1630,7 @@ fn write_named_metadata(
     out.push('}');
 }
 
-fn write_metadata_node(module: &Module, id: MetadataId, ids: &MetadataNumbers, out: &mut String) {
+fn write_metadata_node(module: &Module, id: MetadataId, ids: &MetadataNumbers, out: &mut Text) {
     let Metadata::Node { operands, .. } = module.metadata(id) else {
         write_metadata_inline(module, id, ids, out);
         return;
@@ -1468,7 +1656,7 @@ fn write_metadata_node(module: &Module, id: MetadataId, ids: &MetadataNumbers, o
     out.push('}');
 }
 
-fn debug_field(out: &mut String, first: &mut bool, name: &str) {
+fn debug_field(out: &mut Text, first: &mut bool, name: &str) {
     if !*first {
         out.push_str(", ");
     }
@@ -1477,7 +1665,7 @@ fn debug_field(out: &mut String, first: &mut bool, name: &str) {
     out.push_str(": ");
 }
 
-fn debug_value_sep(out: &mut String, first: &mut bool) {
+fn debug_value_sep(out: &mut Text, first: &mut bool) {
     if !*first {
         out.push_str(", ");
     }
@@ -1488,7 +1676,7 @@ fn write_debug_ref(
     module: &Module,
     value: Option<MetadataId>,
     ids: &MetadataNumbers,
-    out: &mut String,
+    out: &mut Text,
 ) {
     match value {
         None => out.push_str("null"),
@@ -1506,7 +1694,7 @@ fn write_debug_string(
     module: &Module,
     value: Option<MetadataId>,
     ids: &MetadataNumbers,
-    out: &mut String,
+    out: &mut Text,
 ) {
     if let Some(id) = value
         && let Metadata::String(text) = module.metadata(id)
@@ -1521,7 +1709,7 @@ fn debug_string_is_empty(module: &Module, id: MetadataId) -> bool {
     matches!(module.metadata(id), Metadata::String(text) if text.is_empty())
 }
 
-fn write_debug_required_string(module: &Module, value: Option<MetadataId>, out: &mut String) {
+fn write_debug_required_string(module: &Module, value: Option<MetadataId>, out: &mut Text) {
     if let Some(id) = value
         && let Metadata::String(text) = module.metadata(id)
     {
@@ -1551,7 +1739,7 @@ fn write_debug_int_or_meta(
     module: &Module,
     value: Option<MetadataId>,
     ids: &MetadataNumbers,
-    out: &mut String,
+    out: &mut Text,
 ) {
     // The reader keeps a negative constant sign-extended past its width.
     let constant = value.and_then(|id| match *module.metadata(id) {
@@ -1593,7 +1781,7 @@ fn write_debug_signed_or_meta(
     module: &Module,
     value: Option<MetadataId>,
     ids: &MetadataNumbers,
-    out: &mut String,
+    out: &mut Text,
 ) {
     match value.and_then(|id| i64::try_from(debug_constant_int(module, id)?).ok()) {
         Some(number) => write_i128(out, i128::from(number)),
@@ -1601,14 +1789,14 @@ fn write_debug_signed_or_meta(
     }
 }
 
-fn write_debug_enum(out: &mut String, value: u64, name: Option<&'static str>) {
+fn write_debug_enum(out: &mut Text, value: u64, name: Option<&'static str>) {
     match name {
         Some(name) => out.push_str(name),
         None => write_u64(out, value),
     }
 }
 
-fn write_subprogram_flags(out: &mut String, value: u64) {
+fn write_subprogram_flags(out: &mut Text, value: u64) {
     if value == 0 {
         out.push('0');
         return;
@@ -1636,7 +1824,7 @@ fn write_subprogram_flags(out: &mut String, value: u64) {
     }
 }
 
-fn write_di_flags(out: &mut String, value: u64) {
+fn write_di_flags(out: &mut Text, value: u64) {
     if value == 0 {
         out.push('0');
         return;
@@ -1652,7 +1840,7 @@ fn write_di_flags(out: &mut String, value: u64) {
         remaining &= !INDIRECT_VIRTUAL_BASE;
     }
     let mut first = true;
-    let mut separate = |out: &mut String| {
+    let mut separate = |out: &mut Text| {
         if !std::mem::take(&mut first) {
             out.push_str(" | ");
         }
@@ -1683,7 +1871,7 @@ fn write_debug_record(
     module: &Module,
     record: &DebugRecord,
     ids: &MetadataNumbers,
-    out: &mut String,
+    out: &mut Text,
 ) {
     out.push_str("#dbg_");
     out.push_str(record.kind.as_str());
@@ -1694,7 +1882,7 @@ fn write_debug_record(
         write_debug_ref(module, record.debug_loc, ids, out);
     } else {
         // `printDbgVariableRecord` prints a missing operand as `(null)`.
-        let write = |value: Option<MetadataId>, out: &mut String| match value {
+        let write = |value: Option<MetadataId>, out: &mut Text| match value {
             None => out.push_str("(null)"),
             Some(_) => write_debug_ref(module, value, ids, out),
         };
@@ -1721,7 +1909,7 @@ fn write_debug_location(
     module: &Module,
     location: &DebugLocation,
     ids: &MetadataNumbers,
-    out: &mut String,
+    out: &mut Text,
 ) {
     out.push_str("!DILocation(line: ");
     write_u64(out, u64::from(location.line));
@@ -1749,7 +1937,7 @@ fn write_debug_location(
     out.push(')');
 }
 
-fn write_debug_node(module: &Module, node: &DebugNode, ids: &MetadataNumbers, out: &mut String) {
+fn write_debug_node(module: &Module, node: &DebugNode, ids: &MetadataNumbers, out: &mut Text) {
     out.push('!');
     out.push_str(node.tag());
     out.push('(');
@@ -3033,7 +3221,10 @@ fn write_debug_node(module: &Module, node: &DebugNode, ids: &MetadataNumbers, ou
     out.push(')');
 }
 
-fn write_metadata_inline(module: &Module, id: MetadataId, ids: &MetadataNumbers, out: &mut String) {
+fn write_metadata_inline(module: &Module, id: MetadataId, ids: &MetadataNumbers, out: &mut Text) {
+    if out.is_full() {
+        return;
+    }
     match module.metadata(id) {
         Metadata::String(text) => {
             out.push('!');
@@ -3078,7 +3269,7 @@ fn write_metadata_local_value(
     function: FuncId,
     ty: TypeId,
     local: LocalId,
-    out: &mut String,
+    out: &mut Text,
 ) {
     write_type(out, &module.types, ty);
     out.push(' ');
@@ -3317,7 +3508,10 @@ fn body_and_comment_from_attribute_slice(attrs: &[crate::Attribute]) -> (String,
 /// Writes attribute text, with the spelling of each type that an attribute
 /// holds a key for.
 #[inline]
-fn write_attributes(out: &mut String, module: &Module, text: &str) {
+fn write_attributes(out: &mut Text, module: &Module, text: &str) {
+    if out.is_full() {
+        return;
+    }
     if module.has_attribute_type_keys {
         write_attributes_with_type_keys(out, module, text);
     } else {
@@ -3327,13 +3521,13 @@ fn write_attributes(out: &mut String, module: &Module, text: &str) {
 
 /// [`write_attributes`] for one attribute in a message.
 pub(crate) fn printed_attribute(module: &Module, text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+    let mut out = Text::of_messages();
     write_attributes(&mut out, module, text);
-    out
+    out.text
 }
 
 #[cold]
-fn write_attributes_with_type_keys(out: &mut String, module: &Module, text: &str) {
+fn write_attributes_with_type_keys(out: &mut Text, module: &Module, text: &str) {
     for (index, attr) in crate::parser::split_attribute_body(text)
         .into_iter()
         .enumerate()
@@ -3985,24 +4179,25 @@ fn collect_type_order(
     }
 }
 
-fn struct_body(module: &Module, fields: &[TypeId], packed: bool) -> String {
-    let mut out = String::new();
+fn write_struct_body(out: &mut Text, module: &Module, fields: &[TypeId], packed: bool) {
     if fields.is_empty() {
         out.push_str(if packed { "<{}>" } else { "{}" });
-        return out;
+        return;
     }
     out.push_str(if packed { "<{ " } else { "{ " });
     for (index, field) in fields.iter().enumerate() {
         if index > 0 {
             out.push_str(", ");
         }
-        write_type(&mut out, &module.types, *field);
+        write_type(out, &module.types, *field);
     }
     out.push_str(if packed { " }>" } else { " }" });
-    out
 }
 
-fn write_declared_name(out: &mut String, module: &Module, symbol: Symbol) {
+fn write_declared_name(out: &mut Text, module: &Module, symbol: Symbol) {
+    if out.is_full() {
+        return;
+    }
     let name = module.name(symbol);
     if !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit()) {
         out.push('"');
@@ -4011,11 +4206,11 @@ fn write_declared_name(out: &mut String, module: &Module, symbol: Symbol) {
     } else if module.name_is_unquoted(symbol) {
         out.push_str(name);
     } else {
-        let _ = write_name(out, name);
+        let _ = write_name(&mut **out, name);
     }
 }
 
-fn write_global_name(out: &mut String, module: &Module, id: GlobalId) {
+fn write_global_name(out: &mut Text, module: &Module, id: GlobalId) {
     if module.is_unnamed_global(id) {
         if let Some(slot) = module.unnamed_global_slot(id) {
             write_i128(out, i128::from(slot));
@@ -4027,7 +4222,7 @@ fn write_global_name(out: &mut String, module: &Module, id: GlobalId) {
     write_declared_name(out, module, module.globals[id].name);
 }
 
-fn write_function_name(out: &mut String, module: &Module, id: FuncId) {
+fn write_function_name(out: &mut Text, module: &Module, id: FuncId) {
     if module.is_unnamed_function(id) {
         if let Some(slot) = module.unnamed_function_slot(id) {
             write_i128(out, i128::from(slot));
@@ -4045,7 +4240,7 @@ fn print_global(
     global: &Global,
     cache: &mut PrintCache,
     group_map: &FastHashMap<u32, u32>,
-    out: &mut String,
+    out: &mut Text,
 ) {
     out.push('@');
     write_global_name(out, module, id);
@@ -4173,13 +4368,86 @@ fn write_global_attachments(
     module: &Module,
     global: &Global,
     cache: &mut PrintCache,
-    out: &mut String,
+    out: &mut Text,
 ) {
     for attachment in global.metadata() {
+        if out.is_full() {
+            break;
+        }
         out.push_str(", !");
         write_metadata_identifier(out, &attachment.kind);
         out.push(' ');
         write_metadata_operand(module, attachment.node, cache, out);
+    }
+}
+
+/// Collects the text of the instructions of a function that messages show.
+fn capture_instructions(
+    module: &Module,
+    id: FuncId,
+    function: &Function,
+    group_map: &FastHashMap<u32, u32>,
+    cache: &mut PrintCache,
+    program_addrspace: u32,
+    out: &mut Text,
+) {
+    let (_, statepoints) = block_predecessors(module, function);
+    cache.statepoints = statepoints;
+    let block_positions = block_slot_numbers(function);
+    let wanted = |cache: &PrintCache, inst| {
+        let capture = cache.capture.as_deref();
+        capture.is_some_and(|capture| capture.wanted.contains(&(id, inst)))
+    };
+    let insts = function
+        .blocks_in_order()
+        .flat_map(|(_, block)| &block.insts);
+    for &inst_id in insts {
+        if !wanted(cache, inst_id) {
+            continue;
+        }
+        let inst = &function.insts[inst_id];
+        let result = function.inst_result(inst_id);
+        out.clear();
+        out.push_str("  ");
+        if let Some(result) = result {
+            out.push('%');
+            write_local_name(out, module, function, result);
+            out.push_str(" = ");
+        }
+        write_instruction(
+            module,
+            function,
+            inst_id,
+            inst,
+            result,
+            &block_positions,
+            group_map,
+            cache,
+            program_addrspace,
+            out,
+        );
+        let text = out.take_message(0);
+        if let Some(capture) = cache.capture.as_deref_mut() {
+            capture.texts.insert((id, inst_id), text);
+        }
+        let (InstKind::Call { data, .. }
+        | InstKind::Invoke { data, .. }
+        | InstKind::CallBr { data, .. }) = &inst.kind
+        else {
+            continue;
+        };
+        for (index, arg) in data.args.iter().enumerate() {
+            let key = (id, inst_id, index as u32);
+            let capture = cache.capture.as_deref();
+            if !capture.is_some_and(|capture| capture.wanted_args.contains(&key)) {
+                continue;
+            }
+            write_operand(module, function, *arg, cache, out);
+            let text = out.take_message(0);
+            if let Some(capture) = cache.capture.as_deref_mut() {
+                capture.arg_texts.insert(key, text);
+            }
+        }
     }
 }
 
@@ -4194,7 +4462,7 @@ fn print_function(
     program_addrspace: u32,
     emit: &mut dyn FnMut(&str) -> std::io::Result<()>,
     chunked: bool,
-    out: &mut String,
+    out: &mut Text,
 ) -> std::io::Result<()> {
     let Some((ret, params, varargs)) = module.function_signature(id) else {
         return Ok(());
@@ -4403,7 +4671,6 @@ fn print_function(
                 write_debug_record(module, record, &cache.metadata_ids, out);
                 out.push('\n');
             }
-            let line_start = out.len();
             out.push_str("  ");
             if let Some(result) = function.inst_result(inst_id) {
                 out.push('%');
@@ -4422,36 +4689,9 @@ fn print_function(
                 program_addrspace,
                 out,
             );
-            if let Some(capture) = cache.capture.as_deref_mut()
-                && capture.wanted.contains(&(id, inst_id))
-            {
-                capture
-                    .texts
-                    .insert((id, inst_id), out[line_start..].to_string());
-                if let InstKind::Call { data, .. }
-                | InstKind::Invoke { data, .. }
-                | InstKind::CallBr { data, .. } = &inst.kind
-                {
-                    for (index, arg) in data.args.iter().enumerate() {
-                        let key = (id, inst_id, index as u32);
-                        let wanted = cache
-                            .capture
-                            .as_deref()
-                            .is_some_and(|capture| capture.wanted_args.contains(&key));
-                        if wanted {
-                            let mut text = String::new();
-                            write_operand(module, function, *arg, cache, &mut text);
-                            if let Some(capture) = cache.capture.as_deref_mut() {
-                                capture.arg_texts.insert(key, text);
-                            }
-                        }
-                    }
-                }
-            }
             out.push('\n');
             if chunked && out.len() >= CHUNK_BYTES {
-                emit(out)?;
-                out.clear();
+                out.hand_on(emit)?;
             }
         }
     }
@@ -4459,7 +4699,10 @@ fn print_function(
     Ok(())
 }
 
-fn write_local_name(out: &mut String, module: &Module, function: &Function, id: LocalId) {
+fn write_local_name(out: &mut Text, module: &Module, function: &Function, id: LocalId) {
+    if out.is_full() {
+        return;
+    }
     if let Some(slot) = function.local_slot(id) {
         match module.slot_text(slot) {
             Some(text) => out.push_str(text),
@@ -4483,7 +4726,7 @@ fn write_local_name(out: &mut String, module: &Module, function: &Function, id: 
     } else if module.name_is_unquoted(name) {
         out.push_str(text);
     } else {
-        let _ = write_name(out, text);
+        let _ = write_name(&mut **out, text);
     }
 }
 
@@ -4518,19 +4761,22 @@ fn block_slot_numbers(function: &Function) -> Vec<Option<usize>> {
     slots
 }
 
-fn pad_to_column(out: &mut String, line_start: usize, column: usize) {
+fn pad_to_column(out: &mut Text, line_start: usize, column: usize) {
     while out.len() - line_start < column {
         out.push(' ');
     }
 }
 
 fn write_block_label(
-    out: &mut String,
+    out: &mut Text,
     module: &Module,
     function: &Function,
     block: BlockId,
     positions: &[Option<usize>],
 ) {
+    if out.is_full() {
+        return;
+    }
     let data = &function.blocks[block];
     if data.name_is_slot() {
         let index = positions
@@ -4548,7 +4794,7 @@ fn write_block_label(
         } else if module.name_is_unquoted(name) {
             out.push_str(text);
         } else {
-            let _ = write_name(out, text);
+            let _ = write_name(&mut **out, text);
         }
     } else {
         let index = positions
@@ -4697,7 +4943,7 @@ fn write_instruction(
     group_map: &FastHashMap<u32, u32>,
     cache: &mut PrintCache,
     program_addrspace: u32,
-    out: &mut String,
+    out: &mut Text,
 ) {
     match &inst.kind {
         InstKind::Binary {
@@ -5425,7 +5671,7 @@ fn write_call(
     group_map: &FastHashMap<u32, u32>,
     cache: &mut PrintCache,
     program_addrspace: u32,
-    out: &mut String,
+    out: &mut Text,
 ) {
     out.push_str(tail.prefix());
     out.push_str(mnemonic);
@@ -5507,6 +5753,9 @@ fn write_call(
     if !operand_bundles.is_empty() {
         out.push_str(" [ ");
         for (index, bundle) in operand_bundles.iter().enumerate() {
+            if out.is_full() {
+                break;
+            }
             if index > 0 {
                 out.push_str(", ");
             }
@@ -5526,7 +5775,7 @@ fn write_call(
     }
 }
 
-fn write_sync_scope(module: &Module, syncscope: &SyncScope, out: &mut String) {
+fn write_sync_scope(module: &Module, syncscope: &SyncScope, out: &mut Text) {
     match syncscope {
         SyncScope::System => {}
         SyncScope::SingleThread => out.push_str("syncscope(\"singlethread\") "),
@@ -5539,7 +5788,7 @@ fn write_sync_scope(module: &Module, syncscope: &SyncScope, out: &mut String) {
     }
 }
 
-fn write_gep_flags(flags: u32, out: &mut String) {
+fn write_gep_flags(flags: u32, out: &mut Text) {
     if flags & 0b001 != 0 {
         out.push_str("inbounds ");
     } else if flags & 0b010 != 0 {
@@ -5555,7 +5804,7 @@ fn write_callee(
     function: &Function,
     operand: Operand,
     cache: &mut PrintCache,
-    out: &mut String,
+    out: &mut Text,
 ) {
     match operand.kind() {
         OperandKind::Function(id) => {
@@ -5575,12 +5824,7 @@ fn write_callee(
     }
 }
 
-fn write_metadata_operand(
-    module: &Module,
-    id: MetadataId,
-    cache: &mut PrintCache,
-    out: &mut String,
-) {
+fn write_metadata_operand(module: &Module, id: MetadataId, cache: &mut PrintCache, out: &mut Text) {
     match cache.metadata_ids.get(&id) {
         Some(number) => {
             out.push('!');
@@ -5595,7 +5839,7 @@ fn write_parent_pad(
     function: &Function,
     parent_pad: Option<Operand>,
     cache: &mut PrintCache,
-    out: &mut String,
+    out: &mut Text,
 ) {
     out.push_str("within ");
     match parent_pad {
@@ -5609,7 +5853,7 @@ fn write_unwind_dest(
     function: &Function,
     unwind_dest: Option<BlockId>,
     positions: &[Option<usize>],
-    out: &mut String,
+    out: &mut Text,
 ) {
     out.push_str(" unwind ");
     match unwind_dest {
@@ -5626,7 +5870,7 @@ fn write_pad_args(
     function: &Function,
     args: &[Operand],
     cache: &mut PrintCache,
-    out: &mut String,
+    out: &mut Text,
 ) {
     out.push_str(" [");
     for (index, arg) in args.iter().enumerate() {
@@ -5638,15 +5882,23 @@ fn write_pad_args(
     out.push(']');
 }
 
-fn write_type_cached(out: &mut String, table: &TypeTable, id: TypeId, cache: &mut PrintCache) {
+/// Writes a type as [`write_type`] does, and keeps its text for the next time.
+/// Lists of operands call this for each of them.
+fn write_type_cached(out: &mut Text, table: &TypeTable, id: TypeId, cache: &mut PrintCache) {
+    if out.is_full() {
+        return;
+    }
     if let Some(text) = cache.types.get(&id) {
         out.push_str(text);
         return;
     }
     let start = out.len();
     write_type(out, table, id);
-    let text = out[start..].to_string();
-    cache.types.insert(id, text);
+    // The type may have lost its end if the text is full.
+    if !out.is_full() {
+        let text = out[start..].to_string();
+        cache.types.insert(id, text);
+    }
 }
 
 fn write_operand(
@@ -5654,7 +5906,7 @@ fn write_operand(
     function: &Function,
     operand: Operand,
     cache: &mut PrintCache,
-    out: &mut String,
+    out: &mut Text,
 ) {
     write_type_cached(out, &module.types, operand.ty, cache);
     out.push(' ');
@@ -5667,7 +5919,7 @@ fn write_gc_relocate_comment(
     callee: Operand,
     args: &[Operand],
     cache: &mut PrintCache,
-    out: &mut String,
+    out: &mut Text,
 ) {
     let OperandKind::Function(id) = callee.kind() else {
         return;
@@ -5702,7 +5954,7 @@ fn write_gc_relocate_comment(
         .operand_bundles
         .iter()
         .find(|bundle| bundle.tag == "gc-live");
-    let mut resolve = |index: i64, out: &mut String| {
+    let mut resolve = |index: i64, out: &mut Text| {
         if index < 0 {
             out.push_str("invalid");
             return;
@@ -5768,7 +6020,7 @@ fn write_value(
     function: &Function,
     operand: Operand,
     cache: &mut PrintCache,
-    out: &mut String,
+    out: &mut Text,
 ) {
     match operand.kind() {
         OperandKind::Local(id) => {
@@ -5793,7 +6045,7 @@ fn write_shuffle_mask(
     function: &Function,
     operand: Operand,
     cache: &mut PrintCache,
-    out: &mut String,
+    out: &mut Text,
 ) {
     let Type::Vector {
         scalable: false,
@@ -5809,7 +6061,7 @@ fn write_shuffle_mask(
         return;
     };
     let constant = module.constant(id);
-    let print_elements = |out: &mut String, values: &[ConstId], cache: &mut ConstantCache| {
+    let print_elements = |out: &mut Text, values: &[ConstId], cache: &mut ConstantCache| {
         write_type(out, &module.types, operand.ty);
         out.push_str(" <");
         for (index, value) in values.iter().enumerate() {
@@ -5836,6 +6088,9 @@ fn write_shuffle_mask(
             write_type(out, &module.types, operand.ty);
             out.push_str(" <");
             for index in 0..*len {
+                if out.is_full() {
+                    break;
+                }
                 if index > 0 {
                     out.push_str(", ");
                 }
@@ -6011,11 +6266,11 @@ enum ConstantTask {
     Char(char),
 }
 
-fn write_constant(module: &Module, id: ConstId, out: &mut String) {
+fn write_constant(module: &Module, id: ConstId, out: &mut Text) {
     write_constant_iter(module, id, out, &mut ConstantCache::default());
 }
 
-fn write_constant_iter(module: &Module, id: ConstId, out: &mut String, cache: &mut ConstantCache) {
+fn write_constant_iter(module: &Module, id: ConstId, out: &mut Text, cache: &mut ConstantCache) {
     if !matches!(
         module.constant(id).kind,
         ConstKind::Aggregate(_) | ConstKind::Expr(_)
@@ -6024,7 +6279,9 @@ fn write_constant_iter(module: &Module, id: ConstId, out: &mut String, cache: &m
         return;
     }
     let mut tasks = vec![ConstantTask::Constant(id)];
-    while let Some(task) = tasks.pop() {
+    while !out.is_full()
+        && let Some(task) = tasks.pop()
+    {
         match task {
             ConstantTask::Type(ty) => write_type(out, &module.types, ty),
             ConstantTask::Text(text) => out.push_str(text),
@@ -6127,7 +6384,7 @@ fn schedule_const_expr(
     module: &Module,
     result_ty: TypeId,
     expr: &ConstExpr,
-    out: &mut String,
+    out: &mut Text,
     tasks: &mut Vec<ConstantTask>,
 ) {
     match expr {
@@ -6303,12 +6560,10 @@ fn schedule_const_expr(
     }
 }
 
-fn write_constant_cached(
-    module: &Module,
-    id: ConstId,
-    out: &mut String,
-    cache: &mut ConstantCache,
-) {
+fn write_constant_cached(module: &Module, id: ConstId, out: &mut Text, cache: &mut ConstantCache) {
+    if out.is_full() {
+        return;
+    }
     let constant: &Constant = module.constant(id);
     match &constant.kind {
         ConstKind::Int(value) => {
@@ -6536,7 +6791,7 @@ fn byte_array_bytes(module: &Module, elems: &[ConstId]) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn write_scalar_int(module: &Module, ty: TypeId, value: u128, out: &mut String) {
+fn write_scalar_int(module: &Module, ty: TypeId, value: u128, out: &mut Text) {
     let bits = module.types.get(ty).int_bits().unwrap_or(32);
     if matches!(module.types.get(ty), Type::Int(1)) {
         out.push_str(if value & 1 == 1 { "true" } else { "false" });
@@ -6556,7 +6811,7 @@ fn write_scalar_int(module: &Module, ty: TypeId, value: u128, out: &mut String) 
     }
 }
 
-fn write_splat_scalar_int(module: &Module, elem: TypeId, value: u128, out: &mut String) {
+fn write_splat_scalar_int(module: &Module, elem: TypeId, value: u128, out: &mut Text) {
     out.push_str("splat (");
     write_type(out, &module.types, elem);
     out.push(' ');
@@ -6564,7 +6819,7 @@ fn write_splat_scalar_int(module: &Module, elem: TypeId, value: u128, out: &mut 
     out.push(')');
 }
 
-fn write_float(module: &Module, ty: TypeId, bits: u64, out: &mut String) {
+fn write_float(module: &Module, ty: TypeId, bits: u64, out: &mut Text) {
     let kind = match module.types.get(ty) {
         Type::Float(kind) => *kind,
         _ => FloatKind::Double,
@@ -6620,7 +6875,7 @@ fn write_float(module: &Module, ty: TypeId, bits: u64, out: &mut String) {
     }
 }
 
-fn write_float128(module: &Module, ty: TypeId, bits: u128, out: &mut String) {
+fn write_float128(module: &Module, ty: TypeId, bits: u128, out: &mut Text) {
     let kind = match module.types.get(ty) {
         Type::Float(kind) => *kind,
         _ => FloatKind::Fp128,
@@ -6650,7 +6905,7 @@ fn write_float128(module: &Module, ty: TypeId, bits: u128, out: &mut String) {
     }
 }
 
-fn write_int_flags(flags: IntFlags, out: &mut String) {
+fn write_int_flags(flags: IntFlags, out: &mut Text) {
     if flags.nuw {
         out.push_str(" nuw");
     }
@@ -6665,7 +6920,7 @@ fn write_int_flags(flags: IntFlags, out: &mut String) {
     }
 }
 
-fn write_fastmath(flags: FastMath, out: &mut String) {
+fn write_fastmath(flags: FastMath, out: &mut Text) {
     if flags.fast() {
         out.push_str(" fast");
         return;
@@ -6877,7 +7132,7 @@ mod tests {
         let module = parse_module(source).unwrap();
         let full = print_module(&module);
         let mut chunked = String::new();
-        print_module_chunks(&module, &mut |chunk| {
+        print_module_chunks(&module, source.len(), &mut |chunk| {
             chunked.push_str(chunk);
             Ok(())
         })
