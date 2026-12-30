@@ -1180,6 +1180,7 @@ mod tests {
             records_status(OsStr::new(command), &args)
         };
         assert!(records("lit", &["--update"]));
+        assert!(records("sweep", &["--update"]));
         assert!(records("bench", &["--rounds", "31", "--update"]));
         assert!(records("upstream-delta", &["--write"]));
         assert!(!records("lit", &["--check"]));

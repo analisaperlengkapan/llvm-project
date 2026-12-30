@@ -101,7 +101,10 @@ def exit_gate(roadmap: str, milestone: str) -> list[str]:
     gate = find(r"^- \*\*Exit gate:\*\*(.*?)(?=^- \*\*|\Z)", section, "ROADMAP.md")[1]
     conditions = re.split(r"^  - ", gate, flags=re.MULTILINE)[1:]
     if not conditions:
-        raise ProgressError(f"ROADMAP.md has no list of conditions for {milestone}")
+        inline = " ".join(gate.split())
+        if not inline:
+            raise ProgressError(f"ROADMAP.md has no exit gate for {milestone}")
+        conditions = [inline]
     return [" ".join(condition.split()).rstrip(";.") for condition in conditions]
 
 
@@ -134,15 +137,16 @@ def lit(root: Path, condition: str) -> tuple[str, str]:
 
 def differential(root: Path, _condition: str) -> tuple[str, str]:
     # That a required check cannot pass without one of its steps is tested in
-    # test_required_checks.py.
+    # test_required_checks.py. The check is a merge gate, not a result for the
+    # branch this report describes, so it cannot make the condition met.
     workflow = read(root, ".github/workflows/rn-oracle-gates.yml")
     ruleset = json.loads(read(root, "utils/rust-native/rulesets/rust-native.json"))
     required = {check["context"] for rule in ruleset["rules"]
                 if rule["type"] == "required_status_checks"
                 for check in rule["parameters"]["required_status_checks"]}
     if "oracle-gates" in required and re.search(r"^ +run: cargo xtask diff$", workflow, re.MULTILINE):
-        return MET, ("`cargo xtask diff` is a step of the required check `oracle-gates`, and "
-                     "test_required_checks.py checks that no step of it can be skipped")
+        return NOT_MEASURED, ("`cargo xtask diff` is a step of the required check `oracle-gates`, but "
+                              "no result for this revision is recorded; see that check on the pull request")
     return NOT_MEASURED, "no required check runs `cargo xtask diff`"
 
 

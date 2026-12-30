@@ -181,8 +181,8 @@ class ProgressTest(unittest.TestCase):
                          "of 1,206 tests, 1,200 pass, 1 XFAIL in LLVM itself, 2 fail and 3 did not run "
                          "(`lit-ledger.json`)")
 
-    def test_differential_needs_a_required_check_that_runs_it(self):
-        self.assertEqual(progress.differential(self.root, "")[0], progress.MET)
+    def test_differential_is_not_met_without_a_recorded_result(self):
+        self.assertEqual(progress.differential(self.root, "")[0], progress.NOT_MEASURED)
         self.write(".github/workflows/rn-oracle-gates.yml", "        # run: cargo xtask diff\n")
         self.assertEqual(progress.differential(self.root, "")[0], progress.NOT_MEASURED)
         self.setUp()
@@ -218,7 +218,7 @@ class ProgressTest(unittest.TestCase):
     def test_report(self):
         self.lit(PASS=4, XFAIL=1, FAIL=2, UNSUPPORTED=3)
         text = progress.report(self.root)
-        self.assertIn("## M1 IR core parity: 2 of 4 exit conditions met", text)
+        self.assertIn("## M1 IR core parity: 1 of 4 exit conditions met", text)
         self.assertIn("| lit `Assembler/`: every test passes | **open** | of 10 tests, 4 pass", text)
         self.assertIn("| Milestone | State | Planned | Partial | Parity |\n| --- | --- | ---: | ---: | ---: |\n"
                       "| M0 Foundation | closed | 0 | 0 | 0 |\n"
@@ -235,6 +235,27 @@ class ProgressTest(unittest.TestCase):
         # One of the two commits concerns two components.
         self.assertIn("\n2 commits up to `fedcba987654` touch", text)
         self.assertNotIn("Not counted", text)
+
+    def test_an_inline_gate_is_one_condition(self):
+        inline = """\
+## M2: TableGen in Rust
+
+- **Exit gate:** `--dump-json` output identical to `llvm-tblgen --dump-json`
+  for the X86, AArch64 and RISCV `.td` roots, and for `llvm/test/TableGen` inputs
+  in scope.
+- **Kill / re-scope:** none.
+"""
+        self.assertEqual(progress.exit_gate(inline, "M2"), [
+            "`--dump-json` output identical to `llvm-tblgen --dump-json` for the X86, "
+            "AArch64 and RISCV `.td` roots, and for `llvm/test/TableGen` inputs in scope"])
+        with self.assertRaisesRegex(progress.ProgressError, "no rule for this condition of M2"):
+            progress.judge(self.root, inline, "M2")
+
+    def test_the_tablegen_gate_in_the_roadmap_is_one_condition(self):
+        roadmap = (progress.REPO_ROOT / "docs/rust-native/ROADMAP.md").read_text(encoding="utf-8")
+        self.assertEqual(progress.exit_gate(roadmap, "M2"), [
+            "`--dump-json` output identical to `llvm-tblgen --dump-json` for the X86, "
+            "AArch64 and RISCV `.td` roots, and for `llvm/test/TableGen` inputs in scope"])
 
     def test_the_roadmap_says_which_milestone_is_open(self):
         roadmap = ROADMAP.replace("milestone:** M1", "milestone:** M2")
