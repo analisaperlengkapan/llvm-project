@@ -86,6 +86,14 @@ class Docs(unittest.TestCase):
     def test_right_documents_pass(self):
         self.assertEqual(rn_docs.check(self.root), [])
 
+    def test_a_broken_ruleset_is_a_docs_error(self):
+        for text in ("{", "{}", '{"rules": [{"type": "required_status_checks"}]}'):
+            with self.subTest(text=text):
+                self.setUp()
+                self.write("utils/rust-native/rulesets/rust-native.json", text)
+                with self.assertRaisesRegex(rn_docs.DocsError, "rust-native.json"):
+                    rn_docs.check(self.root)
+
     def test_the_tables(self):
         self.assertEqual((self.root / "docs/rust-native/TESTING.md").read_text(), """\
 before
@@ -134,6 +142,15 @@ after
         self.fails("docs/rust-native/c.md", "a(c).md leads nowhere")
         self.write("docs/rust-native/c.md", '[c](gone.md "title")')
         self.fails("docs/rust-native/c.md", "gone.md leads nowhere")
+
+    def test_links_with_nested_parentheses(self):
+        self.write("docs/rust-native/a(b(c)).md", "")
+        self.write("docs/rust-native/c.md",
+                   '[a](a(b(c)).md) [b](a(b(c)).gone.md) [c](<a(b(c)).md> "title")')
+        self.fails("docs/rust-native/c.md", "a(b(c)).gone.md leads nowhere")
+        self.write("docs/rust-native/c.md",
+                   '[a](a(b(c)).md) [c](<a(b(c)).md> "title")')
+        self.assertEqual(rn_docs.check_links(self.root, rn_docs.documents(self.root)), [])
 
     def test_links_with_angle_brackets_and_markdown_escapes(self):
         self.write("docs/rust-native/a(b).md", "")

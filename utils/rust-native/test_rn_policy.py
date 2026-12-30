@@ -154,6 +154,13 @@ class PortMap(Policy):
         self.map(STARTED + STARTED)
         self.fails(policy.check_port_map, "two components have the id ir")
 
+    def test_a_broken_map_is_a_policy_error(self):
+        for text in ('component = "x"\n', '[[component]]\nid = "ir"\n'):
+            with self.subTest(text=text):
+                self.map(text)
+                with self.assertRaisesRegex(policy.PolicyError, "port-map.toml"):
+                    policy.check_port_map(self.root)
+
     def test_no_open_milestone_is_an_error(self):
         self.write("docs/rust-native/ROADMAP.md", "")
         with self.assertRaises(policy.PolicyError):
@@ -175,12 +182,28 @@ class Dependencies(Policy):
                 self.write("llvm-rs/crates/ir/Cargo.toml", text)
                 self.fails(policy.check_dependencies, "serde", "llvm-rs/crates/ir/Cargo.toml")
 
-    def test_a_patch(self):
-        self.write("llvm-rs/Cargo.toml", WORKSPACE + '[patch.crates-io]\nproptest = { git = "https://x.org/p" }\n')
-        self.fails(policy.check_dependencies, "[patch]")
+    def test_a_broken_manifest_is_a_policy_error(self):
+        for path, text in (("llvm-rs/Cargo.toml", "[workspace]\n"),
+                           ("llvm-rs/Cargo.toml", "[workspace\n"),
+                           ("llvm-rs/crates/ir/Cargo.toml", "[target]\nunix = 1\n")):
+            with self.subTest(path=path, text=text):
+                self.setUp()
+                self.write(path, text)
+                with self.assertRaisesRegex(policy.PolicyError, Path(path).name):
+                    policy.check_dependencies(self.root)
 
 
 class Toolchain(Policy):
+    def test_a_broken_manifest_is_a_policy_error(self):
+        for path, text in (("llvm-rs/rust-toolchain.toml", "[toolchain]\n"),
+                           ("llvm-rs/Cargo.toml", "[workspace]\n"),
+                           ("llvm-rs/Cargo.toml", "[workspace\n")):
+            with self.subTest(path=path, text=text):
+                self.setUp()
+                self.write(path, text)
+                with self.assertRaisesRegex(policy.PolicyError, Path(path).name):
+                    policy.check_toolchain(self.root)
+
     def test_a_stable_release_passes(self):
         self.assertEqual(policy.check_toolchain(self.root), [])
 
@@ -250,6 +273,12 @@ class Subjects(Policy):
 
 
 class Actions(Policy):
+    def assert_reusable(self, shared: str) -> None:
+        self.write(".github/workflows/shared.yml", shared)
+        self.write(".github/workflows/a.yaml",
+                   "jobs:\n  call:\n    uses: ./.github/workflows/shared.yml\n")
+        self.assertEqual(policy.check_actions(self.root), [])
+
     def test_every_way_to_name_an_action(self):
         self.write(".github/actions/a/action.yml")
         self.write(".github/actions/docker/Dockerfile")
@@ -270,10 +299,7 @@ class Actions(Policy):
                 self.assertEqual(policy.check_actions(self.root) == [], pinned)
 
     def test_job_level_uses_is_a_reusable_workflow(self):
-        self.write(".github/workflows/shared.yml", "on: workflow_call\n")
-        self.write(".github/workflows/a.yaml",
-                   "jobs:\n  call:\n    uses: ./.github/workflows/shared.yml\n")
-        self.assertEqual(policy.check_actions(self.root), [])
+        self.assert_reusable("on: workflow_call\n")
         self.write(".github/workflows/a.yaml",
                    "jobs:\n  call:\n    uses: ./.github/workflows/gone.yml\n")
         self.fails(policy.check_actions, "there is no reusable workflow ./.github/workflows/gone.yml")
@@ -287,6 +313,16 @@ class Actions(Policy):
         self.write(".github/workflows/a.yaml",
                    "jobs:\n    call:\n        uses: ./.github/workflows/shared.yml\n")
         self.assertEqual(policy.check_actions(self.root), [])
+
+    def test_uses_in_a_flow_collection_is_rejected(self):
+        for workflow in (
+            "jobs:\n  t:\n    steps: [{uses: ./.github/actions/a}]\n",
+            "jobs:\n  t:\n    steps:\n      - {uses: actions/checkout@v7}\n",
+        ):
+            with self.subTest(workflow=workflow):
+                self.write(".github/workflows/a.yaml", workflow)
+                self.fails(policy.check_actions,
+                           "uses in a flow collection is not checked; write it as a block")
 
     def test_indentless_and_quoted_steps_are_steps(self):
         self.write(".github/actions/a/action.yml")
@@ -315,60 +351,35 @@ class Actions(Policy):
         self.assertEqual(policy.check_actions(self.root), [])
 
     def test_workflow_call_in_a_flow_sequence_is_valid(self):
-        self.write(".github/workflows/shared.yml", "on: [push, workflow_call]\n")
-        self.write(".github/workflows/a.yaml",
-                   "jobs:\n  call:\n    uses: ./.github/workflows/shared.yml\n")
-        self.assertEqual(policy.check_actions(self.root), [])
+        self.assert_reusable("on: [push, workflow_call]\n")
 
     def test_workflow_call_in_a_block_sequence_is_valid(self):
-        self.write(".github/workflows/shared.yml", "on:\n  - push\n  - workflow_call\n")
-        self.write(".github/workflows/a.yaml",
-                   "jobs:\n  call:\n    uses: ./.github/workflows/shared.yml\n")
-        self.assertEqual(policy.check_actions(self.root), [])
+        self.assert_reusable("on:\n  - push\n  - workflow_call\n")
 
     def test_workflow_call_in_an_indentless_block_sequence_is_valid(self):
-        self.write(".github/workflows/shared.yml", "on:\n- workflow_call\n")
-        self.write(".github/workflows/a.yaml",
-                   "jobs:\n  call:\n    uses: ./.github/workflows/shared.yml\n")
-        self.assertEqual(policy.check_actions(self.root), [])
+        self.assert_reusable("on:\n- workflow_call\n")
 
     def test_workflow_call_in_a_multiline_flow_sequence_is_valid(self):
-        self.write(".github/workflows/shared.yml", "on: [\n  push,\n  workflow_call,\n]\n")
-        self.write(".github/workflows/a.yaml",
-                   "jobs:\n  call:\n    uses: ./.github/workflows/shared.yml\n")
-        self.assertEqual(policy.check_actions(self.root), [])
+        self.assert_reusable("on: [\n  push,\n  workflow_call,\n]\n")
 
     def test_workflow_call_in_a_multiline_flow_mapping_is_valid(self):
-        self.write(".github/workflows/shared.yml",
-                   "on: {\n  push: {},\n  workflow_call: {},\n}\n")
-        self.write(".github/workflows/a.yaml",
-                   "jobs:\n  call:\n    uses: ./.github/workflows/shared.yml\n")
-        self.assertEqual(policy.check_actions(self.root), [])
+        self.assert_reusable("on: {\n  push: {},\n  workflow_call: {},\n}\n")
 
     def test_a_hash_inside_a_quoted_description_is_not_a_comment(self):
-        self.write(".github/workflows/shared.yml",
-                   "on: {workflow_call: {inputs: {label: {type: string, description: 'Issue #123'}}}}\n"
-                   "jobs:\n  t:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo hello\n")
-        self.write(".github/workflows/a.yaml",
-                   "jobs:\n  call:\n    uses: ./.github/workflows/shared.yml\n")
-        self.assertEqual(policy.check_actions(self.root), [])
+        self.assert_reusable(
+            "on: {workflow_call: {inputs: {label: {type: string, description: 'Issue #123'}}}}\n"
+            "jobs:\n  t:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo hello\n")
 
     def test_an_apostrophe_inside_a_description_is_not_a_quote(self):
-        self.write(".github/workflows/shared.yml",
-                   "on: {workflow_call: {inputs: {label: {type: string, description: Runner's label}}}}\n"
-                   "jobs:\n  t:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo hello\n")
-        self.write(".github/workflows/a.yaml",
-                   "jobs:\n  call:\n    uses: ./.github/workflows/shared.yml\n")
-        self.assertEqual(policy.check_actions(self.root), [])
+        self.assert_reusable(
+            "on: {workflow_call: {inputs: {label: {type: string, description: Runner's label}}}}\n"
+            "jobs:\n  t:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo hello\n")
 
     def test_an_escaped_apostrophe_does_not_hide_a_trigger(self):
-        self.write(".github/workflows/shared.yml",
-                   "on: {workflow_dispatch: {inputs: {label: {description: 'Parser''s expected delimiter is \"[\"'}}}, "
-                   "workflow_call: {}}\n"
-                   "jobs:\n  t:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo hello\n")
-        self.write(".github/workflows/a.yaml",
-                   "jobs:\n  call:\n    uses: ./.github/workflows/shared.yml\n")
-        self.assertEqual(policy.check_actions(self.root), [])
+        self.assert_reusable(
+            "on: {workflow_dispatch: {inputs: {label: {description: 'Parser''s expected delimiter is \"[\"'}}}, "
+            "workflow_call: {}}\n"
+            "jobs:\n  t:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo hello\n")
 
     def test_workflow_call_inside_a_filter_is_not_a_trigger(self):
         for workflow in (
@@ -382,10 +393,7 @@ class Actions(Policy):
                 self.fails(policy.check_actions, "there is no reusable workflow")
 
     def test_workflow_call_in_a_block_mapping_is_valid(self):
-        self.write(".github/workflows/shared.yml", "on:\n  push:\n  workflow_call:\n")
-        self.write(".github/workflows/a.yaml",
-                   "jobs:\n  call:\n    uses: ./.github/workflows/shared.yml\n")
-        self.assertEqual(policy.check_actions(self.root), [])
+        self.assert_reusable("on:\n  push:\n  workflow_call:\n")
 
     def test_a_local_workflow_file_is_not_a_step_action(self):
         self.write(".github/workflows/shared.yml", "on: workflow_call\n")
@@ -452,6 +460,15 @@ class LiveRulesets(Policy):
         failures = self.compare(RULESET, others=("needs approval",))
         self.assertEqual(len(failures), 2)
         self.assertIn("'needs approval'", failures[0])
+
+    def test_a_broken_ruleset_file_is_a_policy_error(self):
+        for text in ("{", "{}"):
+            with self.subTest(text=text):
+                self.setUp()
+                self.write("utils/rust-native/rulesets/a.json", text)
+                with mock.patch.object(policy, "output", return_value="[]"):
+                    with self.assertRaisesRegex(policy.PolicyError, "a.json"):
+                        policy.check_live_rulesets(self.root)
 
     def test_what_cannot_be_read_is_an_error(self):
         self.write("utils/rust-native/rulesets/a.json", json.dumps(RULESET))

@@ -60,9 +60,15 @@ def adr_index(root: Path) -> str:
 
 
 def required_checks(root: Path) -> str:
-    rules = json.loads(read(root, f"{TOOLS}/rulesets/rust-native.json"))["rules"]
-    checks = [check["context"] for rule in rules if rule["type"] == "required_status_checks"
-              for check in rule["parameters"]["required_status_checks"]]
+    path = f"{TOOLS}/rulesets/rust-native.json"
+    try:
+        rules = json.loads(read(root, path))["rules"]
+        checks = [check["context"] for rule in rules if rule["type"] == "required_status_checks"
+                  for check in rule["parameters"]["required_status_checks"]]
+    except json.JSONDecodeError as error:
+        raise DocsError(f"{path}: {error}") from None
+    except (KeyError, TypeError) as error:
+        raise DocsError(f"{path}: {error}") from None
     workflows = {path.name: path.read_text(encoding="utf-8")
                  for path in sorted((root / ".github/workflows").glob("rn-*.yml"))}
     rows = ["| Required check | Workflow | Runs |", "| --- | --- | --- |"]
@@ -114,13 +120,88 @@ def documents(root: Path) -> dict[str, str]:
             if path.endswith(".md") and (root / path).is_file()}
 
 
+def link_targets(prose: str) -> list[str]:
+    """Targets of inline Markdown links, with balanced destination parentheses."""
+    targets = []
+    index = 0
+    while index < len(prose):
+        close = prose.find("](", index)
+        if close < 0:
+            break
+        start = close + 2
+        cursor = start
+        while cursor < len(prose) and prose[cursor] in " \t":
+            cursor += 1
+        if cursor >= len(prose):
+            break
+        if prose[cursor] == "<":
+            end = prose.find(">", cursor + 1)
+            if end < 0:
+                index = start
+                continue
+            target = prose[cursor + 1:end]
+            cursor = end + 1
+        else:
+            target_start = cursor
+            depth = 0
+            escaped = False
+            while cursor < len(prose):
+                char = prose[cursor]
+                if escaped:
+                    escaped = False
+                    cursor += 1
+                    continue
+                if char == "\\":
+                    escaped = True
+                    cursor += 1
+                    continue
+                if char == "(":
+                    depth += 1
+                elif char == ")":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                elif char.isspace():
+                    break
+                cursor += 1
+            if depth != 0 or cursor == target_start:
+                index = start
+                continue
+            target = prose[target_start:cursor]
+        after = cursor
+        spaced = False
+        while after < len(prose) and prose[after] in " \t":
+            spaced = True
+            after += 1
+        titled = False
+        if spaced and after < len(prose) and prose[after] in "'\"":
+            titled = True
+            quote = prose[after]
+            after += 1
+            while after < len(prose):
+                char = prose[after]
+                if char == "\\":
+                    after += 2
+                    continue
+                if char == quote:
+                    after += 1
+                    break
+                after += 1
+            while after < len(prose) and prose[after] in " \t":
+                after += 1
+        if after < len(prose) and prose[after] == ")" and (not spaced or titled):
+            targets.append(target)
+            index = after + 1
+        else:
+            index = start
+    return targets
+
+
 def check_links(root: Path, texts: dict[str, str]) -> list[str]:
     failures = []
     for path, text in texts.items():
         prose = re.sub(r"^ *```.*?^ *```$|`[^`\n]*`", "", text, flags=re.MULTILINE | re.DOTALL)
-        for match in re.finditer(
-                r']\(\s*(?:<([^>\n]+)>|((?:[^()\\\s]|\\.|\([^()\s]*\))+))(?:\s+["\'][^)]*)?\)', prose):
-            target = match[1] or match[2]
+        for target in link_targets(prose):
             target = re.sub(r"\\([\\()<>])", r"\1", target)
             file = target.partition("#")[0]
             if not file or re.match(r"[a-z]+:|//", file):
