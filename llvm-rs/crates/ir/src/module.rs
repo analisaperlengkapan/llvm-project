@@ -931,15 +931,15 @@ struct UniqueNames {
 }
 
 impl UniqueNames {
-    fn new(used: impl Iterator<Item = Symbol>) -> Self {
+    fn new() -> Self {
         Self {
-            used: used.collect(),
+            used: FastHashSet::default(),
             last: 0,
             scratch: String::new(),
         }
     }
 
-    fn pick(&mut self, interner: &mut Interner, base: &'static str) -> Symbol {
+    fn pick(&mut self, interner: &mut Interner, base: &str) -> Symbol {
         let mut symbol = interner.intern(base);
         while !self.used.insert(symbol) {
             self.last += 1;
@@ -5278,6 +5278,7 @@ impl Module {
                 .blocks_in_order()
                 .map(|(block, _)| block)
                 .collect();
+            let user_locals = self.functions[fid].locals.len();
             let mut pending = Vec::new();
             // Reuse each block's old instruction buffer as the next block's
             // output buffer, so a module of many small blocks does not
@@ -5285,40 +5286,37 @@ impl Module {
             let mut reordered = Vec::new();
             // Edge blocks in the order they are made.
             let mut edges = Vec::new();
-            for block in blocks {
+            for (index, &block) in blocks.iter().enumerate() {
                 let original = std::mem::take(&mut self.functions[fid].blocks[block].insts);
                 self.expand_phi_const_exprs(fid, block, &original, &mut edges)?;
                 reordered.clear();
                 reordered.reserve(original.len());
+                reordered.append(&mut pending);
                 for &inst in &original {
-                    if matches!(self.functions[fid].insts[inst].kind, InstKind::Phi { .. }) {
-                        reordered.push(inst);
-                        continue;
-                    }
-                    pending.clear();
                     let mut kind = std::mem::replace(
                         &mut self.functions[fid].insts[inst].kind,
                         InstKind::Ret { value: None },
                     );
-                    let mut result = Ok(());
-                    for_each_operand_mut(&mut kind, |operand| {
-                        if result.is_err() {
-                            return;
-                        }
-                        match self.expand_operand(fid, block, *operand, &mut pending) {
-                            Ok(expanded) => *operand = expanded.unwrap_or(*operand),
-                            Err(problem) => result = Err(problem),
-                        }
-                    });
-                    result?;
+                    if !matches!(kind, InstKind::Phi { .. }) {
+                        self.expand_inst_operands(fid, block, &mut kind, &mut pending)?;
+                        reordered.append(&mut pending);
+                    }
+                    // Bitcode has the debug records of an instruction after
+                    // it, and those of a terminator in the next block.
+                    let after = if kind.is_terminator() {
+                        blocks.get(index + 1).copied()
+                    } else {
+                        Some(block)
+                    };
                     self.functions[fid].insts[inst].kind = kind;
-                    reordered.append(&mut pending);
                     reordered.push(inst);
+                    self.expand_debug_records(fid, after, inst, &mut pending)?;
                 }
                 self.functions[fid].blocks[block].insts = std::mem::take(&mut reordered);
                 reordered = original;
             }
             self.connect_phi_edges(fid, &edges);
+            self.rename_users_of_taken_names(fid, &blocks, user_locals);
         }
         self.expansion_names = None;
         Ok(())
@@ -5405,8 +5403,8 @@ impl Module {
                             edge
                         }
                     };
-                    self.expand_operand(fid, edge, operand, &mut Vec::new())?
-                        .unwrap_or(operand)
+                    let record = "Invalid phi record";
+                    self.expand_operand(fid, edge, operand, record, &mut Vec::new())?
                 } else {
                     operand
                 };
@@ -5527,19 +5525,46 @@ impl Module {
                 function: fid,
                 names: None,
             });
-        let function = &self.functions[fid];
-        let used = names.names.get_or_insert_with(|| {
-            let blocks = function.blocks_in_order();
-            let locals = 0..function.locals.len();
-            UniqueNames::new(
-                blocks
-                    .filter_map(|(_, block)| block.name())
-                    .chain(locals.filter_map(|local| function.local_name(local as u32))),
-            )
-        });
+        let used = names.names.get_or_insert_with(UniqueNames::new);
         let symbol = used.pick(&mut self.interner, base);
         self.expansion_names = Some(names);
         symbol
+    }
+
+    /// Bitcode has the names of a function after its instructions, so C++
+    /// names the new values first, and a value from the file that has the
+    /// name of one gets another name. This goes by the order of the values:
+    /// that of the names in the file is not known here, and only matters
+    /// when several of them are taken.
+    fn rename_users_of_taken_names(&mut self, fid: FuncId, blocks: &[BlockId], locals: usize) {
+        let names = self.expansion_names.take().and_then(|names| names.names);
+        let Some(mut names) = names else {
+            return;
+        };
+        for local in 0..locals as u32 {
+            let Some(name) = self.functions[fid].local_name(local) else {
+                continue;
+            };
+            if names.used.contains(&name) {
+                let base = self.interner.resolve(name).to_string();
+                let name = names.pick(&mut self.interner, &base);
+                self.functions[fid].set_local_name(local, Some(name));
+            } else {
+                names.used.insert(name);
+            }
+        }
+        for &block in blocks {
+            let Some(name) = self.functions[fid].blocks[block].name() else {
+                continue;
+            };
+            if names.used.contains(&name) {
+                let base = self.interner.resolve(name).to_string();
+                let name = names.pick(&mut self.interner, &base);
+                self.functions[fid].blocks[block].set_name(Some(name));
+            } else {
+                names.used.insert(name);
+            }
+        }
     }
 
     fn replace_successors(
@@ -5586,9 +5611,17 @@ impl Module {
                 ..
             } => {
                 replace(default_dest);
-                for dest in indirect_dests.iter_mut() {
-                    replace(dest);
-                }
+                indirect_dests.iter_mut().for_each(replace);
+            }
+            InstKind::IndirectBr { destinations, .. } => destinations.iter_mut().for_each(replace),
+            InstKind::CatchRet { successor, .. } => replace(successor),
+            InstKind::CleanupRet { unwind_dest, .. } => unwind_dest.iter_mut().for_each(replace),
+            InstKind::CatchSwitch { data } => {
+                let unwind_dest = data.unwind_dest.iter_mut();
+                data.handlers
+                    .iter_mut()
+                    .chain(unwind_dest)
+                    .for_each(replace);
             }
             _ => {}
         }
@@ -7849,11 +7882,11 @@ impl Module {
                     && let OperandKind::Const(value) = index.value.kind()
                 {
                     let vector_ty = self.types.vector(index.ty, len, scalable);
-                    let splat = self.const_splat(vector_ty, value).unwrap_or_else(|| {
-                        self.const_aggregate(vector_ty, vec![value; len as usize])
-                    });
-                    index.ty = vector_ty;
-                    index.value = Operand::constant(vector_ty, splat);
+                    // A scalar is valid, too, when there are too many lanes.
+                    if let Some(splat) = self.const_splat(vector_ty, value) {
+                        index.ty = vector_ty;
+                        index.value = Operand::constant(vector_ty, splat);
+                    }
                 }
             }
             if position > 0 && current != INVALID_TYPE {
@@ -8215,8 +8248,10 @@ mod tests {
     #[test]
     fn expansion_names_take_the_first_free_suffix() {
         let mut interner = Interner::default();
-        let taken = ["constexpr", "constexpr1", "constexpr3"].map(|name| interner.intern(name));
-        let mut names = UniqueNames::new(taken.into_iter());
+        let mut names = UniqueNames::new();
+        for name in ["constexpr", "constexpr1", "constexpr3"] {
+            names.used.insert(interner.intern(name));
+        }
         let picked: Vec<String> = (0..4)
             .map(|_| {
                 let symbol = names.pick(&mut interner, "constexpr");

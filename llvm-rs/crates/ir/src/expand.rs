@@ -2,34 +2,168 @@
 //! instructions that `BitcodeReader::materializeValue` makes of them.
 
 use crate::constant::{ConstExpr, ConstId, ConstKind};
-use crate::fold::NeedsInstructions;
+use crate::debug::DebugRecord;
+use crate::fold::{CYCLIC, NeedsInstructions};
 use crate::function::{BlockId, FuncId};
 use crate::inst::{
-    AggregateIndices, FastMath, FcmpPred, IcmpPred, InsertValueData, InstId, InstKind,
+    AggregateIndices, AtomicOrdering, FastMath, FcmpPred, IcmpPred, InsertValueData, InstId,
+    InstKind,
 };
-use crate::module::{Module, binary_from_const, for_each_const_expr_operand_mut};
+use crate::module::{
+    Metadata, Module, binary_from_const, for_each_const_expr_operand_mut, for_each_operand_mut,
+};
 use crate::ty::Type;
 use crate::value::{Operand, OperandKind};
 use llvm_rust_support::{Error, FastHashMap, Result};
 
 impl Module {
+    /// Expands the operands of one instruction but a phi, in the order in
+    /// which C++ reads them.
+    pub(crate) fn expand_inst_operands(
+        &mut self,
+        fid: FuncId,
+        block: BlockId,
+        kind: &mut InstKind,
+        pending: &mut Vec<InstId>,
+    ) -> Result<()> {
+        let record = record_error(kind);
+        // C++ has no place for instructions when it reads these.
+        let is_pad = matches!(
+            kind,
+            InstKind::LandingPad { .. } | InstKind::CatchPad { .. } | InstKind::CleanupPad { .. }
+        );
+        let mut result = Ok(());
+        let mut expand = |operand: &mut Operand, record| {
+            if result.is_err() || !self.operand_needs_instructions(*operand) {
+                return;
+            }
+            if is_pad {
+                result = Err(Error::bitcode(record));
+                return;
+            }
+            match self.expand_operand(fid, block, *operand, record, pending) {
+                Ok(value) => *operand = value,
+                Err(problem) => result = Err(problem),
+            }
+        };
+        // Those that C++ does not read in the order of the visitor below.
+        match kind {
+            InstKind::Store { ptr, .. } => expand(ptr, record),
+            InstKind::Select {
+                on_true, on_false, ..
+            } => {
+                expand(on_true, record);
+                expand(on_false, record);
+            }
+            InstKind::InsertElement { vector, value, .. } => {
+                expand(vector, "Invalid insertelement record");
+                expand(value, "Invalid insertelement record");
+            }
+            InstKind::Call { data, .. }
+            | InstKind::Invoke { data, .. }
+            | InstKind::CallBr { data, .. } => {
+                // Each bundle has a record before that of the call.
+                for bundle in &mut data.operand_bundles {
+                    for input in &mut bundle.inputs {
+                        expand(input, "Invalid operand bundle record");
+                    }
+                }
+            }
+            _ => {}
+        }
+        for_each_operand_mut(kind, |operand| expand(operand, record));
+        result?;
+        if let InstKind::Switch { cases, .. } = kind
+            && cases
+                .iter()
+                .any(|(value, _)| self.needs_instructions(*value) != NeedsInstructions::No)
+        {
+            return Err(Error::bitcode(record));
+        }
+        Ok(())
+    }
+
+    /// Expands the values in the debug records of `inst`. `block` is the one
+    /// that C++ reads when it comes to them, if any is left.
+    pub(crate) fn expand_debug_records(
+        &mut self,
+        fid: FuncId,
+        block: Option<BlockId>,
+        inst: InstId,
+        pending: &mut Vec<InstId>,
+    ) -> Result<()> {
+        let value_of = |module: &Self, record: &DebugRecord| match module.metadata(record.location?)
+        {
+            Metadata::Value { ty, value } => {
+                let operand = Operand::constant(*ty, *value);
+                module
+                    .operand_needs_instructions(operand)
+                    .then_some(operand)
+            }
+            _ => None,
+        };
+        let records = self.functions[fid].inst_metadata.debug_records(inst);
+        if !records
+            .iter()
+            .any(|record| value_of(self, record).is_some())
+        {
+            return Ok(());
+        }
+        let records = records.to_vec();
+        // A record belongs to the instruction that was the last one when it
+        // was read, which is a new one after a value that needed any.
+        let mut owner = inst;
+        let mut owned = Vec::new();
+        for mut record in records {
+            let Some(operand) = value_of(self, &record) else {
+                owned.push(record);
+                continue;
+            };
+            let error = "Invalid dbg record: invalid value";
+            let block = block.ok_or_else(|| Error::bitcode(error))?;
+            let length = self.functions[fid].blocks[block].insts.len();
+            let value = self.expand_operand(fid, block, operand, error, pending)?;
+            // The caller puts those in `pending` at the start of the block.
+            self.functions[fid].blocks[block].insts.truncate(length);
+            if let OperandKind::Local(local) = value.kind() {
+                record.location = Some(self.add_metadata(Metadata::LocalValue {
+                    function: fid,
+                    ty: value.ty,
+                    local,
+                }));
+            }
+            owned.push(record);
+            if let Some(&last) = pending.last() {
+                let metadata = &mut self.functions[fid].inst_metadata;
+                metadata.set_debug_records(owner, std::mem::take(&mut owned));
+                owner = last;
+            }
+        }
+        let metadata = &mut self.functions[fid].inst_metadata;
+        metadata.set_debug_records(owner, owned);
+        Ok(())
+    }
+
     /// The value to use in place of `operand` in `block`, with the
-    /// instructions that compute it at the end of `pending`, or None when
-    /// the operand stays.
+    /// instructions that compute it at the end of `pending`. `record` is the
+    /// error for a constant that nothing can use.
     pub(crate) fn expand_operand(
         &mut self,
         fid: FuncId,
         block: BlockId,
         operand: Operand,
+        record: &'static str,
         pending: &mut Vec<InstId>,
-    ) -> Result<Option<Operand>> {
+    ) -> Result<Operand> {
         let OperandKind::Const(root) = operand.kind() else {
-            return Ok(None);
+            return Ok(operand);
         };
         match self.needs_instructions(root) {
-            NeedsInstructions::No => return Ok(None),
+            NeedsInstructions::No => return Ok(operand),
             NeedsInstructions::Yes => {}
-            NeedsInstructions::Invalid(problem) => return Err(Error::bitcode(problem)),
+            // Divergence D-0055: C++ runs out of memory.
+            NeedsInstructions::Invalid(CYCLIC) => return Err(Error::bitcode(CYCLIC)),
+            NeedsInstructions::Invalid(_) => return Err(Error::bitcode(record)),
         }
         // Each constant once for each operand, after its own operands.
         let mut made: FastHashMap<ConstId, Operand> = FastHashMap::default();
@@ -56,7 +190,7 @@ impl Module {
             let value = self.emit_const(fid, block, id, &made, pending)?;
             made.insert(id, value);
         }
-        Ok(made.get(&root).copied())
+        Ok(made.get(&root).copied().unwrap_or(operand))
     }
 
     /// The instructions for one constant whose operands are in `made` if they
@@ -203,5 +337,56 @@ impl Module {
             }
         };
         Ok(self.emit_const_expr_inst(fid, block, "constexpr", kind, ty, pending))
+    }
+}
+
+/// The error of `BitcodeReader::parseFunctionBody` for an operand that it
+/// cannot read, in the record that the current bitcode writer makes for this
+/// instruction.
+fn record_error(kind: &InstKind) -> &'static str {
+    match kind {
+        InstKind::Binary { .. } => "Invalid binary operator record",
+        InstKind::FNeg { .. } => "Invalid unary operator record",
+        InstKind::Cast { .. } => "Invalid cast record",
+        InstKind::ICmp { .. } | InstKind::FCmp { .. } => "Invalid comparison record",
+        InstKind::Alloca { .. } => "Invalid alloca record",
+        InstKind::Load { ordering, .. } if *ordering != AtomicOrdering::NotAtomic => {
+            "Invalid load atomic record"
+        }
+        InstKind::Load { .. } => "Invalid load record",
+        InstKind::Store { ordering, .. } if *ordering != AtomicOrdering::NotAtomic => {
+            "Invalid store atomic record"
+        }
+        InstKind::Store { .. } => "Invalid store record",
+        InstKind::AtomicRmw { .. } => "Invalid atomicrmw record",
+        InstKind::CmpXchg { .. } => "Invalid cmpxchg record",
+        InstKind::Fence { .. } => "Invalid fence record",
+        InstKind::Gep { .. } => "Invalid gep record",
+        InstKind::Call { .. } => "Invalid call record",
+        InstKind::Invoke { .. } => "Invalid invoke record",
+        InstKind::CallBr { .. } => "Invalid callbr record",
+        InstKind::LandingPad { .. } => "Invalid landingpad record",
+        InstKind::Resume { .. } => "Invalid resume record",
+        InstKind::CatchSwitch { .. } => "Invalid catchswitch record",
+        InstKind::CatchPad { .. } | InstKind::CleanupPad { .. } => {
+            "Invalid catchpad/cleanuppad record"
+        }
+        InstKind::CatchRet { .. } => "Invalid catchret record",
+        InstKind::CleanupRet { .. } => "Invalid cleanupret record",
+        InstKind::Phi { .. } => "Invalid phi record",
+        InstKind::Select { .. } => "Invalid vector select record",
+        InstKind::Ret { .. } => "Invalid ret record",
+        InstKind::Br { .. } | InstKind::CondBr { .. } => "Invalid br record",
+        InstKind::Switch { .. } => "Invalid switch record",
+        InstKind::IndirectBr { .. } => "Invalid indirectbr record",
+        InstKind::ExtractValue { .. } => "Invalid extractvalue record",
+        InstKind::InsertValue { .. } => "Invalid insertvalue record",
+        InstKind::ExtractElement { .. } => "Invalid extractelement record",
+        // The first two operands have "Invalid insertelement record".
+        InstKind::InsertElement { .. } => "Invalid insert element record",
+        InstKind::ShuffleVector { .. } => "Invalid shufflevector record",
+        InstKind::Freeze { .. } => "Invalid freeze record",
+        InstKind::VaArg { .. } => "Invalid va_arg record",
+        InstKind::Unreachable => "Invalid record",
     }
 }

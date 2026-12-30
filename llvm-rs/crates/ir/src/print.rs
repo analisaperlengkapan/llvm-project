@@ -6070,7 +6070,12 @@ fn write_shuffle_mask(
             }
             write_type(out, &module.types, module.constant(*value).ty);
             out.push(' ');
-            write_constant_cached(module, *value, out, cache);
+            // C++ keeps no more of the mask than the lane numbers.
+            if matches!(module.constant(*value).kind, ConstKind::Undef) {
+                out.push_str("poison");
+            } else {
+                write_constant_cached(module, *value, out, cache);
+            }
         }
         out.push('>');
     };

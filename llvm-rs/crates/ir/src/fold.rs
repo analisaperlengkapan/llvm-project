@@ -69,7 +69,7 @@ pub type LongVectors = llvm_rust_support::FastHashMap<ConstId, ConstId>;
 
 /// Why a constant that refers to itself through its operands is invalid.
 /// LLVM does not end when something uses it.
-const CYCLIC: &str = "cyclic constant reference";
+pub(crate) const CYCLIC: &str = "cyclic constant reference";
 
 impl Default for FoldState {
     fn default() -> Self {
@@ -236,7 +236,10 @@ impl Module {
                 _ => {}
             }
         }
-        let mut problem = self.invalid_operand(id);
+        let (mut problem, removed) = self.operand_problems(id);
+        if let Some(operation) = removed {
+            self.folds.removed.insert(id, operation);
+        }
         if problem.is_none() {
             if let Some(operation) = self.removed_operation(id) {
                 self.folds.removed.insert(id, operation);
@@ -291,24 +294,66 @@ impl Module {
     }
 
     /// Why nothing can use this constant from bitcode, if it holds itself or
-    /// an operand is invalid. The operands are folded.
-    fn invalid_operand(&self, id: ConstId) -> Option<&'static str> {
-        let invalid = &self.folds.invalid;
-        if invalid.is_empty() {
-            return None;
+    /// an operand is invalid, and the removed operation in an operand before
+    /// that one. The operands are folded.
+    fn operand_problems(&self, id: ConstId) -> (Option<&'static str>, Option<&'static str>) {
+        let FoldState {
+            invalid, removed, ..
+        } = &self.folds;
+        if invalid.is_empty() && removed.is_empty() {
+            return (None, None);
         }
-        let mut found = invalid.get(&id).copied();
+        let mut problem = invalid.get(&id).copied();
+        let mut operation = None;
         self.for_each_operand_of_const(id, |operand| {
-            found = found.or_else(|| invalid.get(&operand).copied());
+            if problem.is_none() && operation.is_none() {
+                operation = removed.get(&operand).copied();
+            }
+            problem = problem.or_else(|| invalid.get(&operand).copied());
         });
-        found
+        (problem, operation)
     }
 
-    /// Why an aggregate from bitcode does not fit its type, if so.
+    /// Why C++ cannot create an aggregate, or a reference to a global value,
+    /// from the operands that bitcode has for it, if so.
     fn invalid_elements(&self, id: ConstId) -> Option<&'static str> {
         let constant = self.constant(id);
-        let ConstKind::Aggregate(elements) = &constant.kind else {
-            return None;
+        let kind_of = |operand: &Operand| {
+            operand_const_id(*operand).map(|operand| &self.constant(operand).kind)
+        };
+        let is_global = |operand: &Operand| {
+            matches!(
+                kind_of(operand),
+                Some(ConstKind::Global(_) | ConstKind::Function(_))
+            )
+        };
+        let elements = match &constant.kind {
+            ConstKind::Aggregate(elements) => elements,
+            ConstKind::Expr(ConstExpr::DsoLocalEquivalent { value }) => {
+                return (!is_global(value)).then_some("dso_local operand must be GlobalValue");
+            }
+            ConstKind::Expr(ConstExpr::NoCfi { value }) => {
+                return (!is_global(value)).then_some("no_cfi operand must be GlobalValue");
+            }
+            ConstKind::Expr(ConstExpr::Ptrauth { operands }) => {
+                let is_int = |at: usize| {
+                    let kind = operands.get(at).and_then(kind_of);
+                    matches!(kind, Some(ConstKind::Int(_)))
+                };
+                return if !is_int(1) {
+                    Some("ptrauth key operand must be ConstantInt")
+                } else if !is_int(2) {
+                    Some("ptrauth disc operand must be ConstantInt")
+                } else if operands
+                    .get(4)
+                    .is_some_and(|symbol| !matches!(self.types.get(symbol.ty), Type::Pointer(_)))
+                {
+                    Some("ptrauth deactivation symbol operand must be a pointer")
+                } else {
+                    None
+                };
+            }
+            _ => return None,
         };
         let has_type = |id: &ConstId, ty: TypeId| self.constant(*id).ty == ty;
         let (count, types_fit, wrong_count, wrong_type) = match self.types.get(constant.ty) {
@@ -425,6 +470,17 @@ impl Module {
             .is_some_and(|id| self.needs_instructions(id) != NeedsInstructions::No)
     }
 
+    /// Makes a constant from bitcode one that nothing can use, and says why.
+    pub fn set_invalid_constant(&mut self, id: ConstId, problem: &'static str) {
+        self.constants[id].kind = ConstKind::Poison;
+        self.folds.invalid.insert(id, problem);
+    }
+
+    /// Whether [`Module::initializer_problem`] has an answer for this constant.
+    pub fn is_unusable_constant(&self, id: ConstId) -> bool {
+        self.needs_instructions(id) != NeedsInstructions::No
+    }
+
     /// Whether [`Module::initializer_problem`] has an answer for any constant.
     pub fn has_unusable_constants(&self) -> bool {
         !self.folds.removed.is_empty() || !self.folds.invalid.is_empty()
@@ -433,13 +489,14 @@ impl Module {
     /// `BitcodeReader::getValueForInitializer`: why a global value cannot
     /// refer to this constant from bitcode, if so.
     pub fn initializer_problem(&self, id: ConstId) -> Option<String> {
-        if let Some(problem) = self.folds.invalid.get(&id) {
-            return Some((*problem).to_string());
+        // An invalid constant with a removed operation has that one first.
+        if let Some(operation) = self.folds.removed.get(&id) {
+            return Some(format!(
+                "Value referenced by initializer is an unsupported constant expression of type {operation}"
+            ));
         }
-        let operation = self.folds.removed.get(&id)?;
-        Some(format!(
-            "Value referenced by initializer is an unsupported constant expression of type {operation}"
-        ))
+        let problem = self.folds.invalid.get(&id)?;
+        Some((*problem).to_string())
     }
 
     /// `UpgradeBitCastExpr`: old bitcode can cast a pointer to another
@@ -865,7 +922,9 @@ impl Module {
                 }
                 kind => {
                     // `getAggregateElement` has the low 32 bits of the index.
-                    let same_in_all_lanes = !matches!(kind, ConstKind::Expr(_));
+                    // C++ has an expression for a scalable splat.
+                    let same_in_all_lanes = matches!(kind, ConstKind::Undef | ConstKind::Poison)
+                        || self.is_null_value(vector);
                     let in_range = in_range
                         || same_in_all_lanes
                             && u64::try_from(lane).is_ok_and(|lane| (lane as u32) < len);
@@ -1392,6 +1451,7 @@ impl Module {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inst::GepIndex;
 
     /// Without lanes left, a vector operation stays as it is, unless its
     /// vectors are small: divergence D-0054.
@@ -1404,6 +1464,14 @@ mod tests {
         for (len, folds) in [(FREE_LANES, true), (FREE_LANES + 1, false)] {
             let ty = module.types.vector(i8_ty, len, false);
             assert_eq!(module.const_splat(ty, one).is_some(), folds);
+            let pointers = module.types.pointer();
+            let pointers = module.types.vector(pointers, len, false);
+            let mut indices = [GepIndex {
+                ty: i8_ty,
+                value: Operand::constant(i8_ty, one),
+            }];
+            module.normalize_gep_indices(i8_ty, pointers, &mut indices);
+            assert_eq!(indices[0].ty, if folds { ty } else { i8_ty });
         }
     }
 }
