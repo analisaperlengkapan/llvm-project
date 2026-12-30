@@ -26,6 +26,9 @@ Rules for all milestones:
 - Effort figures assume one developer working with agents. They are orders of
   magnitude to plan with, not dates.
 
+Current progress is generated in `status/progress.md` by
+`utils/rust-native/rn_progress.py`; do not hand-write percentages (R4).
+
 ## Overview
 
 | M | Name | Main exit gate | Workstream | Effort (solo) |

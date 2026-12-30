@@ -89,6 +89,7 @@ cargo xtask sweep --check                          # every IR file in llvm/test 
 cargo xtask dist                                   # the tools as they ship (dist profile + layout)
 cargo xtask perf-guard <base-rev>                  # perf guard (ADR-0011): instructions, heap 1%; RSS 3%
 cargo xtask scale --check                          # every tool linear: N vs 8N per construct
+python3 utils/rust-native/rn_progress.py --update   # deterministic progress report
 cargo xtask bench                                  # wall time + RSS vs same-revision C++
 cargo xtask upstream-delta                         # upstream changes to port
 cargo xtask fuzz all --keep-going                  # fuzz targets (R7), nightly + cargo-fuzz

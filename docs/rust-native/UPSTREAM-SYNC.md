@@ -123,8 +123,8 @@ On a free 4-vCPU runner, on 2026-12-08:
      free runner. It goes to the Actions cache, so the CI after the merge
      restores it.
   3. Run the lit ledger ratchet.
-  4. Commit the regenerated `status/lit-ledger.json` and
-     `status/upstream-backlog.md`.
+  4. Commit the regenerated `status/lit-ledger.json`,
+     `status/upstream-backlog.md` and `status/progress.{json,md}`.
   5. Push the branch `rn/upstream-sync` and open a pull request with the
      results.
 
@@ -148,6 +148,15 @@ On a free 4-vCPU runner, on 2026-12-08:
   a human. A conflict outside pruned paths, or a failed tree audit, fails
   the job before any pull request is opened. GitHub then sends a failure
   email; finish that merge by hand.
+
+- **Daily progress report.** `rn-progress` runs at 23:23 UTC (06:23 WIB),
+  after the sync and the fuzz campaign. It validates the model, runs the
+  generator twice with different `PYTHONHASHSEED` values, regenerates
+  `status/progress.{json,md}`, publishes the Markdown to the job summary and
+  uploads both files. A `workflow_dispatch` with `open_pr=true` opens or
+  updates `rn/progress-report` when the committed report is stale; the normal
+  required checks are started on that branch.
+
 - **No personal token needed.** GitHub refuses a push made with
   `GITHUB_TOKEN` only when files under `.github/workflows/` differ between
   the old and the new commit of the branch. For a new branch, the comparison
