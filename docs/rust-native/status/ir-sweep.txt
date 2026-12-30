@@ -2,8 +2,8 @@
 # Every IR file in llvm/test that llvm-rs and C++ LLVM treat differently.
 # upstream 2128de9fadc7
 # 49488 files, and 193 on which C++ gives no answer
-# same: 46975 (94.9%)
-# text: 1843 (3.7%)
+# same: 46995 (95.0%)
+# text: 1823 (3.7%)
 # message: 156 (0.3%)
 # accepts: 157 (0.3%)
 # rejects: 357 (0.7%)
@@ -66,7 +66,6 @@ text Analysis/TypeBasedAliasAnalysis/aggregates.ll
 text Analysis/TypeBasedAliasAnalysis/merge-immutable.ll
 text Analysis/TypeBasedAliasAnalysis/tbaa-path-new.ll
 rejects Analysis/UniformityAnalysis/AMDGPU/addrspacecast.ll
-text Analysis/ValueTracking/known-bits-from-operator-constexpr.ll
 rejects Analysis/ValueTracking/known-nonnull-at.ll
 rejects Analysis/ValueTracking/knownzero-shift.ll
 rejects Assembler/atomic.ll
@@ -247,7 +246,6 @@ text CodeGen/AArch64/stack-tagging-ex-2.ll
 rejects CodeGen/AArch64/sve-bitextract.ll
 rejects CodeGen/AArch64/sve-bitinsert.ll
 text CodeGen/AArch64/sve-intrinsics-bfloat.ll
-text CodeGen/AArch64/sve2-intrinsics-combine-rshrnb.ll
 text CodeGen/AArch64/sve2p1-intrinsics-fp-reduce.ll
 text CodeGen/AArch64/vector-gep.ll
 text CodeGen/AArch64/vector-splice-compress-mmo-align.ll
@@ -1281,7 +1279,6 @@ text CodeGen/SystemZ/subregliveness-04.ll
 text CodeGen/SystemZ/subregliveness-05.ll
 text CodeGen/SystemZ/systemz-large-stack-frames.ll
 text CodeGen/SystemZ/zos-abi-int128-64.ll
-text CodeGen/SystemZ/zos-adcon-wsa64-size.ll
 text CodeGen/SystemZ/zos-section-readonlywithrel.ll
 text CodeGen/Thumb/PR17309.ll
 text CodeGen/Thumb/stack-coloring-without-frame-ptr.ll
@@ -1595,7 +1592,6 @@ text CodeGen/X86/pr24139.ll
 rejects CodeGen/X86/pr49162.ll
 accepts CodeGen/X86/preserve_nonecc_musttail.ll
 text CodeGen/X86/pseudo-probe-tail-call.ll
-text CodeGen/X86/ptrtoint-constexpr.ll
 text CodeGen/X86/rdtsc-upgrade.ll
 text CodeGen/X86/relptr-rodata.ll
 rejects CodeGen/X86/rrlist-livereg-corrutpion.ll
@@ -1834,7 +1830,6 @@ text Examples/OrcV2Examples/Inputs/bar-mod.ll
 text Examples/OrcV2Examples/Inputs/foo-mod.ll
 text Examples/OrcV2Examples/Inputs/main-mod.ll
 text ExecutionEngine/JITLink/ppc64/XCOFF_ppc64.ll
-text Feature/vector-cast-constant-exprs.ll
 text Instrumentation/AddressSanitizer/AMDGPU/adaptive_constant_global_redzones.ll
 text Instrumentation/AddressSanitizer/AMDGPU/adaptive_global_redzones.ll
 text Instrumentation/AddressSanitizer/AMDGPU/asan_do_not_instrument_lds.ll
@@ -1936,7 +1931,6 @@ text Transforms/AtomicExpand/AMDGPU/expand-atomic-i8.ll
 rejects Transforms/AtomicExpand/ARM/thread-model-single.ll
 text Transforms/AtomicExpand/SPARC/libcalls.ll
 text Transforms/AtomicExpand/SPARC/partword.ll
-text Transforms/Attributor/AMDGPU/do-not-replace-addrspacecast-with-constantpointernull.ll
 text Transforms/Attributor/IPConstantProp/fp-bc-icmp-const-fold.ll
 text Transforms/Attributor/address_space_info.ll
 text Transforms/Attributor/heap_to_stack_gpu.ll
@@ -1997,7 +1991,6 @@ text Transforms/IndVarSimplify/bec-cmp.ll
 text Transforms/IndVarSimplify/pr24783.ll
 rejects Transforms/InferAddressSpaces/AMDGPU/infer-addrspacecast.ll
 text Transforms/InferAddressSpaces/AMDGPU/insert-pos-assert.ll
-text Transforms/InferAddressSpaces/AMDGPU/ptrmask.ll
 text Transforms/InferAddressSpaces/NVPTX/bug31948.ll
 text Transforms/InferAddressSpaces/NVPTX/isspacep.ll
 text Transforms/InferAddressSpaces/NVPTX/mbarrier-invalid.ll
@@ -2034,8 +2027,6 @@ text Transforms/InstCombine/X86/x86-sse-inseltpoison.ll
 text Transforms/InstCombine/X86/x86-sse.ll
 text Transforms/InstCombine/X86/x86-sse2-inseltpoison.ll
 text Transforms/InstCombine/X86/x86-sse2.ll
-text Transforms/InstCombine/X86/x86-sse4a-inseltpoison.ll
-text Transforms/InstCombine/X86/x86-sse4a.ll
 text Transforms/InstCombine/X86/x86-vec_demanded_elts-inseltpoison.ll
 text Transforms/InstCombine/X86/x86-vec_demanded_elts.ll
 text Transforms/InstCombine/X86/x86-xop-inseltpoison.ll
@@ -2058,7 +2049,6 @@ rejects Transforms/InstCombine/apint-shift.ll
 rejects Transforms/InstCombine/apint-sub.ll
 rejects Transforms/InstCombine/apint-xor2.ll
 rejects Transforms/InstCombine/atomic.ll
-text Transforms/InstCombine/bitcast.ll
 rejects Transforms/InstCombine/bitextract-of-vector.ll
 rejects Transforms/InstCombine/bitinsert-bitextract.ll
 rejects Transforms/InstCombine/bswap.ll
@@ -2070,8 +2060,6 @@ rejects Transforms/InstCombine/dce-iterate.ll
 rejects Transforms/InstCombine/demorgan.ll
 text Transforms/InstCombine/fabs.ll
 rejects Transforms/InstCombine/freeze.ll
-text Transforms/InstCombine/hoist-xor-by-constant-from-xor-by-value.ll
-text Transforms/InstCombine/icmp-inttoptr.ll
 rejects Transforms/InstCombine/icmp-of-trunc-ext.ll
 rejects Transforms/InstCombine/icmp.ll
 text Transforms/InstCombine/invoke.ll
@@ -2081,15 +2069,12 @@ text Transforms/InstCombine/mem-gep-zidx.ll
 rejects Transforms/InstCombine/mul_fold.ll
 rejects Transforms/InstCombine/multi-use-or.ll
 text Transforms/InstCombine/objsize-64.ll
-text Transforms/InstCombine/pr83947.ll
 rejects Transforms/InstCombine/redundant-left-shift-input-masking-no-widen.ll
-text Transforms/InstCombine/scalable-trunc.ll
 rejects Transforms/InstCombine/select-icmp-and.ll
 rejects Transforms/InstCombine/select-masked_load.ll
 rejects Transforms/InstCombine/select-safe-bool-transforms.ll
 rejects Transforms/InstCombine/shift-shift.ll
 rejects Transforms/InstCombine/shift.ll
-text Transforms/InstCombine/shl-twice-constant.ll
 text Transforms/InstCombine/struct-assign-tbaa-2.ll
 text Transforms/InstCombine/struct-assign-tbaa-new.ll
 text Transforms/InstCombine/sub-of-negatible.ll
@@ -2252,7 +2237,6 @@ text Transforms/SLPVectorizer/RISCV/reductions.ll
 text Transforms/SLPVectorizer/RISCV/rvv-min-vector-size.ll
 text Transforms/SLPVectorizer/WebAssembly/no-vectorize-rotate.ll
 text Transforms/SLPVectorizer/X86/crash_bullet.ll
-text Transforms/SLPVectorizer/X86/negated-lane-wrap-flags.ll
 text Transforms/SROA/addrspacecast.ll
 text Transforms/SROA/basictest.ll
 text Transforms/SROA/dead-inst.ll
@@ -2276,7 +2260,6 @@ text Transforms/SimplifyCFG/RISCV/switch_to_lookup_table-rv64.ll
 text Transforms/SimplifyCFG/SPIRV/no-sink-spvgetpointer.ll
 text Transforms/SimplifyCFG/branch-fold-dbg.ll
 text Transforms/SimplifyCFG/cleanup-phis.ll
-text Transforms/SimplifyCFG/constantexprs.ll
 text Transforms/SimplifyCFG/merge-cond-stores-2.ll
 text Transforms/SimplifyCFG/pr50060-constantfold-loopid.ll
 text Transforms/SimplifyCFG/unreachable-cleanuppad.ll
@@ -2291,7 +2274,6 @@ message Transforms/Util/DeclareRuntimeLibcalls/float-abi-module-flag.ll
 message Transforms/Util/DeclareRuntimeLibcalls/long-double-module-flag.ll
 rejects Transforms/Util/strip-nonlinetable-debuginfo-irlayers.ll
 text Transforms/VectorCombine/binop-scalarize.ll
-text Transforms/VectorCombine/pr88796.ll
 text Transforms/WholeProgramDevirt/devirt-single-impl2.ll
 message Verifier/2007-12-21-InvokeParamAttrs.ll
 accepts Verifier/2009-05-29-InvokeResult1.ll
@@ -2504,8 +2486,6 @@ text tools/gold/X86/unified-lto.ll
 rejects tools/llubi/attributes.ll
 rejects tools/llubi/bitinsert_bitextract_be.ll
 rejects tools/llubi/bitinsert_bitextract_le.ll
-text tools/llubi/global_constexpr_initializer.ll
-text tools/llubi/inttoptr_ptrtoint_constantexpr.ll
 rejects tools/llubi/loadstore_be.ll
 rejects tools/llubi/loadstore_le.ll
 text tools/llvm-ar/Inputs/aix-foo.ll

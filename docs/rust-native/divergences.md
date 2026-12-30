@@ -1057,6 +1057,21 @@ needs no test.
   of 1 MiB that 300 variables share is enough, if the file has less than 300 KiB.
 - **Upstream:** not reported yet. Found in the audit for growth that is not linear.
 
+## D-0054: constant vectors with very many lanes in all
+
+- **Input:** `llvm-as` on `@v = global <4294967295 x i8> splat (i8 1)`, or bitcode
+  that applies n constant operations to one vector of n lanes.
+- **C++** (oracle at upstream b2a02fa0943d): makes every lane of every result. It
+  keeps equal results once, but takes about 10 bytes for each lane of the splat,
+  40 GB in all, and time that grows with the square of the bitcode for the
+  operations.
+- **Rust:** the folds of one module make up to 2^26 lanes, not counting the first
+  256 of each vector, nor a splat that exists. After that a `splat` in text is an
+  error, `the vectors of this module are too large`, and another expression stays
+  as it is.
+- **Reason:** ADR-0010 exception 3.
+- **Upstream:** not reported yet. Found while porting `ConstantFold.cpp`.
+
 ## Closed
 
 None yet.

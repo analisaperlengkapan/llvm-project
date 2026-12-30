@@ -7939,30 +7939,6 @@ fn folds_null_vector_extract_to_null() {
 }
 
 #[test]
-fn preserves_flagged_add_and_sub_overflow() {
-    let source = r#"
-@g = global i8 add nsw (i8 127, i8 1)
-@h = global i8 add nuw (i8 255, i8 1)
-@i = global i8 sub nsw (i8 -128, i8 1)
-"#;
-    let module = parse_module(source).expect("flagged constant expression");
-    let printed = print_module(&module);
-    assert!(
-        printed.contains("@g = global i8 add nsw (i8 127, i8 1)"),
-        "{printed}"
-    );
-    assert!(
-        printed.contains("@h = global i8 add nuw (i8 -1, i8 1)"),
-        "{printed}"
-    );
-    assert!(
-        printed.contains("@i = global i8 sub nsw (i8 -128, i8 1)"),
-        "{printed}"
-    );
-    parse_module(&printed).expect("reparse flagged constant expression");
-}
-
-#[test]
 fn folds_null_vector_insert_and_shuffle() {
     let source = r#"
 @g = global i32 1

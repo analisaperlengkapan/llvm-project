@@ -71,6 +71,9 @@ Scaling shapes (rn_scale.py), N given:
                         element is a constant defined after the bitcasts
   chained_deferred_bitcasts N bitcasts, each of the next, the last of an
                         i32 -1 defined after them
+  insertelement_extracts
+                        N extracts of one lane from a chain of N
+                        insertelements that set another
   legacy_struct_access  N named structs, each with one typed-pointer
                         declaration of llvm.preserve.struct.access.index
                         that returns i32*
@@ -105,6 +108,7 @@ CST_SETTYPE, CST_NULL, CST_INTEGER, CST_AGGREGATE, CST_DATA = 1, 2, 4, 7, 22
 CST_INLINEASM_OLD2, CALL_EXPLICIT_TYPE = 23, 1 << 15
 CST_CE_CAST, CAST_BITCAST, TYPE_FLOAT = 11, 11, 3
 CST_CE_BINOP, BINOP_OR, CAST_PTRTOINT = 10, 11, 9
+CST_CE_EXTRACTELT, CST_CE_INSERTELT, CST_POISON = 14, 15, 26
 INST_BINOP, BINOP_ADD = 2, 0
 INST_DECLAREBLOCKS, INST_CAST, INST_EXTRACTELT, INST_RET, INST_BR = 1, 3, 6, 10, 11
 INST_SWITCH = 12
@@ -496,6 +500,40 @@ def chained_deferred_bitcasts(n) -> bytes:
     return module(body)
 
 
+def insertelement_extracts(n) -> bytes:
+    """@0 = global [n x i32] of n extracts, each of lane 2 of one chain of n
+    insertelements that set lane 1 of a scalable vector. The answer is the
+    poison at its end, and the walk down the chain must happen once."""
+    def body(w):
+        # 0 i32, 1 i64, 2 <vscale x 4 x i32>, 3 [n x i32]
+        w.types([
+            (TYPE_INTEGER, [32]),
+            (TYPE_INTEGER, [64]),
+            (TYPE_VECTOR, [4, 0, 1]),
+            (TYPE_ARRAY, [n, 0]),
+        ])
+        # Value IDs: @0 = 0, then constant k is k + 1.
+        w.record(MODULE_GLOBALVAR, [3, 2, 5 + 2 * n + 1, 0, 0, 0])
+        w.enter(CONSTANTS_BLOCK, 4)
+        w.record(CST_SETTYPE, [1])
+        w.record(CST_INTEGER, [2])  # 1: i64 1, as a signed VBR
+        w.record(CST_INTEGER, [4])  # 2: i64 2
+        w.record(CST_SETTYPE, [0])
+        w.record(CST_INTEGER, [14])  # 3: i32 7
+        w.record(CST_SETTYPE, [2])
+        w.record(CST_POISON, [])  # 4
+        for k in range(n):
+            w.record(CST_CE_INSERTELT, [4 + k, 3, 1, 1])
+        w.record(CST_SETTYPE, [0])
+        for _ in range(n):
+            w.record(CST_CE_EXTRACTELT, [2, 4 + n, 1, 2])
+        w.record(CST_SETTYPE, [3])
+        w.record(CST_AGGREGATE, [5 + n + k for k in range(n)])
+        w.end()
+
+    return module(body)
+
+
 def legacy_struct_access(n) -> bytes:
     """N named structs %struct.sK = { i32 }, each with a declaration
     i32* @llvm.preserve.struct.access.index.p0i32.p0s_struct.sKs(
@@ -825,6 +863,7 @@ SHAPES = {
     "legacy_struct_access": legacy_struct_access,
     "forward_vector_bitcasts": forward_vector_bitcasts,
     "chained_deferred_bitcasts": chained_deferred_bitcasts,
+    "insertelement_extracts": insertelement_extracts,
     "implicit_section_shared_list": implicit_section_shared_list,
     "removed_constexpr_per_function": removed_constexpr_per_function,
     "switch_phi_constexprs": switch_phi_constexprs,

@@ -15386,53 +15386,10 @@ impl<'a> Parser<'a> {
                 span,
             ));
         }
-        Ok(self.const_splat(ty, elem_ty, value))
-    }
-
-    /// `ConstantVector::getSplat`: the vector `ty` with `value` in each lane.
-    fn const_splat(&mut self, ty: TypeId, elem_ty: TypeId, value: ConstId) -> ConstId {
-        let Some((len, scalable)) = self.vector_width(ty) else {
-            return value;
-        };
-        if self.is_zero_constant(value) {
-            if matches!(self.module.types.get(elem_ty), Type::Pointer(_)) {
-                return self.module.const_null(ty);
-            }
-            return self.module.const_zero(ty);
-        }
-        if matches!(self.module.constant(value).kind, ConstKind::Poison) {
-            return self.module.const_poison(ty);
-        }
-        if matches!(self.module.constant(value).kind, ConstKind::Undef) {
-            return self.module.const_undef(ty);
-        }
-        if scalable {
-            let poison = self.module.const_poison(ty);
-            let i64_ty = self.module.types.int(64);
-            let zero = self.module.const_int(i64_ty, 0);
-            let insert = self.module.add_constant(Constant::new(
-                ty,
-                ConstKind::Expr(ConstExpr::InsertElement {
-                    vector: Operand::constant(ty, poison),
-                    value: Operand::constant(elem_ty, value),
-                    index: Operand::constant(i64_ty, zero),
-                }),
-            ));
-            let i32_ty = self.module.types.int(32);
-            let mask_ty = self.module.types.vector(i32_ty, len, true);
-            let mask = self.module.const_zero(mask_ty);
-            let shuffle = self.module.add_constant(Constant::new(
-                ty,
-                ConstKind::Expr(ConstExpr::ShuffleVector {
-                    lhs: Operand::constant(ty, insert),
-                    rhs: Operand::constant(ty, poison),
-                    mask: Operand::constant(mask_ty, mask),
-                }),
-            ));
-            return shuffle;
-        }
-        let elems = vec![value; len as usize];
-        self.const_aggregate(ty, elems)
+        self.module.const_splat(ty, value).ok_or_else(|| {
+            // Divergence D-0054 (docs/rust-native/divergences.md).
+            Error::parse_at("the vectors of this module are too large", span)
+        })
     }
 
     fn finish_const_ptrauth(&mut self, ty: TypeId, span: Span, operands: usize) -> Result<ConstId> {
@@ -15518,42 +15475,13 @@ impl<'a> Parser<'a> {
         }
         let [(vector_ty, vector), (value_ty, value), (index_ty, index)] =
             self.take_open_operands(operands);
-        let Some((elem, len, scalable)) = self
-            .module
-            .types
-            .vector_info(vector_ty)
-            .filter(|&(elem, ..)| elem == value_ty && self.is_int(index_ty))
-        else {
+        let element = self.module.types.vector_element(vector_ty);
+        if element != Some(value_ty) || !self.is_int(index_ty) {
             let message = "invalid insertelement operands";
             return Err(Error::parse_at(message, span));
-        };
+        }
         if self.module.types.is_valid(result_ty) && result_ty != vector_ty {
             return Err(self.constant_type_mismatch(vector_ty, result_ty, span));
-        }
-        // `ConstantFoldInsertElementInstruction`.
-        let index_value = match self.module.constant(index).kind {
-            ConstKind::Int(index) => Some(index),
-            ConstKind::ZeroInitializer => Some(0),
-            ConstKind::Undef | ConstKind::Poison => {
-                return Ok(self.module.const_poison(vector_ty));
-            }
-            _ => None,
-        };
-        if self.const_is_zero(value) && self.const_is_zero_vector(vector) {
-            return Ok(vector);
-        }
-        let lanes = match (index_value, &self.module.constant(vector).kind) {
-            (Some(index), _) if !scalable && index >= u128::from(len) => {
-                return Ok(self.module.const_poison(vector_ty));
-            }
-            (Some(_), kind) if !scalable && !matches!(kind, ConstKind::Expr(_)) => {
-                Some(self.const_vector_lanes(vector, len, elem, span)?)
-            }
-            _ => None,
-        };
-        if let (Some(mut lanes), Some(index)) = (lanes, index_value) {
-            lanes[index as usize] = value;
-            return Ok(self.const_aggregate(vector_ty, lanes));
         }
         Ok(self.module.add_constant(Constant::new(
             vector_ty,
@@ -15578,133 +15506,21 @@ impl<'a> Parser<'a> {
         }
         let [(lhs_ty, lhs), (rhs_ty, rhs), (mask_ty, mask)] = self.take_open_operands(operands);
         let actual_ty = self.shuffle_type(lhs_ty, rhs_ty, Operand::constant(mask_ty, mask));
-        let vectors = (
-            self.module.types.vector_info(lhs_ty),
-            self.module.types.vector_info(mask_ty),
-        );
-        let (
-            Some(result_ty_actual),
-            (Some((elem, len, scalable)), Some((mask_elem, mask_len, mask_scalable))),
-        ) = (actual_ty, vectors)
-        else {
+        let Some(actual_ty) = actual_ty else {
             let message = "invalid operands to shufflevector";
             return Err(Error::parse_at(message, span));
         };
-        if self.module.types.is_valid(result_ty) && result_ty != result_ty_actual {
-            return Err(self.constant_type_mismatch(result_ty_actual, result_ty, span));
+        if self.module.types.is_valid(result_ty) && result_ty != actual_ty {
+            return Err(self.constant_type_mismatch(actual_ty, result_ty, span));
         }
-        let mask_lanes = self.const_vector_lanes(mask, mask_len, mask_elem, span)?;
-        let foldable = |kind: &ConstKind| {
-            matches!(
-                kind,
-                ConstKind::Aggregate(_)
-                    | ConstKind::ZeroInitializer
-                    | ConstKind::Null
-                    | ConstKind::Undef
-                    | ConstKind::Poison
-            ) || (scalable && matches!(kind, ConstKind::Expr(ConstExpr::InsertElement { .. })))
-        };
-        if !foldable(&self.module.constant(lhs).kind) || !foldable(&self.module.constant(rhs).kind)
-        {
-            return Ok(self.module.add_constant(Constant::new(
-                result_ty_actual,
-                ConstKind::Expr(ConstExpr::ShuffleVector {
-                    lhs: Operand::constant(lhs_ty, lhs),
-                    rhs: Operand::constant(rhs_ty, rhs),
-                    mask: Operand::constant(mask_ty, mask),
-                }),
-            )));
-        }
-        let all_undefined = mask_lanes.iter().all(|lane| {
-            matches!(
-                self.module.constant(*lane).kind,
-                ConstKind::Undef | ConstKind::Poison
-            )
-        });
-        if scalable || mask_scalable {
-            if all_undefined {
-                return Ok(self.module.const_poison(result_ty_actual));
-            }
-            let zero_mask = mask_lanes
-                .iter()
-                .all(|lane| matches!(self.module.constant(*lane).kind, ConstKind::Int(0)));
-            if zero_mask {
-                match self.scalable_lane_zero(lhs) {
-                    Some(ConstKind::Poison) => {
-                        return Ok(self.module.const_poison(result_ty_actual));
-                    }
-                    Some(ConstKind::Undef) => {
-                        return Ok(self.module.const_undef(result_ty_actual));
-                    }
-                    Some(ConstKind::ZeroInitializer) => {
-                        return Ok(self.module.const_zero(result_ty_actual));
-                    }
-                    _ => {}
-                }
-            }
-            return Ok(self.module.add_constant(Constant::new(
-                result_ty_actual,
-                ConstKind::Expr(ConstExpr::ShuffleVector {
-                    lhs: Operand::constant(lhs_ty, lhs),
-                    rhs: Operand::constant(rhs_ty, rhs),
-                    mask: Operand::constant(mask_ty, mask),
-                }),
-            )));
-        }
-        let lhs_lanes = self.const_vector_lanes(lhs, len, elem, span)?;
-        let rhs_lanes = self.const_vector_lanes(rhs, len, elem, span)?;
-        if all_undefined {
-            return Ok(self.module.const_poison(result_ty_actual));
-        }
-        let mut lanes = Vec::with_capacity(mask_len as usize);
-        for mask_lane in mask_lanes {
-            let lane = match self.module.constant(mask_lane).kind {
-                ConstKind::Int(index) => {
-                    let index = usize::try_from(index).unwrap_or(usize::MAX);
-                    if index >= 2 * len as usize {
-                        return Err(Error::parse_at(
-                            "shufflevector mask index is out of range",
-                            span,
-                        ));
-                    }
-                    if index < len as usize {
-                        lhs_lanes[index]
-                    } else {
-                        rhs_lanes[index - len as usize]
-                    }
-                }
-                ConstKind::Undef | ConstKind::Poison => self.module.const_poison(elem),
-                _ => {
-                    return Err(Error::parse_at(
-                        "shufflevector mask is not a constant integer vector",
-                        span,
-                    ));
-                }
-            };
-            lanes.push(lane);
-        }
-        Ok(self.const_aggregate(result_ty_actual, lanes))
-    }
-
-    fn const_vector_lanes(
-        &mut self,
-        vector: ConstId,
-        len: u32,
-        elem: TypeId,
-        span: Span,
-    ) -> Result<Vec<ConstId>> {
-        match self.module.constant(vector).kind.clone() {
-            ConstKind::Aggregate(elems) if elems.len() == len as usize => Ok(elems),
-            ConstKind::ZeroInitializer | ConstKind::Null => {
-                Ok(vec![self.module.const_null_value(elem); len as usize])
-            }
-            ConstKind::Undef => Ok(vec![self.module.const_undef(elem); len as usize]),
-            ConstKind::Poison => Ok(vec![self.module.const_poison(elem); len as usize]),
-            _ => Err(Error::parse_at(
-                "unsupported vector constant in a constant expression",
-                span,
-            )),
-        }
+        Ok(self.module.add_constant(Constant::new(
+            actual_ty,
+            ConstKind::Expr(ConstExpr::ShuffleVector {
+                lhs: Operand::constant(lhs_ty, lhs),
+                rhs: Operand::constant(rhs_ty, rhs),
+                mask: Operand::constant(mask_ty, mask),
+            }),
+        )))
     }
 
     fn finish_const_extractelement(
@@ -15734,58 +15550,6 @@ impl<'a> Parser<'a> {
                 index: Operand::constant(index_ty, index_id),
             }),
         )))
-    }
-
-    fn scalable_lane_zero(&self, id: ConstId) -> Option<ConstKind> {
-        let mut id = id;
-        loop {
-            match &self.module.constant(id).kind {
-                ConstKind::Expr(ConstExpr::InsertElement {
-                    vector,
-                    value,
-                    index,
-                }) => {
-                    let OperandKind::Const(index) = index.kind() else {
-                        return None;
-                    };
-                    match self.module.constant(index).kind {
-                        ConstKind::Int(0) => {
-                            let OperandKind::Const(value) = value.kind() else {
-                                return None;
-                            };
-                            return Some(self.module.constant(value).kind.clone());
-                        }
-                        ConstKind::Int(_) => {
-                            let OperandKind::Const(vector) = vector.kind() else {
-                                return None;
-                            };
-                            id = vector;
-                        }
-                        _ => return None,
-                    }
-                }
-                kind => return Some(kind.clone()),
-            }
-        }
-    }
-
-    /// `Constant::isNullValue` for a vector.
-    fn const_is_zero_vector(&self, id: ConstId) -> bool {
-        match &self.module.constant(id).kind {
-            ConstKind::Aggregate(lanes) => lanes.iter().all(|&lane| self.const_is_zero(lane)),
-            ConstKind::Expr(_) => false,
-            _ => self.const_is_zero(id),
-        }
-    }
-
-    fn const_is_zero(&self, id: ConstId) -> bool {
-        match self.module.constant(id).kind {
-            ConstKind::Int(0) | ConstKind::ZeroInitializer => true,
-            ConstKind::Float(bits) => bits == 0,
-            ConstKind::Float128(bits) => bits == 0,
-            ConstKind::Null => true,
-            _ => false,
-        }
     }
 
     /// The name of a global value has to come next. Another value gives
@@ -16228,25 +15992,6 @@ impl<'a> Parser<'a> {
             return Err(self.constant_type_mismatch(ty, result_ty, span));
         }
         let result_ty = ty;
-        let ptr_const = operand_const_id(ptr).expect("a constant's operands are constants");
-        // ConstantFoldGetElementPtr, which keeps an `inrange`.
-        let no_offset = |index: &GepIndex| match index.value.kind() {
-            OperandKind::Const(id) => matches!(
-                self.module.constant(id).kind,
-                ConstKind::Int(0)
-                    | ConstKind::ZeroInitializer
-                    | ConstKind::Undef
-                    | ConstKind::Poison
-            ),
-            _ => false,
-        };
-        if indices.is_empty() || inrange.is_none() && indices.iter().all(no_offset) {
-            return Ok(if base_width.is_none() && width.is_some() {
-                self.const_splat(result_ty, ptr.ty, ptr_const)
-            } else {
-                ptr_const
-            });
-        }
         self.module
             .normalize_gep_indices(source_ty, result_ty, &mut indices);
         Ok(self.module.add_constant(Constant::new(
@@ -16354,10 +16099,6 @@ impl<'a> Parser<'a> {
             ),
             span,
         ))
-    }
-
-    fn const_aggregate(&mut self, ty: TypeId, elems: Vec<ConstId>) -> ConstId {
-        self.const_aggregate_created(ty, elems).0
     }
 
     fn const_aggregate_created(&mut self, ty: TypeId, elems: Vec<ConstId>) -> (ConstId, bool) {

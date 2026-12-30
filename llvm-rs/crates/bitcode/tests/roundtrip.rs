@@ -4524,7 +4524,7 @@ fn ptrauth_constant_roundtrips_bitcode() {
 #[test]
 fn flagged_constant_expression_keeps_its_flags() {
     let source = r#"
-@g = global i8 add nsw (i8 127, i8 1)
+@g = global i8 add nsw (i8 ptrtoint (ptr @g to i8), i8 1)
 "#;
     let mut module = parse_module(source).expect("parse flagged constexpr");
     let bytes = write_bitcode(&mut module).expect("write flagged constexpr");
@@ -4532,7 +4532,7 @@ fn flagged_constant_expression_keeps_its_flags() {
     verify_module(&read).expect("verify flagged constexpr");
     let printed = print_module(&read);
     assert!(
-        printed.contains("@g = global i8 add nsw (i8 127, i8 1)"),
+        printed.contains("@g = global i8 add nsw (i8 ptrtoint (ptr @g to i8), i8 1)"),
         "{printed}"
     );
 }

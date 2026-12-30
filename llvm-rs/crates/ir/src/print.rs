@@ -6765,7 +6765,13 @@ fn scalable_splat_value(
     let OperandKind::Const(value_id) = value.kind() else {
         return None;
     };
-    Some((module.constant(value_id).ty, value_id))
+    // LLVM writes only a splat of a number like this.
+    let value = module.constant(value_id);
+    matches!(
+        value.kind,
+        ConstKind::Int(_) | ConstKind::Float(_) | ConstKind::Float128(_)
+    )
+    .then_some((value.ty, value_id))
 }
 
 /// Whether a constant that is not an aggregate is zero.
