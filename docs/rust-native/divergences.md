@@ -1072,6 +1072,39 @@ needs no test.
 - **Reason:** ADR-0010 exception 3.
 - **Upstream:** not reported yet. Found while porting `ConstantFold.cpp`.
 
+## D-0055: old constants that have no value
+
+- **Input:** bitcode, such as `rn_typed_bitcode.py OUT old_constant_cycle`, with a
+  function that uses a constant which holds itself: `xor` of itself and 1. Or
+  one, such as `old_constant_in_no_cfi`, that uses `no_cfi`,
+  `dso_local_equivalent` or `ptrauth` of a constant expression that LLVM reads as
+  an instruction, or an aggregate of such a one whose elements do not fit its
+  type.
+- **C++** (oracle at upstream d049f49a2665): `materializeValue` makes instructions
+  for the first one until there is no memory left. It comes to an
+  `llvm_unreachable` for the wrappers, and to an assertion in `insertvalue` or
+  `insertelement` for the aggregates.
+- **Rust:** errors: `cyclic constant reference`, `a constant expression has an
+  operand that is an instruction now` and `Incorrect element in an aggregate
+  constant`. As in C++, a constant that nothing uses is no error.
+- **Reason:** ADR-0010 exceptions 1 and 3.
+- **Upstream:** not reported yet. Found while porting `materializeValue`.
+
+## D-0056: a phi next to one that needs a block on the edge
+
+- **Input:** bitcode, such as `rn_typed_bitcode.py OUT old_constant_repeated_edge`,
+  in which both edges of a branch go to the same block. A phi there has the same
+  constant for both, and a later phi has a constant expression that LLVM reads as
+  an instruction.
+- **C++** (oracle at upstream d049f49a2665): puts the instruction into a new block
+  between the two and leaves out the second entry of the later phi, but not that
+  of the phi before it: `phi i32 [ 1, %phi.constexpr ], [ 1, %phi.constexpr ]` in a
+  block with one predecessor. `llvm-as` rejects it: `PHINode should have one entry
+  for each predecessor of its parent basic block!`.
+- **Rust:** one entry for the new block in every phi.
+- **Reason:** ADR-0010 exception 2.
+- **Upstream:** not reported yet. Found while porting `materializeValue`.
+
 ## Closed
 
 None yet.

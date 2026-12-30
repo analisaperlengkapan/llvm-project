@@ -60,6 +60,27 @@ whose `.ll` files are `llvm-dis` output from the C++ oracle):
   old_constants     functions that each return one constant which LLVM reads as
                     instructions, as poison or folded, a node of one, and
                     constants without a user that would be errors
+  old_constant_users
+                    functions whose instructions have such constants as
+                    operands: the new instructions are in the order in which
+                    LLVM reads the operands, not in that of the text
+  old_constant_edges
+                    phis with such constants after indirectbr, catchret and
+                    cleanupret
+  old_constant_names
+                    locals that have the names of the new instructions
+  old_constant_debug_value
+                    #dbg_value records of such constants
+  old_constant_repeated_edge
+                    two phis in the target of both edges of a branch, one of
+                    them with such a constant (divergence D-0056)
+  old_constant_cycle, old_constant_in_no_cfi
+                    a function that returns a constant which holds itself, or
+                    `no_cfi` of one that LLVM reads as an instruction
+                    (divergence D-0055)
+  unusable_constant_CASE
+                    a function with one instruction that cannot have the
+                    constant
   old_constant_in_initializer, short_vector_in_initializer
                     a global whose initializer holds a `mul` constant
                     expression, or has one element for two lanes
@@ -96,6 +117,9 @@ Scaling shapes (rn_scale.py), N given:
   nested_removed_constexprs
                         a function that returns an array of N `mul` constant
                         expressions, each an operand of the next
+  initializers_and_constants_blocks
+                        N variables, each with an initializer in a constants
+                        block of its own
 """
 import sys
 
@@ -106,6 +130,7 @@ METADATA_STRING_OLD, METADATA_VALUE, METADATA_NAME, METADATA_NAMED_NODE = 1, 2, 
 METADATA_BASIC_TYPE, METADATA_FILE = 15, 16
 METADATA_SUBROUTINE_TYPE, METADATA_COMPILE_UNIT, METADATA_SUBPROGRAM = 19, 20, 21
 METADATA_GLOBAL_VAR, METADATA_IMPORTED_ENTITY = 27, 31
+METADATA_LOCATION, METADATA_LOCAL_VAR, METADATA_EXPRESSION = 7, 28, 29
 MODULE_VERSION, MODULE_GLOBALVAR, MODULE_FUNCTION = 1, 7, 8
 TYPE_NUMENTRY, TYPE_VOID, TYPE_INTEGER, TYPE_POINTER = 1, 2, 7, 8
 TYPE_ARRAY, TYPE_VECTOR, TYPE_STRUCT_ANON, TYPE_FUNCTION = 11, 12, 18, 21
@@ -120,10 +145,17 @@ CST_CE_BINOP, BINOP_OR, CAST_PTRTOINT = 10, 11, 9
 CST_CE_EXTRACTELT, CST_CE_INSERTELT, CST_POISON = 14, 15, 26
 CST_FLOAT, CST_CE_GEP, CST_CE_INBOUNDS_GEP, CST_CE_CMP = 6, 32, 20, 17
 BINOP_MUL, BINOP_XOR, TYPE_OPAQUE_POINTER = 2, 12, 25
+CAST_INTTOPTR, ICMP_SLT = 10, 40
 INST_BINOP, BINOP_ADD = 2, 0
 INST_DECLAREBLOCKS, INST_CAST, INST_EXTRACTELT, INST_RET, INST_BR = 1, 3, 6, 10, 11
 INST_SWITCH = 12
 INST_PHI, INST_LOAD, INST_STOREATOMIC, INST_GEP = 16, 20, 42, 43
+INST_VSELECT, INST_INDIRECTBR, INST_STORE, INST_FREEZE = 29, 31, 44, 58
+INST_INVOKE, INST_LANDINGPAD, INST_CLEANUPRET, INST_CATCHRET = 13, 47, 48, 49
+INST_CATCHPAD, INST_CLEANUPPAD, INST_CATCHSWITCH = 50, 51, 52
+INST_OPERAND_BUNDLE, INST_DEBUG_RECORD_VALUE_SIMPLE = 55, 64
+OPERAND_BUNDLE_TAGS_BLOCK, METADATA_KIND_BLOCK, METADATA_ATTACHMENT = 21, 22, 16
+CST_BLOCKADDRESS, CST_NO_CFI, TYPE_TOKEN = 21, 29, 22
 
 
 class Writer:
@@ -847,6 +879,282 @@ def nested_removed_constexprs(n) -> bytes:
     return constants_module(constants, ["array"], array=n)
 
 
+# Types of `users_module`, which has those of CONSTANT_TYPES, too.
+USER_TYPES = CONSTANT_TYPES | {
+    "token": (TYPE_TOKEN, []),
+    "{ ptr, i32 }": (TYPE_STRUCT_ANON, [0, "ptr", "i32"]),
+    "void ()": (TYPE_FUNCTION, [0, "void"]),
+    "void (i32)": (TYPE_FUNCTION, [0, "void", "i32"]),
+    "void (i1)": (TYPE_FUNCTION, [0, "void", "i1"]),
+    "i32 ()": (TYPE_FUNCTION, [0, "i32"]),
+    "i32 (...)": (TYPE_FUNCTION, [1, "i32"]),
+}
+
+# i32 1 and 2, constants of them that LLVM reads as instructions, and a token.
+USED_CONSTANTS = [
+    ("one", "i32", CST_INTEGER, [2]),
+    ("two", "i32", CST_INTEGER, [4]),
+    ("mul", "i32", CST_CE_BINOP, [BINOP_MUL, "one", "two"]),
+    ("or", "i32", CST_CE_BINOP, [BINOP_OR, "one", "two"]),
+    ("xor", "i32", CST_CE_BINOP, [BINOP_XOR, "one", "two"]),
+    ("pointer", "ptr", CST_CE_CAST, [CAST_INTTOPTR, "i32", "mul"]),
+    ("less", "i1", CST_CE_CMP, ["i32", "one", "two", ICMP_SLT]),
+    ("none", "token", CST_NULL, []),
+]
+
+
+def users_module(functions, constants=(), before=None, personality=False) -> bytes:
+    """@0, a variable of i8, the `functions`, then `declare i32 @f(...)` and
+    USED_CONSTANTS with `constants`. A function is (type, names of the
+    parameters, number of blocks, instructions, blocks after them), and an
+    instruction (name, code, operands), with None as the name of one without a
+    result. A name in the operands is a relative value ID; the tags "type",
+    "signed" and "value" stand for a type, a signed relative value ID, and an
+    absolute one. `before` writes blocks before the functions."""
+    type_names = list(USER_TYPES)
+    constants = [*USED_CONSTANTS, *constants]
+    declared = 1 + len(functions)
+    values = {"@0": 0, "f": declared}
+    values |= {f"@{1 + k}": 1 + k for k in range(len(functions))}
+    first_constant = declared + 1
+    values |= {name: first_constant + k for k, (name, *_) in enumerate(constants)}
+
+    def absolute(op, values):
+        if isinstance(op, str):
+            return values[op] if op in values else type_names.index(op)
+        return op
+
+    def body(w):
+        w.types([(code, [type_names.index(op) if isinstance(op, str) else op for op in ops])
+                 for code, ops in USER_TYPES.values()])
+        w.record(MODULE_GLOBALVAR, [type_names.index("i8"), 2, 0, 0, 0, 0])
+        for ty, *_ in functions:
+            # [type, cc, isproto, ..., personality] as in `define`
+            tail = [0] * 6 + [values["f"] + 1] if personality else []
+            w.record(MODULE_FUNCTION, [type_names.index(ty), 0, 0, 0, 0, 0, 0, 0, *tail])
+        w.record(MODULE_FUNCTION, [type_names.index("i32 (...)"), 0, 1, 0, 0, 0, 0, 0])
+        w.enter(CONSTANTS_BLOCK, 3)
+        for _, ty, code, ops in constants:
+            w.record(CST_SETTYPE, [type_names.index(ty)])
+            w.record(code, [absolute(op, values) for op in ops])
+        w.end()
+        if before is not None:
+            before(w, values)
+        for _, parameters, blocks, instructions, after in functions:
+            local = dict(values)
+            next_value = first_constant + len(constants)
+            for name in parameters:
+                local[name] = next_value
+                next_value += 1
+            w.enter(FUNCTION_BLOCK, 4)
+            w.record(INST_DECLAREBLOCKS, [blocks])
+            for name, code, ops in instructions:
+                record = []
+                for op in ops:
+                    tag, op = op if isinstance(op, tuple) else ("relative", op)
+                    if isinstance(op, int):
+                        record.append(op)
+                    elif tag == "type":
+                        record.append(type_names.index(op))
+                    elif tag == "value":
+                        record.append(local[op])
+                    elif tag == "signed":
+                        record.append((next_value - local[op]) << 1)
+                    else:
+                        record.append(next_value - local[op])
+                w.record(code, record)
+                if name is not None:
+                    local[name] = next_value
+                    next_value += 1
+            if after is not None:
+                after(w, local)
+            w.end()
+
+    return module(body)
+
+
+def phi(*incoming):
+    """The operands of a phi of i32: (value, block)..."""
+    return [("type", "i32"), *(op for value, block in incoming for op in (("signed", value), block))]
+
+
+INVOKE = [0, 1 << 13, 1, 2, ("type", "i32 (...)"), "f"]  # to label 1, unwind label 2
+RETURN = (None, INST_RET, [])
+
+
+def old_constant_users() -> bytes:
+    def tags(w, values):
+        w.enter(OPERAND_BUNDLE_TAGS_BLOCK, 3)
+        w.record(1, list(b"deopt"))
+        w.end()
+
+    return users_module([
+        ("void ()", [], 1, [(None, INST_STORE, ["pointer", "or", 0, 0]), RETURN], None),
+        ("i32 ()", [], 1, [("r", INST_VSELECT, ["mul", "or", "less"]), (None, INST_RET, ["r"])], None),
+        ("void ()", [], 1, [
+            (None, INST_OPERAND_BUNDLE, [0, "mul", "or"]),
+            ("r", INST_CALL, [0, CALL_EXPLICIT_TYPE, ("type", "i32 (...)"), "f", "xor"]),
+            RETURN,
+        ], None),
+    ], before=tags)
+
+
+def old_constant_edges() -> bytes:
+    unwind = ("i", INST_INVOKE, INVOKE)
+    return users_module([
+        # indirectbr ptr %target, [label 1, label 2]
+        ("void ()", [], 3, [
+            (None, INST_INDIRECTBR, [("type", "ptr"), "target", 1, 2]),
+            ("p", INST_PHI, phi(("mul", 0))), RETURN,
+            ("q", INST_PHI, phi(("or", 0))), RETURN,
+        ], None),
+        # 2: catchswitch within none [label 3]; 3: catchret to label 1
+        ("void ()", [], 4, [
+            unwind,
+            ("p", INST_PHI, phi(("one", 0), ("mul", 3))), RETURN,
+            ("s", INST_CATCHSWITCH, ["none", 1, 3]),
+            ("c", INST_CATCHPAD, ["s", 0]), (None, INST_CATCHRET, ["c", 1]),
+        ], None),
+        # 2: cleanupret unwind label 3
+        ("void ()", [], 4, [
+            unwind, RETURN,
+            ("c", INST_CLEANUPPAD, ["none", 0]), (None, INST_CLEANUPRET, ["c", 3]),
+            ("p", INST_PHI, phi(("mul", 2))),
+            ("d", INST_CLEANUPPAD, ["none", 0]), (None, INST_CLEANUPRET, ["d"]),
+        ], None),
+    ], constants=[("target", "ptr", CST_BLOCKADDRESS, ["ptr", "@1", 1])], personality=True)
+
+
+def old_constant_names() -> bytes:
+    def symbols(w, local):
+        w.enter(VALUE_SYMTAB_BLOCK, 3)
+        for name, symbol in (("a", b"constexpr"), ("x", b"constexpr1"), ("y", b"y")):
+            w.record(VST_ENTRY, [local[name], *symbol])
+        w.end()
+
+    return users_module([
+        ("void (i32)", ["a"], 1, [
+            ("x", INST_FREEZE, ["mul"]), ("y", INST_FREEZE, ["or"]), RETURN,
+        ], symbols),
+    ])
+
+
+def old_constant_debug_value() -> bytes:
+    def metadata(w, values):
+        w.enter(METADATA_KIND_BLOCK, 3)
+        w.record(6, [0, *b"dbg"])
+        w.end()
+        w.enter(METADATA_BLOCK, 3)
+        i32 = list(USER_TYPES).index("i32")
+        w.record(METADATA_STRING_OLD, list(b"x"))  # ID 0; operands are IDs + 1
+        w.record(METADATA_VALUE, [i32, values["three"]])
+        w.record(METADATA_STRING_OLD, list(b"Debug Info Version"))
+        w.record(METADATA_VALUE, [i32, values["two"]])
+        w.record(METADATA_NODE, [4, 3, 2])  # 4
+        w.record(METADATA_FILE, [0, 1, 1])  # 5
+        w.record(METADATA_NODE, [0])  # 6
+        w.record(METADATA_SUBROUTINE_TYPE, [0, 0, 7])  # 7
+        w.record(METADATA_COMPILE_UNIT, [1, 12, 6, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0])  # 8
+        w.record(METADATA_SUBPROGRAM, [7, 6, 1, 0, 6, 1, 8, 1, 0, 8, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0])  # 9
+        w.record(METADATA_BASIC_TYPE, [0, 0x24, 1, 32, 0, 5])  # 10
+        w.record(METADATA_LOCAL_VAR, [2, 10, 1, 6, 1, 11, 0, 0, 0, 0])  # 11
+        w.record(METADATA_EXPRESSION, [6])  # 12
+        w.record(METADATA_LOCATION, [0, 1, 1, 9, 0, 0])  # 13
+        for name, node in ((b"llvm.module.flags", 4), (b"llvm.dbg.cu", 8)):
+            w.record(METADATA_NAME, list(name))
+            w.record(METADATA_NAMED_NODE, [node])
+        w.end()
+
+    def subprogram(w, local):
+        w.enter(METADATA_ATTACHMENT, 3)
+        w.record(11, [0, 9])
+        w.end()
+
+    def debug_value(value):
+        # [DILocation, DILocalVariable, DIExpression, value]
+        return (None, INST_DEBUG_RECORD_VALUE_SIMPLE, [13, 11, 12, value])
+
+    return users_module([
+        ("void ()", [], 2, [
+            ("x", INST_FREEZE, ["or"]), debug_value("mul"), debug_value("one"),
+            ("y", INST_FREEZE, ["xor"]), debug_value("vector"),
+            # The records of a terminator, read when the next block is the current one.
+            (None, INST_BR, [1]), debug_value("one"), debug_value("mul"), debug_value("one"),
+            RETURN,
+        ], subprogram),
+    ], constants=[
+        ("three", "i32", CST_INTEGER, [6]),
+        ("vector", "2 x i32", CST_AGGREGATE, ["mul", "one"]),
+    ], before=metadata)
+
+
+def old_constant_repeated_edge() -> bytes:
+    return users_module([
+        ("void (i1)", ["c"], 2, [
+            (None, INST_BR, [1, 1, "c"]),
+            ("p", INST_PHI, phi(("one", 0), ("one", 0))),
+            ("q", INST_PHI, phi(("mul", 0), ("mul", 0))),
+            RETURN,
+        ], None),
+    ])
+
+
+def old_constant_cycle() -> bytes:
+    return constants_module([
+        ("one", "i32", CST_INTEGER, [2]),
+        ("cycle", "i32", CST_CE_BINOP, [BINOP_XOR, "cycle", "one"]),
+    ], returned=["cycle"])
+
+
+def old_constant_in_no_cfi() -> bytes:
+    return constants_module([
+        ("one", "i32", CST_INTEGER, [2]),
+        ("mul", "i32", CST_CE_BINOP, [BINOP_MUL, "one", "one"]),
+        ("pointer", "ptr", CST_CE_CAST, [CAST_INTTOPTR, "i32", "mul"]),
+        ("no_cfi", "ptr", CST_NO_CFI, ["ptr", "pointer"]),
+    ], returned=["no_cfi"])
+
+
+UNUSABLE_CONSTANTS = {
+    "switch_case": (3, [
+        (None, INST_SWITCH, [("type", "i32"), "one", 1, ("value", "mul"), 2]), RETURN, RETURN,
+    ]),
+    "landingpad": (3, [
+        ("i", INST_INVOKE, INVOKE), RETURN,
+        ("l", INST_LANDINGPAD, [("type", "{ ptr, i32 }"), 0, 1, 0, "pointer"]), RETURN,
+    ]),
+    "cleanuppad": (3, [
+        ("i", INST_INVOKE, INVOKE), RETURN,
+        ("c", INST_CLEANUPPAD, ["none", 1, "mul"]), (None, INST_CLEANUPRET, ["c"]),
+    ]),
+    "catchpad": (4, [
+        ("i", INST_INVOKE, INVOKE), RETURN,
+        ("s", INST_CATCHSWITCH, ["none", 1, 3]),
+        ("c", INST_CATCHPAD, ["s", 1, "mul"]), (None, INST_CATCHRET, ["c", 1]),
+    ]),
+}
+
+
+def unusable_constant(case) -> bytes:
+    blocks, instructions = UNUSABLE_CONSTANTS[case]
+    return users_module([("void ()", [], blocks, instructions, None)], personality=True)
+
+
+def initializers_and_constants_blocks(n) -> bytes:
+    """N variables of i32, each with an initializer in a constants block of its own."""
+    def body(w):
+        w.types([(TYPE_INTEGER, [32])])
+        for k in range(n):
+            w.record(MODULE_GLOBALVAR, [0, 2, n + k + 1, 0, 0, 0])
+        for k in range(n):
+            w.enter(CONSTANTS_BLOCK, 3)
+            w.record(CST_SETTYPE, [0])
+            w.record(CST_INTEGER, [k << 1])
+            w.end()
+
+    return module(body)
+
+
 def old_constant_in_initializer() -> bytes:
     return constants_module([
         ("one", "i32", CST_INTEGER, [2]),
@@ -1005,6 +1313,17 @@ FIXTURES = {
     "forward_struct_in_signature": forward_struct_in_signature,
     "removed_constexprs_in_order": removed_constexprs_in_order,
     "old_constants": old_constants,
+    "old_constant_users": old_constant_users,
+    "old_constant_edges": old_constant_edges,
+    "old_constant_names": old_constant_names,
+    "old_constant_debug_value": old_constant_debug_value,
+    "old_constant_repeated_edge": old_constant_repeated_edge,
+    "old_constant_cycle": old_constant_cycle,
+    "old_constant_in_no_cfi": old_constant_in_no_cfi,
+    **{
+        f"unusable_constant_{case}": (lambda case=case: unusable_constant(case))
+        for case in UNUSABLE_CONSTANTS
+    },
     "old_constant_in_initializer": old_constant_in_initializer,
     "short_vector_in_initializer": short_vector_in_initializer,
     "old_global_variables": lambda: old_global_variables([5, 6, 5]),
@@ -1024,6 +1343,7 @@ SHAPES = {
     "switch_phi_constexprs": switch_phi_constexprs,
     "phi_removed_constexprs": phi_removed_constexprs,
     "nested_removed_constexprs": nested_removed_constexprs,
+    "initializers_and_constants_blocks": initializers_and_constants_blocks,
 }
 
 

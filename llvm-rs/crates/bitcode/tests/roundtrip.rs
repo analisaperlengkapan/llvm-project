@@ -5102,6 +5102,67 @@ fn constants_that_llvm_cannot_create_read_as_in_cxx() {
 }
 
 #[test]
+fn users_of_constants_that_llvm_cannot_create_read_as_in_cxx() {
+    // The new instructions are in the order in which C++ reads the operands,
+    // for `store` the pointer first. The edge to a phi is one of indirectbr,
+    // catchret and cleanupret, too. A debug record has the last instruction
+    // that was there when it was read, which can be a new one. From
+    // `rn_typed_bitcode.py`; the `.ll` files are the C++ oracle's.
+    for name in ["users", "edges", "names", "debug_value"] {
+        compare_with_cxx_output(&format!("typed_pointer_old_constant_{name}"));
+    }
+}
+
+#[test]
+fn a_user_that_is_no_place_for_instructions_is_an_error() {
+    for (name, expected) in [
+        ("switch_case", "Invalid switch record"),
+        ("landingpad", "Invalid landingpad record"),
+        ("cleanuppad", "Invalid catchpad/cleanuppad record"),
+        ("catchpad", "Invalid catchpad/cleanuppad record"),
+    ] {
+        let error = fixture_error(&format!("typed_pointer_unusable_constant_{name}"));
+        assert_eq!(error, expected, "{name}");
+    }
+}
+
+#[test]
+fn a_used_constant_without_a_value_is_an_error() {
+    // C++ runs out of memory or comes to llvm_unreachable: divergence D-0055.
+    assert_eq!(
+        fixture_error("typed_pointer_old_constant_cycle"),
+        "cyclic constant reference"
+    );
+    assert_eq!(
+        fixture_error("typed_pointer_old_constant_in_no_cfi"),
+        "a constant expression has an operand that is an instruction now"
+    );
+}
+
+#[test]
+fn every_phi_has_one_entry_for_a_new_block_on_a_repeated_edge() {
+    // C++ leaves two in a phi without such a constant: divergence D-0056.
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let bytes = fs::read(fixtures.join("typed_pointer_old_constant_repeated_edge.bc"));
+    let read = read_bitcode(&bytes.expect("fixture")).expect("read");
+    verify_module(&read).expect("one entry for each predecessor");
+    let text = print_module(&read);
+    for phi in [
+        "phi i32 [ 1, %phi.constexpr ]\n",
+        "phi i32 [ %constexpr, %phi.constexpr ]\n",
+    ] {
+        assert!(text.contains(phi), "{text}");
+    }
+}
+
+/// The message for the fixture `name`.bc.
+fn fixture_error(name: &str) -> String {
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let bytes = fs::read(fixtures.join(format!("{name}.bc"))).expect("fixture");
+    read_bitcode(&bytes).expect_err(name).message.to_string()
+}
+
+#[test]
 fn an_initializer_cannot_use_a_constant_that_llvm_cannot_create() {
     for (name, expected) in [
         (
