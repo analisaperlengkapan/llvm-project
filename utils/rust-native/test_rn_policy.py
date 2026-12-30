@@ -257,6 +257,7 @@ class Actions(Policy):
         for step, pinned in ((f"      - uses: actions/checkout@{HASH} # v7", True),
                              (f"        uses: actions/checkout@{HASH}", True),
                              ("        uses: ./.github/actions/a", True),
+                             ("        \"uses\": ./.github/actions/a", True),
                              ("        uses: ./.github/actions/docker", True),
                              ("        uses: ./.github/actions/gone", False),
                              ("      - uses: actions/checkout@v7", False),
@@ -285,6 +286,38 @@ class Actions(Policy):
         self.write(".github/workflows/shared.yml", "on: workflow_call\n")
         self.write(".github/workflows/a.yaml",
                    "jobs:\n    call:\n        uses: ./.github/workflows/shared.yml\n")
+        self.assertEqual(policy.check_actions(self.root), [])
+
+    def test_indentless_and_quoted_steps_are_steps(self):
+        self.write(".github/actions/a/action.yml")
+        for workflow in (
+            "jobs:\n  t:\n    steps:\n    - uses: ./.github/actions/a\n",
+            "jobs:\n  t:\n    \"steps\":\n    - uses: ./.github/actions/a\n",
+            "jobs:\n  t:\n    'steps':\n      - uses: ./.github/actions/a\n",
+            "jobs:\n  t:\n    steps:\n    - name: x\n      uses: ./.github/actions/a\n",
+        ):
+            with self.subTest(workflow=workflow):
+                self.write(".github/workflows/a.yaml", workflow)
+                self.assertEqual(policy.check_actions(self.root), [])
+
+    def test_a_local_workflow_must_be_direct_and_callable(self):
+        self.write(".github/workflows/callable.yml", "on: workflow_call\n")
+        self.write(".github/workflows/not-callable.yml", "on: push\n")
+        self.write(".github/workflows/sub/callable.yml", "on: workflow_call\n")
+        self.write(".github/actions/not-a-workflow.yml", "on: workflow_call\n")
+        for target in ("not-callable.yml", "sub/callable.yml", "../actions/not-a-workflow.yml"):
+            with self.subTest(target=target):
+                self.write(".github/workflows/a.yaml",
+                           f"jobs:\n  call:\n    uses: ./.github/workflows/{target}\n")
+                self.fails(policy.check_actions, "there is no reusable workflow")
+        self.write(".github/workflows/a.yaml",
+                   "jobs:\n  call:\n    uses: ./.github/workflows/callable.yml\n")
+        self.assertEqual(policy.check_actions(self.root), [])
+
+    def test_workflow_call_in_a_flow_sequence_is_valid(self):
+        self.write(".github/workflows/shared.yml", "on: [push, workflow_call]\n")
+        self.write(".github/workflows/a.yaml",
+                   "jobs:\n  call:\n    uses: ./.github/workflows/shared.yml\n")
         self.assertEqual(policy.check_actions(self.root), [])
 
     def test_a_local_workflow_file_is_not_a_step_action(self):

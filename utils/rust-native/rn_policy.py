@@ -167,29 +167,72 @@ def check_subjects(root: Path) -> list[str]:
 def job_uses_lines(path: Path, lines: list[str]) -> set[int]:
     """Line numbers of job-level `uses`, which call reusable workflows.
 
-    Workflow YAML may use any indent, so the answer comes from the `steps`
-    block that encloses the line, not from four columns of whitespace.
+    Workflow YAML may use any indent, quoted keys and an indentless sequence
+    after `steps:`. The line is a step when it is in the `steps` block or in
+    one of its sequence items; otherwise it is a job-level call.
     """
     if path.parent.name != "workflows":
         return set()
     result = set()
     steps_indent = None
+    item_indent = None
+    key = re.compile(r"""^(?P<indent> *)(?P<item>- +)?(?P<quote>["']?)(?P<key>[A-Za-z0-9_-]+)(?P=quote):(?: |$)""")
     for number, line in enumerate(lines):
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        indent = len(line) - len(line.lstrip())
-        if steps_indent is not None and indent <= steps_indent:
-            steps_indent = None
-        key = re.match(r"^[ ]*(?:- +)?([A-Za-z0-9_-]+):", line)
-        if not key:
+        match = key.match(line)
+        if not match:
             continue
-        if key[1] == "steps" and not line.lstrip().startswith("- "):
+        indent = len(match["indent"])
+        item = bool(match["item"])
+        name = match["key"]
+        if item_indent is not None and not item and indent <= item_indent:
+            item_indent = None
+        if steps_indent is not None and indent <= steps_indent and not (item and indent == steps_indent):
+            steps_indent = None
+            item_indent = None
+        if name == "steps" and not item:
             steps_indent = indent
-        elif key[1] == "uses":
-            if steps_indent is None or indent <= steps_indent:
+            item_indent = None
+        elif name == "uses":
+            if item and steps_indent is not None and indent >= steps_indent:
+                item_indent = indent
+            elif item_indent is not None and indent > item_indent:
+                pass
+            elif steps_indent is not None and indent > steps_indent:
+                # A step mapping line (for example after `- name:`) without a
+                # separately recorded item is still inside the steps block.
+                pass
+            else:
                 result.add(number)
+        elif item and steps_indent is not None and indent >= steps_indent:
+            item_indent = indent
     return result
+
+
+def local_workflow_ok(root: Path, target: Path) -> bool:
+    """A reusable workflow is directly under .github/workflows and opts in."""
+    if target.suffix not in (".yml", ".yaml") or not target.is_file():
+        return False
+    if target.parent.resolve() != (root / ".github/workflows").resolve():
+        return False
+    text = re.sub(r"(?m)#.*$", "", target.read_text(encoding="utf-8"))
+    on = re.search(r"""^(?:on|["']on["'])\s*:\s*(.*)$""", text, re.MULTILINE)
+    if not on:
+        return False
+    rest = on[1].strip()
+    if rest:
+        return re.search(r"(?<![\w-])workflow_call(?![\w-])", rest) is not None
+    following = text[on.end():].splitlines()
+    for line in following:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not line.startswith((" ", "	")):
+            break
+        if re.match(r"""^[ 	]+["']?workflow_call["']?\s*:""", line):
+            return True
+    return False
 
 
 def check_actions(root: Path) -> list[str]:
@@ -199,14 +242,14 @@ def check_actions(root: Path) -> list[str]:
         lines = path.read_text(encoding="utf-8").splitlines()
         job_uses = job_uses_lines(path, lines)
         for number, line in enumerate(lines):
-            match = re.match(r"^[ -]*uses: *[\"']?([^\s\"'#]+)", line)
+            match = re.match(r"""^[ -]*(?P<quote>["']?)uses(?P=quote): *["']?([^\s"'#]+)""", line)
             if not match:
                 continue
-            action = match[1]
+            action = match[2]
             if action.startswith("./"):
                 target = root / action
                 if number in job_uses:
-                    valid = target.is_file() and target.suffix in (".yml", ".yaml")
+                    valid = local_workflow_ok(root, target)
                 else:
                     # A step-level local action is a directory with metadata,
                     # or a Docker action whose Dockerfile is its entry point.
