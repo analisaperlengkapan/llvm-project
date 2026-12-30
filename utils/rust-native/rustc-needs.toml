@@ -1,0 +1,66 @@
+# What rustc needs from the LLVM monorepo, and the monorepo branch budget.
+#
+# Provenance:
+#   rust-lang/rust compiler/rustc_llvm/build.rs
+#   rust-lang/rust src/bootstrap/src/core/build_steps/llvm.rs
+#   LLVMSupport includes ../libc/shared/math.h
+#
+# This file is the data source for the rustc part of audit_tree.py and
+# rn_branch.py. Product paths must be present on rust-native. They are not
+# necessarily the whole of a project: llvm/test and llvm/docs are oracle, not
+# product.
+schema = 1
+
+targets = [
+  "AArch64", "AMDGPU", "ARM", "AVR", "BPF", "CSKY", "Hexagon", "LoongArch",
+  "M68k", "MSP430", "Mips", "NVPTX", "PowerPC", "RISCV", "Sparc", "SystemZ",
+  "WebAssembly", "X86", "Xtensa",
+]
+
+tools = [
+  "llc", "lto", "llvm-ar", "llvm-as", "llvm-bcanalyzer", "llvm-config",
+  "llvm-cov", "llvm-dis", "llvm-link", "llvm-mc", "llvm-nm", "llvm-objcopy",
+  "llvm-objdump", "llvm-profdata", "llvm-readobj", "llvm-shlib", "llvm-size",
+  "llubi", "opt",
+]
+
+files = [
+  "cmake/Modules/FindLibcCommonUtils.cmake",
+  "compiler-rt/CMakeLists.txt",
+  "compiler-rt/lib/builtins/CMakeLists.txt",
+  "libc/shared/math.h",
+  "libunwind/CMakeLists.txt",
+  "libunwind/src/libunwind.cpp",
+  "lld/CMakeLists.txt",
+  "llvm/CMakeLists.txt",
+  "llvm/docs/LangRef.md",
+  "llvm/docs/BitCodeFormat.md",
+  "llvm/include/llvm/LTO/LTO.h",
+  "llvm/include/llvm/Passes/PassBuilder.h",
+  "llvm/include/llvm/Plugins/PassPlugin.h",
+  "llvm/include/llvm/Target/TargetMachine.h",
+  "llvm/test/lit.cfg.py",
+  "llvm/utils/FileCheck/CMakeLists.txt",
+  "llvm/utils/TableGen/CMakeLists.txt",
+  "llvm/utils/lit/lit.py",
+  "llvm/utils/not/CMakeLists.txt",
+  "third-party/siphash/include/siphash/SipHash.h",
+  "third-party/unittest/CMakeLists.txt",
+]
+
+# Product paths are the directories/files rustc actually builds. The rest of
+# the oracle tree is kept for the same-revision C++ oracle and parity tests.
+# This list is intentionally coarse; audit_tree.py has the precise tools and
+# files above.
+product = [
+  "llvm", "lld", "compiler-rt", "libunwind", "libc", "cmake", "runtimes",
+  "third-party",
+]
+
+[monorepo]
+# ADR-0012: keep the monorepo while it fits this budget. If either limit is
+# exceeded, the branch must move to the ADR-0009 layout instead of adding more
+# prune rules inside llvm/.
+max_tracked_files = 130000
+max_tracked_bytes = 2500000000
+max_llvm_test_files = 85000

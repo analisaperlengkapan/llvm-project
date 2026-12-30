@@ -80,19 +80,23 @@ utils/rust-native/  audit, lit overlay, benchmarks, upstream sync
 ## Commands
 
 ```sh
-python3 utils/rust-native/audit_tree.py           # layout + R1
-cd llvm-rs && cargo xtask ci                       # fmt, clippy, tests
-cargo xtask oracle                                 # build the C++ oracle (once)
-cargo xtask diff                                   # differential vs oracle
-cargo xtask lit --check                            # llvm/test ledger ratchet
-cargo xtask sweep --check                          # every IR file in llvm/test vs C++, ratchet
-cargo xtask dist                                   # the tools as they ship (dist profile + layout)
-cargo xtask perf-guard <base-rev>                  # perf guard (ADR-0011): instructions, heap 1%; RSS 3%
-cargo xtask scale --check                          # every tool linear: N vs 8N per construct
-cargo xtask bench                                  # wall time + RSS vs same-revision C++
-cargo xtask upstream-delta                         # upstream changes to port
-cargo xtask progress                               # the open milestone's exit gate, condition by condition
-cargo xtask fuzz all --keep-going                  # fuzz targets (R7), nightly + cargo-fuzz
+<!-- BEGIN GENERATED: agents-commands -->
+cd llvm-rs && cargo xtask ci                         # fmt, clippy, tests, docs, manifests, policy
+python3 utils/rust-native/audit_tree.py              # layout and R1 tree audit
+cargo xtask oracle                                   # build the C++ oracle (once per sync)
+cargo xtask diff                                     # differential corpus vs oracle
+cargo xtask lit --check                              # llvm/test ledger ratchet
+cargo xtask sweep --check                            # every IR file in llvm/test vs C++, ratchet
+cargo xtask perf-guard <base-rev>                    # perf guard (ADR-0011): instructions and heap 1%, RSS 3%
+cargo xtask scale --check                            # every tool linear: N vs 8N per construct
+cargo xtask dist                                     # the tools as they ship (dist profile + layout)
+cargo xtask bench                                    # wall time + RSS vs same-revision C++
+cargo xtask upstream-delta                           # upstream changes to port
+cargo xtask progress                                 # the open milestone's exit gate, condition by condition
+cargo xtask docs --check                             # generated documents, links, manifests and branch scope
+python3 utils/rust-native/gen_intrinsics.py --check  # intrinsic table is current with the oracle
+cargo xtask fuzz all --keep-going                    # fuzz targets (R7), nightly + cargo-fuzz
+<!-- END GENERATED: agents-commands -->
 ```
 
 Upstream's `.gitignore` (an oracle path, so unchanged) ignores `AGENTS.md`,

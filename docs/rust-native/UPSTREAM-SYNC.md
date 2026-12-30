@@ -21,6 +21,7 @@ cargo xtask sweep --check --synced            # nothing may crash llvm-rs
 cargo xtask lit --update && cargo xtask sweep --update   # CI wants the ledgers of this commit
 cargo xtask diff
 cargo xtask upstream-delta --write            # status/upstream-backlog.md
+cargo xtask docs --update                     # status/README.md, scope.md, indexes, gate matrix
 python3 ../utils/rust-native/gen_intrinsics.py  # intrinsic names, types, attributes
 ```
 

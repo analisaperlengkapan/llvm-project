@@ -1,0 +1,130 @@
+# Gate and command registry (rule R2).
+#
+# `rn_docs.py` renders the TESTING gate matrix and the AGENTS command list from
+# this file, so a command cannot disappear from the documentation without the
+# documentation check failing. Paths are relative to the repository root.
+schema = 1
+
+[[command]]
+name = "ci"
+run = "cd llvm-rs && cargo xtask ci"
+description = "fmt, clippy, tests, docs, manifests, policy"
+gate = "gate"
+
+[[command]]
+name = "audit"
+run = "python3 utils/rust-native/audit_tree.py"
+description = "layout and R1 tree audit"
+gate = "gate"
+
+[[command]]
+name = "oracle"
+run = "cargo xtask oracle"
+description = "build the C++ oracle (once per sync)"
+
+[[command]]
+name = "diff"
+run = "cargo xtask diff"
+description = "differential corpus vs oracle"
+gate = "oracle-gates"
+
+[[command]]
+name = "lit"
+run = "cargo xtask lit --check"
+description = "llvm/test ledger ratchet"
+gate = "oracle-gates"
+
+[[command]]
+name = "sweep"
+run = "cargo xtask sweep --check"
+description = "every IR file in llvm/test vs C++, ratchet"
+gate = "oracle-gates"
+
+[[command]]
+name = "perf-guard"
+run = "cargo xtask perf-guard <base-rev>"
+description = "perf guard (ADR-0011): instructions and heap 1%, RSS 3%"
+gate = "oracle-gates"
+
+[[command]]
+name = "scale"
+run = "cargo xtask scale --check"
+description = "every tool linear: N vs 8N per construct"
+gate = "oracle-gates"
+
+[[command]]
+name = "dist"
+run = "cargo xtask dist"
+description = "the tools as they ship (dist profile + layout)"
+
+[[command]]
+name = "bench"
+run = "cargo xtask bench"
+description = "wall time + RSS vs same-revision C++"
+
+[[command]]
+name = "upstream-delta"
+run = "cargo xtask upstream-delta"
+description = "upstream changes to port"
+
+[[command]]
+name = "progress"
+run = "cargo xtask progress"
+description = "the open milestone's exit gate, condition by condition"
+
+[[command]]
+name = "docs"
+run = "cargo xtask docs --check"
+description = "generated documents, links, manifests and branch scope"
+
+[[command]]
+name = "gen-intrinsics"
+run = "python3 utils/rust-native/gen_intrinsics.py --check"
+description = "intrinsic table is current with the oracle"
+gate = "oracle-gates"
+
+[[command]]
+name = "fuzz"
+run = "cargo xtask fuzz all --keep-going"
+description = "fuzz targets (R7), nightly + cargo-fuzz"
+gate = "fuzz"
+
+[[gate]]
+name = "gate"
+workflow = ".github/workflows/rn-ci.yml"
+job = "gate"
+required = true
+commands = ["cargo xtask ci"]
+description = "tree audit, fmt, clippy, tests, determinism, docs, manifests, policy"
+
+[[gate]]
+name = "oracle-gates"
+workflow = ".github/workflows/rn-oracle-gates.yml"
+job = "oracle-gates"
+required = true
+commands = ["cargo xtask diff", "cargo xtask lit --check", "cargo xtask sweep --check", "cargo xtask perf-guard", "cargo xtask scale --check", "python3 utils/rust-native/gen_intrinsics.py --check"]
+description = "oracle, differential, lit and sweep ratchets, perf guard, scaling"
+
+[[gate]]
+name = "fuzz"
+workflow = ".github/workflows/rn-fuzz.yml"
+job = "fuzz"
+required = true
+commands = ["cargo xtask fuzz all"]
+description = "a short fuzz regression gate (120 s per target on pull requests); the 24 h campaign is separate"
+
+[[gate]]
+name = "ruleset-audit"
+workflow = ".github/workflows/rn-ruleset-audit.yml"
+job = "audit"
+required = false
+commands = ["python3 utils/rust-native/rn_policy.py --ruleset-live"]
+description = "scheduled comparison of the checked-in and live rust-native ruleset"
+
+[[gate]]
+name = "rustc-integration"
+workflow = ".github/workflows/rn-rustc-integration.yml"
+job = "rustc"
+required = false
+commands = ["./x.py build --stage 1 compiler/rustc_llvm"]
+description = "rustc's C++ LLVM wrapper against this oracle"

@@ -45,9 +45,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Expensive work is skipped when a change cannot affect it. The required
+  # `oracle-gates` job below treats a skipped job as passed, so a docs-only
+  # pull request still reports the check without building the oracle.
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      oracle: ${{ steps.changed.outputs.oracle }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+      - name: Classify the change
+        id: changed
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -z "$BASE" ] || [ "$BASE" = 0000000000000000000000000000000000000000 ]; then
+            echo "oracle=true" >> "$GITHUB_OUTPUT"
+          else
+            git fetch --quiet --no-tags --depth=1 origin "$BASE"
+            python3 utils/rust-native/rn_changed.py --base "$BASE" --github-output "$GITHUB_OUTPUT" --field oracle
+          fi
+
   # Finds the upstream commit, and builds its oracle if the cache has none, so
   # that the jobs below do not each build it.
   oracle:
+    needs: changes
+    if: needs.changes.outputs.oracle == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     outputs:
@@ -116,6 +142,8 @@ jobs:
         uses: ./.github/actions/rn-oracle
         with:
           base: ${{ needs.oracle.outputs.base }}
+      - name: Intrinsic table is current with the oracle
+        run: python3 utils/rust-native/gen_intrinsics.py --check
       - name: Differential corpus
         working-directory: llvm-rs
         run: cargo xtask diff
@@ -214,7 +242,7 @@ jobs:
   # The required check. GitHub takes a skipped job for a passed one, so this
   # one runs whatever became of the others, also when the run is cancelled.
   oracle-gates:
-    needs: [oracle, correctness, perf-guard, scaling]
+    needs: [changes, oracle, correctness, perf-guard, scaling]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -226,5 +254,5 @@ jobs:
           echo "$RESULTS"
           [ -n "$RESULTS" ]
           for result in $RESULTS; do
-            [ "$result" = success ]
+            [ "$result" = success ] || [ "$result" = skipped ] || exit 1
           done

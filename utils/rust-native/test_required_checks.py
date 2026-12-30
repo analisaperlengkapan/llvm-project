@@ -32,7 +32,14 @@ MAY_FAIL = {
 
 # Conditions that steps of a required job may have, by job. Any other could
 # skip a gate, and the job would pass without it.
-MAY_SKIP = {"oracle": {"steps.oracle.outputs.cached != 'true'"}}
+MAY_SKIP = {
+    "oracle": {"steps.oracle.outputs.cached != 'true'"},
+    "gate": {"steps.changed.outputs.gate == 'true'",
+             "steps.changed.outputs.gate != 'true'"},
+    "fuzz": {"steps.changed.outputs.fuzz == 'true'",
+             "steps.changed.outputs.fuzz != 'true'",
+             "always() && steps.changed.outputs.fuzz == 'true'"},
+}
 
 
 def block(text: str, key: str, indent: int) -> str:
@@ -93,7 +100,14 @@ class RequiredChecks(unittest.TestCase):
             self.assertNotRegex(jobs[check], r"(?m)^    name:", check)
             for name, job in jobs.items():
                 condition = block(job, "if", 4).strip()
-                self.assertEqual(condition, "${{ always() }}" if self.waits(jobs, check, name) else "", name)
+                if self.waits(jobs, check, name):
+                    self.assertEqual(condition, "${{ always() }}", name)
+                elif name == check:
+                    self.assertEqual(condition, "", name)
+                else:
+                    # Optional expensive jobs may be skipped by a classifier;
+                    # the required aggregate job still reports.
+                    self.assertIn(condition, {"", "needs.changes.outputs.oracle == 'true'"}, name)
 
     @staticmethod
     def waits(jobs: dict[str, str], check: str, name: str) -> bool:
@@ -114,7 +128,8 @@ class RequiredChecks(unittest.TestCase):
                 ("success", True),
                 ("", False),
                 ("failure success", False),
-                ("success skipped", False),
+                ("success skipped", True),
+                ("skipped skipped", True),
                 ("cancelled success", False),
             ]:
                 run = subprocess.run(["bash", "-e", "-c", script], env={"RESULTS": results},
@@ -154,6 +169,13 @@ class RequiredChecks(unittest.TestCase):
             concurrency = block(workflow_of(check).read_text(), "concurrency", 0)
             self.assertIn("group: ${{ github.workflow }}-${{ github.ref }}", concurrency, check)
             self.assertIn("cancel-in-progress: true", concurrency, check)
+
+    def test_a_resumed_sync_branch_merges_the_current_rust_native_tip(self):
+        sync = (WORKFLOWS / "rn-upstream-sync.yml").read_text()
+        upstream = "ci-fetch-base.sh https://github.com/llvm/llvm-project.git main"
+        self.assertLess(sync.index(upstream), sync.index("git merge --no-edit --no-ff refs/remotes/origin/rust-native"))
+        self.assertIn("ci-fetch-base.sh origin rust-native refs/remotes/origin/rust-native", sync)
+        self.assertIn("git merge --no-edit --no-ff refs/remotes/origin/rust-native", sync)
 
     def test_the_sync_starts_and_awaits_them(self):
         # GITHUB_TOKEN's pushes start no workflow, so the sync starts each.

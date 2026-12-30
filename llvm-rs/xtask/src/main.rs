@@ -16,8 +16,8 @@ use std::process::{Command, ExitCode, Stdio};
 const USAGE: &str = "\
 usage: cargo xtask <command> [args]
 
-  ci              fmt --check, clippy -D warnings, tests, determinism, tree audit
-                  (with its unit tests)
+  ci              fmt --check, clippy -D warnings, tests, determinism, tree audit,
+                  docs, manifests, policy and milestone scope (with unit tests)
   oracle [assert|perf]  configure and build the C++ oracle (build/oracle-assert,
                   build/oracle-perf; both by default). RN_ORACLE_LINK_JOBS
                   sets parallel links (default 12; use 2 on a 16 GB machine)
@@ -57,6 +57,9 @@ usage: cargo xtask <command> [args]
   progress [args]  how far the open milestone is, from docs/rust-native/status
                   (rn_progress.py; --check/--update). Every command above that
                   records a status file (--update, --write) updates it, too
+  docs [--check|--update]  generated docs, links, commands, manifests and
+                  status/scope.md (rn_docs.py; --update also writes the branch
+                  budget)
 ";
 
 /// Tools the oracle must provide for lit, the differential check and the benchmarks.
@@ -91,6 +94,7 @@ fn main() -> ExitCode {
         "audit" => python("audit_tree.py", &rest),
         "upstream-delta" => python("upstream_delta.py", &rest),
         "progress" => python("rn_progress.py", &rest),
+        "docs" => python("rn_docs.py", &rest),
         "help" | "-h" | "--help" => {
             print!("{USAGE}");
             Ok(())
@@ -198,10 +202,10 @@ fn ci() -> Result {
         .args(["-m", "unittest", "discover", "-q", "-p", "test_*.py", "-s"])
         .arg(repo_root().join("utils/rust-native")))?;
     python("audit_tree.py", &[])?;
-    // No gate: see rn_progress.py.
-    if python("rn_progress.py", &["--check".into()]).is_err() {
-        println!("::warning::docs/rust-native/status/progress.md is out of date");
-    }
+    python("rn_docs.py", &["--check".into()])?;
+    python("rn_policy.py", &["--check".into()])?;
+    python("rn_scope.py", &["--check".into()])?;
+    python("rn_progress.py", &["--check".into()])?;
     println!("xtask ci: all gates passed");
     Ok(())
 }
