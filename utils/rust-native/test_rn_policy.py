@@ -324,6 +324,13 @@ class Actions(Policy):
                 self.fails(policy.check_actions,
                            "uses in a flow collection is not checked; write it as a block")
 
+    def test_a_flow_uses_in_a_block_scalar_is_only_text(self):
+        self.write(".github/workflows/a.yaml",
+                   "jobs:\n  t:\n    steps:\n"
+                   "      - run: |\n"
+                   "          printf '%s\\n' 'steps: [{uses: example}]'\n")
+        self.assertEqual(policy.check_actions(self.root), [])
+
     def test_indentless_and_quoted_steps_are_steps(self):
         self.write(".github/actions/a/action.yml")
         for workflow in (

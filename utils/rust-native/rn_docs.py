@@ -120,6 +120,20 @@ def documents(root: Path) -> dict[str, str]:
             if path.endswith(".md") and (root / path).is_file()}
 
 
+def skip_link_space(text: str, index: int) -> int:
+    """Whitespace allowed around a link destination, without a blank line."""
+    start = index
+    while index < len(text) and text[index] in " \t":
+        index += 1
+    if index < len(text) and text[index] == "\n":
+        index += 1
+        while index < len(text) and text[index] in " \t":
+            index += 1
+        if index < len(text) and text[index] == "\n":
+            return start
+    return index
+
+
 def link_targets(prose: str) -> list[str]:
     """Targets of inline Markdown links, with balanced destination parentheses."""
     targets = []
@@ -129,9 +143,7 @@ def link_targets(prose: str) -> list[str]:
         if close < 0:
             break
         start = close + 2
-        cursor = start
-        while cursor < len(prose) and prose[cursor] in " \t":
-            cursor += 1
+        cursor = skip_link_space(prose, start)
         if cursor >= len(prose):
             break
         if prose[cursor] == "<":
@@ -168,11 +180,8 @@ def link_targets(prose: str) -> list[str]:
                 index = start
                 continue
             target = prose[target_start:cursor]
-        after = cursor
-        spaced = False
-        while after < len(prose) and prose[after] in " \t":
-            spaced = True
-            after += 1
+        after = skip_link_space(prose, cursor)
+        spaced = after != cursor
         titled = False
         if spaced and after < len(prose) and prose[after] in "'\"":
             titled = True
@@ -187,8 +196,7 @@ def link_targets(prose: str) -> list[str]:
                     after += 1
                     break
                 after += 1
-            while after < len(prose) and prose[after] in " \t":
-                after += 1
+            after = skip_link_space(prose, after)
         if after < len(prose) and prose[after] == ")" and (not spaced or titled):
             targets.append(target)
             index = after + 1

@@ -435,8 +435,35 @@ def local_workflow_ok(root: Path, target: Path) -> bool:
     return "workflow_call" in events
 
 
+BLOCK_SCALAR = re.compile(r"(?:^|[:\-][ \t]*)[|>][0-9+-]*[ \t]*$")
+
+
+def mask_block_scalars(text: str) -> str:
+    """Blank the body of YAML block scalars, which is shell text, not YAML."""
+    lines = text.splitlines(keepends=True)
+    out = []
+    block_indent = None
+    for line in lines:
+        body = line.rstrip("\n")
+        content = body.strip()
+        indent = len(body) - len(body.lstrip())
+        if block_indent is not None:
+            if not content:
+                out.append(line)
+                continue
+            if indent > block_indent:
+                out.append(" " * len(body) + ("\n" if line.endswith("\n") else ""))
+                continue
+            block_indent = None
+        out.append(line)
+        if content and BLOCK_SCALAR.search(content):
+            block_indent = indent
+    return "".join(out)
+
+
 def uses_in_flow_collection(text: str) -> bool:
     """Whether a `uses` key is inside a flow sequence or mapping."""
+    text = mask_block_scalars(text)
     stack = []
     index = 0
     line_start = 0
