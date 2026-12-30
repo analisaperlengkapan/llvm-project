@@ -211,6 +211,53 @@ def job_uses_lines(path: Path, lines: list[str]) -> set[int]:
     return result
 
 
+def quote_starts(text: str, index: int) -> bool:
+    """A quote opens a scalar at a line or collection boundary, not in a word."""
+    line_start = text.rfind("\n", 0, index) + 1
+    prefix = text[line_start:index]
+    if not prefix.strip():
+        return True
+    return prefix.rstrip()[-1] in "[{,:?-"
+
+
+def strip_comments(text: str) -> str:
+    """Remove YAML comments without touching `#` inside a quoted scalar."""
+    out = []
+    quote = None
+    escaped = False
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote:
+            out.append(char)
+            if quote == "'" and char == "'":
+                if index + 1 < len(text) and text[index + 1] == "'":
+                    out.append("'")
+                    index += 2
+                    continue
+                quote = None
+            elif quote == '"':
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    quote = None
+            index += 1
+            continue
+        if char in "'\"" and quote_starts(text, index):
+            quote = char
+            out.append(char)
+        elif char == "#" and (index == 0 or text[index - 1].isspace()):
+            while index < len(text) and text[index] != "\n":
+                index += 1
+            continue
+        else:
+            out.append(char)
+        index += 1
+    return "".join(out)
+
+
 def flow_collection(text: str) -> str:
     """The value from `[` or `{` through its matching bracket, across lines."""
     stack = []
@@ -225,7 +272,7 @@ def flow_collection(text: str) -> str:
             elif char == quote:
                 quote = None
             continue
-        if char in "'\"":
+        if char in "'\"" and quote_starts(text, index):
             quote = char
         elif char in "[{":
             stack.append(char)
@@ -260,7 +307,7 @@ def split_top_level(text: str, separator: str) -> list[str]:
             elif char == quote:
                 quote = None
             continue
-        if char in "'\"":
+        if char in "'\"" and quote_starts(text, index):
             quote = char
         elif char in "[{":
             stack.append(char)
@@ -329,7 +376,7 @@ def local_workflow_ok(root: Path, target: Path) -> bool:
         return False
     if target.parent.resolve() != (root / ".github/workflows").resolve():
         return False
-    text = re.sub(r"(?m)#.*$", "", target.read_text(encoding="utf-8"))
+    text = strip_comments(target.read_text(encoding="utf-8"))
     on = re.search(r"""^(?:on|["']on["'])[ \t]*:[ \t]*(.*)$""", text, re.MULTILINE)
     if not on:
         return False

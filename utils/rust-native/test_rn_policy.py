@@ -345,6 +345,22 @@ class Actions(Policy):
                    "jobs:\n  call:\n    uses: ./.github/workflows/shared.yml\n")
         self.assertEqual(policy.check_actions(self.root), [])
 
+    def test_a_hash_inside_a_quoted_description_is_not_a_comment(self):
+        self.write(".github/workflows/shared.yml",
+                   "on: {workflow_call: {inputs: {label: {type: string, description: 'Issue #123'}}}}\n"
+                   "jobs:\n  t:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo hello\n")
+        self.write(".github/workflows/a.yaml",
+                   "jobs:\n  call:\n    uses: ./.github/workflows/shared.yml\n")
+        self.assertEqual(policy.check_actions(self.root), [])
+
+    def test_an_apostrophe_inside_a_description_is_not_a_quote(self):
+        self.write(".github/workflows/shared.yml",
+                   "on: {workflow_call: {inputs: {label: {type: string, description: Runner's label}}}}\n"
+                   "jobs:\n  t:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo hello\n")
+        self.write(".github/workflows/a.yaml",
+                   "jobs:\n  call:\n    uses: ./.github/workflows/shared.yml\n")
+        self.assertEqual(policy.check_actions(self.root), [])
+
     def test_workflow_call_inside_a_filter_is_not_a_trigger(self):
         for workflow in (
             "on: {\n  push: {branches: [workflow_call]},\n}\n",
