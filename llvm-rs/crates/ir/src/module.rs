@@ -912,6 +912,10 @@ impl<'a> IntoIterator for &'a NamedMetadataList {
     }
 }
 
+/// The name of a block between a phi and a predecessor, for the instructions
+/// of a constant.
+const PHI_EDGE_BLOCK: &str = "phi.constexpr";
+
 /// Names for the blocks and locals that constant-expression expansion adds
 /// to one function. Trying each suffix against every block or local of the
 /// function made a phi with N such operands cubic (4,000 took 58 s).
@@ -5262,7 +5266,8 @@ impl Module {
         // Without one there is nothing to expand, and the walk below would
         // rebuild every block's instruction list for nothing: 6% of llvm-dis
         // on the bench corpus.
-        if !self.find_removed_const_exprs() {
+        // A function with a phi takes the name of the new blocks all the same.
+        if !self.find_removed_const_exprs() && self.interner.get(PHI_EDGE_BLOCK).is_none() {
             return Ok(());
         }
         let function_ids: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
@@ -5286,12 +5291,14 @@ impl Module {
             let mut reordered = Vec::new();
             // Edge blocks in the order they are made.
             let mut edges = Vec::new();
+            let mut edge_name = None;
             for (index, &block) in blocks.iter().enumerate() {
                 let original = std::mem::take(&mut self.functions[fid].blocks[block].insts);
-                self.expand_phi_const_exprs(fid, block, &original, &mut edges)?;
+                self.expand_phi_const_exprs(fid, block, &original, &mut edges, &mut edge_name)?;
                 reordered.clear();
                 reordered.reserve(original.len());
-                reordered.append(&mut pending);
+                // What is still pending goes after the phis. In C++, it is
+                // before them: divergence D-0057.
                 for &inst in &original {
                     let mut kind = std::mem::replace(
                         &mut self.functions[fid].insts[inst].kind,
@@ -5331,6 +5338,7 @@ impl Module {
         target: BlockId,
         insts: &[InstId],
         edges: &mut Vec<((BlockId, BlockId), BlockId)>,
+        edge_name: &mut Option<Symbol>,
     ) -> Result<()> {
         // A target's phis share one edge per predecessor. Most targets have
         // one or two, where a linear scan beats a map; use the map after
@@ -5383,12 +5391,16 @@ impl Module {
                     }
                     continue;
                 }
+                // C++ makes a block for an edge without one before it reads the
+                // value, and keeps it for the next edge if it stays empty.
+                if edge.is_none() && edge_name.is_none() {
+                    *edge_name = Some(self.unique_value_symbol(fid, PHI_EDGE_BLOCK));
+                }
                 let value = if self.operand_needs_instructions(operand) {
                     let edge = match edge {
                         Some(edge) => edge,
                         None => {
-                            let name = self.unique_value_symbol(fid, "phi.constexpr");
-                            let edge = self.functions[fid].add_block(Some(name));
+                            let edge = self.functions[fid].add_block(edge_name.take());
                             edges.push(((pred, target), edge));
                             if edge_large {
                                 edge_map.insert(pred, edge);

@@ -72,15 +72,7 @@ impl Module {
             _ => {}
         }
         for_each_operand_mut(kind, |operand| expand(operand, record));
-        result?;
-        if let InstKind::Switch { cases, .. } = kind
-            && cases
-                .iter()
-                .any(|(value, _)| self.needs_instructions(*value) != NeedsInstructions::No)
-        {
-            return Err(Error::bitcode(record));
-        }
-        Ok(())
+        result
     }
 
     /// Expands the values in the debug records of `inst`. `block` is the one
@@ -123,7 +115,7 @@ impl Module {
             let block = block.ok_or_else(|| Error::bitcode(error))?;
             let length = self.functions[fid].blocks[block].insts.len();
             let value = self.expand_operand(fid, block, operand, error, pending)?;
-            // The caller puts those in `pending` at the start of the block.
+            // The caller puts those in `pending` into the block.
             self.functions[fid].blocks[block].insts.truncate(length);
             if let OperandKind::Local(local) = value.kind() {
                 record.location = Some(self.add_metadata(Metadata::LocalValue {

@@ -4917,6 +4917,18 @@ fn block_predecessors(
             }
         }
     }
+    // The order is that in which the branches were made. The reader puts a
+    // block for the constants of a phi before the phi, but makes it last.
+    let made = |block: BlockId| function.blocks[block].insts.last().map(|inst| inst.index());
+    if !function
+        .blocks_in_order()
+        .map(|(id, _)| made(id))
+        .is_sorted()
+    {
+        for list in &mut predecessors {
+            list.sort_by_key(|block| made(*block));
+        }
+    }
     for (block_id, block) in function.blocks_in_order() {
         let Some(&statepoint) = statepoint_invokes.get(&block_id) else {
             continue;
@@ -6081,6 +6093,17 @@ fn write_shuffle_mask(
     };
     match &constant.kind {
         ConstKind::Undef | ConstKind::Poison => {
+            write_type(out, &module.types, operand.ty);
+            out.push_str(" poison");
+        }
+        ConstKind::Aggregate(values)
+            if values.iter().all(|value| {
+                matches!(
+                    module.constant(*value).kind,
+                    ConstKind::Undef | ConstKind::Poison
+                )
+            }) =>
+        {
             write_type(out, &module.types, operand.ty);
             out.push_str(" poison");
         }
