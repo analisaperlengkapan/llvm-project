@@ -6,20 +6,35 @@
 #
 # Composite actions cannot run the post step of actions/cache, so this uses
 # the explicit restore and save actions only.
+#
+# With `lookup-only: 'true'` it only says whether the cache has the oracle: no
+# tools, no download and no build, so a sparse checkout of .github is enough.
 name: rn-oracle
 description: Restore or build the same-revision C++ oracle (ADR-0003)
 inputs:
   base:
     description: Upstream commit this tree is based on (its merge base with main)
     required: true
+  lookup-only:
+    description: "'true' to only report whether the cache has the oracle"
+    default: 'false'
 outputs:
-  built:
-    description: "'true' when the oracle was built in this job"
-    value: ${{ steps.oracle.outputs.cache-hit != 'true' }}
+  cached:
+    description: "'true' when the cache had the oracle"
+    value: ${{ steps.oracle.outputs.cache-hit == 'true' }}
 runs:
   using: composite
   steps:
+    - name: Restore the oracle for this upstream commit
+      id: oracle
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: build/oracle-assert
+        # Bump the suffix when `cargo xtask oracle assert` changes its CMake options.
+        key: rn-oracle-assert-${{ inputs.base }}-v1
+        lookup-only: ${{ inputs.lookup-only }}
     - name: Install build tools
+      if: inputs.lookup-only != 'true'
       shell: bash
       run: |
         sudo apt-get update -q
@@ -30,18 +45,18 @@ runs:
         python3 -m venv build/tools-venv
         build/tools-venv/bin/pip install -q 'cmake>=3.31' ninja
     - name: Install the pinned Rust toolchain
+      if: inputs.lookup-only != 'true'
       shell: bash
       working-directory: llvm-rs
       run: rustup show active-toolchain || rustup toolchain install
-    - name: Restore the oracle for this upstream commit
-      id: oracle
-      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: build/oracle-assert
-        # Bump the suffix when `cargo xtask oracle assert` changes its CMake options.
-        key: rn-oracle-assert-${{ inputs.base }}-v1
+    - name: Free disk space for the build
+      if: inputs.lookup-only != 'true' && steps.oracle.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        df -h /
     - name: Build the oracle (only after an upstream sync)
-      if: steps.oracle.outputs.cache-hit != 'true'
+      if: inputs.lookup-only != 'true' && steps.oracle.outputs.cache-hit != 'true'
       shell: bash
       working-directory: llvm-rs
       env:
@@ -54,7 +69,7 @@ runs:
         find ../build/oracle-assert \( -name '*.o' -o -name '*.a' \) -delete
         du -sh ../build/oracle-assert
     - name: Save the oracle
-      if: steps.oracle.outputs.cache-hit != 'true'
+      if: inputs.lookup-only != 'true' && steps.oracle.outputs.cache-hit != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: build/oracle-assert

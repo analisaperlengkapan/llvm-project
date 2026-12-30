@@ -503,7 +503,7 @@ def which(name: str) -> str | None:
 
 def revision() -> dict:
     """The measured tree: its commit, whether it has changes, its upstream base."""
-    upstream = ""
+    upstream = os.environ.get("RN_UPSTREAM_BASE", "")
     for branch in ("main", "origin/main"):
         upstream = upstream or git("merge-base", "HEAD", branch)
     return {"head": git("rev-parse", "HEAD"),

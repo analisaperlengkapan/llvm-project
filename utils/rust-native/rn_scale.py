@@ -2423,12 +2423,26 @@ def positive_int(text: str) -> int:
     return value
 
 
+def shard(text: str) -> tuple[int, int]:
+    """An argparse type: `K/N`, the K-th of N parts."""
+    try:
+        part, parts = map(int, text.split("/"))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"must be K/N, not {text}") from None
+    if not 1 <= part <= parts:
+        raise argparse.ArgumentTypeError(f"there is no part {part} of {parts}")
+    return part, parts
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--rust-bin", type=Path, required=True, help="directory with llvm-as-rust and llvm-dis-rust")
     parser.add_argument("--cxx-bin", type=Path, help="directory with C++ llvm-as and llvm-dis, for comparison")
     parser.add_argument("--out", type=Path, default=Path("build/scale"), help="where the generated inputs go")
     parser.add_argument("--shape", action="append", default=[], help="only this shape (repeatable)")
+    parser.add_argument(
+        "--shard", type=shard, default=(1, 1), metavar="K/N", help="only the K-th of N parts of the shapes"
+    )
     parser.add_argument("--runs", type=positive_int, default=3, help="runs per tool and size, best taken")
     parser.add_argument("--timeout", type=float, default=120.0, help="seconds per run")
     parser.add_argument(
@@ -2470,21 +2484,25 @@ def main() -> int:
     )
     parser.add_argument("--list", action="store_true", help="list the shapes and exit")
     args = parser.parse_args()
-    if args.list:
-        for name, (base, _, rust_only, reader_only) in SHAPES.items():
-            note = "  (reader only)" if reader_only else "  (Rust only)" if rust_only else ""
-            print(f"{name:28s} N={base}{note}")
-        return 0
     unknown = [name for name in args.shape if name not in SHAPES]
     if unknown:
         parser.error(f"unknown shape(s): {', '.join(unknown)}; see --list")
+    part, parts = args.shard
+    names = [name for name in SHAPES if not args.shape or name in args.shape][part - 1 :: parts]
+    if not names:
+        parser.error(f"part {part} of {parts} has no shapes")
+    if args.list:
+        for name in names:
+            base, _, rust_only, reader_only = SHAPES[name]
+            note = "  (reader only)" if reader_only else "  (Rust only)" if rust_only else ""
+            print(f"{name:28s} N={base}{note}")
+        return 0
     args.out.mkdir(parents=True, exist_ok=True)
 
     problems = []
     fast: list[ToolRun] = []
-    for name, (base, generate, rust_only, reader_only) in SHAPES.items():
-        if args.shape and name not in args.shape:
-            continue
+    for name in names:
+        base, generate, rust_only, reader_only = SHAPES[name]
         small, small_errors, small_bytes, small_commands = measure(
             args, name, base, generate, rust_only, reader_only, args.runs
         )
@@ -2622,10 +2640,8 @@ def main() -> int:
 
     in_parts = [
         name
-        for name, (base, generate, _, _) in SHAPES.items()
-        if (not args.shape or name in args.shape)
-        and name not in REJECTED
-        and ends_with_metadata(generate(base))
+        for name in names
+        if name not in REJECTED and ends_with_metadata(SHAPES[name][1](SHAPES[name][0]))
     ]
     if in_parts and len(os.sched_getaffinity(0)) < 2:
         print("\nrn_scale: one CPU, so no shape was parsed in parts")
@@ -2639,7 +2655,8 @@ def main() -> int:
         for problem in problems:
             print(f"  {problem}")
         return 1 if args.check else 0
-    print("\nrn_scale: every Rust tool is linear on every shape")
+    which = "every shape" if len(names) == len(SHAPES) else f"these {len(names)} of {len(SHAPES)} shapes"
+    print(f"\nrn_scale: every Rust tool is linear on {which}")
     return 0
 
 
