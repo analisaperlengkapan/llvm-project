@@ -123,8 +123,7 @@ On a free 4-vCPU runner, on 2026-12-08:
      free runner. It goes to the Actions cache, so the CI after the merge
      restores it.
   3. Run the lit ledger ratchet.
-  4. Commit the regenerated `status/lit-ledger.json`,
-     `status/upstream-backlog.md` and `status/progress.md`.
+  4. Commit the regenerated files in `status/`.
   5. Push the branch `rn/upstream-sync` and open a pull request with the
      results.
 

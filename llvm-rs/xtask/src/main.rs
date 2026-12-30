@@ -200,7 +200,7 @@ fn ci() -> Result {
     python("audit_tree.py", &[])?;
     // No gate: see rn_progress.py.
     if python("rn_progress.py", &["--check".into()]).is_err() {
-        println!("::warning::progress.md is stale/invalid; run `cargo xtask progress --update`");
+        println!("::warning::docs/rust-native/status/progress.md is out of date");
     }
     println!("xtask ci: all gates passed");
     Ok(())
