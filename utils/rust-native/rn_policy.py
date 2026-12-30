@@ -228,11 +228,11 @@ def local_workflow_ok(root: Path, target: Path) -> bool:
     for line in following:
         if not line.strip() or line.lstrip().startswith("#"):
             continue
-        if not line.startswith((" ", "	")):
+        if not line.startswith((" ", "	")) and not line.lstrip().startswith("- "):
             break
         if re.match(r"""^[ 	]+["']?workflow_call["']?\s*:""", line):
             return True
-        if re.match(r"""^[ 	]+-\s*["']?workflow_call["']?\s*$""", line):
+        if re.match(r"""^[ 	]*-\s*["']?workflow_call["']?\s*$""", line):
             return True
     return False
 
@@ -244,7 +244,7 @@ def check_actions(root: Path) -> list[str]:
         lines = path.read_text(encoding="utf-8").splitlines()
         job_uses = job_uses_lines(path, lines)
         for number, line in enumerate(lines):
-            match = re.match(r"""^[ -]*(?P<quote>["']?)uses(?P=quote): *["']?([^\s"'#]+)""", line)
+            match = re.match(r"""^[ -]*(?P<quote>["']?)uses(?P=quote)[ \t]*: *["']?([^\s"'#]+)""", line)
             if not match:
                 continue
             action = match[2]
