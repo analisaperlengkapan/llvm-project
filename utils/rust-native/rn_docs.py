@@ -70,7 +70,7 @@ def required_checks(root: Path) -> str:
         found = [name for name, text in workflows.items() if re.search(rf"^  {re.escape(check)}:$", text, re.MULTILINE)]
         if len(found) != 1:
             raise DocsError(f"the required check {check} is a job of {len(found)} workflows")
-        commands = re.findall(r"^[ -]+(?:run: )?(cargo xtask [a-z-]+(?: all| --check)?"
+        commands = re.findall(r"^[ -]+(?:run: )?(cargo xtask [a-z-]+(?: --check)?"
                               rf"|python3 {TOOLS}/(?!rn_changed)\w+\.py(?: --check)?)(?= |$)",
                               workflows[found[0]], re.MULTILINE)
         if not commands:

@@ -16,7 +16,7 @@ cargo xtask lit --check                     # no regression in status/lit-ledger
 cargo xtask sweep --check                   # no IR file in llvm/test got worse (status/ir-sweep.txt)
 cargo xtask perf-guard rust-native         # ADR-0011: instructions, heap (>1%) and rustc-input peak RSS (>3%) vs the base branch
 cargo xtask scale --check                   # every tool linear in its input (N vs 8N per construct)
-cargo xtask fuzz all --seconds 120 --jobs 4 --keep-going   # no finding in any target (R7)
+cargo xtask fuzz all --seconds 300 --jobs 4 --keep-going   # no finding in any target (R7)
 ```
 
 Prerequisites: `build/oracle-assert` exists (`cargo xtask oracle assert`, run

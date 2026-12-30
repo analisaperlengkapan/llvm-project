@@ -16,6 +16,7 @@ import json
 import re
 import subprocess
 import textwrap
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -166,7 +167,7 @@ class RequiredChecks(unittest.TestCase):
         for check, commands in {
             "gate": ["ci"],
             "oracle-gates": ["diff", "lit --check", "sweep --check", "perf-guard", "scale --check"],
-            "fuzz": ["fuzz all"],
+            "fuzz": [r"fuzz \$\{\{ matrix\.target \}\}"],
         }.items():
             steps = "\n".join(jobs_of(check).values())
             for command in commands:
@@ -175,6 +176,20 @@ class RequiredChecks(unittest.TestCase):
     def test_every_shape_is_in_a_shard(self):
         shards = re.search(r"shard: \[(.*)\]", jobs_of("oracle-gates")["scaling"])[1].split(", ")
         self.assertEqual(shards, [f"{k}/{len(shards)}" for k in range(1, len(shards) + 1)])
+
+    def test_every_fuzz_target_has_a_job_and_five_minutes(self):
+        job = jobs_of("fuzz")["targets"]
+        targets = re.search(r"target: \[(.*)\]", job)[1].split(", ")
+        # What `cargo xtask fuzz all` runs, and what cargo-fuzz can build.
+        xtask = (REPO_ROOT / "llvm-rs/xtask/src/main.rs").read_text()
+        seeds = re.search(r"^const FUZZ_SEEDS: .*?^\];", xtask, re.MULTILINE | re.DOTALL)[0]
+        self.assertEqual(sorted(targets), sorted(re.findall(r'^ {4}(?:\(| {4})"(\w+)",', seeds, re.MULTILINE)))
+        manifest = tomllib.loads((REPO_ROOT / "llvm-rs/fuzz/Cargo.toml").read_text())
+        self.assertEqual(sorted(targets), sorted(binary["name"] for binary in manifest["bin"]))
+        self.assertIn("fail-fast: false", job)
+        self.assertIn("${{ github.event_name == 'pull_request' && '300' || inputs.seconds || '900' }}", job)
+        sync = (WORKFLOWS / "rn-upstream-sync.yml").read_text()
+        self.assertEqual(set(re.findall(r"rn-fuzz\.yml .*-f seconds=(\d+)", sync)), {"300"})
 
     def test_a_newer_commit_cancels_them(self):
         for check in required_checks():

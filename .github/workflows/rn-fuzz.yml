@@ -1,8 +1,8 @@
 # Fuzzing (rule R7; docs/rust-native/TESTING.md, layer 4): the cargo-fuzz
 # targets in llvm-rs/fuzz run on the llvm-as and llvm-dis code paths. A crash,
 # hang, blown memory limit or changed round trip fails the job, and the inputs
-# are uploaded as the `fuzz-findings` artifact. The corpus grows across runs
-# through the cache.
+# are uploaded as the artifact `fuzz-findings-<target>`. Each target has a job
+# and a runner of its own, and a corpus that grows across runs through the cache.
 #
 # The rust-native ruleset requires the job `fuzz` before a merge, so it runs on
 # every pull request: a check that a path filter skips never reports, and the
@@ -52,6 +52,11 @@ jobs:
     if: needs.changes.outputs.code != 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    strategy:
+      # Every target reports its findings.
+      fail-fast: false
+      matrix:
+        target: [assemble, disassemble, roundtrip]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -74,23 +79,32 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build/fuzz/corpus
-          key: rn-fuzz-corpus-${{ github.run_id }}
-          restore-keys: rn-fuzz-corpus-
+          key: rn-fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          # The second one has the corpus of all targets, from before each had
+          # its own. It can go once rust-native has a run of every target.
+          restore-keys: |
+            rn-fuzz-corpus-${{ matrix.target }}-
+            rn-fuzz-corpus-
+      - name: Keep only the corpus of this target
+        run: |
+          mkdir -p build/fuzz/corpus
+          find build/fuzz/corpus -mindepth 1 -maxdepth 1 ! -name '${{ matrix.target }}' -exec rm -r {} +
+          find build/fuzz/corpus -type f | wc -l
       - name: Install the toolchains and cargo-fuzz
         run: |
           (cd llvm-rs && rustup show active-toolchain || rustup toolchain install)
           (cd llvm-rs/fuzz && rustup show active-toolchain || rustup toolchain install)
           command -v cargo-fuzz || cargo install cargo-fuzz --locked --version 0.13.2
-      - name: Fuzz every target
+      - name: Fuzz the target
         working-directory: llvm-rs
         env:
-          SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && '120' || inputs.seconds || '900' }}
-        run: cargo xtask fuzz all --seconds "$SECONDS_PER_TARGET" --jobs "$(nproc)" --keep-going
+          SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && '300' || inputs.seconds || '900' }}
+        run: cargo xtask fuzz ${{ matrix.target }} --seconds "$SECONDS_PER_TARGET" --jobs "$(nproc)" --keep-going
       - name: Upload the inputs that failed
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fuzz-findings
+          name: fuzz-findings-${{ matrix.target }}
           path: build/fuzz/artifacts
           if-no-files-found: ignore
 

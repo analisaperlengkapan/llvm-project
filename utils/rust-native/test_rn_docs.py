@@ -93,7 +93,7 @@ before
 | Required check | Workflow | Runs |
 | --- | --- | --- |
 | `gate` | `rn-ci.yml` | `cargo xtask ci` |
-| `tests` | `rn-tests.yml` | `python3 utils/rust-native/gen.py --check`, `cargo xtask lit --check`, `cargo xtask fuzz all` |
+| `tests` | `rn-tests.yml` | `python3 utils/rust-native/gen.py --check`, `cargo xtask lit --check`, `cargo xtask fuzz` |
 <!-- END GENERATED: required-checks -->
 after
 """)

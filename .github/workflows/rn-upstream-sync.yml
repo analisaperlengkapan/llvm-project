@@ -199,7 +199,7 @@ jobs:
           # No base input: the perf guard compares with the merge base with
           # rust-native, which is what this pull request changes.
           gh workflow run rn-oracle-gates.yml --ref "$SYNC_BRANCH"
-          gh workflow run rn-fuzz.yml --ref "$SYNC_BRANCH" -f seconds=120
+          gh workflow run rn-fuzz.yml --ref "$SYNC_BRANCH" -f seconds=300
           {
             cat "$SUMMARY"
             for log in lit sweep; do
@@ -237,7 +237,7 @@ jobs:
           # started from, is the base for the perf guard.
           gh workflow run rn-ci.yml --ref "$SYNC_BRANCH"
           gh workflow run rn-oracle-gates.yml --ref "$SYNC_BRANCH" -f base="$BEFORE"
-          gh workflow run rn-fuzz.yml --ref "$SYNC_BRANCH" -f seconds=120
+          gh workflow run rn-fuzz.yml --ref "$SYNC_BRANCH" -f seconds=300
           # Only a fallback for when this job stops waiting: wait-for-merge.sh
           # merges as soon as the checks pass. Without the ruleset nothing is
           # pending, and gh merges at once.
@@ -298,4 +298,4 @@ jobs:
             --title "rust-native: merge upstream ${UPSTREAM:0:12} (needs triage)" --body-file "$SUMMARY"
           gh workflow run rn-ci.yml --ref "$SYNC_BRANCH"
           gh workflow run rn-oracle-gates.yml --ref "$SYNC_BRANCH"
-          gh workflow run rn-fuzz.yml --ref "$SYNC_BRANCH" -f seconds=120
+          gh workflow run rn-fuzz.yml --ref "$SYNC_BRANCH" -f seconds=300

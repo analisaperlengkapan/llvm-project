@@ -142,9 +142,10 @@ Details:
   it (`oom/timeout/crash: A/B/C`), and xtask fails a campaign whose last
   count is not zero, whether or not an input was saved.
 
-`rn-fuzz.yml` runs every target:
-- daily for 15 minutes each, with the corpus cached across runs;
-- for 2 minutes each on every pull request.
+`rn-fuzz.yml` runs every target in a job of its own, side by side, with its
+corpus cached across runs:
+- daily for 15 minutes each;
+- for 5 minutes each on every pull request, the daily sync's included.
 
 A finding in any target fails the run, and the ruleset requires the run
 before a merge. Every run uploads its findings. Fuzzing starts from random
@@ -203,7 +204,7 @@ What a pull request has to pass before a merge, and the gates each check runs.
 | --- | --- | --- |
 | `gate` | `rn-ci.yml` | `cargo xtask ci` |
 | `oracle-gates` | `rn-oracle-gates.yml` | `python3 utils/rust-native/audit_tree.py`, `python3 utils/rust-native/gen_intrinsics.py --check`, `cargo xtask diff`, `cargo xtask lit --check`, `cargo xtask sweep --check`, `python3 utils/rust-native/check_rustc_wrapper.py`, `cargo xtask perf-guard`, `cargo xtask scale --check` |
-| `fuzz` | `rn-fuzz.yml` | `cargo xtask fuzz all` |
+| `fuzz` | `rn-fuzz.yml` | `cargo xtask fuzz` |
 <!-- END GENERATED: required-checks -->
 
 `gate` always runs in full. The other two skip their gates for a pull request
