@@ -9,6 +9,7 @@ what the files in docs/rust-native/status say about each:
 
   met           the evidence shows that the condition holds
   open          the evidence shows that it does not
+  enforced      a required check enforces it, but no result is recorded here
   not measured  no file has evidence that counts
 
 There is no score. The conditions have no common unit, and weights for them
@@ -16,7 +17,8 @@ would be an opinion with a decimal point (rule R4). For the same reason a
 directory that exists is not evidence that what belongs into it is done.
 
 The report depends on files of the repository only: the status files, the port
-map and the roadmap, not the code.
+map, the roadmap, and the workflow and ruleset that define the required
+differential check, not the code.
 
   rn_progress.py [--update | --check]
 
@@ -48,7 +50,7 @@ REPORT = f"{DOCS}/status/progress.md"
 # EVIDENCE for each condition of its exit gate.
 OPEN_MILESTONE = "M1"
 
-MET, OPEN, NOT_MEASURED = "met", "open", "not measured"
+MET, OPEN, ENFORCED, NOT_MEASURED = "met", "open", "enforced", "not measured"
 NOT_RUN = {"UNSUPPORTED", "SKIPPED", "EXCLUDED"}
 # The states of rn_sweep.py, for a reader who does not know them.
 SWEEP_STATES = {
@@ -80,6 +82,8 @@ def find(pattern: str, text: str, path: str) -> re.Match:
 
 def share(part: int, whole: int) -> str:
     """A percentage that is 100.0% only for all of them."""
+    if part > whole:
+        raise ProgressError(f"count {part} is larger than its total {whole}")
     percent = 100 * part / whole if whole else 0.0
     return f"{percent if part == whole else min(percent, 99.9):.1f}%"
 
@@ -115,7 +119,10 @@ def lit_suites(ledger: dict) -> dict[str, Counter]:
         if test["rust"]:
             code = test["code"]
             kind = "pass" if code in PASSING else "not run" if code in NOT_RUN else "fail"
-            suites[next(suite for suite in suites if name.startswith(f"{suite}/"))][kind] += 1
+            suite = next((suite for suite in suites if name.startswith(f"{suite}/")), None)
+            if suite is None:
+                raise ProgressError(f"lit-ledger.json has a test outside its suites: {name}")
+            suites[suite][kind] += 1
     return suites
 
 
@@ -127,9 +134,16 @@ def lit(root: Path, condition: str) -> tuple[str, str]:
                 f"{total['not run']:,} did not run (`lit-ledger.json`)")
     if missing:
         evidence += f"; no test of {', '.join(missing)}"
-    if total["fail"]:
+    if total["fail"] or total["not run"]:
         return OPEN, evidence
-    return (NOT_MEASURED if total["not run"] or missing else MET), evidence
+    if missing or not total["pass"]:
+        return NOT_MEASURED, evidence
+    return MET, evidence
+
+
+def workflow_jobs(workflow: str) -> dict[str, str]:
+    """The body of each job in a workflow, by job name."""
+    return dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", workflow, re.MULTILINE | re.DOTALL))
 
 
 def differential(root: Path, _condition: str) -> tuple[str, str]:
@@ -138,10 +152,19 @@ def differential(root: Path, _condition: str) -> tuple[str, str]:
     required = {check["context"] for rule in ruleset["rules"]
                 if rule["type"] == "required_status_checks"
                 for check in rule["parameters"]["required_status_checks"]}
-    if "oracle-gates" in required and re.search(r"^ +run: cargo xtask diff$", workflow, re.MULTILINE):
-        return MET, ("the required check `oracle-gates` runs `cargo xtask diff`, which fails on a difference in "
-                     "any case of the corpus that C++ can read")
-    return NOT_MEASURED, "no required check runs `cargo xtask diff`"
+    jobs = workflow_jobs(workflow)
+    diff_jobs = {name for name, body in jobs.items()
+                 if re.search(r"^ +run: cargo xtask diff$", body, re.MULTILINE)}
+    gate = jobs.get("oracle-gates", "")
+    needs = re.search(r"^    needs: (?:\[(.*?)\]|(\S+))\s*$", gate, re.MULTILINE)
+    dependencies = set()
+    if needs:
+        names = needs.group(1).split(",") if needs.group(1) else [needs.group(2)]
+        dependencies = {name.strip() for name in names}
+    if "oracle-gates" in required and ("oracle-gates" in diff_jobs or dependencies & diff_jobs):
+        return ENFORCED, ("the required check `oracle-gates` depends on a job that runs "
+                          "`cargo xtask diff`; no file records the result for this tree")
+    return NOT_MEASURED, "no required check depends on a job that runs `cargo xtask diff`"
 
 
 def fuzzing(_root: Path, _condition: str) -> tuple[str, str]:
@@ -165,6 +188,32 @@ def performance(root: Path, _condition: str) -> tuple[str, str]:
     if any(verdict == "FAIL" for _, verdict in verdicts):
         return OPEN, evidence
     return (MET if verdicts and passed == len(verdicts) else NOT_MEASURED), evidence
+
+
+def stale_performance(root: Path) -> list[str]:
+    """The last schema-1 benchmark, for context only: it is not gate evidence."""
+    baseline = json.loads(read(root, f"{DOCS}/status/perf-baseline.json"))
+    if baseline["schema"] != 1:
+        return []
+    rows = [
+        f"| {task} | {result['speedup_wall']:.2f}x | "
+        f"{'pass' if result['speedup_wall'] >= 2.0 else 'fail'} | "
+        f"{result['rss_ratio_rust_over_cpp']:.2f}x | "
+        f"{'pass' if result['rss_ratio_rust_over_cpp'] <= 0.5 else 'fail'} |"
+        for task, result in baseline["results"].items()
+    ]
+    return [
+        "## Last recorded performance (stale)",
+        "",
+        f"`perf-baseline.json` is schema 1, from Rust `{baseline['rust_native_head'][:12]}` and upstream "
+        f"`{baseline['upstream_base'][:12]}`.",
+        "It is not current evidence for the gate; the numbers are shown for context.",
+        "",
+        "| Tool | Speedup | Wall gate (≥2.0x) | RSS ratio | RSS gate (≤0.5x) |",
+        "| --- | ---: | --- | ---: | --- |",
+        *rows,
+        "",
+    ]
 
 
 # What each condition starts with, and the evidence for it.
@@ -210,8 +259,8 @@ def upstream_backlog(root: Path) -> list[str]:
     # One commit can concern several components.
     commits = set(re.findall(r"^\| `([0-9a-f]+)` \|", text, re.MULTILINE))
     upstream = find(r"^Generated by .* = `([0-9a-f]+)`\.$", text, path)[1]
-    lines = [f"{len(commits):,} commits up to `{upstream[:12]}` touch a ported component and wait for a review",
-             "(`upstream-backlog.md`)."]
+    lines = [f"{len(commits):,} commits up to `{upstream[:12]}` touch a ported component after its",
+             "`synced_upstream` (`upstream-backlog.md`)."]
     unknown = re.findall(r"^- `([\w-]+)`: `[0-9a-f]+`$", text, re.MULTILINE)
     if unknown:
         lines += ["", f"**Not counted**, since the history was missing: {', '.join(unknown)}."]
@@ -223,6 +272,9 @@ def report(root: Path) -> str:
     names = milestones(roadmap)
     judged = judge(root, roadmap)
     states = Counter(state for _, state, _ in judged)
+    components = Counter((component["milestone"], component["status"])
+                         for component in tomllib.loads(read(root, f"{DOCS}/port-map.toml"))["component"])
+    started = {milestone for (milestone, status) in components if status in ("partial", "parity")}
     ledger = lit_ledger(root)
     suites = lit_suites(ledger)
     sweep_upstream, files, unanswered, sweep = ir_sweep(root)
@@ -230,12 +282,52 @@ def report(root: Path) -> str:
         "# Progress",
         "",
         "Generated by `cargo xtask progress --update` (utils/rust-native/rn_progress.py)",
-        "from the other files in this directory, the port map and the roadmap.",
+        "from the status files in this directory, the port map, the roadmap and the",
+        "required-check configuration.",
         "",
         f"Open milestone: **{OPEN_MILESTONE}, {names[OPEN_MILESTONE]}**. Of the {len(judged)} conditions of its",
-        f"exit gate, {states[MET]} met, {states[OPEN]} open, {states[NOT_MEASURED]} not measured.",
+        f"exit gate, {states[MET]} met, {states[OPEN]} open, {states[ENFORCED]} enforced, "
+        f"{states[NOT_MEASURED]} not measured.",
         "",
         f"Upstream commit of the lit ledger: `{ledger['upstream_base'][:12]}`, of the IR sweep: `{sweep_upstream}`.",
+        "",
+        "States:",
+        "",
+        "- **met**: the evidence shows the condition holds;",
+        "- **open**: the evidence shows that it does not;",
+        "- **enforced**: a required check enforces it, but no result is recorded here;",
+        "- **not measured**: no file has evidence.",
+        "",
+        "## Milestones",
+        "",
+        "Statuses follow the roadmap's sequential rule; there is no score.",
+        "",
+        "| M | Milestone | Status | Basis |",
+        "| --- | --- | --- | --- |",
+    ]
+    open_index = list(names).index(OPEN_MILESTONE)
+    for index, (milestone, name) in enumerate(names.items()):
+        if index < open_index:
+            status = "done (recorded)"
+            basis = "before the open milestone; not re-audited here"
+        elif index == open_index:
+            status = "open"
+            basis = (f"{len(judged)} exit-gate conditions: {states[MET]} met, "
+                     f"{states[OPEN]} open, {states[ENFORCED]} enforced, "
+                     f"{states[NOT_MEASURED]} not measured")
+        elif milestone in started:
+            status = "started (not gated)"
+            basis = f"after {OPEN_MILESTONE}; port-map has partial or parity components; gate not evaluated here"
+        else:
+            status = "not started"
+            basis = f"after {OPEN_MILESTONE}; do not start before the previous exit gate passes"
+        out.append(f"| {milestone} | {name} | {status} | {basis} |")
+    out += [
+        "",
+        "The sequential rule is the roadmap default; a later milestone with partial components is marked",
+        "started, but its gate is not evaluated until it becomes the open milestone.",
+        "",
+        "## Open milestone exit gate",
         "",
         "| Condition ([ROADMAP.md](../ROADMAP.md)) | State | Evidence |",
         "| --- | --- | --- |",
@@ -261,6 +353,7 @@ def report(root: Path) -> str:
         "| --- | ---: | --- |",
         *(f"| {state} | {sweep[state]:,} | {meaning} |" for state, meaning in SWEEP_STATES.items()),
         "",
+        *stale_performance(root),
         "## Components",
         "",
         "Their number by milestone and status, from [port-map.toml](../port-map.toml).",
@@ -268,8 +361,6 @@ def report(root: Path) -> str:
         "| Milestone | Planned | Partial | Parity |",
         "| --- | ---: | ---: | ---: |",
     ]
-    components = Counter((component["milestone"], component["status"])
-                         for component in tomllib.loads(read(root, f"{DOCS}/port-map.toml"))["component"])
     for milestone, name in names.items():
         counts = [components.pop((milestone, status), 0) for status in ("planned", "partial", "parity")]
         if any(counts):

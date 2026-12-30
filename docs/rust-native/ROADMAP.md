@@ -25,8 +25,8 @@ Rules for all milestones:
 - Performance gates refer to ADR-0007. Correctness gates refer to TESTING.md.
 - Effort figures assume one developer working with agents. They are orders of
   magnitude to plan with, not dates.
-- `status/progress.md` (generated) says which conditions of the open
-  milestone's exit gate hold.
+- `status/progress.md` (generated) says which milestones are done, open or
+  not started, and which conditions of the open milestone's exit gate hold.
 
 ## Overview
 

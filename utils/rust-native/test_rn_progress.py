@@ -46,6 +46,17 @@ ROADMAP = """\
 """
 RULESET = {"rules": [{"type": "deletion"}, {"type": "required_status_checks", "parameters": {
     "required_status_checks": [{"context": "gate"}, {"context": "oracle-gates"}]}}]}
+WORKFLOW = """\
+jobs:
+  correctness:
+    steps:
+      - name: Diff
+        run: cargo xtask diff
+  oracle-gates:
+    needs: [correctness]
+    steps:
+      - run: echo
+"""
 SWEEP = """\
 # upstream 0123456789ab
 # 2000 files, and 3 on which C++ gives no answer
@@ -112,7 +123,7 @@ class ProgressTest(unittest.TestCase):
         self.write("docs/rust-native/status/ir-sweep.txt", SWEEP)
         self.write("docs/rust-native/status/upstream-backlog.md", BACKLOG)
         self.write("utils/rust-native/rulesets/rust-native.json", json.dumps(RULESET))
-        self.write(".github/workflows/rn-oracle-gates.yml", "      - name: Diff\n        run: cargo xtask diff\n")
+        self.write(".github/workflows/rn-oracle-gates.yml", WORKFLOW)
         self.lit(PASS=1)
         self.bench(benchmark(side(FAST)))
 
@@ -151,9 +162,9 @@ class ProgressTest(unittest.TestCase):
                 ({"PASS": 2, "FAIL": 1}, progress.OPEN),
                 ({"PASS": 2, "TIMEOUT": 1}, progress.OPEN),
                 ({"PASS": 2, "XPASS": 1}, progress.OPEN),
-                ({"PASS": 2, "UNSUPPORTED": 1}, progress.NOT_MEASURED),
-                ({"PASS": 2, "SKIPPED": 1}, progress.NOT_MEASURED),
-                ({"PASS": 2, "EXCLUDED": 1}, progress.NOT_MEASURED),
+                ({"PASS": 2, "UNSUPPORTED": 1}, progress.OPEN),
+                ({"PASS": 2, "SKIPPED": 1}, progress.OPEN),
+                ({"PASS": 2, "EXCLUDED": 1}, progress.OPEN),
                 ({"PASS": 2, "XFAIL": 1}, progress.MET),
                 ({"FAIL": 1, "UNSUPPORTED": 1}, progress.OPEN),
                 ({}, progress.NOT_MEASURED)):
@@ -173,9 +184,16 @@ class ProgressTest(unittest.TestCase):
         self.assertEqual(progress.lit(self.root, "lit `Assembler/`")[1],
                          "1,201 of 1,206 pass or are XFAIL, 2 fail, 3 did not run (`lit-ledger.json`)")
 
-    def test_differential_needs_a_required_check_that_runs_it(self):
-        self.assertEqual(progress.differential(self.root, "")[0], progress.MET)
+    def test_differential_is_enforced_without_a_recorded_result(self):
+        state, evidence = progress.differential(self.root, "")
+        self.assertEqual(state, progress.ENFORCED)
+        self.assertIn("required check", evidence)
         self.write(".github/workflows/rn-oracle-gates.yml", "        # run: cargo xtask diff\n")
+        state, evidence = progress.differential(self.root, "")
+        self.assertEqual(state, progress.NOT_MEASURED)
+        self.assertIn("no required check", evidence)
+        self.write(".github/workflows/rn-oracle-gates.yml", WORKFLOW.replace("needs: [correctness]",
+                                                                              "needs: [oracle]"))
         self.assertEqual(progress.differential(self.root, "")[0], progress.NOT_MEASURED)
         self.setUp()
         self.write("utils/rust-native/rulesets/rust-native.json", json.dumps({"rules": []}))
@@ -208,21 +226,49 @@ class ProgressTest(unittest.TestCase):
         self.assertEqual(progress.share(2000, 2000), "100.0%")
         self.assertEqual(progress.share(913, 1174), "77.8%")
         self.assertEqual(progress.share(0, 0), "0.0%")
+        with self.assertRaises(progress.ProgressError):
+            progress.share(2, 1)
 
     def test_report(self):
         self.lit(PASS=3, FAIL=1)
         text = progress.report(self.root)
-        self.assertIn("**M1, IR core parity**. Of the 4 conditions of its\nexit gate, 2 met, 1 open, 1 not measured.",
+        self.assertIn("**M1, IR core parity**. Of the 4 conditions of its\nexit gate, 1 met, 1 open, 1 enforced, "
+                      "1 not measured.", text)
+        self.assertIn("| M0 | Foundation | done (recorded) | before the open milestone; not re-audited here |", text)
+        self.assertIn("| M1 | IR core parity | open | 4 exit-gate conditions: 1 met, 1 open, 1 enforced, "
+                      "1 not measured |", text)
+        self.assertIn("| M2 | TableGen | not started | after M1; do not start before the previous exit gate passes |",
                       text)
         self.assertIn("| Assembler | 3 | 1 | 0 | 75.0% |\n| **All** | 3 | 1 | 0 | 75.0% |", text)
         self.assertIn("lit ledger: `abcdef012345`, of the IR sweep: `0123456789ab`.", text)
         self.assertIn("1,999 of 2,000 files (99.9%) give what C++ LLVM gives. C++ has\nno answer for 3 more.", text)
         self.assertIn("| text | 1 | print another text |", text)
         self.assertIn("| M1 IR core parity | 0 | 1 | 1 |\n| M2 TableGen | 1 | 0 | 0 |\n", text)
-        self.assertNotIn("Foundation", text)
         # One of the two commits concerns two components.
         self.assertIn("\n2 commits up to `fedcba987654` touch", text)
         self.assertNotIn("Not counted", text)
+
+    def test_stale_performance_is_shown_with_a_warning(self):
+        self.write("docs/rust-native/status/perf-baseline.json", json.dumps({
+            "schema": 1, "rust_native_head": "e" * 40, "upstream_base": "d" * 40,
+            "results": {"assemble": {"speedup_wall": 2.15, "rss_ratio_rust_over_cpp": 0.56}}}))
+        text = progress.report(self.root)
+        self.assertIn("## Last recorded performance (stale)", text)
+        self.assertIn("| assemble | 2.15x | pass | 0.56x | fail |", text)
+
+    def test_a_later_milestone_with_partial_components_is_started(self):
+        self.write("docs/rust-native/port-map.toml", PORT_MAP.replace(
+            'milestone = "M2"\nstatus = "planned"', 'milestone = "M2"\nstatus = "partial"'))
+        text = progress.report(self.root)
+        self.assertIn("| M2 | TableGen | started (not gated) | after M1; port-map has partial or parity "
+                      "components; gate not evaluated here |", text)
+
+    def test_a_test_outside_the_suites_is_an_error(self):
+        self.write("docs/rust-native/status/lit-ledger.json", json.dumps({
+            "suites": ["Assembler"], "upstream_base": "abcdef0123456789",
+            "tests": {"Other/x.ll": {"code": "PASS", "rust": True}}}))
+        with self.assertRaises(progress.ProgressError):
+            progress.lit(self.root, "lit `Assembler/`")
 
     def test_a_backlog_with_gaps_says_so(self):
         self.write("docs/rust-native/status/upstream-backlog.md",
