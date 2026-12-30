@@ -1650,8 +1650,9 @@ def nested_removed_constexprs(n):
 
 @shape(4000)
 def initializers_and_constants_blocks(n):
-    """N variables, each with an initializer in a constants block of its own: a
-    block must not look at every variable that still waits for its value."""
+    """N variables, each with an initializer in a constants block of its own, and
+    one constant that no initializer can use: a block must not look at every
+    variable that still waits for its value."""
     return rn_typed_bitcode.initializers_and_constants_blocks(n)
 
 

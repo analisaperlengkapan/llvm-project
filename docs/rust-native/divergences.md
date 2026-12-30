@@ -1080,8 +1080,8 @@ needs no test.
   `dso_local_equivalent` or `ptrauth` of a constant expression that LLVM reads as
   an instruction, or an aggregate of such a one whose elements do not fit its
   type.
-- **C++** (oracle at upstream d049f49a2665): `materializeValue` makes instructions
-  for the first one until there is no memory left. It comes to an
+- **C++** (oracle at upstream d049f49a2665): `materializeValue` puts the first one
+  on its work list again and again until there is no memory left. It comes to an
   `llvm_unreachable` for the wrappers, and to an assertion in `insertvalue` or
   `insertelement` for the aggregates.
 - **Rust:** errors: `cyclic constant reference`, `a constant expression has an
@@ -1104,6 +1104,20 @@ needs no test.
 - **Rust:** one entry for the new block in every phi.
 - **Reason:** ADR-0010 exception 2.
 - **Upstream:** not reported yet. Found while porting `materializeValue`.
+
+## D-0057: a debug record whose value needs instructions, before a phi
+
+- **Input:** bitcode, such as `rn_typed_bitcode.py OUT
+  old_constant_debug_value_and_phi`, in which a branch has a `#dbg_value` record
+  of a constant expression that LLVM reads as an instruction, and the next block
+  starts with a phi.
+- **C++** (oracle at upstream d049f49a2665): reads the records of a terminator when
+  the next block is the current one, so the instruction comes before the phi.
+  `llvm-dis` then aborts, as it verifies a module with debug info: `PHI nodes not
+  grouped at top of basic block!`.
+- **Rust:** the instruction comes after the phis.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in a review of the port.
 
 ## Closed
 

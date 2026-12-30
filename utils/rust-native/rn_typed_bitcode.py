@@ -68,16 +68,22 @@ whose `.ll` files are `llvm-dis` output from the C++ oracle):
                     phis with such constants after indirectbr, catchret and
                     cleanupret
   old_constant_names
-                    locals that have the names of the new instructions
+                    locals that have the names of the new instructions, and
+                    phis that take a name each for a block on an edge
+  old_inline_asm    calls of inline assembly in each of its old records
   old_constant_debug_value
                     #dbg_value records of such constants
   old_constant_repeated_edge
                     two phis in the target of both edges of a branch, one of
                     them with such a constant (divergence D-0056)
-  old_constant_cycle, old_constant_in_no_cfi
+  old_constant_debug_value_and_phi
+                    a #dbg_value record of such a constant on the branch to a
+                    block with a phi (divergence D-0057)
+  old_constant_cycle, old_constant_in_WRAPPER
                     a function that returns a constant which holds itself, or
-                    `no_cfi` of one that LLVM reads as an instruction
-                    (divergence D-0055)
+                    `no_cfi`, `dso_local_equivalent`, `ptrauth` or an array of
+                    another element type that holds one which LLVM reads as an
+                    instruction (divergence D-0055)
   unusable_constant_CASE
                     a function with one instruction that cannot have the
                     constant
@@ -156,6 +162,8 @@ INST_CATCHPAD, INST_CLEANUPPAD, INST_CATCHSWITCH = 50, 51, 52
 INST_OPERAND_BUNDLE, INST_DEBUG_RECORD_VALUE_SIMPLE = 55, 64
 OPERAND_BUNDLE_TAGS_BLOCK, METADATA_KIND_BLOCK, METADATA_ATTACHMENT = 21, 22, 16
 CST_BLOCKADDRESS, CST_NO_CFI, TYPE_TOKEN = 21, 29, 22
+CST_DSO_LOCAL_EQUIVALENT, CST_PTRAUTH = 27, 33
+CST_INLINEASM_OLD, CST_INLINEASM_OLD3 = 18, 28
 
 
 class Writer:
@@ -1036,10 +1044,31 @@ def old_constant_names() -> bytes:
         ("void (i32)", ["a"], 1, [
             ("x", INST_FREEZE, ["mul"]), ("y", INST_FREEZE, ["or"]), RETURN,
         ], symbols),
+        # The second phi has a block for its edge, which nothing is put into.
+        ("void ()", [], 2, [
+            (None, INST_BR, [1]),
+            ("p", INST_PHI, phi(("mul", 0))), ("q", INST_PHI, phi(("one", 0))),
+            ("r", INST_FREEZE, ["or"]), RETURN,
+        ], None),
+        ("void ()", [], 3, [
+            (None, INST_BR, [1]),
+            ("p", INST_PHI, phi(("mul", 0))), (None, INST_BR, [2]),
+            ("q", INST_PHI, phi(("one", 1))), ("r", INST_FREEZE, ["or"]), RETURN,
+        ], None),
+        # A loop: the new block is the last one that branches to the phi.
+        ("void ()", [], 2, [
+            (None, INST_BR, [1]),
+            ("p", INST_PHI, phi(("mul", 0), ("one", 1))), (None, INST_BR, [1]),
+        ], None),
     ])
 
 
-def old_constant_debug_value() -> bytes:
+def debug_value(value):
+    # [DILocation, DILocalVariable, DIExpression, value]
+    return (None, INST_DEBUG_RECORD_VALUE_SIMPLE, [13, 11, 12, value])
+
+
+def debug_values_module(blocks, instructions) -> bytes:
     def metadata(w, values):
         w.enter(METADATA_KIND_BLOCK, 3)
         w.record(6, [0, *b"dbg"])
@@ -1070,22 +1099,27 @@ def old_constant_debug_value() -> bytes:
         w.record(11, [0, 9])
         w.end()
 
-    def debug_value(value):
-        # [DILocation, DILocalVariable, DIExpression, value]
-        return (None, INST_DEBUG_RECORD_VALUE_SIMPLE, [13, 11, 12, value])
-
-    return users_module([
-        ("void ()", [], 2, [
-            ("x", INST_FREEZE, ["or"]), debug_value("mul"), debug_value("one"),
-            ("y", INST_FREEZE, ["xor"]), debug_value("vector"),
-            # The records of a terminator, read when the next block is the current one.
-            (None, INST_BR, [1]), debug_value("one"), debug_value("mul"), debug_value("one"),
-            RETURN,
-        ], subprogram),
-    ], constants=[
+    return users_module([("void ()", [], blocks, instructions, subprogram)], constants=[
         ("three", "i32", CST_INTEGER, [6]),
         ("vector", "2 x i32", CST_AGGREGATE, ["mul", "one"]),
     ], before=metadata)
+
+
+def old_constant_debug_value() -> bytes:
+    return debug_values_module(2, [
+        ("x", INST_FREEZE, ["or"]), debug_value("mul"), debug_value("one"),
+        ("y", INST_FREEZE, ["xor"]), debug_value("vector"),
+        # The records of a terminator, read when the next block is the current one.
+        (None, INST_BR, [1]), debug_value("one"), debug_value("mul"), debug_value("one"),
+        RETURN,
+    ])
+
+
+def old_constant_debug_value_and_phi() -> bytes:
+    return debug_values_module(2, [
+        (None, INST_BR, [1]), debug_value("mul"),
+        ("p", INST_PHI, phi(("one", 0))), RETURN,
+    ])
 
 
 def old_constant_repeated_edge() -> bytes:
@@ -1106,13 +1140,56 @@ def old_constant_cycle() -> bytes:
     ], returned=["cycle"])
 
 
-def old_constant_in_no_cfi() -> bytes:
+WRAPPERS = {
+    "no_cfi": ("ptr", CST_NO_CFI, ["ptr", "pointer"]),
+    "dso_local_equivalent": ("ptr", CST_DSO_LOCAL_EQUIVALENT, ["ptr", "pointer"]),
+    "ptrauth": ("ptr", CST_PTRAUTH, ["pointer", "one", "wide", "null"]),
+    "wrong_array": ("[2 x i32]", CST_AGGREGATE, ["pointer", "one"]),
+}
+
+
+def old_constant_in(wrapper) -> bytes:
     return constants_module([
         ("one", "i32", CST_INTEGER, [2]),
+        ("wide", "i64", CST_INTEGER, [2]),
+        ("null", "ptr", CST_NULL, []),
         ("mul", "i32", CST_CE_BINOP, [BINOP_MUL, "one", "one"]),
         ("pointer", "ptr", CST_CE_CAST, [CAST_INTTOPTR, "i32", "mul"]),
-        ("no_cfi", "ptr", CST_NO_CFI, ["ptr", "pointer"]),
-    ], returned=["no_cfi"])
+        ("wrapper", *WRAPPERS[wrapper]),
+    ], returned=["wrapper"])
+
+
+def old_inline_asm() -> bytes:
+    def string(text):
+        return [len(text), *text]
+
+    calls = [
+        # [flags: 1 side effect, 2 align stack, 4 Intel dialect, 8 unwind; two strings]
+        (CST_INLINEASM_OLD, 1), (CST_INLINEASM_OLD, 2), (CST_INLINEASM_OLD, 4),
+        (CST_INLINEASM_OLD2, 1), (CST_INLINEASM_OLD2, 7),
+        (CST_INLINEASM_OLD3, 1), (CST_INLINEASM_OLD3, 15),
+    ]
+
+    def body(w):
+        w.types([
+            (TYPE_VOID, []),  # 0 void
+            (TYPE_FUNCTION, [0, 0]),  # 1 void ()
+            (TYPE_POINTER, [1, 0]),  # 2 void ()*
+        ])
+        define(w, 2)
+        w.enter(CONSTANTS_BLOCK, 3)
+        w.record(CST_SETTYPE, [2])
+        for code, flags in calls:
+            w.record(code, [flags, *string(b"nop"), *string(b"")])
+        w.end()
+        w.enter(FUNCTION_BLOCK, 3)
+        w.record(INST_DECLAREBLOCKS, [1])
+        for k in range(len(calls)):
+            w.record(INST_CALL, [0, CALL_EXPLICIT_TYPE, 1, len(calls) - k])
+        w.record(INST_RET, [])
+        w.end()
+
+    return module(body)
 
 
 UNUSABLE_CONSTANTS = {
@@ -1141,15 +1218,19 @@ def unusable_constant(case) -> bytes:
 
 
 def initializers_and_constants_blocks(n) -> bytes:
-    """N variables of i32, each with an initializer in a constants block of its own."""
+    """N variables of i32, each with an initializer in a constants block of its
+    own. The first block has a `mul`, too, without which no initializer needs a
+    check."""
     def body(w):
         w.types([(TYPE_INTEGER, [32])])
         for k in range(n):
-            w.record(MODULE_GLOBALVAR, [0, 2, n + k + 1, 0, 0, 0])
+            w.record(MODULE_GLOBALVAR, [0, 2, n + k + 1 + (k > 0), 0, 0, 0])
         for k in range(n):
             w.enter(CONSTANTS_BLOCK, 3)
             w.record(CST_SETTYPE, [0])
             w.record(CST_INTEGER, [k << 1])
+            if k == 0:
+                w.record(CST_CE_BINOP, [BINOP_MUL, n, n])
             w.end()
 
     return module(body)
@@ -1319,7 +1400,12 @@ FIXTURES = {
     "old_constant_debug_value": old_constant_debug_value,
     "old_constant_repeated_edge": old_constant_repeated_edge,
     "old_constant_cycle": old_constant_cycle,
-    "old_constant_in_no_cfi": old_constant_in_no_cfi,
+    "old_constant_debug_value_and_phi": old_constant_debug_value_and_phi,
+    **{
+        f"old_constant_in_{wrapper}": (lambda wrapper=wrapper: old_constant_in(wrapper))
+        for wrapper in WRAPPERS
+    },
+    "old_inline_asm": old_inline_asm,
     **{
         f"unusable_constant_{case}": (lambda case=case: unusable_constant(case))
         for case in UNUSABLE_CONSTANTS

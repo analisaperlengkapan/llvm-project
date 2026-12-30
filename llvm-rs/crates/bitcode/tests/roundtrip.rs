@@ -5133,10 +5133,35 @@ fn a_used_constant_without_a_value_is_an_error() {
         fixture_error("typed_pointer_old_constant_cycle"),
         "cyclic constant reference"
     );
-    assert_eq!(
-        fixture_error("typed_pointer_old_constant_in_no_cfi"),
-        "a constant expression has an operand that is an instruction now"
-    );
+    let in_wrapper = "a constant expression has an operand that is an instruction now";
+    for (wrapper, expected) in [
+        ("no_cfi", in_wrapper),
+        ("dso_local_equivalent", in_wrapper),
+        ("ptrauth", in_wrapper),
+        ("wrong_array", "Incorrect element in an aggregate constant"),
+    ] {
+        let error = fixture_error(&format!("typed_pointer_old_constant_in_{wrapper}"));
+        assert_eq!(error, expected, "{wrapper}");
+    }
+}
+
+#[test]
+fn the_value_of_a_debug_record_is_computed_after_the_phis() {
+    // C++ puts it before them, and its verifier aborts: divergence D-0057.
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let bytes = fs::read(fixtures.join("typed_pointer_old_constant_debug_value_and_phi.bc"));
+    let read = read_bitcode(&bytes.expect("fixture")).expect("read");
+    verify_module(&read).expect("the phi is the first instruction");
+    let text = print_module(&read);
+    let block = "  %2 = phi i32 [ 1, %0 ]\n  %constexpr = mul i32 1, 2\n  ret void\n";
+    assert!(text.contains(block), "{text}");
+}
+
+#[test]
+fn old_inline_assembly_reads_as_in_cxx() {
+    // The three records without a function type. From `rn_typed_bitcode.py`;
+    // the `.ll` file is the C++ oracle's.
+    compare_with_cxx_output("typed_pointer_old_inline_asm");
 }
 
 #[test]
