@@ -128,6 +128,10 @@ after
                                             "`[g](h.md)`\n```\n[i](j.md)\n```\n")
         self.fails("docs/rust-native/a.md", "b.md leads nowhere")
 
+    def test_links_from_the_root_of_the_repository(self):
+        self.write("docs/rust-native/a.md", "[a](/AGENTS.md) [b](/docs/rust-native/a.md#b) [c](//x.org/y) [d](/etc/passwd)\n")
+        self.fails("docs/rust-native/a.md", "/etc/passwd leads nowhere")
+
     def test_commands_and_scripts(self):
         self.write(".claude/skills/a/SKILL.md", "`cargo xtask lit --check`, `cargo xtask help`, `cargo xtask <command>`")
         self.assertEqual(rn_docs.check(self.root), [])

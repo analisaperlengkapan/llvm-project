@@ -64,7 +64,6 @@ class Policy(unittest.TestCase):
         self.write("docs/rust-native/port-map.toml", STARTED + PLANNED)
         self.write("llvm/lib/IR/x.cpp")
         self.write("llvm-rs/crates/ir/src/a/b.rs")
-        self.write("llvm-rs/crates/ir/src/lib.rs")
         self.write("llvm-rs/Cargo.toml", WORKSPACE)
         self.write("llvm-rs/rust-toolchain.toml", '[toolchain]\nchannel = "1.100.0"\n')
         self.write("AGENTS.md", "- **R6: Stable Rust 1.100.0** for the core.\n")
@@ -95,6 +94,10 @@ class PortMap(Policy):
         # A new crate is new work, and has to say of which milestone it is.
         self.write("llvm-rs/crates/codegen/src/isel.rs")
         self.fails(policy.check_port_map, "llvm-rs/crates/codegen/src/isel.rs")
+
+    def test_a_crate_that_is_one_file(self):
+        self.write("llvm-rs/crates/codegen/src/lib.rs")
+        self.fails(policy.check_port_map, "llvm-rs/crates/codegen/src/lib.rs")
 
     def test_a_name_that_only_starts_alike_is_another(self):
         self.write("llvm-rs/crates/ir/src/ab.rs")
@@ -222,12 +225,14 @@ class Actions(Policy):
 
 
 class LiveRulesets(Policy):
-    def compare(self, live: dict | None) -> list[str]:
+    def compare(self, live: dict | None, others: tuple = ()) -> list[str]:
         self.write("utils/rust-native/rulesets/a.json", json.dumps(RULESET))
 
         def gh(*command: str) -> str:
             if "?" in command[2]:
-                return json.dumps([{"name": live["name"], "id": 7}] if live else [])
+                self.assertIn("includes_parents=false", command[2])
+                return json.dumps([*([{"name": live["name"], "id": 7}] if live else []),
+                                   *({"name": name, "id": 8} for name in others)])
             self.assertTrue(command[2].endswith("/rulesets/7"))
             return json.dumps(live)
 
@@ -263,6 +268,11 @@ class LiveRulesets(Policy):
         }.items():
             with self.subTest(name):
                 self.assertEqual(len(self.compare(live)), 2)  # And how to repair it.
+
+    def test_a_ruleset_without_a_file(self):
+        failures = self.compare(RULESET, others=("needs approval",))
+        self.assertEqual(len(failures), 2)
+        self.assertIn("'needs approval'", failures[0])
 
     def test_what_cannot_be_read_is_an_error(self):
         self.write("utils/rust-native/rulesets/a.json", json.dumps(RULESET))

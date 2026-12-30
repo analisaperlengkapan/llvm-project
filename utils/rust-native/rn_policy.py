@@ -84,9 +84,6 @@ def check_port_map(root: Path) -> list[str]:
     named = [path for component in components for path in component["rust"]]
     for path in sorted((root / "llvm-rs/crates").glob("*/src/**/*.rs")):
         file = path.relative_to(root).as_posix()
-        # The root of a crate only has its modules.
-        if path.parent.name == "src" and path.name == "lib.rs":
-            continue
         if not is_under(file, named):
             failures.append(f"R3: no component of port-map.toml has {file}")
     return failures
@@ -181,10 +178,14 @@ def check_live_rulesets(root: Path) -> list[str]:
     def api(path: str) -> list | dict:
         return json.loads(output("gh", "api", f"repos/{repository}/{path}"))
 
-    ids = {ruleset["name"]: ruleset["id"] for ruleset in api("rulesets?per_page=100")}
-    failures = []
-    for path in sorted((root / "utils/rust-native/rulesets").glob("*.json")):
-        want = json.loads(path.read_text(encoding="utf-8"))
+    # Those of an organization are not for this repository to decide.
+    ids = {ruleset["name"]: ruleset["id"] for ruleset in api("rulesets?per_page=100&includes_parents=false")}
+    files = {path: json.loads(path.read_text(encoding="utf-8"))
+             for path in sorted((root / "utils/rust-native/rulesets").glob("*.json"))}
+    # Every ruleset of a branch applies, so one more is a difference as well.
+    failures = [f"GitHub has the ruleset {name!r}, which no file has"
+                for name in sorted(ids.keys() - {want["name"] for want in files.values()})]
+    for path, want in files.items():
         if want["name"] not in ids:
             failures.append(f"{path.name}: GitHub has no such ruleset")
             continue
@@ -194,7 +195,8 @@ def check_live_rulesets(root: Path) -> list[str]:
             del want["bypass_actors"]
         failures += differences(want, live, path.name)
     if failures:
-        failures.append("an administrator applies the files with utils/rust-native/apply-rulesets.sh")
+        failures.append("an administrator applies the files with utils/rust-native/apply-rulesets.sh, "
+                        "and deletes or adds a file for a ruleset that has none")
     return failures
 
 

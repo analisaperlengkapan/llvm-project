@@ -120,7 +120,11 @@ def check_links(root: Path, texts: dict[str, str]) -> list[str]:
         prose = re.sub(r"^ *```.*?^ *```$|`[^`\n]*`", "", text, flags=re.MULTILINE | re.DOTALL)
         for target in re.findall(r"\]\(([^()\s]+)\)", prose):
             file = target.partition("#")[0]
-            if file and not re.match(r"[a-z]+:", file) and not ((root / path).parent / file).exists():
+            if not file or re.match(r"[a-z]+:|//", file):
+                continue
+            # GitHub reads a link that starts with `/` from the repository root.
+            place = root / file[1:] if file.startswith("/") else (root / path).parent / file
+            if not place.exists():
                 failures.append(f"{path}: the link {target} leads nowhere")
     return failures
 
