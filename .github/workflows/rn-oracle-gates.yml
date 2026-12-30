@@ -5,6 +5,8 @@
 # 4 vCPU, 16 GB RAM, 6 h per job). `oracle-gates`, the check that the
 # rust-native ruleset requires before a merge, passes when all of them did.
 # utils/rust-native/test_required_checks.py keeps a new job from being left out.
+# Only a pull request that changes nothing but prose skips the gates
+# (utils/rust-native/rn_changed.py).
 #
 # The oracle depends only on the upstream commit rust-native is based on, so it
 # is built once per upstream sync (45 minutes on 4 vCPU, usually by the daily
@@ -45,35 +47,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Expensive work is skipped when a change cannot affect it. The required
-  # `oracle-gates` job below treats a skipped job as passed, so a docs-only
-  # pull request still reports the check without building the oracle.
+  # Code or only prose? The required check at the end lets the gates be skipped
+  # only for prose; without an answer from this job they run.
   changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
-      oracle: ${{ steps.changed.outputs.oracle }}
+      code: ${{ steps.changes.outputs.code }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 1
-      - name: Classify the change
-        id: changed
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          if [ -z "$BASE" ] || [ "$BASE" = 0000000000000000000000000000000000000000 ]; then
-            echo "oracle=true" >> "$GITHUB_OUTPUT"
-          else
-            git fetch --quiet --no-tags --depth=1 origin "$BASE"
-            python3 utils/rust-native/rn_changed.py --base "$BASE" --github-output "$GITHUB_OUTPUT" --field oracle
-          fi
+          # The merge of the pull request, and its first parent, the base.
+          fetch-depth: 2
+          sparse-checkout: utils/rust-native
+      - name: What the pull request changes
+        id: changes
+        run: python3 utils/rust-native/rn_changed.py >> "$GITHUB_OUTPUT"
 
   # Finds the upstream commit, and builds its oracle if the cache has none, so
   # that the jobs below do not each build it.
   oracle:
     needs: changes
-    if: needs.changes.outputs.oracle == 'true'
+    if: needs.changes.outputs.code != 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     outputs:
@@ -142,7 +137,7 @@ jobs:
         uses: ./.github/actions/rn-oracle
         with:
           base: ${{ needs.oracle.outputs.base }}
-      - name: Intrinsic table is current with the oracle
+      - name: The intrinsic table is that of the oracle
         run: python3 utils/rust-native/gen_intrinsics.py --check
       - name: Differential corpus
         working-directory: llvm-rs
@@ -218,6 +213,8 @@ jobs:
 
   # The probe compares llvm-rs with itself, so it needs no oracle.
   scaling:
+    needs: changes
+    if: needs.changes.outputs.code != 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -250,9 +247,13 @@ jobs:
       - name: Every gate passed
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
+          CODE: ${{ needs.changes.outputs.code }}
         run: |
-          echo "$RESULTS"
+          echo "code=$CODE: $RESULTS"
           [ -n "$RESULTS" ]
           for result in $RESULTS; do
-            [ "$result" = success ] || [ "$result" = skipped ] || exit 1
+            case $CODE:$result in
+              *:success | false:skipped) ;;
+              *) exit 1 ;;
+            esac
           done

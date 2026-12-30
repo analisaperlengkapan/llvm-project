@@ -5,7 +5,8 @@
 """The checks that the rust-native ruleset requires cannot be passed by not
 running them: each is a job that runs on every pull request, in full, and
 fails when a step of it fails, or a job that does so for all others of its
-workflow.
+workflow. Such a one passes without them only when the pull request changes
+nothing but prose (test_rn_changed.py).
 
 Run by `cargo xtask ci`, or directly:
     python3 -m unittest discover -s utils/rust-native -p 'test_*.py'
@@ -32,14 +33,11 @@ MAY_FAIL = {
 
 # Conditions that steps of a required job may have, by job. Any other could
 # skip a gate, and the job would pass without it.
-MAY_SKIP = {
-    "oracle": {"steps.oracle.outputs.cached != 'true'"},
-    "gate": {"steps.changed.outputs.gate == 'true'",
-             "steps.changed.outputs.gate != 'true'"},
-    "fuzz": {"steps.changed.outputs.fuzz == 'true'",
-             "steps.changed.outputs.fuzz != 'true'",
-             "always() && steps.changed.outputs.fuzz == 'true'"},
-}
+MAY_SKIP = {"oracle": {"steps.oracle.outputs.cached != 'true'"}}
+
+# The one condition that a job may have, and only if a required check that
+# knows the reason waits for it.
+UNLESS_PROSE = "needs.changes.outputs.code != 'false'"
 
 
 def block(text: str, key: str, indent: int) -> str:
@@ -102,12 +100,18 @@ class RequiredChecks(unittest.TestCase):
                 condition = block(job, "if", 4).strip()
                 if self.waits(jobs, check, name):
                     self.assertEqual(condition, "${{ always() }}", name)
-                elif name == check:
-                    self.assertEqual(condition, "", name)
-                else:
-                    # Optional expensive jobs may be skipped by a classifier;
-                    # the required aggregate job still reports.
-                    self.assertIn(condition, {"", "needs.changes.outputs.oracle == 'true'"}, name)
+                elif condition:
+                    self.assertTrue(self.waits(jobs, check, check), name)
+                    self.assertEqual(condition, UNLESS_PROSE, name)
+                    # Without this the output is empty, and the job always runs.
+                    self.assertEqual(block(job, "needs", 4).strip(), "changes", name)
+
+    def test_the_job_that_can_skip_the_others_asks_rn_changed(self):
+        for check in ("oracle-gates", "fuzz"):
+            job = jobs_of(check)["changes"]
+            self.assertIn("code: ${{ steps.changes.outputs.code }}", block(job, "outputs", 4), check)
+            self.assertIn('run: python3 utils/rust-native/rn_changed.py >> "$GITHUB_OUTPUT"', job, check)
+            self.assertIn("fetch-depth: 2", job, check)
 
     @staticmethod
     def waits(jobs: dict[str, str], check: str, name: str) -> bool:
@@ -116,25 +120,33 @@ class RequiredChecks(unittest.TestCase):
 
     def test_one_that_stands_for_other_jobs_needs_all_of_them_to_pass(self):
         standing = [check for check in required_checks() if len(jobs_of(check)) > 1]
-        self.assertEqual(standing, ["oracle-gates"])
+        self.assertEqual(standing, ["oracle-gates", "fuzz"])
         for check in standing:
             jobs = jobs_of(check)
             needs = re.findall(r"[\w-]+", block(jobs[check], "needs", 4))
             self.assertEqual(sorted([*needs, check]), sorted(jobs))
             self.assertIn("RESULTS: ${{ join(needs.*.result, ' ') }}", jobs[check])
+            self.assertIn("CODE: ${{ needs.changes.outputs.code }}", jobs[check])
             script = textwrap.dedent(jobs[check].split("run: |\n", 1)[1])
-            for results, passes in [
-                ("success success", True),
-                ("success", True),
-                ("", False),
-                ("failure success", False),
-                ("success skipped", True),
-                ("skipped skipped", True),
-                ("cancelled success", False),
+            for code, results, passes in [
+                ("true", "success success", True),
+                ("true", "success", True),
+                ("true", "", False),
+                ("true", "failure success", False),
+                ("true", "success skipped", False),
+                ("true", "cancelled success", False),
+                ("false", "success skipped", True),
+                ("false", "success failure", False),
+                ("false", "success cancelled", False),
+                ("false", "", False),
+                # No answer is not the answer that only prose changed.
+                ("", "success skipped", False),
+                ("", "failure skipped", False),
+                ("", "success success", True),
             ]:
-                run = subprocess.run(["bash", "-e", "-c", script], env={"RESULTS": results},
+                run = subprocess.run(["bash", "-e", "-c", script], env={"RESULTS": results, "CODE": code},
                                      stdout=subprocess.DEVNULL)
-                self.assertEqual(run.returncode == 0, passes, results)
+                self.assertEqual(run.returncode == 0, passes, (check, code, results))
 
     def test_a_failing_step_fails_them(self):
         for check in required_checks():
@@ -170,12 +182,12 @@ class RequiredChecks(unittest.TestCase):
             self.assertIn("group: ${{ github.workflow }}-${{ github.ref }}", concurrency, check)
             self.assertIn("cancel-in-progress: true", concurrency, check)
 
-    def test_a_resumed_sync_branch_merges_the_current_rust_native_tip(self):
-        sync = (WORKFLOWS / "rn-upstream-sync.yml").read_text()
-        upstream = "ci-fetch-base.sh https://github.com/llvm/llvm-project.git main"
-        self.assertLess(sync.index(upstream), sync.index("git merge --no-edit --no-ff refs/remotes/origin/rust-native"))
-        self.assertIn("ci-fetch-base.sh origin rust-native refs/remotes/origin/rust-native", sync)
-        self.assertIn("git merge --no-edit --no-ff refs/remotes/origin/rust-native", sync)
+    def test_the_sync_makes_the_table_that_oracle_gates_wants(self):
+        self.assertIn("run: python3 utils/rust-native/gen_intrinsics.py --check\n", jobs_of("oracle-gates")["correctness"])
+        steps = (WORKFLOWS / "rn-upstream-sync.yml").read_text()
+        order = ["uses: ./.github/actions/rn-oracle", "python3 utils/rust-native/gen_intrinsics.py\n",
+                 "cargo xtask lit --check"]
+        self.assertEqual(sorted(order, key=steps.index), order)
 
     def test_the_sync_starts_and_awaits_them(self):
         # GITHUB_TOKEN's pushes start no workflow, so the sync starts each.

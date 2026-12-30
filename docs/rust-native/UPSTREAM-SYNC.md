@@ -21,7 +21,6 @@ cargo xtask sweep --check --synced            # nothing may crash llvm-rs
 cargo xtask lit --update && cargo xtask sweep --update   # CI wants the ledgers of this commit
 cargo xtask diff
 cargo xtask upstream-delta --write            # status/upstream-backlog.md
-cargo xtask docs --update                     # status/README.md, scope.md, indexes, gate matrix
 python3 ../utils/rust-native/gen_intrinsics.py  # intrinsic names, types, attributes
 ```
 
@@ -69,8 +68,8 @@ M1.
 `gen_intrinsics.py` writes `crates/ir/src/intrinsic_attrs.rs` with the new
 oracle's `llvm-min-tblgen`. Until it runs, an intrinsic that upstream added is
 unknown to the port, and one whose types changed is checked against the old
-types; `--check` tells whether the table is current. The daily job does not
-run it.
+types. The daily job runs it before the lit ledger, and `oracle-gates` fails
+when the table is not that of the oracle (`--check`).
 
 ## Shallow clones
 
@@ -123,9 +122,11 @@ On a free 4-vCPU runner, on 2026-12-08:
   2. Build the oracle for the new upstream commit, about 45 minutes on the
      free runner. It goes to the Actions cache, so the CI after the merge
      restores it.
-  3. Run the lit ledger ratchet.
-  4. Commit the regenerated files in `status/`.
-  5. Push the branch `rn/upstream-sync` and open a pull request with the
+  3. Regenerate the intrinsic table (`gen_intrinsics.py`) and commit it if it
+     changed.
+  4. Run the lit ledger ratchet.
+  5. Commit the regenerated files in `status/`.
+  6. Push the branch `rn/upstream-sync` and open a pull request with the
      results.
 
   If the ratchet passed, the job starts `rn-ci` and `rn-oracle-gates` on the
@@ -179,8 +180,16 @@ On a free 4-vCPU runner, on 2026-12-08:
   auto-merge".
 
   - `rust-native` accepts changes only through a pull request, once the
-    required checks `gate` (rn-ci) and `oracle-gates` (rn-oracle-gates)
-    pass on its head and its review threads are resolved. Force pushes and
+    required checks `gate` (rn-ci), `oracle-gates` (rn-oracle-gates) and
+    `fuzz` (rn-fuzz)
+    pass on its head and its review threads are resolved. The head must
+    contain the tip of `rust-native` ("Require branches to be up to date"):
+    two pull requests that pass one by one can fail together, and the
+    ledgers and `status/progress.md` can merge into numbers that no run
+    gave. If `rust-native` moved, use "Update branch"; the checks run
+    again. The sync job does not do that for its own pull request: a push
+    with `GITHUB_TOKEN` may not bring in a change of a workflow. Then the
+    pull request stays open for a human. Force pushes and
     deletion are refused. Only merge commits are allowed: squashing or
     rebasing a sync pull request would drop the upstream history that the
     next merge needs as its merge base. No approval is required, because
@@ -197,12 +206,15 @@ On a free 4-vCPU runner, on 2026-12-08:
   - `main` refuses force pushes and deletion. Fast-forwards still work, so
     "Sync fork" and the sync job keep the mirror current.
 
+  `rn-ruleset-audit` compares the files with the live rulesets every week and
+  fails when they differ, or when it cannot read them.
+
   Checks count only when GitHub Actions reports them. A commit status with
   the same name from another source does not satisfy the ruleset. The
-  required checks are job names. `oracle-gates` is the last job of its
-  workflow and passes when all the others did, so a new job there needs no
-  change to the ruleset. A pull request that renames the `gate` or
-  `oracle-gates` job also updates `rulesets/rust-native.json`, and the
+  required checks are job names. `oracle-gates` and `fuzz` are the last jobs
+  of their workflows and pass when all the others did, so a new job there
+  needs no change to the ruleset. A pull request that renames one of the
+  three jobs also updates `rulesets/rust-native.json`, and the
   script runs again when it merges. Otherwise every pull request waits for
   a check that never comes.
 - **Shallow CI clones.** Workflows fetch with `ci-fetch-base.sh`, which

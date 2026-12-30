@@ -1,5 +1,6 @@
 # Fast gate for every pull request and every push to rust-native (rule R2):
-# tree audit (R1), fmt, clippy -D warnings, tests, determinism.
+# tree audit (R1), fmt, clippy -D warnings, tests, determinism, documents,
+# policy (R3, R5, R6, R8).
 # Gates that need the C++ oracle run in rn-oracle-gates.yml.
 name: rn-ci
 
@@ -26,19 +27,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
-      - name: Classify the change
-        id: changed
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          if [ -z "$BASE" ] || [ "$BASE" = 0000000000000000000000000000000000000000 ]; then
-            echo "gate=true" >> "$GITHUB_OUTPUT"
-          else
-            git fetch --quiet --no-tags --depth=1 origin "$BASE"
-            python3 utils/rust-native/rn_changed.py --base "$BASE" --github-output "$GITHUB_OUTPUT" --field gate
-          fi
-      - name: Repository-wide branch report is current
-        run: python3 utils/rust-native/rn_branch.py --check
       - name: Fetch history back to the upstream merge base
         run: |
           # audit_tree.py compares oracle paths with `git merge-base HEAD main`.
@@ -48,34 +36,14 @@ jobs:
           # test_differential.py compares the corpus with rust-native.
           git fetch --quiet --no-tags origin +refs/heads/rust-native:refs/remotes/origin/rust-native
       - name: Install the pinned toolchain
-        if: steps.changed.outputs.gate == 'true'
         working-directory: llvm-rs
         run: rustup show active-toolchain || rustup toolchain install
-      - name: Sync dry run for prune, oracle or port-map changes
-        env:
-          RN_SYNC_ANY_BRANCH: "1"
-        run: |
-          if git diff --quiet origin/rust-native...HEAD -- \
-              utils/rust-native/prune-list.txt utils/rust-native/oracle-paths.txt docs/rust-native/port-map.toml; then
-            echo "No prune/oracle/port-map change; sync dry run skipped."
-          else
-            bash utils/rust-native/sync-upstream.sh --dry-run
-          fi
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: steps.changed.outputs.gate == 'true'
         with:
           path: |
             ~/.cargo/registry
             build/llvm-rs-target
           key: rn-ci-${{ hashFiles('llvm-rs/Cargo.lock', 'llvm-rs/rust-toolchain.toml') }}
       - name: cargo xtask ci
-        if: steps.changed.outputs.gate == 'true'
         working-directory: llvm-rs
-        env:
-          # origin/rust-native is fetched above; this is the PR base for scope
-          # and commit-subject checks.
-          RN_BASE: origin/rust-native
         run: cargo xtask ci
-      - name: Nothing for the fast gate
-        if: steps.changed.outputs.gate != 'true'
-        run: echo "No Rust, tooling, docs or workflow change; the required gate check passes without running cargo xtask ci."

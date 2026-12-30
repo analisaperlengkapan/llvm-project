@@ -4,9 +4,10 @@
 # are uploaded as the `fuzz-findings` artifact. The corpus grows across runs
 # through the cache.
 #
-# The rust-native ruleset requires this job before a merge, so it runs on
+# The rust-native ruleset requires the job `fuzz` before a merge, so it runs on
 # every pull request: a check that a path filter skips never reports, and the
-# pull request could not merge.
+# pull request could not merge. It passes when the targets did, or when the pull
+# request changes nothing but prose (utils/rust-native/rn_changed.py).
 name: rn-fuzz
 
 permissions:
@@ -29,7 +30,26 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  fuzz:
+  # Code or only prose? The required check at the end lets the gates be skipped
+  # only for prose; without an answer from this job they run.
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The merge of the pull request, and its first parent, the base.
+          fetch-depth: 2
+          sparse-checkout: utils/rust-native
+      - name: What the pull request changes
+        id: changes
+        run: python3 utils/rust-native/rn_changed.py >> "$GITHUB_OUTPUT"
+
+  targets:
+    needs: changes
+    if: needs.changes.outputs.code != 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -39,24 +59,11 @@ jobs:
           # The seeds come from these llvm/test directories (cargo xtask fuzz).
           sparse-checkout: |
             llvm-rs
-            utils/rust-native
             llvm/test/Assembler
             llvm/test/Bitcode
             llvm/test/Verifier
             llvm/test/Feature
-      - name: Classify the change
-        id: changed
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          if [ -z "$BASE" ] || [ "$BASE" = 0000000000000000000000000000000000000000 ]; then
-            echo "fuzz=true" >> "$GITHUB_OUTPUT"
-          else
-            git fetch --quiet --no-tags --depth=1 origin "$BASE"
-            python3 utils/rust-native/rn_changed.py --base "$BASE" --github-output "$GITHUB_OUTPUT" --field fuzz
-          fi
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: steps.changed.outputs.fuzz == 'true'
         with:
           path: |
             ~/.cargo/bin/cargo-fuzz
@@ -65,30 +72,46 @@ jobs:
             build/llvm-rs-target
           key: rn-fuzz-${{ hashFiles('llvm-rs/Cargo.lock', 'llvm-rs/rust-toolchain.toml', 'llvm-rs/fuzz/Cargo.lock', 'llvm-rs/fuzz/rust-toolchain.toml') }}
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: steps.changed.outputs.fuzz == 'true'
         with:
           path: build/fuzz/corpus
           key: rn-fuzz-corpus-${{ github.run_id }}
           restore-keys: rn-fuzz-corpus-
       - name: Install the toolchains and cargo-fuzz
-        if: steps.changed.outputs.fuzz == 'true'
         run: |
           (cd llvm-rs && rustup show active-toolchain || rustup toolchain install)
           (cd llvm-rs/fuzz && rustup show active-toolchain || rustup toolchain install)
           command -v cargo-fuzz || cargo install cargo-fuzz --locked --version 0.13.2
       - name: Fuzz every target
-        if: steps.changed.outputs.fuzz == 'true'
         working-directory: llvm-rs
         env:
           SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && '120' || inputs.seconds || '900' }}
         run: cargo xtask fuzz all --seconds "$SECONDS_PER_TARGET" --jobs "$(nproc)" --keep-going
       - name: Upload the inputs that failed
-        if: always() && steps.changed.outputs.fuzz == 'true'
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-findings
           path: build/fuzz/artifacts
           if-no-files-found: ignore
-      - name: Nothing to fuzz
-        if: steps.changed.outputs.fuzz != 'true'
-        run: echo "No fuzz-relevant change; the required fuzz check passes without running."
+
+  # The required check. GitHub takes a skipped job for a passed one, so this
+  # one runs whatever became of the others, also when the run is cancelled.
+  fuzz:
+    needs: [changes, targets]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Every gate passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+          CODE: ${{ needs.changes.outputs.code }}
+        run: |
+          echo "code=$CODE: $RESULTS"
+          [ -n "$RESULTS" ]
+          for result in $RESULTS; do
+            case $CODE:$result in
+              *:success | false:skipped) ;;
+              *) exit 1 ;;
+            esac
+          done
