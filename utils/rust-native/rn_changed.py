@@ -26,11 +26,15 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ROOT_DOCUMENTS = {"AGENTS.md", "CLAUDE.md", "README.md"}
+# Generated status that no --check validates. A change to it is code, so it
+# cannot skip the gates by being Markdown.
+GENERATED_PROSE = {"docs/rust-native/status/upstream-backlog.md"}
 
 
 def is_prose(path: str) -> bool:
     """Only Markdown: docs/rust-native also has the ledgers and the port map."""
-    return path in ROOT_DOCUMENTS or path.endswith(".md") and path.startswith(("docs/rust-native/", ".claude/"))
+    return (path in ROOT_DOCUMENTS or path.endswith(".md") and path.startswith(("docs/rust-native/", ".claude/"))) \
+        and path not in GENERATED_PROSE
 
 
 def changed_paths(root: Path) -> list[str]:

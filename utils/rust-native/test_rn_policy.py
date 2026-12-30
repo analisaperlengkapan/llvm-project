@@ -334,6 +334,64 @@ class Actions(Policy):
                 self.write(".github/workflows/a.yaml", workflow)
                 self.assertEqual(policy.check_actions(self.root), [])
 
+    def test_anchor_and_explicit_key_in_a_step_are_actions(self):
+        for step in ("      - &a uses: actions/checkout@v4\n",
+                     "      - ? uses\n        : actions/checkout@v4\n"):
+            with self.subTest(step):
+                self.write(".github/workflows/a.yaml", "jobs:\n  t:\n    steps:\n" + step)
+                self.fails(policy.check_actions, "not pinned to a full commit hash")
+
+    def test_anchor_and_explicit_key_on_a_job_are_reusable_workflows(self):
+        for line in ("    &a uses: org/repo/.github/workflows/x.yml@v1\n",
+                     "    ? uses\n    : org/repo/.github/workflows/x.yml@v1\n"):
+            with self.subTest(line):
+                self.write(".github/workflows/a.yaml", "jobs:\n  call:\n" + line)
+                self.fails(policy.check_actions, "not a reusable workflow")
+
+    def test_anchor_on_a_local_action_is_checked(self):
+        self.write(".github/workflows/a.yaml",
+                   "jobs:\n  t:\n    steps:\n      - &b uses: ./.github/actions/gone\n")
+        self.fails(policy.check_actions, "there is no action ./.github/actions/gone")
+
+    def test_uses_outside_a_step_or_job_is_not_an_action(self):
+        for body in (
+            "    strategy:\n      matrix:\n        uses: [actions/checkout@v4]\n",
+            "    steps:\n      - uses: ./.github/actions/a\n        with:\n          uses: hello\n",
+            "    env:\n      uses: hello\n    steps:\n      - run: echo hi\n",
+            "    outputs:\n      uses: x\n    steps:\n      - run: echo hi\n",
+            "    steps:\n      - run: |\n          uses: ./.github/actions/gone\n",
+            "    steps:\n      - run: >\n          echo hi\n          uses: ./.github/actions/gone\n",
+        ):
+            with self.subTest(body):
+                self.write(".github/actions/a/action.yml")
+                self.write(".github/workflows/a.yaml", "jobs:\n  t:\n" + body)
+                self.assertEqual(policy.check_actions(self.root), [])
+
+    def test_flow_uses_in_with_is_not_an_action(self):
+        self.write(".github/actions/a/action.yml")
+        self.write(".github/workflows/a.yaml",
+                   "jobs:\n  t:\n    steps:\n      - uses: ./.github/actions/a\n"
+                   "        with: { uses: hello }\n")
+        self.assertEqual(policy.check_actions(self.root), [])
+
+    def test_pin_grammar_is_type_aware(self):
+        for action, ok in (
+            (f"actions/checkout@{HASH}", True),
+            (f"actions/checkout@sha256:{'a' * 64}", False),
+            (f"docker://alpine@{HASH}", False),
+            (f"docker://alpine@sha256:{'b' * 64}", True),
+        ):
+            with self.subTest(action):
+                self.write(".github/workflows/a.yaml",
+                           f"jobs:\n  t:\n    steps:\n      - uses: {action}\n")
+                self.assertEqual(policy.check_actions(self.root) == [], ok)
+
+    def test_lowercase_dockerfile_is_a_local_action(self):
+        self.write(".github/actions/lower/dockerfile")
+        self.write(".github/workflows/a.yaml",
+                   "jobs:\n  t:\n    steps:\n      - uses: ./.github/actions/lower\n")
+        self.assertEqual(policy.check_actions(self.root), [])
+
     def test_a_local_workflow_must_be_direct_and_callable(self):
         self.write(".github/workflows/callable.yml", "on: workflow_call\n")
         self.write(".github/workflows/not-callable.yml", "on: push\n")

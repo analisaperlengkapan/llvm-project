@@ -219,6 +219,14 @@ An administrator applies the ruleset with
 `utils/rust-native/apply-rulesets.sh rust-native`, and can inspect it in
 Settings → Rules → Rulesets.
 
+The ruleset is an anti-accident control, not a security boundary:
+`required_approving_review_count` is zero, so anyone who can write to the
+repository can change a workflow, the checker or the ruleset. A security
+boundary needs CODEOWNERS and a second identity. The same applies to the
+inline action pins: GitHub workflow dependency lockfiles can replace the
+remote-action pin policy after an ADR, but they do not cover local actions or
+reusable workflows, so `rn_policy.py` still checks those.
+
 ## Generated status files
 
 [`status/README.md`](status/README.md) says which command makes each file.

@@ -31,7 +31,9 @@ def git(*args: str, check: bool = True) -> subprocess.CompletedProcess:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--upstream", default="main", help="upstream mirror ref (default: main)")
-    parser.add_argument("--write", action="store_true", help=f"write {BACKLOG.relative_to(REPO_ROOT)}")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--write", action="store_true", help=f"write {BACKLOG.relative_to(REPO_ROOT)}")
+    mode.add_argument("--check", action="store_true", help=f"fail if {BACKLOG.relative_to(REPO_ROOT)} is stale")
     args = parser.parse_args()
 
     upstream = git("rev-parse", args.upstream).stdout.strip()
@@ -91,6 +93,16 @@ def main() -> int:
     if args.write:
         BACKLOG.write_text(text)
         print(f"upstream-delta: wrote {BACKLOG.relative_to(REPO_ROOT)}", file=sys.stderr)
+    elif args.check:
+        try:
+            current = BACKLOG.read_text()
+        except FileNotFoundError:
+            current = None
+        if current != text:
+            print(f"upstream-delta: {BACKLOG.relative_to(REPO_ROOT)} is stale; "
+                  "run `cargo xtask upstream-delta --write`", file=sys.stderr)
+            return 1
+        print(f"upstream-delta: {BACKLOG.relative_to(REPO_ROOT)} is current", file=sys.stderr)
     return 0
 
 

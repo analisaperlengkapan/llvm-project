@@ -87,6 +87,24 @@ class RequiredChecks(unittest.TestCase):
         self.assertEqual(ruleset["conditions"]["ref_name"], {"include": ["refs/heads/rust-native"], "exclude": []})
         self.assertEqual(ruleset["bypass_actors"], [])
 
+    def test_every_ruleset_parameter_is_locked(self):
+        ruleset = json.loads(RULESET.read_text())
+        rules = {rule["type"]: rule["parameters"] for rule in ruleset["rules"] if "parameters" in rule}
+        self.assertEqual(rules["pull_request"], {
+            "required_approving_review_count": 0,
+            "dismiss_stale_reviews_on_push": False,
+            "require_code_owner_review": False,
+            "require_last_push_approval": False,
+            "required_review_thread_resolution": True,
+            "allowed_merge_methods": ["merge"],
+        })
+        checks = rules["required_status_checks"]
+        self.assertTrue(checks["strict_required_status_checks_policy"])
+        self.assertFalse(checks["do_not_enforce_on_create"])
+        self.assertEqual([(check["context"], check["integration_id"])
+                          for check in checks["required_status_checks"]],
+                         [("gate", 15368), ("oracle-gates", 15368), ("fuzz", 15368)])
+
     def test_they_run_on_every_pull_request(self):
         # A job that a filter or a condition skips never reports, or reports
         # success.
@@ -218,6 +236,11 @@ class RequiredChecks(unittest.TestCase):
         order = ["uses: ./.github/actions/rn-oracle", "python3 utils/rust-native/gen_intrinsics.py\n",
                  "cargo xtask lit --check"]
         self.assertEqual(sorted(order, key=steps.index), order)
+
+    def test_the_sync_does_not_commit_a_stale_backlog(self):
+        sync = (WORKFLOWS / "rn-upstream-sync.yml").read_text()
+        self.assertIn("cargo xtask upstream-delta --write)", sync)
+        self.assertNotIn("upstream-delta --write) ||", sync)
 
     def test_the_sync_starts_and_awaits_them(self):
         # GITHUB_TOKEN's pushes start no workflow, so the sync starts each.

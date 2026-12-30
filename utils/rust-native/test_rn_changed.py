@@ -22,7 +22,8 @@ class Prose(unittest.TestCase):
         for path in (
                 # The ledgers that lit and the sweep are compared with.
                 "docs/rust-native/status/lit-ledger.json", "docs/rust-native/status/ir-sweep.txt",
-                "docs/rust-native/port-map.toml", ".claude/hooks/guard_oracle.py", ".claude/settings.json",
+                "docs/rust-native/port-map.toml", "docs/rust-native/status/upstream-backlog.md",
+                ".claude/hooks/guard_oracle.py", ".claude/settings.json",
                 "llvm-rs/crates/ir/src/lib.rs", "llvm-rs/README.md", "utils/rust-native/rn_lit.py",
                 ".github/workflows/rn-ci.yml", "llvm/docs/LangRef.md", "clang/README.md", "docs/other.md",
                 "new.sh", "sub/AGENTS.md"):

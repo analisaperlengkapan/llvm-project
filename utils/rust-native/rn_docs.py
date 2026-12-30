@@ -25,6 +25,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DOCS = "docs/rust-native"
@@ -206,21 +207,70 @@ def link_targets(prose: str) -> list[str]:
     return targets
 
 
+REFERENCE_DEFINITION = re.compile(
+    r"^ {0,3}\[([^\]]+)\]:[ \t]*(?:<([^>]+)>|(\S+))", re.MULTILINE)
+REFERENCE_LINK = re.compile(r"!?\[([^\]]*)\]\[([^\]]*)\]")
+HTML_TARGET = re.compile(r"""\b(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
+
+
+def _label(text: str) -> str:
+    return " ".join(text.split()).casefold()
+
+
+def _reference_definitions(prose: str) -> dict[str, str]:
+    return {_label(match[1]): match[2] or match[3]
+            for match in REFERENCE_DEFINITION.finditer(prose)}
+
+
+def _reference_targets(prose: str, definitions: dict[str, str]) -> list[str]:
+    targets = []
+    for match in REFERENCE_LINK.finditer(prose):
+        label = match[2] or match[1]
+        target = definitions.get(_label(label))
+        if target is not None:
+            targets.append(target)
+    return targets
+
+
+def _html_targets(prose: str) -> list[str]:
+    return [next(group for group in match.groups() if group is not None)
+            for match in HTML_TARGET.finditer(prose)]
+
+
+def _local_target(root: Path, path: str, target: str) -> str | None:
+    """Why a link target is not a local file in the repository, or None."""
+    target = re.sub(r"\\([\\()<>])", r"\1", target)
+    parts = urlsplit(target)
+    if parts.scheme or parts.netloc:
+        return None
+    target = unquote(parts.path)
+    if not target:
+        return None
+    base = root if target.startswith("/") else (root / path).parent
+    place = (base / target.lstrip("/")).resolve()
+    if not place.is_relative_to(root.resolve()):
+        return f"{path}: the link {target} leaves the repository"
+    if not place.exists():
+        return f"{path}: the link {target} leads nowhere"
+    return None
+
+
 def check_links(root: Path, texts: dict[str, str]) -> list[str]:
     failures = []
     for path, text in texts.items():
         prose = re.sub(r"^ *```.*?^ *```$|`[^`\n]*`", "", text, flags=re.MULTILINE | re.DOTALL)
-        for target in link_targets(prose):
-            target = re.sub(r"\\([\\()<>])", r"\1", target)
-            file = target.partition("#")[0]
-            if not file or re.match(r"[a-z]+:|//", file):
+        definitions = _reference_definitions(prose)
+        targets = [*link_targets(prose), *definitions.values(), *_reference_targets(prose, definitions),
+                   *_html_targets(prose)]
+        seen = set()
+        for target in targets:
+            if target in seen:
                 continue
-            # GitHub reads a link that starts with `/` from the repository root.
-            place = root / file[1:] if file.startswith("/") else (root / path).parent / file
-            if not place.exists():
-                failures.append(f"{path}: the link {target} leads nowhere")
+            seen.add(target)
+            failure = _local_target(root, path, target)
+            if failure:
+                failures.append(failure)
     return failures
-
 
 def xtask_commands(root: Path) -> set[str]:
     source = read(root, XTASK)
@@ -239,6 +289,9 @@ def check_commands(root: Path, texts: dict[str, str]) -> list[str]:
     helped = set(re.findall(r"^  ([a-z-]+)", usage[1], re.MULTILINE)) | {"help"}
     failures = [f"{XTASK}: USAGE does not name the command {command}" for command in sorted(commands - helped)]
     for path, text in texts.items():
+        if path == f"{DOCS}/status/upstream-backlog.md":
+            # Its table quotes upstream subjects, not commands of this branch.
+            continue
         for command in sorted(set(re.findall(r"\bcargo xtask ([a-z][a-z-]*)", text)) - commands):
             failures.append(f"{path}: there is no command `cargo xtask {command}`")
         for script in sorted(set(re.findall(rf"\b{TOOLS}/[\w-]+\.(?:py|sh)\b", text))):

@@ -48,8 +48,8 @@ port:
 
 `cargo xtask upstream-delta` lists upstream commits between
 `synced_upstream` and `main` that touch those C++ or test paths, grouped by
-component. `--write` writes `status/upstream-backlog.md`. The
-`rn-upstream-sync` skill then:
+component. `--write` writes `status/upstream-backlog.md`; `--check` fails when
+that generated file is stale. The `rn-upstream-sync` skill then:
 
 1. Runs the lit ledger. New upstream tests appear automatically; a failing new
    test is classified as *new feature to port* or *regression*.

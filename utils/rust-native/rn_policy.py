@@ -26,6 +26,8 @@ import sys
 import tomllib
 from pathlib import Path
 
+import rn_yaml
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PORT_MAP = "docs/rust-native/port-map.toml"
 BASE = os.environ.get("RN_BASE") or "origin/rust-native"
@@ -176,53 +178,6 @@ def check_subjects(root: Path) -> list[str]:
     commits = [line.split("\t", 2) for line in log.splitlines()]
     return [f"R8: {commit} is not titled `llvm-rs(<crate>): ...` or `rust-native: ...`: {subject}"
             for commit, parents, subject in commits if not is_titled(subject, len(parents.split()))]
-
-
-def job_uses_lines(path: Path, lines: list[str]) -> set[int]:
-    """Line numbers of job-level `uses`, which call reusable workflows.
-
-    Workflow YAML may use any indent, quoted keys and an indentless sequence
-    after `steps:`. The line is a step when it is in the `steps` block or in
-    one of its sequence items; otherwise it is a job-level call.
-    """
-    if path.parent.name != "workflows":
-        return set()
-    result = set()
-    steps_indent = None
-    item_indent = None
-    key = re.compile(r"""^(?P<indent> *)(?P<item>- +)?(?P<quote>["']?)(?P<key>[A-Za-z0-9_-]+)(?P=quote)[ \t]*:""")
-    for number, line in enumerate(lines):
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        match = key.match(line)
-        if not match:
-            continue
-        indent = len(match["indent"])
-        item = bool(match["item"])
-        name = match["key"]
-        if item_indent is not None and not item and indent <= item_indent:
-            item_indent = None
-        if steps_indent is not None and indent <= steps_indent and not (item and indent == steps_indent):
-            steps_indent = None
-            item_indent = None
-        if name == "steps" and not item:
-            steps_indent = indent
-            item_indent = None
-        elif name == "uses":
-            if item and steps_indent is not None and indent >= steps_indent:
-                item_indent = indent
-            elif item_indent is not None and indent > item_indent:
-                pass
-            elif steps_indent is not None and indent > steps_indent:
-                # A step mapping line (for example after `- name:`) without a
-                # separately recorded item is still inside the steps block.
-                pass
-            else:
-                result.add(number)
-        elif item and steps_indent is not None and indent >= steps_indent:
-            item_indent = indent
-    return result
 
 
 def is_quote_start(text: str, index: int, line_start: int) -> bool:
@@ -429,70 +384,100 @@ def local_workflow_ok(root: Path, target: Path) -> bool:
     return "workflow_call" in events
 
 
-BLOCK_SCALAR = re.compile(r"(?:^|[:\-][ \t]*)[|>][0-9+-]*[ \t]*$")
+def _flow_has_uses(value: str) -> bool:
+    """Whether an opaque flow collection contains a `uses` key."""
+    return bool(re.search(r"(?:^|[,\[{\s])[\"']?uses[\"']?\s*:", value))
 
 
-def mask_block_scalars(text: str) -> str:
-    """Blank the body of YAML block scalars, which is shell text, not YAML."""
-    lines = text.splitlines(keepends=True)
-    out = []
-    block_indent = None
-    for line in lines:
-        body = line.rstrip("\n")
-        content = body.strip()
-        indent = len(body) - len(body.lstrip())
-        if block_indent is not None:
-            if not content:
-                out.append(line)
-                continue
-            if indent > block_indent:
-                out.append(" " * len(body) + ("\n" if line.endswith("\n") else ""))
-                continue
-            block_indent = None
-        out.append(line)
-        if content and BLOCK_SCALAR.search(content):
-            block_indent = indent
-    return "".join(out)
+def _step_action(root: Path, value: str) -> str | None:
+    """Why a step-level `uses` is invalid, or None when it is valid."""
+    if not value:
+        return "uses has no value"
+    if value.startswith("./"):
+        target = root / value
+        valid = target.is_dir() and any(
+            (target / name).is_file()
+            for name in ("action.yml", "action.yaml", "Dockerfile", "dockerfile"))
+        return None if valid else f"there is no action {value}"
+    if value.startswith("docker://"):
+        if not re.search(r"@sha256:[0-9a-f]{64}$", value):
+            return f"{value} is not pinned to a full digest"
+        return None
+    if not re.search(r"@[0-9a-f]{40}$", value):
+        return f"{value} is not pinned to a full commit hash"
+    return None
 
 
-def uses_in_flow_collection(text: str) -> bool:
-    """Whether a `uses` key is inside a flow sequence or mapping."""
-    text = mask_block_scalars(text)
-    stack = []
-    index = 0
-    line_start = 0
-    while index < len(text):
-        char = text[index]
-        if char in "'\"" and is_quote_start(text, index, line_start):
-            end = quoted_end(text, index)
-            if stack and strip_quotes(text[index:end]) == "uses":
-                after = end
-                while after < len(text) and text[after] in " \t":
-                    after += 1
-                if after < len(text) and text[after] == ":":
-                    return True
-            newline = text.rfind("\n", index, end)
-            if newline != -1:
-                line_start = newline + 1
-            index = end
+def _job_action(root: Path, value: str) -> str | None:
+    """Why a job-level `uses` is not a reusable workflow, or None."""
+    if not value:
+        return "uses has no value"
+    if value.startswith("./"):
+        return None if local_workflow_ok(root, root / value) else f"there is no reusable workflow {value}"
+    if value.startswith("docker://") or not re.search(r"@[0-9a-f]{40}$", value):
+        return f"{value} is not a reusable workflow pinned to a full commit hash"
+    return None
+
+
+def _check_steps(root: Path, path: Path, node: rn_yaml.Node, failures: list[str]) -> None:
+    if node.kind == "flow":
+        if _flow_has_uses(node.value):
+            failures.append(f"{path.relative_to(root)}: uses in a flow collection is not checked; "
+                            "write it as a block")
+        return
+    if node.kind == "mapping":
+        # The tests and some hand-written workflows put the keys of a step
+        # directly under `steps:`; treat a direct `uses` there as a step.
+        for key, _line, child in node.entries:
+            if key == "uses":
+                value = child.value if child.kind == "scalar" else ""
+                problem = _step_action(root, value)
+                if problem:
+                    failures.append(f"{path.relative_to(root)}: {problem}")
+        return
+    if node.kind != "sequence":
+        return
+    for item in node.items:
+        if item.kind == "flow":
+            if _flow_has_uses(item.value):
+                failures.append(f"{path.relative_to(root)}: uses in a flow collection is not checked; "
+                                "write it as a block")
             continue
-        if char == "\n":
-            line_start = index + 1
-        elif char in "[{":
-            stack.append(char)
-        elif char in "]}":
-            if stack:
-                stack.pop()
-        elif stack and text.startswith("uses", index):
-            before = text[index - 1] if index else ""
-            after = index + 4
-            if not before or not (before.isalnum() or before in "_-"):
-                while after < len(text) and text[after] in " \t":
-                    after += 1
-                if after < len(text) and text[after] == ":":
-                    return True
-        index += 1
-    return False
+        if item.kind != "mapping":
+            continue
+        for key, _line, child in item.entries:
+            if key != "uses":
+                continue
+            value = child.value if child.kind == "scalar" else ""
+            problem = _step_action(root, value)
+            if problem:
+                failures.append(f"{path.relative_to(root)}: {problem}")
+
+
+def _check_jobs(root: Path, path: Path, node: rn_yaml.Node, failures: list[str]) -> None:
+    if node.kind == "flow":
+        if _flow_has_uses(node.value):
+            failures.append(f"{path.relative_to(root)}: uses in a flow collection is not checked; "
+                            "write it as a block")
+        return
+    if node.kind != "mapping":
+        return
+    for _job_id, _line, job in node.entries:
+        if job.kind == "flow":
+            if _flow_has_uses(job.value):
+                failures.append(f"{path.relative_to(root)}: uses in a flow collection is not checked; "
+                                "write it as a block")
+            continue
+        if job.kind != "mapping":
+            continue
+        for key, _key_line, child in job.entries:
+            if key == "uses":
+                value = child.value if child.kind == "scalar" else ""
+                problem = _job_action(root, value)
+                if problem:
+                    failures.append(f"{path.relative_to(root)}: {problem}")
+            elif key == "steps":
+                _check_steps(root, path, child, failures)
 
 
 def check_actions(root: Path) -> list[str]:
@@ -500,33 +485,21 @@ def check_actions(root: Path) -> list[str]:
     files = [path for path in (root / ".github").rglob("*") if path.suffix in (".yml", ".yaml")]
     for path in sorted(files):
         text = strip_comments(path.read_text(encoding="utf-8"))
-        lines = text.splitlines()
-        if uses_in_flow_collection(text):
-            failures.append(f"{path.relative_to(root)}: uses in a flow collection is not checked; "
-                            "write it as a block")
-        job_uses = job_uses_lines(path, lines)
-        for number, line in enumerate(lines):
-            match = re.match(r"""^[ -]*(?P<quote>["']?)uses(?P=quote)[ \t]*: *["']?([^\s"'#]+)""", line)
-            if not match:
-                continue
-            action = match[2]
-            if action.startswith("./"):
-                target = root / action
-                if number in job_uses:
-                    valid = local_workflow_ok(root, target)
-                else:
-                    # A step-level local action is a directory with metadata,
-                    # or a Docker action whose Dockerfile is its entry point.
-                    valid = target.is_dir() and (
-                        any((target / name).is_file() for name in ("action.yml", "action.yaml"))
-                        or (target / "Dockerfile").is_file())
-                if not valid:
-                    kind = "reusable workflow" if number in job_uses else "action"
-                    failures.append(f"{path.relative_to(root)}: there is no {kind} {action}")
-            elif not re.search(r"@(sha256:[0-9a-f]{64}|[0-9a-f]{40})$", action):
-                failures.append(f"{path.relative_to(root)}: {action} is not pinned to a full commit hash")
+        try:
+            document = rn_yaml.parse(text)
+        except (IndexError, ValueError) as error:
+            failures.append(f"{path.relative_to(root)}: cannot parse YAML: {error}")
+            continue
+        for key, _line, child in document.entries:
+            if key == "jobs":
+                _check_jobs(root, path, child, failures)
+            elif key == "steps":
+                _check_steps(root, path, child, failures)
+            elif key == "runs" and child.kind == "mapping":
+                for run_key, _run_line, run_child in child.entries:
+                    if run_key == "steps":
+                        _check_steps(root, path, run_child, failures)
     return failures
-
 
 
 

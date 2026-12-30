@@ -143,6 +143,31 @@ after
         self.write("docs/rust-native/c.md", '[c](gone.md "title")')
         self.fails("docs/rust-native/c.md", "gone.md leads nowhere")
 
+    def test_reference_links_and_html(self):
+        self.write("docs/rust-native/a b.md", "")
+        cases = (
+            ("[x][l]\n\n[l]: ./gone.md\n", "gone.md leads nowhere"),
+            ("![x][l]\n\n[l]: ./gone.png\n", "gone.png leads nowhere"),
+            ('<a href="./gone.md">x</a>\n', "gone.md leads nowhere"),
+            ('<img src="./gone.png">\n', "gone.png leads nowhere"),
+        )
+        for text, part in cases:
+            with self.subTest(text):
+                failures = rn_docs.check_links(self.root, {"docs/rust-native/x.md": text})
+                self.assertEqual(len(failures), 1, failures)
+                self.assertIn(part, failures[0])
+
+    def test_uri_normalization_and_root_containment(self):
+        self.write("docs/rust-native/a b.md", "")
+        self.write("docs/rust-native/exists.md", "")
+        for text in ("[x](HTTPS://example.com)\n", "[x](MAILTO:a@b.c)\n",
+                     "[x](./a%20b.md)\n", "[x](./exists.md?x#y)\n", "[x](//example.com/x)\n"):
+            with self.subTest(text):
+                self.assertEqual(rn_docs.check_links(self.root, {"docs/rust-native/x.md": text}), [])
+        failures = rn_docs.check_links(self.root, {"docs/rust-native/x.md": "[x](../../../secret)\n"})
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("leaves the repository", failures[0])
+
     def test_links_wrapped_before_the_destination_or_title(self):
         self.write("docs/rust-native/a.md", "")
         self.write("docs/rust-native/c.md", '[a](\n  a.md) [b](a.md\n  "title")')
@@ -182,6 +207,11 @@ after
     def test_a_command_without_help(self):
         self.write("llvm-rs/xtask/src/main.rs", XTASK.replace('"ci" =>', '"ci" => ci(),\n        "hidden" =>'))
         self.fails("USAGE", "hidden")
+
+    def test_generated_backlog_commands_are_not_project_commands(self):
+        self.assertEqual(rn_docs.check_commands(
+            self.root, {"docs/rust-native/status/upstream-backlog.md":
+                        "| `abc` | 2026-01-01 | fix `cargo xtask gone` |\n"}), [])
 
     def test_status_files_and_their_list_are_the_same(self):
         self.write("docs/rust-native/status/b.md", "")

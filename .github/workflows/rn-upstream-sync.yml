@@ -179,8 +179,7 @@ jobs:
               git fetch --quiet --no-tags --deepen=2000 https://github.com/llvm/llvm-project.git main
             done
           done
-          (cd llvm-rs && cargo xtask upstream-delta --write) ||
-            echo "::warning::upstream-delta failed; status/upstream-backlog.md not updated"
+          (cd llvm-rs && cargo xtask upstream-delta --write)
           git add -u docs/rust-native/status
           git diff --cached --quiet ||
             git commit -q -m "rust-native: update status after upstream ${UPSTREAM:0:12}" \
