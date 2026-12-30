@@ -89,7 +89,7 @@ in parallel with M3–M5.
   - lit `Assembler/`, `Bitcode/`, `Verifier/`: every test that exercises
     `llvm-as`/`llvm-dis` passes, or is an XFAIL with a reason in the ledger;
   - differential corpus 100% against the same-revision oracle;
-  - 24 h of fuzzing without a panic;
+  - 24 h of fuzzing of each target without a panic;
   - ADR-0007 tool gates on the bench corpus: ≥2.0x wall, ≤0.5x peak RSS.
 - **Kill / re-scope:** if parity requires reproducing C++ internals that
   contradict the arena model (ADR-0002), write an ADR before continuing. If RSS

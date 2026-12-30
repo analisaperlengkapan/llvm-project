@@ -151,6 +151,11 @@ class ProgressTest(unittest.TestCase):
             with self.subTest(new=new), self.assertRaises(progress.ProgressError):
                 progress.judge(self.root, ROADMAP.replace(old, new), "M1")
 
+    def test_an_empty_gate_is_an_error(self):
+        for gate in ("", "\n  - \n  - audit green."):
+            with self.subTest(gate), self.assertRaisesRegex(progress.ProgressError, "M0 .* empty condition"):
+                progress.exit_gate(ROADMAP.replace(" audit green.", gate), "M0")
+
     def test_lit_is_met_only_when_every_test_ran_and_none_fails(self):
         for codes, state in (
                 ({"PASS": 2}, progress.MET),
@@ -182,7 +187,7 @@ class ProgressTest(unittest.TestCase):
                          "(`lit-ledger.json`)")
 
     def test_differential_needs_a_required_check_that_runs_it(self):
-        self.assertEqual(progress.differential(self.root, "")[0], progress.MET)
+        self.assertEqual(progress.differential(self.root, "")[0], progress.ENFORCED)
         self.write(".github/workflows/rn-oracle-gates.yml", "        # run: cargo xtask diff\n")
         self.assertEqual(progress.differential(self.root, "")[0], progress.NOT_MEASURED)
         self.setUp()
@@ -218,7 +223,7 @@ class ProgressTest(unittest.TestCase):
     def test_report(self):
         self.lit(PASS=4, XFAIL=1, FAIL=2, UNSUPPORTED=3)
         text = progress.report(self.root)
-        self.assertIn("## M1 IR core parity: 2 of 4 exit conditions met", text)
+        self.assertIn("## M1 IR core parity: 1 of 4 exit conditions met, 1 enforced\n", text)
         self.assertIn("| lit `Assembler/`: every test passes | **open** | of 10 tests, 4 pass", text)
         self.assertIn("| Milestone | State | Planned | Partial | Parity |\n| --- | --- | ---: | ---: | ---: |\n"
                       "| M0 Foundation | closed | 0 | 0 | 0 |\n"
@@ -251,7 +256,7 @@ class ProgressTest(unittest.TestCase):
         rules = {"M2": {"`--dump-json`": lambda _root, _condition: (progress.OPEN, "none")}}
         with mock.patch.object(progress, "EVIDENCE", rules):
             text = progress.report(self.root)
-        self.assertIn("## M2 TableGen: 0 of 1 exit conditions met", text)
+        self.assertIn("## M2 TableGen: 0 of 1 exit conditions met, 0 enforced\n", text)
         self.assertIn("| M1 IR core parity | closed | 0 | 2 | 1 |\n| M2 TableGen | **open** | 1 | 0 | 0 |", text)
 
     def test_a_test_outside_the_suites_is_an_error(self):
