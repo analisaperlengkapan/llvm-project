@@ -16,7 +16,8 @@
 
   rn_policy.py --live-rulesets   (rn-ruleset-audit, weekly)
     the rulesets on GitHub are those in rulesets/. Needs `gh`; what it cannot
-    read is a failure, too.
+    read is a failure, too. Only who can bypass a ruleset is a warning, since
+    it takes the token of an administrator to see that.
 """
 
 from __future__ import annotations
@@ -32,7 +33,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PORT_MAP = "docs/rust-native/port-map.toml"
-BASE = os.environ.get("RN_BASE") or os.environ.get("GITHUB_BASE_SHA") or "origin/rust-native"
+BASE = os.environ.get("RN_BASE") or "origin/rust-native"
 
 
 class PolicyError(Exception):
@@ -130,7 +131,8 @@ def is_titled(subject: str, parents: int) -> bool:
 
 
 def has_ref(git: tuple[str, ...], name: str) -> bool:
-    return subprocess.run([*git, "rev-parse", "--quiet", "--verify", name],
+    # Without `^{commit}`, git takes any 40 hex digits for a commit it has.
+    return subprocess.run([*git, "rev-parse", "--quiet", "--verify", f"{name}^{{commit}}"],
                           stdout=subprocess.DEVNULL).returncode == 0
 
 
@@ -201,10 +203,12 @@ def check_live_rulesets(root: Path) -> list[str]:
             continue
         live = api(f"rulesets/{ids[want['name']]}")
         if "bypass_actors" not in live:
-            failures.append(f"{path.name}: the API did not return bypass_actors; "
-                            "use a token that may read them")
-        else:
-            failures += differences(want, live, path.name)
+            # GitHub shows them only to who may change the ruleset, which the
+            # token of a workflow never may. A failure would be there every
+            # week, and hide the ones that say something.
+            print(f"::warning::{path.name}: nobody checked who can bypass the ruleset: this token may not see it")
+            del want["bypass_actors"]
+        failures += differences(want, live, path.name)
     if failures:
         failures.append("an administrator applies the files with utils/rust-native/apply-rulesets.sh, "
                         "and deletes or adds a file for a ruleset that has none")

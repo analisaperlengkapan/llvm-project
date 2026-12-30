@@ -60,6 +60,10 @@ class Policy(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
+        # RN_BASE is a commit of the repository that runs the tests.
+        base = mock.patch.object(policy, "BASE", "origin/rust-native")
+        base.start()
+        self.addCleanup(base.stop)
         self.write("docs/rust-native/ROADMAP.md", "- **Open milestone:** M1. The owner closes it.\n")
         self.write("docs/rust-native/port-map.toml", STARTED + PLANNED)
         self.write("llvm/lib/IR/x.cpp")
@@ -205,16 +209,18 @@ class Subjects(Policy):
 
     def test_without_a_base_ci_fails(self):
         self.git("init", "-q", "-b", "main")
-        with mock.patch.dict(os.environ, {"CI": "true"}), self.assertRaises(policy.PolicyError):
-            policy.check_subjects(self.root)
+        for base in ("origin/rust-native", HASH):
+            with (self.subTest(base), mock.patch.object(policy, "BASE", base),
+                  mock.patch.dict(os.environ, {"CI": "true"}),
+                  self.assertRaisesRegex(policy.PolicyError, f"no {base} to compare with")):
+                policy.check_subjects(self.root)
 
     def test_a_local_clone_without_main_checks_the_base_it_has(self):
         self.git("init", "-q", "-b", "topic")
         self.commit("rust-native: base")
         self.git("update-ref", "refs/remotes/origin/rust-native", "HEAD")
         self.commit("bad subject")
-        with mock.patch.object(policy, "BASE", "origin/rust-native"):
-            self.fails(policy.check_subjects, "bad subject")
+        self.fails(policy.check_subjects, "bad subject")
 
     def test_a_push_compares_with_the_tip_before_it(self):
         self.git("init", "-q", "-b", "rust-native")
@@ -252,8 +258,10 @@ class LiveRulesets(Policy):
             self.assertTrue(command[2].endswith("/rulesets/7"))
             return json.dumps(live)
 
-        with mock.patch.object(policy, "output", gh), mock.patch("builtins.print"):
-            return policy.check_live_rulesets(self.root)
+        with mock.patch.object(policy, "output", gh), mock.patch("builtins.print") as printed:
+            failures = policy.check_live_rulesets(self.root)
+        self.printed = str(printed.mock_calls)
+        return failures
 
     def test_the_same_with_the_defaults_of_github(self):
         live = copy.deepcopy(RULESET) | {"id": 7}
@@ -263,11 +271,14 @@ class LiveRulesets(Policy):
         parameters["do_not_enforce_on_create"] = False
         self.assertEqual(self.compare(live), [])
 
-    def test_a_token_that_cannot_see_bypass_actors_is_an_error(self):
+    def test_a_token_that_cannot_see_bypass_actors_is_a_warning(self):
         live = copy.deepcopy(RULESET)
         del live["bypass_actors"]
-        failures = self.compare(live)
-        self.assertIn("bypass_actors", " ".join(failures))
+        self.assertEqual(self.compare(live), [])
+        self.assertIn("::warning::a.json", self.printed)
+        # It does not hide the other differences.
+        live["enforcement"] = "disabled"
+        self.assertIn("a.json.enforcement", " ".join(self.compare(live)))
 
     def test_every_difference(self):
         def change(edit):

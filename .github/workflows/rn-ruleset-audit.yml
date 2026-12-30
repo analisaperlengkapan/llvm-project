@@ -5,6 +5,10 @@
 # A failure is a difference, which an administrator repairs with
 # utils/rust-native/apply-rulesets.sh, or a ruleset that could not be read. It
 # is no required check: a pull request that changes a file differs until then.
+#
+# GITHUB_TOKEN may not see who can bypass a ruleset, so without the optional
+# RN_RULESET_TOKEN secret (fine-grained, Administration write, which is what
+# GitHub asks for) that part is only a warning.
 name: rn-ruleset-audit
 
 permissions:
@@ -26,5 +30,5 @@ jobs:
           sparse-checkout: utils/rust-native
       - name: The live rulesets are the files
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.RN_RULESET_TOKEN || github.token }}
         run: python3 utils/rust-native/rn_policy.py --live-rulesets
