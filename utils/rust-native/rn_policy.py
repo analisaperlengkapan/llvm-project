@@ -36,7 +36,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PORT_MAP = "docs/rust-native/port-map.toml"
 BASE = os.environ.get("RN_BASE") or "origin/rust-native"
 # Crates in llvm-rs that port nothing, so that R3 does not concern them.
-DEVELOPER_CRATES = {"xtask", "fuzz"}
+# These are paths, not names: a component named `fuzz` under crates/ is not
+# the fuzz harness.
+DEVELOPER_CRATES = {"llvm-rs/xtask", "llvm-rs/fuzz"}
 
 
 class PolicyError(Exception):
@@ -88,7 +90,8 @@ def check_port_map(root: Path) -> list[str]:
     named = [path for component in components for path in component["rust"]]
     crates = [path.parent for pattern in ("*/Cargo.toml", "crates/*/Cargo.toml")
               for path in sorted((root / "llvm-rs").glob(pattern))]
-    for path in (path for crate in crates if crate.name not in DEVELOPER_CRATES
+    for path in (path for crate in crates
+                 if crate.relative_to(root).as_posix() not in DEVELOPER_CRATES
                  for path in sorted(crate.glob("src/**/*.rs"))):
         file = path.relative_to(root).as_posix()
         if not is_under(file, named):
@@ -161,14 +164,58 @@ def check_subjects(root: Path) -> list[str]:
             for commit, parents, subject in commits if not is_titled(subject, len(parents.split()))]
 
 
+def job_uses_lines(path: Path, lines: list[str]) -> set[int]:
+    """Line numbers of job-level `uses`, which call reusable workflows.
+
+    Workflow YAML may use any indent, so the answer comes from the `steps`
+    block that encloses the line, not from four columns of whitespace.
+    """
+    if path.parent.name != "workflows":
+        return set()
+    result = set()
+    steps_indent = None
+    for number, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if steps_indent is not None and indent <= steps_indent:
+            steps_indent = None
+        key = re.match(r"^[ ]*(?:- +)?([A-Za-z0-9_-]+):", line)
+        if not key:
+            continue
+        if key[1] == "steps" and not line.lstrip().startswith("- "):
+            steps_indent = indent
+        elif key[1] == "uses":
+            if steps_indent is None or indent <= steps_indent:
+                result.add(number)
+    return result
+
+
 def check_actions(root: Path) -> list[str]:
     failures = []
     files = [path for path in (root / ".github").rglob("*") if path.suffix in (".yml", ".yaml")]
     for path in sorted(files):
-        for action in re.findall(r"^[ -]*uses: *[\"']?([^\s\"'#]+)", path.read_text(encoding="utf-8"), re.MULTILINE):
+        lines = path.read_text(encoding="utf-8").splitlines()
+        job_uses = job_uses_lines(path, lines)
+        for number, line in enumerate(lines):
+            match = re.match(r"^[ -]*uses: *[\"']?([^\s\"'#]+)", line)
+            if not match:
+                continue
+            action = match[1]
             if action.startswith("./"):
-                if not any((root / action / name).is_file() for name in ("action.yml", "action.yaml")):
-                    failures.append(f"{path.relative_to(root)}: there is no action {action}")
+                target = root / action
+                if number in job_uses:
+                    valid = target.is_file() and target.suffix in (".yml", ".yaml")
+                else:
+                    # A step-level local action is a directory with metadata,
+                    # or a Docker action whose Dockerfile is its entry point.
+                    valid = target.is_dir() and (
+                        any((target / name).is_file() for name in ("action.yml", "action.yaml"))
+                        or (target / "Dockerfile").is_file())
+                if not valid:
+                    kind = "reusable workflow" if number in job_uses else "action"
+                    failures.append(f"{path.relative_to(root)}: there is no {kind} {action}")
             elif not re.search(r"@(sha256:[0-9a-f]{64}|[0-9a-f]{40})$", action):
                 failures.append(f"{path.relative_to(root)}: {action} is not pinned to a full commit hash")
     return failures

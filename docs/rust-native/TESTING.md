@@ -215,8 +215,11 @@ when a gate was skipped for any other reason.
 
 The weekly `rn-ruleset-audit` needs `RN_RULESET_TOKEN` with repository
 Administration write access: GitHub shows the bypass list only to who may
-change the ruleset, which `github.token` never may.
-Without the secret the audit fails closed and reports the unreadable field.
+change the ruleset, which `github.token` never may. Store it as an environment
+secret of the `ruleset-audit` environment, with required reviewers and a
+deployment-branch rule for `rust-native`; a repository secret would be readable
+by any workflow in this repository. Without the secret the audit fails closed
+and reports the unreadable field.
 
 ## Generated status files
 

@@ -118,7 +118,10 @@ def check_links(root: Path, texts: dict[str, str]) -> list[str]:
     failures = []
     for path, text in texts.items():
         prose = re.sub(r"^ *```.*?^ *```$|`[^`\n]*`", "", text, flags=re.MULTILINE | re.DOTALL)
-        for target in re.findall(r"""\]\(((?:[^()\s]|\([^()\s]*\))+)(?:\s+["'][^)]*)?\)""", prose):
+        for match in re.finditer(
+                r']\(\s*(?:<([^>\n]+)>|((?:[^()\\\s]|\\.|\([^()\s]*\))+))(?:\s+["\'][^)]*)?\)', prose):
+            target = match[1] or match[2]
+            target = re.sub(r"\\([\\()<>])", r"\1", target)
             file = target.partition("#")[0]
             if not file or re.match(r"[a-z]+:|//", file):
                 continue

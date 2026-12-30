@@ -194,6 +194,7 @@ class RequiredChecks(unittest.TestCase):
     def test_the_ruleset_audit_uses_a_token_that_can_read_bypass_lists(self):
         text = (WORKFLOWS / "rn-ruleset-audit.yml").read_text()
         self.assertIn("secrets.RN_RULESET_TOKEN || github.token", text)
+        self.assertIn("environment: ruleset-audit", text)
 
     def test_the_gate_checks_a_push_against_the_tip_before_it(self):
         text = workflow_of("gate").read_text()

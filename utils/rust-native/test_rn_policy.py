@@ -116,6 +116,11 @@ class PortMap(Policy):
             self.write(f"llvm-rs/{crate}/src/main.rs")
         self.assertEqual(policy.check_port_map(self.root), [])
 
+    def test_a_component_named_fuzz_is_not_the_fuzz_harness(self):
+        self.write("llvm-rs/crates/fuzz/Cargo.toml")
+        self.write("llvm-rs/crates/fuzz/src/lib.rs")
+        self.fails(policy.check_port_map, "llvm-rs/crates/fuzz/src/lib.rs")
+
     def test_a_name_that_only_starts_alike_is_another(self):
         self.write("llvm-rs/crates/ir/src/ab.rs")
         self.fails(policy.check_port_map, "ir/src/ab.rs")
@@ -247,9 +252,12 @@ class Subjects(Policy):
 class Actions(Policy):
     def test_every_way_to_name_an_action(self):
         self.write(".github/actions/a/action.yml")
+        self.write(".github/actions/docker/Dockerfile")
+        self.write(".github/workflows/shared.yml", "on: workflow_call\n")
         for step, pinned in ((f"      - uses: actions/checkout@{HASH} # v7", True),
                              (f"        uses: actions/checkout@{HASH}", True),
                              ("        uses: ./.github/actions/a", True),
+                             ("        uses: ./.github/actions/docker", True),
                              ("        uses: ./.github/actions/gone", False),
                              ("      - uses: actions/checkout@v7", False),
                              ("        uses: actions/checkout@v7", False),
@@ -259,6 +267,31 @@ class Actions(Policy):
             with self.subTest(step):
                 self.write(".github/workflows/a.yaml", f"steps:\n{step}\n")
                 self.assertEqual(policy.check_actions(self.root) == [], pinned)
+
+    def test_job_level_uses_is_a_reusable_workflow(self):
+        self.write(".github/workflows/shared.yml", "on: workflow_call\n")
+        self.write(".github/workflows/a.yaml",
+                   "jobs:\n  call:\n    uses: ./.github/workflows/shared.yml\n")
+        self.assertEqual(policy.check_actions(self.root), [])
+        self.write(".github/workflows/a.yaml",
+                   "jobs:\n  call:\n    uses: ./.github/workflows/gone.yml\n")
+        self.fails(policy.check_actions, "there is no reusable workflow ./.github/workflows/gone.yml")
+        self.write(".github/actions/a/action.yml")
+        self.write(".github/workflows/a.yaml",
+                   "jobs:\n  call:\n    uses: ./.github/actions/a\n")
+        self.fails(policy.check_actions, "there is no reusable workflow ./.github/actions/a")
+
+    def test_a_reusable_workflow_is_not_limited_to_four_spaces(self):
+        self.write(".github/workflows/shared.yml", "on: workflow_call\n")
+        self.write(".github/workflows/a.yaml",
+                   "jobs:\n    call:\n        uses: ./.github/workflows/shared.yml\n")
+        self.assertEqual(policy.check_actions(self.root), [])
+
+    def test_a_local_workflow_file_is_not_a_step_action(self):
+        self.write(".github/workflows/shared.yml", "on: workflow_call\n")
+        self.write(".github/workflows/a.yaml",
+                   "steps:\n  - uses: ./.github/workflows/shared.yml\n")
+        self.fails(policy.check_actions, "there is no action ./.github/workflows/shared.yml")
 
 
 class LiveRulesets(Policy):
