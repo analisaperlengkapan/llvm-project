@@ -2,8 +2,8 @@
 # Every IR file in llvm/test that llvm-rs and C++ LLVM treat differently.
 # upstream 2128de9fadc7
 # 49488 files, and 193 on which C++ gives no answer
-# same: 46995 (95.0%)
-# text: 1823 (3.7%)
+# same: 46996 (95.0%)
+# text: 1822 (3.7%)
 # message: 156 (0.3%)
 # accepts: 157 (0.3%)
 # rejects: 357 (0.7%)
@@ -338,7 +338,6 @@ text CodeGen/AMDGPU/swdev373493.ll
 text CodeGen/AMDGPU/tail-call-inreg-arguments.ll
 text CodeGen/AMDGPU/tail-call-inreg-arguments.waterfall.ll
 text CodeGen/AMDGPU/tail-call-uniform-target-in-vgprs-issue110930.ll
-text CodeGen/ARM/2007-04-03-UndefinedSymbol.ll
 text CodeGen/ARM/2007-05-03-BadPostIndexedLd.ll
 rejects CodeGen/ARM/2009-06-22-CoalescerBug.ll
 text CodeGen/ARM/2011-04-26-SchedTweak.ll
