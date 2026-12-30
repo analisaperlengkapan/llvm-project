@@ -26,7 +26,8 @@ Rules for all milestones:
 - Effort figures assume one developer working with agents. They are orders of
   magnitude to plan with, not dates.
 - **Open milestone:** M1. The owner closes a milestone by changing this line.
-  `status/progress.md` (generated) says which conditions of its exit gate hold.
+  `status/progress.md` (generated) says the state of every milestone and which
+  conditions of the open milestone's exit gate hold.
 
 ## Overview
 

@@ -10,14 +10,17 @@ rules R1 to R8 (`AGENTS.md`) come on top.
 
 | Condition | State | Evidence |
 | --- | --- | --- |
-| lit `Assembler/`, `Bitcode/`, `Verifier/`: every test that exercises `llvm-as`/`llvm-dis` passes, or is an XFAIL with a reason in the ledger | **open** | of 1,174 tests, 912 pass, 1 are XFAIL in LLVM itself, 228 fail and 33 did not run (`lit-ledger.json`) |
-| differential corpus 100% against the same-revision oracle | **met** | every pull request has to pass `cargo xtask diff`, which fails unless every case of the corpus passes (required check `oracle-gates`) |
+| lit `Assembler/`, `Bitcode/`, `Verifier/`: every test that exercises `llvm-as`/`llvm-dis` passes, or is an XFAIL with a reason in the ledger | **open** | of 1,174 tests, 912 pass, 1 XFAIL in LLVM itself, 228 fail and 33 did not run (`lit-ledger.json`) |
+| differential corpus 100% against the same-revision oracle | **met** | `cargo xtask diff` is a step of the required check `oracle-gates`, and test_required_checks.py checks that no step of it can be skipped |
 | 24 h of fuzzing without a panic | **not measured** | no file records how long the targets ran without a finding |
 | ADR-0007 tool gates on the bench corpus: ≥2.0x wall, ≤0.5x peak RSS | **not measured** | `perf-baseline.json` is older than the protocol of ADR-0011; `cargo xtask bench --update` replaces it |
 
 ## Milestones
 
 With the number of components in [port-map.toml](../port-map.toml) by status.
+
+- *closed*: before the open milestone in ROADMAP.md; this report does not re-audit it;
+- *later*: after it; the component counts show any work that has started.
 
 | Milestone | State | Planned | Partial | Parity |
 | --- | --- | ---: | ---: | ---: |

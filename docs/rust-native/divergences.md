@@ -18,9 +18,9 @@ these:
 
 Two kinds of citation do not count as evidence:
 - citations in implementation code, and in `.ll` fixtures, whose ids are
-  still checked. The differential suite runs Rust only on fixtures that the
-  oracle accepts, so a reproduction of an oracle crash there would never
-  test Rust;
+  still checked. The differential suite fails before it runs Rust on a
+  fixture the oracle rejects, so a reproduction of an oracle crash there
+  would never test Rust;
 - fuzz regressions, which only check that nothing panics.
 
 `utils/rust-native/audit_tree.py` checks both directions: every cited id has

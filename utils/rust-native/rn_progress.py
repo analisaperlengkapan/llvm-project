@@ -123,7 +123,7 @@ def lit(root: Path, condition: str) -> tuple[str, str]:
     missing = [suite for suite in re.findall(r"`([\w/]+)/`", condition) if not suites.get(suite)]
     total = sum(suites.values(), Counter())
     # The tests are LLVM's, unchanged (rule R1): an XFAIL and its reason are, too.
-    evidence = (f"of {total.total():,} tests, {total['PASS']:,} pass, {total['XFAIL']:,} are XFAIL in LLVM itself, "
+    evidence = (f"of {total.total():,} tests, {total['PASS']:,} pass, {total['XFAIL']:,} XFAIL in LLVM itself, "
                 f"{total['fail']:,} fail and {total['not run']:,} did not run (`lit-ledger.json`)")
     if missing:
         evidence += f"; no test of {', '.join(missing)}"
@@ -141,8 +141,8 @@ def differential(root: Path, _condition: str) -> tuple[str, str]:
                 if rule["type"] == "required_status_checks"
                 for check in rule["parameters"]["required_status_checks"]}
     if "oracle-gates" in required and re.search(r"^ +run: cargo xtask diff$", workflow, re.MULTILINE):
-        return MET, ("every pull request has to pass `cargo xtask diff`, which fails unless every case of the "
-                     "corpus passes (required check `oracle-gates`)")
+        return MET, ("`cargo xtask diff` is a step of the required check `oracle-gates`, and "
+                     "test_required_checks.py checks that no step of it can be skipped")
     return NOT_MEASURED, "no required check runs `cargo xtask diff`"
 
 
@@ -277,6 +277,9 @@ def report(root: Path) -> str:
         "## Milestones",
         "",
         "With the number of components in [port-map.toml](../port-map.toml) by status.",
+        "",
+        "- *closed*: before the open milestone in ROADMAP.md; this report does not re-audit it;",
+        "- *later*: after it; the component counts show any work that has started.",
         "",
         *milestone_table(root, names, current),
         "",

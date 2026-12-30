@@ -170,7 +170,7 @@ class ProgressTest(unittest.TestCase):
     def test_lit_needs_every_suite_that_the_condition_names(self):
         self.assertEqual(progress.lit(self.root, "lit `Assembler/`, `MC/X86/`"),
                          (progress.NOT_MEASURED,
-                          "of 1 tests, 1 pass, 0 are XFAIL in LLVM itself, 0 fail and 0 did not run "
+                          "of 1 tests, 1 pass, 0 XFAIL in LLVM itself, 0 fail and 0 did not run "
                           "(`lit-ledger.json`); no test of MC/X86"))
         self.lit(suite="MC/X86", PASS=1)
         self.assertEqual(progress.lit(self.root, "lit `MC/X86/`")[0], progress.MET)
@@ -178,7 +178,7 @@ class ProgressTest(unittest.TestCase):
     def test_lit_counts_the_tests_that_run_a_rust_tool(self):
         self.lit(PASS=1200, XFAIL=1, FAIL=1, TIMEOUT=1, UNSUPPORTED=1, SKIPPED=1, EXCLUDED=1)
         self.assertEqual(progress.lit(self.root, "lit `Assembler/`")[1],
-                         "of 1,206 tests, 1,200 pass, 1 are XFAIL in LLVM itself, 2 fail and 3 did not run "
+                         "of 1,206 tests, 1,200 pass, 1 XFAIL in LLVM itself, 2 fail and 3 did not run "
                          "(`lit-ledger.json`)")
 
     def test_differential_needs_a_required_check_that_runs_it(self):

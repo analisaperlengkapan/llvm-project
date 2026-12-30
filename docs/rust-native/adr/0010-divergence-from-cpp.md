@@ -125,8 +125,8 @@ It also has a test whose source mentions the entry's id (`divergence D-NNNN`).
   `tests/`, or the body of an inline `#[cfg(test)] mod`.
 
 Citations in implementation code or in `.ll` fixtures do not count. The
-differential suite skips Rust when the oracle rejects a fixture, so a
-fixture cannot test a case where C++ crashes. The `rn-upstream-sync` skill re-runs each entry's reproduction against
+differential suite fails before it runs Rust on a fixture the oracle rejects, so
+a fixture cannot test a case where C++ crashes. The `rn-upstream-sync` skill re-runs each entry's reproduction against
 the new oracle. When C++ behaviour changes, Rust follows it and the entry is
 closed.
 

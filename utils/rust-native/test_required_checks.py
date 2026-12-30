@@ -135,6 +135,16 @@ class RequiredChecks(unittest.TestCase):
                         continue
                     self.assertNotRegex(step, r"continue-on-error|\|\| true\b", f"{name}: {step[:80]}")
 
+    def test_the_differential_is_a_step_of_the_required_gate(self):
+        jobs = jobs_of("oracle-gates")
+        diff_jobs = {name for name, job in jobs.items() if "run: cargo xtask diff" in job}
+        self.assertTrue(diff_jobs, "no job of rn-oracle-gates runs cargo xtask diff")
+        needs = set(re.findall(r"[\w-]+", block(jobs["oracle-gates"], "needs", 4)))
+        self.assertTrue(diff_jobs & needs or "oracle-gates" in diff_jobs,
+                        "oracle-gates does not run or depend on the differential job")
+        script = (REPO_ROOT / "llvm-rs/tests/differential.sh").read_text()
+        self.assertNotIn("SKIP", script, "differential.sh can skip a fixture")
+
     def test_every_shape_is_in_a_shard(self):
         shards = re.search(r"shard: \[(.*)\]", jobs_of("oracle-gates")["scaling"])[1].split(", ")
         self.assertEqual(shards, [f"{k}/{len(shards)}" for k in range(1, len(shards) + 1)])
