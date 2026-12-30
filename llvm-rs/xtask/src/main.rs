@@ -16,8 +16,9 @@ use std::process::{Command, ExitCode, Stdio};
 const USAGE: &str = "\
 usage: cargo xtask <command> [args]
 
-  ci              fmt --check, clippy -D warnings, tests, determinism, tree audit
-                  (with its unit tests), documents, policy, progress report
+  ci [--rust-only]  fmt --check, clippy -D warnings, tests, determinism; also
+                  the Python unit tests, tree audit, documents, policy and
+                  progress report unless --rust-only
   oracle [assert|perf]  configure and build the C++ oracle (build/oracle-assert,
                   build/oracle-perf; both by default). RN_ORACLE_LINK_JOBS
                   sets parallel links (default 12; use 2 on a 16 GB machine)
@@ -79,7 +80,7 @@ fn main() -> ExitCode {
     };
     let rest: Vec<OsString> = args.collect();
     let result = match command.to_str().unwrap_or("") {
-        "ci" => ci(),
+        "ci" => ci(&rest),
         "oracle" => oracle(&rest),
         "diff" => diff(),
         "lit" => lit(&rest),
@@ -184,7 +185,11 @@ fn build_release_tools() -> Result {
     run(cargo().args(["build", "--release", "-p", "llvm-rust-tools"]))
 }
 
-fn ci() -> Result {
+fn ci(args: &[OsString]) -> Result {
+    let rust_only = args.iter().any(|arg| arg == "--rust-only");
+    if args.iter().any(|arg| arg != "--rust-only") {
+        return Err(format!("usage: cargo xtask ci [--rust-only]\n{USAGE}"));
+    }
     run(cargo().args(["fmt", "--all", "--check"]))?;
     run(cargo().args([
         "clippy",
@@ -196,6 +201,10 @@ fn ci() -> Result {
     ]))?;
     run(cargo().args(["test", "--workspace"]))?;
     determinism()?;
+    if rust_only {
+        println!("xtask ci --rust-only: Rust gates passed");
+        return Ok(());
+    }
     // Unit tests of the Python gate scripts, then the tree audit itself.
     run(Command::new("python3")
         .args(["-m", "unittest", "discover", "-q", "-p", "test_*.py", "-s"])

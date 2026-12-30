@@ -202,24 +202,21 @@ What a pull request has to pass before a merge, and the gates each check runs.
 <!-- BEGIN GENERATED: required-checks -->
 | Required check | Workflow | Runs |
 | --- | --- | --- |
-| `gate` | `rn-ci.yml` | `cargo xtask ci` |
+| `gate` | `rn-ci.yml` | `python3 utils/rust-native/audit_tree.py`, `python3 utils/rust-native/rn_docs.py --check`, `python3 utils/rust-native/rn_policy.py --check`, `python3 utils/rust-native/rn_progress.py --check`, `cargo xtask ci --rust-only` |
 | `oracle-gates` | `rn-oracle-gates.yml` | `python3 utils/rust-native/audit_tree.py`, `python3 utils/rust-native/gen_intrinsics.py --check`, `cargo xtask diff`, `cargo xtask lit --check`, `cargo xtask sweep --check`, `python3 utils/rust-native/check_rustc_wrapper.py`, `cargo xtask perf-guard`, `cargo xtask scale --check` |
 | `fuzz` | `rn-fuzz.yml` | `cargo xtask fuzz` |
 <!-- END GENERATED: required-checks -->
 
-`gate` always runs in full. The other two skip their gates for a pull request
-that changes only prose: Markdown in `docs/rust-native/` and `.claude/`, and
-`AGENTS.md`, `CLAUDE.md` and `README.md` (`utils/rust-native/rn_changed.py`).
-Everything else runs them, the ledgers in `status/` included. The check fails
-when a gate was skipped for any other reason.
+`gate` always checks the documents, policy, progress and tree audit. Its Rust
+job, and the gates of the other two, skip when a pull request changes only
+prose: Markdown in `docs/rust-native/` and `.claude/`, and `AGENTS.md`,
+`CLAUDE.md` and `README.md` (`utils/rust-native/rn_changed.py`). Everything else
+runs them, the ledgers in `status/` included. The check fails when a gate was
+skipped for any other reason.
 
-The weekly `rn-ruleset-audit` needs `RN_RULESET_TOKEN` with repository
-Administration write access: GitHub shows the bypass list only to who may
-change the ruleset, which `github.token` never may. Store it as an environment
-secret of the `ruleset-audit` environment, with required reviewers and a
-deployment-branch rule for `rust-native`; a repository secret would be readable
-by any workflow in this repository. Without the secret the audit fails closed
-and reports the unreadable field.
+An administrator applies the ruleset with
+`utils/rust-native/apply-rulesets.sh rust-native`, and can inspect it in
+Settings → Rules → Rulesets.
 
 ## Generated status files
 

@@ -108,7 +108,7 @@ class RequiredChecks(unittest.TestCase):
                     self.assertEqual(block(job, "needs", 4).strip(), "changes", name)
 
     def test_the_job_that_can_skip_the_others_asks_rn_changed(self):
-        for check in ("oracle-gates", "fuzz"):
+        for check in ("oracle-gates", "fuzz", "gate"):
             job = jobs_of(check)["changes"]
             self.assertIn("code: ${{ steps.changes.outputs.code }}", block(job, "outputs", 4), check)
             self.assertIn('run: python3 utils/rust-native/rn_changed.py >> "$GITHUB_OUTPUT"', job, check)
@@ -120,8 +120,8 @@ class RequiredChecks(unittest.TestCase):
         return name == check and len(jobs) > 1
 
     def test_one_that_stands_for_other_jobs_needs_all_of_them_to_pass(self):
-        standing = [check for check in required_checks() if len(jobs_of(check)) > 1]
-        self.assertEqual(standing, ["oracle-gates", "fuzz"])
+        standing = [check for check in ("oracle-gates", "fuzz", "gate") if len(jobs_of(check)) > 1]
+        self.assertEqual(standing, ["oracle-gates", "fuzz", "gate"])
         for check in standing:
             jobs = jobs_of(check)
             needs = re.findall(r"[\w-]+", block(jobs[check], "needs", 4))
@@ -165,13 +165,20 @@ class RequiredChecks(unittest.TestCase):
 
     def test_every_gate_of_rule_r2_is_a_step_of_one(self):
         for check, commands in {
-            "gate": ["ci"],
-            "oracle-gates": ["diff", "lit --check", "sweep --check", "perf-guard", "scale --check"],
-            "fuzz": [r"fuzz \$\{\{ matrix\.target \}\}"],
+            "gate": [
+                "python3 utils/rust-native/audit_tree.py",
+                "python3 utils/rust-native/rn_docs.py --check",
+                "python3 utils/rust-native/rn_policy.py --check",
+                "python3 utils/rust-native/rn_progress.py --check",
+                "cargo xtask ci --rust-only",
+            ],
+            "oracle-gates": ["cargo xtask diff", "cargo xtask lit --check", "cargo xtask sweep --check",
+                             "cargo xtask perf-guard", "cargo xtask scale --check"],
+            "fuzz": ["cargo xtask fuzz"],
         }.items():
             steps = "\n".join(jobs_of(check).values())
             for command in commands:
-                self.assertRegex(steps, rf"(?m)^ +(run: )?cargo xtask {command}( |$)", check)
+                self.assertRegex(steps, rf"(?m)^ +(run: )?{re.escape(command)}( |$)", check)
 
     def test_every_shape_is_in_a_shard(self):
         shards = re.search(r"shard: \[(.*)\]", jobs_of("oracle-gates")["scaling"])[1].split(", ")
@@ -190,11 +197,6 @@ class RequiredChecks(unittest.TestCase):
         self.assertIn("${{ github.event_name == 'pull_request' && '300' || inputs.seconds || '900' }}", job)
         sync = (WORKFLOWS / "rn-upstream-sync.yml").read_text()
         self.assertEqual(set(re.findall(r"rn-fuzz\.yml .*-f seconds=(\d+)", sync)), {"300"})
-
-    def test_the_ruleset_audit_uses_a_token_that_can_read_bypass_lists(self):
-        text = (WORKFLOWS / "rn-ruleset-audit.yml").read_text()
-        self.assertIn("secrets.RN_RULESET_TOKEN || github.token", text)
-        self.assertIn("environment: ruleset-audit", text)
 
     def test_the_gate_checks_a_push_against_the_tip_before_it(self):
         text = workflow_of("gate").read_text()

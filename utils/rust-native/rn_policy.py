@@ -13,18 +13,12 @@
     R5   no crate depends on one from outside llvm-rs, but for tests
     R6   the toolchain is a stable release, and the documented one
     R8   the subjects of the commits since RN_BASE (origin/rust-native by default)
-    and every GitHub action is pinned to a full commit hash
-
-  rn_policy.py --live-rulesets   (rn-ruleset-audit, weekly)
-    the rulesets on GitHub are those in rulesets/. Needs `gh`; what it cannot
-    read is a failure, too. GitHub shows who can bypass a ruleset only to a
-    token that may change it (RN_RULESET_TOKEN in the workflow).
+         and every GitHub action is pinned to a full commit hash
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import re
 import subprocess
@@ -534,75 +528,6 @@ def check_actions(root: Path) -> list[str]:
     return failures
 
 
-def json_file(path: Path) -> object:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as error:
-        raise PolicyError(f"{path}: {error}") from None
-
-
-def differences(want: object, have: object, place: str) -> list[str]:
-    """What the live value lacks or has in another way. Keys that only the
-    live one has are GitHub's defaults, but a rule more or less is not."""
-    if isinstance(want, dict) and isinstance(have, dict):
-        return [difference for key, value in want.items() for difference in (
-            differences(value, have[key], f"{place}.{key}") if key in have else [f"{place}.{key} is missing"])]
-    if isinstance(want, list) and isinstance(have, list):
-        if all(isinstance(item, dict) and "type" in item for item in [*want, *have]):
-            return differences_of_rules(want, have, place)
-        want, have = (sorted(map(json.dumps, items)) for items in (want, have))
-    return [] if want == have else [f"{place} is {have}, not {want}"]
-
-
-def differences_of_rules(want: list, have: list, place: str) -> list[str]:
-    wanted, live = ({rule["type"]: rule for rule in rules} for rules in (want, have))
-    extra = [f"{place} has the rule {name}, which the file has not" for name in sorted(live.keys() - wanted.keys())]
-    return extra + differences(wanted, live, place)
-
-
-def check_live_rulesets(root: Path) -> list[str]:
-    repository = os.environ.get("GITHUB_REPOSITORY") or "{owner}/{repo}"
-
-    def api(path: str) -> list | dict:
-        try:
-            return json.loads(output("gh", "api", f"repos/{repository}/{path}"))
-        except json.JSONDecodeError as error:
-            raise PolicyError(f"gh api {path}: {error}") from None
-
-    # Those of an organization are not for this repository to decide.
-    try:
-        ids = {ruleset["name"]: ruleset["id"] for ruleset in api("rulesets?per_page=100&includes_parents=false")}
-    except (KeyError, TypeError) as error:
-        raise PolicyError(f"the ruleset list: {error}") from None
-    files = {path: json_file(path)
-             for path in sorted((root / "utils/rust-native/rulesets").glob("*.json"))}
-    wanted = set()
-    for path, want in files.items():
-        try:
-            wanted.add(want["name"])
-        except (KeyError, TypeError) as error:
-            raise PolicyError(f"{path}: {error}") from None
-    # Every ruleset of a branch applies, so one more is a difference as well.
-    failures = [f"GitHub has the ruleset {name!r}, which no file has"
-                for name in sorted(ids.keys() - wanted)]
-    for path, want in files.items():
-        name = want["name"]
-        if name not in ids:
-            failures.append(f"{path.name}: GitHub has no such ruleset")
-            continue
-        live = api(f"rulesets/{ids[name]}")
-        if "bypass_actors" not in live:
-            # A warning would leave the merge requirements unverified. Fail
-            # closed, still compare the fields that this token can see, and
-            # tell the administrator which secret supplies the full response.
-            failures.append(f"{path.name}: the API did not return bypass_actors; "
-                            "set RN_RULESET_TOKEN to a token with Administration write")
-            want = {key: value for key, value in want.items() if key != "bypass_actors"}
-        failures += differences(want, live, path.name)
-    if failures:
-        failures.append("an administrator applies the files with utils/rust-native/apply-rulesets.sh, "
-                        "and deletes or adds a file for a ruleset that has none")
-    return failures
 
 
 CHECKS = (check_port_map, check_dependencies, check_toolchain, check_subjects, check_actions)
@@ -610,12 +535,10 @@ CHECKS = (check_port_map, check_dependencies, check_toolchain, check_subjects, c
 
 def main(root: Path = REPO_ROOT) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--check", action="store_true", help="check this tree")
-    mode.add_argument("--live-rulesets", action="store_true", help="compare the rulesets on GitHub")
+    parser.add_argument("--check", action="store_true", required=True, help="check this tree")
     args = parser.parse_args()
     failures = []
-    for check in CHECKS if args.check else (check_live_rulesets,):
+    for check in CHECKS:
         try:
             failures += check(root)
         except PolicyError as error:

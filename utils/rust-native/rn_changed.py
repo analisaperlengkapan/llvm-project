@@ -7,10 +7,11 @@
   python3 utils/rust-native/rn_changed.py >> "$GITHUB_OUTPUT"
 
 prints `code=false` for a pull request that changes only the documents that
-`is_prose` names, which no job of rn-oracle-gates or rn-fuzz reads. For
-anything else, and for every event that is not a pull request, it prints
-`code=true`. So a path that nobody thought of runs the gates, and does not skip
-them. rn-ci does not ask: it checks the documents, and always runs in full.
+`is_prose` names, which no job of rn-oracle-gates, rn-fuzz or the Rust job of
+rn-ci reads. For anything else, and for every event that is not a pull request,
+it prints `code=true`. So a path that nobody thought of runs the gates, and
+does not skip them. rn-ci always checks the documents, policy and tree audit;
+only its Rust job skips a change of prose.
 
 GitHub checks out a merge of the pull request into its base, so what the pull
 request changes is the difference from the first parent of HEAD.

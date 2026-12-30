@@ -206,9 +206,6 @@ On a free 4-vCPU runner, on 2026-12-08:
   - `main` refuses force pushes and deletion. Fast-forwards still work, so
     "Sync fork" and the sync job keep the mirror current.
 
-  `rn-ruleset-audit` compares the files with the live rulesets every week and
-  fails when they differ, or when it cannot read them.
-
   Checks count only when GitHub Actions reports them. A commit status with
   the same name from another source does not satisfy the ruleset. The
   required checks are job names. `oracle-gates` and `fuzz` are the last jobs

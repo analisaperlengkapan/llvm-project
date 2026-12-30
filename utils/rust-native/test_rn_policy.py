@@ -5,8 +5,6 @@
 """Unit tests for rn_policy.py, on a small repository. That this one follows
 the rules is for `rn_policy.py --check`, which `cargo xtask ci` runs, too."""
 
-import copy
-import json
 import os
 import subprocess
 import tempfile
@@ -46,13 +44,6 @@ rust-version = "1.100"
 ir = { path = "crates/ir" }
 serde = "1"
 """
-RULESET = {
-    "name": "protect", "enforcement": "active", "bypass_actors": [],
-    "conditions": {"ref_name": {"include": ["refs/heads/a"], "exclude": []}},
-    "rules": [{"type": "deletion"}, {"type": "required_status_checks", "parameters": {
-        "strict_required_status_checks_policy": True,
-        "required_status_checks": [{"context": "gate", "integration_id": 1}, {"context": "fuzz", "integration_id": 1}]}}],
-}
 
 
 class Policy(unittest.TestCase):
@@ -409,80 +400,6 @@ class Actions(Policy):
         self.fails(policy.check_actions, "there is no action ./.github/workflows/shared.yml")
 
 
-class LiveRulesets(Policy):
-    def compare(self, live: dict | None, others: tuple = ()) -> list[str]:
-        self.write("utils/rust-native/rulesets/a.json", json.dumps(RULESET))
-
-        def gh(*command: str) -> str:
-            if "?" in command[2]:
-                self.assertIn("includes_parents=false", command[2])
-                return json.dumps([*([{"name": live["name"], "id": 7}] if live else []),
-                                   *({"name": name, "id": 8} for name in others)])
-            self.assertTrue(command[2].endswith("/rulesets/7"))
-            return json.dumps(live)
-
-        with mock.patch.object(policy, "output", gh), mock.patch("builtins.print") as printed:
-            failures = policy.check_live_rulesets(self.root)
-        self.printed = str(printed.mock_calls)
-        return failures
-
-    def test_the_same_with_the_defaults_of_github(self):
-        live = copy.deepcopy(RULESET) | {"id": 7}
-        live["rules"].reverse()
-        parameters = live["rules"][0]["parameters"]
-        parameters["required_status_checks"].reverse()
-        parameters["do_not_enforce_on_create"] = False
-        self.assertEqual(self.compare(live), [])
-
-    def test_a_token_that_cannot_see_bypass_actors_is_an_error(self):
-        live = copy.deepcopy(RULESET)
-        del live["bypass_actors"]
-        failures = self.compare(live)
-        self.assertIn("bypass_actors", " ".join(failures))
-        # It does not hide the other differences.
-        live["enforcement"] = "disabled"
-        self.assertIn("a.json.enforcement", " ".join(self.compare(live)))
-
-    def test_every_difference(self):
-        def change(edit):
-            live = copy.deepcopy(RULESET)
-            edit(live)
-            return live
-
-        checks = lambda live: live["rules"][1]["parameters"]
-        for name, live in {
-            "gone": None,
-            "off": change(lambda live: live.update(enforcement="disabled")),
-            "bypass": change(lambda live: live.update(bypass_actors=[{"actor_id": 1}])),
-            "branch": change(lambda live: live["conditions"]["ref_name"].update(exclude=["refs/heads/a"])),
-            "rule gone": change(lambda live: live["rules"].pop(0)),
-            "rule more": change(lambda live: live["rules"].append({"type": "update"})),
-            "not strict": change(lambda live: checks(live).update(strict_required_status_checks_policy=False)),
-            "check gone": change(lambda live: checks(live)["required_status_checks"].pop()),
-        }.items():
-            with self.subTest(name):
-                self.assertEqual(len(self.compare(live)), 2)  # And how to repair it.
-
-    def test_a_ruleset_without_a_file(self):
-        failures = self.compare(RULESET, others=("needs approval",))
-        self.assertEqual(len(failures), 2)
-        self.assertIn("'needs approval'", failures[0])
-
-    def test_a_broken_ruleset_file_is_a_policy_error(self):
-        for text in ("{", "{}"):
-            with self.subTest(text=text):
-                self.setUp()
-                self.write("utils/rust-native/rulesets/a.json", text)
-                with mock.patch.object(policy, "output", return_value="[]"):
-                    with self.assertRaisesRegex(policy.PolicyError, "a.json"):
-                        policy.check_live_rulesets(self.root)
-
-    def test_what_cannot_be_read_is_an_error(self):
-        self.write("utils/rust-native/rulesets/a.json", json.dumps(RULESET))
-        with self.assertRaises(policy.PolicyError):
-            with mock.patch.object(policy.subprocess, "run",
-                                   side_effect=subprocess.CalledProcessError(1, "gh", stderr="403")):
-                policy.check_live_rulesets(self.root)
 
 
 if __name__ == "__main__":

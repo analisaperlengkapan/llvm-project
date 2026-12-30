@@ -1,6 +1,6 @@
 # Fast gate for every pull request and every push to rust-native (rule R2):
-# tree audit (R1), fmt, clippy -D warnings, tests, determinism, documents,
-# policy (R3, R5, R6, R8).
+# documents, policy, progress and tree audit always; fmt, clippy -D warnings,
+# tests and determinism only when the pull request changes code.
 # Gates that need the C++ oracle run in rn-oracle-gates.yml.
 name: rn-ci
 
@@ -20,9 +20,27 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  gate:
+  # Code or only prose? The required check at the end lets the Rust job be
+  # skipped only for prose; without an answer from this job it runs.
+  changes:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 10
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The merge of the pull request, and its first parent, the base.
+          fetch-depth: 2
+          sparse-checkout: utils/rust-native
+      - name: What the pull request changes
+        id: changes
+        run: python3 utils/rust-native/rn_changed.py >> "$GITHUB_OUTPUT"
+
+  # Documents and policy do not need the Rust toolchain, and always run.
+  docs-policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -33,8 +51,29 @@ jobs:
           # Straight from llvm/llvm-project: this fork's main mirror may lag.
           bash utils/rust-native/ci-fetch-base.sh https://github.com/llvm/llvm-project.git main refs/remotes/upstream/main
           git branch -f main refs/remotes/upstream/main
-          # test_differential.py compares the corpus with rust-native.
+          # rn_policy.py checks R8 against origin/rust-native.
           git fetch --quiet --no-tags origin +refs/heads/rust-native:refs/remotes/origin/rust-native
+      - name: Documents, policy, progress and tree audit
+        env:
+          # A pull request compares with the fetched base; a push with the
+          # tip before it, not with the origin ref that fetch-history updated.
+          RN_BASE: ${{ github.event_name == 'push' && github.event.before || 'origin/rust-native' }}
+        run: |
+          python3 utils/rust-native/audit_tree.py
+          python3 utils/rust-native/rn_docs.py --check
+          python3 utils/rust-native/rn_policy.py --check
+          python3 utils/rust-native/rn_progress.py --check
+
+  # fmt, clippy, tests and determinism; no documents, policy or audit.
+  rust:
+    needs: changes
+    if: needs.changes.outputs.code != 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
       - name: Install the pinned toolchain
         working-directory: llvm-rs
         run: rustup show active-toolchain || rustup toolchain install
@@ -44,10 +83,28 @@ jobs:
             ~/.cargo/registry
             build/llvm-rs-target
           key: rn-ci-${{ hashFiles('llvm-rs/Cargo.lock', 'llvm-rs/rust-toolchain.toml') }}
-      - name: cargo xtask ci
+      - name: cargo xtask ci --rust-only
         working-directory: llvm-rs
+        run: cargo xtask ci --rust-only
+
+  # The required check. GitHub takes a skipped job for a passed one, so this
+  # one runs whatever became of the others, also when the run is cancelled.
+  gate:
+    needs: [changes, docs-policy, rust]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Every gate passed
         env:
-          # A pull request compares with the fetched base; a push with the
-          # tip before it, not with the origin ref that fetch-history updated.
-          RN_BASE: ${{ github.event_name == 'push' && github.event.before || 'origin/rust-native' }}
-        run: cargo xtask ci
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+          CODE: ${{ needs.changes.outputs.code }}
+        run: |
+          echo "code=$CODE: $RESULTS"
+          [ -n "$RESULTS" ]
+          for result in $RESULTS; do
+            case $CODE:$result in
+              *:success | false:skipped) ;;
+              *) exit 1 ;;
+            esac
+          done
