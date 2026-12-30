@@ -320,6 +320,12 @@ class Actions(Policy):
                    "jobs:\n  call:\n    uses: ./.github/workflows/shared.yml\n")
         self.assertEqual(policy.check_actions(self.root), [])
 
+    def test_workflow_call_in_a_block_sequence_is_valid(self):
+        self.write(".github/workflows/shared.yml", "on:\n  - push\n  - workflow_call\n")
+        self.write(".github/workflows/a.yaml",
+                   "jobs:\n  call:\n    uses: ./.github/workflows/shared.yml\n")
+        self.assertEqual(policy.check_actions(self.root), [])
+
     def test_a_local_workflow_file_is_not_a_step_action(self):
         self.write(".github/workflows/shared.yml", "on: workflow_call\n")
         self.write(".github/workflows/a.yaml",

@@ -176,7 +176,7 @@ def job_uses_lines(path: Path, lines: list[str]) -> set[int]:
     result = set()
     steps_indent = None
     item_indent = None
-    key = re.compile(r"""^(?P<indent> *)(?P<item>- +)?(?P<quote>["']?)(?P<key>[A-Za-z0-9_-]+)(?P=quote):(?: |$)""")
+    key = re.compile(r"""^(?P<indent> *)(?P<item>- +)?(?P<quote>["']?)(?P<key>[A-Za-z0-9_-]+)(?P=quote)[ \t]*:""")
     for number, line in enumerate(lines):
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
@@ -218,7 +218,7 @@ def local_workflow_ok(root: Path, target: Path) -> bool:
     if target.parent.resolve() != (root / ".github/workflows").resolve():
         return False
     text = re.sub(r"(?m)#.*$", "", target.read_text(encoding="utf-8"))
-    on = re.search(r"""^(?:on|["']on["'])\s*:\s*(.*)$""", text, re.MULTILINE)
+    on = re.search(r"""^(?:on|["']on["'])[ \t]*:[ \t]*(.*)$""", text, re.MULTILINE)
     if not on:
         return False
     rest = on[1].strip()
@@ -231,6 +231,8 @@ def local_workflow_ok(root: Path, target: Path) -> bool:
         if not line.startswith((" ", "	")):
             break
         if re.match(r"""^[ 	]+["']?workflow_call["']?\s*:""", line):
+            return True
+        if re.match(r"""^[ 	]+-\s*["']?workflow_call["']?\s*$""", line):
             return True
     return False
 
