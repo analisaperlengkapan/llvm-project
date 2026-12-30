@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::exit;
 
 use llvm_rust_bitcode::{read_bitcode_named_for_print, read_bitcode_named_without_output};
-use llvm_rust_ir::{Module, print_module_chunks};
+use llvm_rust_ir::{Module, TEXT_TOO_LARGE, print_module_chunks};
 use llvm_rust_tools::cli::{self, Spec};
 use llvm_rust_tools::mmap_source::MappedSource;
 
@@ -88,6 +88,7 @@ fn disassemble(argv0: &str, input: &str, output: &str, dont_print: bool) -> Resu
         None => owned.as_deref().expect("stdin bytes"),
     };
     let module_id = if from_stdin { "<stdin>" } else { input };
+    let input_len = bytes.len();
     // `ExitOnErr` with the banner "<argv0>: error: ".
     let mut release = |consumed| {
         if let Some(mapped) = &mapped {
@@ -130,9 +131,21 @@ fn disassemble(argv0: &str, input: &str, output: &str, dont_print: bool) -> Resu
     let mut writer = BufWriter::with_capacity(64 * 1024, sink);
     let written = (|| -> io::Result<()> {
         writeln!(writer, "; ModuleID = '{module_id}'")?;
-        print_module_chunks(&module, &mut |chunk| writer.write_all(chunk.as_bytes()))?;
+        print_module_chunks(&module, input_len, &mut |chunk| {
+            writer.write_all(chunk.as_bytes())
+        })?;
         writer.flush()
     })();
+    if let Err(error) = &written
+        && error.to_string() == TEXT_TOO_LARGE
+    {
+        // As with any fatal error, no output stays behind.
+        drop(writer);
+        if path != "-" && fs::metadata(&path).is_ok_and(|file| file.is_file()) {
+            let _ = fs::remove_file(&path);
+        }
+        return Err(format!("{argv0}: error: {TEXT_TOO_LARGE}\n"));
+    }
     written.map_err(|error| format!("{}\n", io_message(&error)))?;
     Ok(module)
 }

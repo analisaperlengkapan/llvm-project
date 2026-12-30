@@ -845,7 +845,8 @@ needs no test.
   ```
 - **C++** (oracle at upstream b2a02fa0943d): `getTypeString` spells all of the
   type, in time and memory that double with each line.
-- **Rust:** the same message, but the type ends after 64 KiB.
+- **Rust:** the same message, but the type ends after 64 KiB. So do the types of
+  the values that the verifier prints after its messages.
 - **Reason:** ADR-0010 exception 3.
 - **Upstream:** not reported yet. Found in the review of the older differences.
 
@@ -1031,6 +1032,30 @@ needs no test.
 - **Rust:** gives the argument the next number, as if it had no name.
 - **Reason:** ADR-0010 exception 1.
 - **Upstream:** not reported yet. Found in the review of the older differences.
+
+## D-0053: a module whose text is much larger than its bitcode
+
+- **Input:** `llvm-dis` on a module whose types or constants name others twice.
+  Bitcode refers to them by number:
+  ```llvm
+  { i32, i32 }                                          ; type 1
+  { { i32, i32 }, { i32, i32 } }                        ; type 2: twice type 1
+  ```
+  and so on. A file of 344 bytes can have 60 of these types, and one of 364 bytes
+  as many constant expressions. `llvm-as -d` on such a chain of target types does
+  the same.
+- **C++** (oracle at upstream b2a02fa0943d): `AssemblyWriter` spells out each use,
+  and writes over 2^60 bytes unless the disk is full before that.
+- **Rust:** writes up to 1024 bytes of text for each byte that the module was read
+  from, and up to 256 for each in one line or function header, but 256 MiB of
+  both in any case. A longer text is an error, `the text of the module is too
+  large`, and leaves no output file. The named types, the attribute groups and
+  the summary count as one line each. The values and types after the messages of
+  the verifier have up to 256 MiB in all, and the rest of them is left out.
+- **Reason:** ADR-0010 exception 3. C++ can write 256 MiB in a few seconds, so
+  this also concerns modules between that and what C++ cannot finish: a constant
+  of 1 MiB that 300 variables share is enough, if the file has less than 300 KiB.
+- **Upstream:** not reported yet. Found in the audit for growth that is not linear.
 
 ## D-0054: constant vectors with very many lanes in all
 
