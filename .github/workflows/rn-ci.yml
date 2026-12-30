@@ -41,6 +41,10 @@ jobs:
   docs-policy:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      # A pull request compares with the fetched base; a push with the tip
+      # before it, not with the origin ref that fetch-history updated.
+      RN_BASE: ${{ github.event_name == 'push' && github.event.before || 'origin/rust-native' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,11 +57,9 @@ jobs:
           git branch -f main refs/remotes/upstream/main
           # rn_policy.py checks R8 against origin/rust-native.
           git fetch --quiet --no-tags origin +refs/heads/rust-native:refs/remotes/origin/rust-native
+      - name: Python gate tests
+        run: python3 -m unittest discover -q -p 'test_*.py' -s utils/rust-native
       - name: Documents, policy, progress and tree audit
-        env:
-          # A pull request compares with the fetched base; a push with the
-          # tip before it, not with the origin ref that fetch-history updated.
-          RN_BASE: ${{ github.event_name == 'push' && github.event.before || 'origin/rust-native' }}
         run: |
           python3 utils/rust-native/audit_tree.py
           python3 utils/rust-native/rn_docs.py --check

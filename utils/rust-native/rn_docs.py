@@ -77,6 +77,7 @@ def required_checks(root: Path) -> str:
         if len(found) != 1:
             raise DocsError(f"the required check {check} is a job of {len(found)} workflows")
         commands = re.findall(r"^[ -]+(?:run: )?(cargo xtask [a-z-]+(?: --(?:check|rust-only))?"
+                              rf"|python3 -m unittest discover"
                               rf"|python3 {TOOLS}/(?!rn_changed)\w+\.py(?: --check)?)(?= |$)",
                               workflows[found[0]], re.MULTILINE)
         if not commands:
