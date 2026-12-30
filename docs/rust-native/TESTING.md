@@ -213,6 +213,10 @@ that changes only prose: Markdown in `docs/rust-native/` and `.claude/`, and
 Everything else runs them, the ledgers in `status/` included. The check fails
 when a gate was skipped for any other reason.
 
+The weekly `rn-ruleset-audit` needs `RN_RULESET_TOKEN` with repository
+Administration read access: `github.token` cannot read ruleset bypass lists.
+Without the secret the audit fails closed and reports the unreadable field.
+
 ## Generated status files
 
 [`status/README.md`](status/README.md) says which command makes each file.

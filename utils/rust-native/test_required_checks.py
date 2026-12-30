@@ -191,6 +191,10 @@ class RequiredChecks(unittest.TestCase):
         sync = (WORKFLOWS / "rn-upstream-sync.yml").read_text()
         self.assertEqual(set(re.findall(r"rn-fuzz\.yml .*-f seconds=(\d+)", sync)), {"300"})
 
+    def test_the_ruleset_audit_uses_a_token_that_can_read_bypass_lists(self):
+        text = (WORKFLOWS / "rn-ruleset-audit.yml").read_text()
+        self.assertIn("secrets.RN_RULESET_TOKEN || github.token", text)
+
     def test_the_gate_checks_a_push_against_the_tip_before_it(self):
         text = workflow_of("gate").read_text()
         self.assertIn(

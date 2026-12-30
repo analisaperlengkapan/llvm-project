@@ -16,8 +16,8 @@
 
   rn_policy.py --live-rulesets   (rn-ruleset-audit, weekly)
     the rulesets on GitHub are those in rulesets/. Needs `gh`; what it cannot
-    read is a failure, too. Only who can bypass a ruleset is a warning, since
-    it takes the token of an administrator to see that.
+    read is a failure, too. Who can bypass a ruleset needs a token with
+    Administration read (RN_RULESET_TOKEN in the workflow).
 """
 
 from __future__ import annotations
@@ -203,11 +203,12 @@ def check_live_rulesets(root: Path) -> list[str]:
             continue
         live = api(f"rulesets/{ids[want['name']]}")
         if "bypass_actors" not in live:
-            # GitHub shows them only to who may change the ruleset, which the
-            # token of a workflow never may. A failure would be there every
-            # week, and hide the ones that say something.
-            print(f"::warning::{path.name}: nobody checked who can bypass the ruleset: this token may not see it")
-            del want["bypass_actors"]
+            # A warning would leave the merge requirements unverified. Fail
+            # closed, still compare the fields that this token can see, and
+            # tell the administrator which secret supplies the full response.
+            failures.append(f"{path.name}: the API did not return bypass_actors; "
+                            "set RN_RULESET_TOKEN to a token with Administration read")
+            want = {key: value for key, value in want.items() if key != "bypass_actors"}
         failures += differences(want, live, path.name)
     if failures:
         failures.append("an administrator applies the files with utils/rust-native/apply-rulesets.sh, "

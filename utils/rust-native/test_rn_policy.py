@@ -271,11 +271,11 @@ class LiveRulesets(Policy):
         parameters["do_not_enforce_on_create"] = False
         self.assertEqual(self.compare(live), [])
 
-    def test_a_token_that_cannot_see_bypass_actors_is_a_warning(self):
+    def test_a_token_that_cannot_see_bypass_actors_is_an_error(self):
         live = copy.deepcopy(RULESET)
         del live["bypass_actors"]
-        self.assertEqual(self.compare(live), [])
-        self.assertIn("::warning::a.json", self.printed)
+        failures = self.compare(live)
+        self.assertIn("bypass_actors", " ".join(failures))
         # It does not hide the other differences.
         live["enforcement"] = "disabled"
         self.assertIn("a.json.enforcement", " ".join(self.compare(live)))
