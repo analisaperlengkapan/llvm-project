@@ -361,6 +361,15 @@ class Actions(Policy):
                    "jobs:\n  call:\n    uses: ./.github/workflows/shared.yml\n")
         self.assertEqual(policy.check_actions(self.root), [])
 
+    def test_an_escaped_apostrophe_does_not_hide_a_trigger(self):
+        self.write(".github/workflows/shared.yml",
+                   "on: {workflow_dispatch: {inputs: {label: {description: 'Parser''s expected delimiter is \"[\"'}}}, "
+                   "workflow_call: {}}\n"
+                   "jobs:\n  t:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo hello\n")
+        self.write(".github/workflows/a.yaml",
+                   "jobs:\n  call:\n    uses: ./.github/workflows/shared.yml\n")
+        self.assertEqual(policy.check_actions(self.root), [])
+
     def test_workflow_call_inside_a_filter_is_not_a_trigger(self):
         for workflow in (
             "on: {\n  push: {branches: [workflow_call]},\n}\n",

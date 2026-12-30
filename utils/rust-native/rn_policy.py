@@ -263,13 +263,22 @@ def flow_collection(text: str) -> str:
     stack = []
     quote = None
     escaped = False
+    skip_next = False
     for index, char in enumerate(text):
+        if skip_next:
+            skip_next = False
+            continue
         if quote:
-            if quote == '"' and escaped:
+            if quote == "'" and char == "'":
+                if index + 1 < len(text) and text[index + 1] == "'":
+                    skip_next = True
+                else:
+                    quote = None
+            elif quote == '"' and escaped:
                 escaped = False
             elif quote == '"' and char == "\\":
                 escaped = True
-            elif char == quote:
+            elif quote == '"' and char == '"':
                 quote = None
             continue
         if char in "'\"" and quote_starts(text, index):
@@ -298,13 +307,22 @@ def split_top_level(text: str, separator: str) -> list[str]:
     stack = []
     quote = None
     escaped = False
+    skip_next = False
     for index, char in enumerate(text):
+        if skip_next:
+            skip_next = False
+            continue
         if quote:
-            if quote == '"' and escaped:
+            if quote == "'" and char == "'":
+                if index + 1 < len(text) and text[index + 1] == "'":
+                    skip_next = True
+                else:
+                    quote = None
+            elif quote == '"' and escaped:
                 escaped = False
             elif quote == '"' and char == "\\":
                 escaped = True
-            elif char == quote:
+            elif quote == '"' and char == '"':
                 quote = None
             continue
         if char in "'\"" and quote_starts(text, index):
