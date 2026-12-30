@@ -4945,7 +4945,10 @@ fn fuzz_regressions_are_rejected_with_their_diagnostics() {
         ("short-br-record.bc", "Abbrev record with no operands"),
         ("short-call-record.bc", "Invalid record"),
         ("short-cast-record.bc", "Invalid record"),
-        ("short-constant-record.bc", "Invalid record"),
+        (
+            "short-constant-record.bc",
+            "Constant GEP record must have at least two elements",
+        ),
         (
             "size-not-a-multiple-of-four.bc",
             "Invalid bitcode signature",
@@ -5086,6 +5089,36 @@ fn removed_constant_expressions_are_expanded_in_order() {
     // counter, in the order of the instructions, the phis among them. From
     // `rn_typed_bitcode.py`; the `.ll` file is the C++ oracle's.
     compare_with_cxx_output("typed_pointer_removed_constexprs_in_order");
+}
+
+#[test]
+fn constants_that_llvm_cannot_create_read_as_in_cxx() {
+    // An operation that is no constant expression any more becomes
+    // instructions in a function, with the vectors, arrays and structs that
+    // hold it, and poison in metadata. A constant that holds itself and a
+    // vector with too few elements are no errors while nothing uses them.
+    // From `rn_typed_bitcode.py`; the `.ll` file is the C++ oracle's.
+    compare_with_cxx_output("typed_pointer_old_constants");
+}
+
+#[test]
+fn an_initializer_cannot_use_a_constant_that_llvm_cannot_create() {
+    for (name, expected) in [
+        (
+            "old_constant_in_initializer",
+            "Value referenced by initializer is an unsupported constant expression of type mul",
+        ),
+        (
+            "short_vector_in_initializer",
+            "Invalid number of elements in vector initializer",
+        ),
+    ] {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("tests/fixtures/typed_pointer_{name}.bc"));
+        let bytes = fs::read(path).expect("fixture");
+        let error = read_bitcode(&bytes).expect_err(name);
+        assert_eq!(error.message, expected);
+    }
 }
 
 /// Reads the fixture `name`.bc and expects the text of `name`.ll.
@@ -6135,7 +6168,7 @@ entry:
 }
 
 #[test]
-fn deep_removed_constant_graph_round_trips_without_recursion() {
+fn deep_removed_constant_graph_is_an_error_without_recursion() {
     let source = r#"@deep = global double 0.0
 define void @f(i32 %x) {
 entry:
@@ -6161,8 +6194,12 @@ entry:
     module.globals[id].ty = ty;
     module.globals[id].init = Some(value);
     let bytes = write_bitcode(&mut module).expect("write");
-    let read = read_bitcode(&bytes).expect("read");
-    assert_eq!(read.globals[id].init, Some(value));
+    // As in C++: an initializer cannot hold an operation LLVM has removed.
+    let error = read_bitcode(&bytes).expect_err("a removed operation");
+    assert_eq!(
+        error.message,
+        "Value referenced by initializer is an unsupported constant expression of type fneg"
+    );
 }
 
 #[test]

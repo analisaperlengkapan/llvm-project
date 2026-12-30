@@ -32,7 +32,7 @@ use crate::attrs::{
     PARAMATTR_CODE_ENTRY, PARAMATTR_GRP_CODE_ENTRY, decode_attribute_group, deduplicate_attributes,
     merge_attribute_slices,
 };
-use crate::bitstream::{Block, Item, ModuleStream, Record};
+use crate::bitstream::{Block, Item, ModuleStream, Operands, Record};
 
 /// Checked access to the operands of a record. A record read from the input
 /// may be shorter than its code requires; that is an error, never a panic
@@ -700,7 +700,7 @@ fn read_bitcode_named_impl(
     reader.upgrade_strictfp_calls()?;
     reader.remangle_legacy_pointer_intrinsics();
     llvm_rust_ir::upgrade_struct_returns(&mut reader.module);
-    reader.module.expand_removed_const_exprs();
+    reader.module.expand_removed_const_exprs()?;
     reader.upgrade_global_ctors_dtors();
     let intrinsic_names: Vec<_> = reader
         .module
@@ -4739,35 +4739,77 @@ impl Reader {
                 self.note_block_address(id, function, block);
             }
         }
-        for (slot, vector) in self.fold_constant_slots(&ids)? {
+        for (slot, vector) in self.fold_constant_slots(&ids) {
             let index = (slot.raw() - ids[0].raw()) as usize;
             self.values[first_value + index] = ValueRef::Constant(vector);
         }
-        Ok(())
+        self.check_initializers()
     }
 
     /// Folds the constants of a block, now that every slot is filled. The
     /// slots in `ids` are consecutive. The answer has the slots that another
     /// constant takes the place of.
-    fn fold_constant_slots(&mut self, ids: &[ConstId]) -> Result<llvm_rust_ir::LongVectors> {
+    fn fold_constant_slots(&mut self, ids: &[ConstId]) -> llvm_rust_ir::LongVectors {
         let (Some(first), Some(last)) = (ids.first(), ids.last()) else {
-            return Ok(llvm_rust_ir::LongVectors::default());
+            return llvm_rust_ir::LongVectors::default();
         };
         let mut addresses = Vec::new();
         let targets = &self.block_address_targets;
-        let long = self
-            .module
-            .fold_constant_slots(first.raw()..last.raw() + 1, |slot, source| {
-                // The block is not known yet: look for it for both.
-                if let Some(&target) = targets.get(&source) {
-                    addresses.push((slot, target));
-                }
-            })
-            .map_err(|_| Error::bitcode("cyclic constant reference"))?;
+        let slots = first.raw()..last.raw() + 1;
+        let long = self.module.fold_constant_slots(slots, |slot, source| {
+            // The block is not known yet: look for it for both.
+            if let Some(&target) = targets.get(&source) {
+                addresses.push((slot, target));
+            }
+        });
         for (slot, (function, block)) in addresses {
             self.note_block_address(slot, function, block);
         }
-        Ok(long)
+        long
+    }
+
+    /// Reports the first global value whose constant LLVM can no longer create
+    /// or nothing can use, of those that refer to a constant read so far:
+    /// `resolveGlobalAndIndirectSymbolInits`, which starts at the last one.
+    fn check_initializers(&self) -> Result<()> {
+        if !self.module.has_unusable_constants() {
+            return Ok(());
+        }
+        let is_alias = |id: &GlobalId| self.module.globals[*id].kind != GlobalKind::Variable;
+        let globals = self.pending_globals.iter().rev();
+        let variables = globals.clone().filter(|(id, _)| !is_alias(id));
+        let aliases = globals.filter(|(id, _)| is_alias(id));
+        let functions = [
+            &self.pending_personalities,
+            &self.pending_prefixes,
+            &self.pending_prologues,
+        ];
+        let functions = functions
+            .into_iter()
+            .flat_map(|pending| pending.iter().rev());
+        let values = variables
+            .chain(aliases)
+            .map(|(_, value)| *value)
+            .chain(functions.map(|(_, value)| *value));
+        for value in values {
+            if let Some(ValueRef::Constant(id)) = self.values.get(value as usize)
+                && let Some(problem) = self.module.initializer_problem(*id)
+            {
+                return Err(Error::bitcode(problem));
+            }
+        }
+        Ok(())
+    }
+
+    /// The constant that metadata of type `ty` refers to: poison for one that
+    /// no global value could refer to, as `getValueFwdRef` in
+    /// MetadataLoader.cpp.
+    fn metadata_constant(&mut self, ty: TypeId, id: ConstId) -> ConstId {
+        if self.module.has_unusable_constants() && self.module.initializer_problem(id).is_some() {
+            self.module.const_poison(ty)
+        } else {
+            id
+        }
     }
 
     fn debug_metadata_opt(&mut self, bc_id: u64) -> Result<Option<MetadataId>> {
@@ -6286,7 +6328,10 @@ impl Reader {
                                 ty,
                                 local,
                             },
-                            OperandKind::Const(value) => Metadata::Value { ty, value },
+                            OperandKind::Const(value) => Metadata::Value {
+                                ty,
+                                value: self.metadata_constant(ty, value),
+                            },
                             OperandKind::Global(id) => Metadata::Value {
                                 ty,
                                 value: self.module.add_constant(Constant {
@@ -6308,9 +6353,10 @@ impl Reader {
                             }
                         }
                     } else {
+                        let value = self.resolve_const(value_id)?;
                         Metadata::Value {
                             ty,
-                            value: self.resolve_const(value_id)?,
+                            value: self.metadata_constant(ty, value),
                         }
                     };
                     self.push_metadata(metadata)?;
@@ -6348,6 +6394,13 @@ impl Reader {
                                         ty,
                                         local,
                                     },
+                                    OperandKind::Const(value)
+                                        if self.module.initializer_problem(value).is_some() =>
+                                    {
+                                        return Err(Error::bitcode(
+                                            "Invalid value reference from old fn metadata",
+                                        ));
+                                    }
                                     OperandKind::Const(value) => Metadata::Value { ty, value },
                                     OperandKind::Global(id) => Metadata::Value {
                                         ty,
@@ -6410,6 +6463,7 @@ impl Reader {
                                     Error::bitcode("old metadata value is out of range")
                                 })?;
                                 let value = self.resolve_const(value)?;
+                                let value = self.metadata_constant(ty, value);
                                 let value = self.module.add_metadata_value(ty, value);
                                 MetadataOperand::Inline(value)
                             }
@@ -7485,7 +7539,7 @@ impl Reader {
                 self.note_block_address(id, function, block);
             }
         }
-        let long = self.fold_constant_slots(&slots)?;
+        let long = self.fold_constant_slots(&slots);
         if !long.is_empty() {
             for id in &mut ids {
                 *id = *long.get(id).unwrap_or(id);
@@ -7747,13 +7801,19 @@ impl Reader {
                 if record.operands.len() < 3 {
                     return Err(Error::bitcode("invalid binary constant expression record"));
                 }
-                let is_float = matches!(self.module.types.get(ty), Type::Float(_));
-                let op = binop_from_code(record.operands.at(0)? as u32, is_float)?;
+                let Some(op) = self.constant_binop(record.operands.at(0)?, ty) else {
+                    return Ok((ConstKind::Poison, None));
+                };
                 let lhs =
                     self.resolve_const_in(record.operands.at(1)? as u32, locals, local_base)?;
                 let rhs =
                     self.resolve_const_in(record.operands.at(2)? as u32, locals, local_base)?;
-                let flags = record.operands.get(3).copied().unwrap_or(0) as u32;
+                // Other operations have no flags, whatever the record says.
+                let flags = match op {
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl => 0b11,
+                    BinOp::UDiv | BinOp::SDiv | BinOp::LShr | BinOp::AShr => 1,
+                    _ => 0,
+                } & record.operands.get(3).copied().unwrap_or(0) as u32;
                 ConstKind::Expr(ConstExpr::Binary {
                     op,
                     lhs: Operand::constant(ty, lhs),
@@ -7764,6 +7824,12 @@ impl Reader {
             CST_CE_UNOP => {
                 if record.operands.len() < 2 {
                     return Err(Error::bitcode("invalid unary constant expression record"));
+                }
+                let scalar = self.module.types.vector_element(ty).unwrap_or(ty);
+                if record.operands.at(0)? != 0
+                    || !matches!(self.module.types.get(scalar), Type::Float(_))
+                {
+                    return Ok((ConstKind::Poison, None));
                 }
                 let value =
                     self.resolve_const_in(record.operands.at(1)? as u32, locals, local_base)?;
@@ -7822,8 +7888,9 @@ impl Reader {
                 if record.operands.len() < 3 {
                     return Err(Error::bitcode("invalid cast constant expression record"));
                 }
-                let op = decode_cast_op(record.operands.at(0)?)
-                    .ok_or_else(|| Error::bitcode("unknown cast constant expression opcode"))?;
+                let Some(op) = decode_cast_op(record.operands.at(0)?) else {
+                    return Ok((ConstKind::Poison, None));
+                };
                 let operand_ty = self.type_at(record.operands.at(1)?)?;
                 let value =
                     self.resolve_const_in(record.operands.at(2)? as u32, locals, local_base)?;
@@ -7927,178 +7994,12 @@ impl Reader {
                 }
                 ConstKind::Expr(ConstExpr::Ptrauth { operands })
             }
-            CST_CE_GEP_WITH_INRANGE => {
-                if record.operands.len() < 5 {
-                    return Err(Error::bitcode(
-                        "invalid getelementptr inrange constant expression record",
-                    ));
-                }
-                let source_ty = self.type_at(record.operands.at(0)?)?;
-                let flags = record.operands.at(1)?;
-                let bit_width = record.operands.at(2)?;
-                let (inrange, mut index) = if bit_width <= 64 {
-                    (
-                        Some((
-                            i128::from(decode_signed(record.operands.at(3)?)),
-                            i128::from(decode_signed(record.operands.at(4)?)),
-                        )),
-                        5,
-                    )
-                } else {
-                    (None, 5 + 2 * ((bit_width as usize).div_ceil(64)))
-                };
-                let mut operands = Vec::new();
-                while index + 1 < record.operands.len() {
-                    let operand_ty = self.type_at(record.operands.at(index)?)?;
-                    let value = self.resolve_const_in(
-                        record.operands.at(index + 1)? as u32,
-                        locals,
-                        local_base,
-                    )?;
-                    operands.push(GepIndex {
-                        ty: operand_ty,
-                        value: Operand::constant(operand_ty, value),
-                    });
-                    index += 2;
-                }
-                // The first operand is the pointer, not an index.
-                if let Some((_, indices)) = operands.split_first_mut() {
-                    self.module.normalize_gep_indices(source_ty, ty, indices);
-                }
-                let mut operands = operands.into_iter();
-                let ptr = operands
-                    .next()
-                    .ok_or_else(|| Error::bitcode("getelementptr constant has no pointer"))?;
-                ConstKind::Expr(ConstExpr::Gep(Box::new(GepExpr {
-                    flags: flags as u32,
-                    inrange,
-                    source_ty,
-                    ptr: ptr.value,
-                    indices: operands.collect(),
-                })))
-            }
-            CST_CE_GEP_OLD | CST_CE_INBOUNDS_GEP | CST_CE_GEP_WITH_INRANGE_OLD => {
-                let (source_ty, flags, mut index) = if code == CST_CE_GEP_WITH_INRANGE_OLD {
-                    if record.operands.len() < 3 {
-                        return Err(Error::bitcode("invalid old inrange getelementptr record"));
-                    }
-                    (
-                        self.type_at(record.operands.at(0)?)?,
-                        record.operands.at(1)? & 1,
-                        2,
-                    )
-                } else if record.operands.len() % 2 == 1 {
-                    (
-                        self.type_at(record.operands.at(0)?)?,
-                        u64::from(code == CST_CE_INBOUNDS_GEP),
-                        1,
-                    )
-                } else {
-                    let base_slot = record.operands.at(0)?;
-                    self.type_at(base_slot)?;
-                    let source_ty = self
-                        .slot_pointee(base_slot)
-                        .ok_or_else(|| Error::bitcode("old getelementptr without a source type"))?;
-                    (source_ty, u64::from(code == CST_CE_INBOUNDS_GEP), 0)
-                };
-                if record.operands.len() < index + 2
-                    || !(record.operands.len() - index).is_multiple_of(2)
-                {
-                    return Err(Error::bitcode(
-                        "invalid getelementptr constant expression record",
-                    ));
-                }
-                let result_ty = self.module.types.get(ty);
-                if !matches!(result_ty, Type::Pointer(_)) {
-                    return Err(Error::bitcode(
-                        "getelementptr constant expression result is not a pointer",
-                    ));
-                }
-                let mut operands = Vec::new();
-                while index < record.operands.len() {
-                    let operand_ty = self.type_at(record.operands.at(index)?)?;
-                    let value = self.resolve_const_in(
-                        record.operands.at(index + 1)? as u32,
-                        locals,
-                        local_base,
-                    )?;
-                    operands.push(GepIndex {
-                        ty: operand_ty,
-                        value: Operand::constant(operand_ty, value),
-                    });
-                    index += 2;
-                }
-                // The first operand is the pointer, not an index.
-                if let Some((_, indices)) = operands.split_first_mut() {
-                    self.module.normalize_gep_indices(source_ty, ty, indices);
-                }
-                let mut operands = operands.into_iter();
-                let ptr = operands
-                    .next()
-                    .ok_or_else(|| Error::bitcode("getelementptr constant has no pointer"))?;
-                ConstKind::Expr(ConstExpr::Gep(Box::new(GepExpr {
-                    flags: flags as u32,
-                    inrange: None,
-                    source_ty,
-                    ptr: ptr.value,
-                    indices: operands.collect(),
-                })))
-            }
-            CST_CE_GEP => {
-                if record.operands.len() < 4 || !record.operands.len().is_multiple_of(2) {
-                    return Err(Error::bitcode(
-                        "invalid getelementptr constant expression record",
-                    ));
-                }
-                let source_ty = self.type_at(record.operands.at(0)?)?;
-                let flags = record.operands.at(1)?;
-                if flags & !0b111 != 0 {
-                    return Err(Error::bitcode(format!(
-                        "unsupported getelementptr constant expression flags {flags}"
-                    )));
-                }
-                let result_ty = self.module.types.get(ty);
-                let is_pointer = matches!(result_ty, Type::Pointer(_))
-                    || matches!(
-                        result_ty,
-                        Type::Vector { elem, .. }
-                            if matches!(self.module.types.get(*elem), Type::Pointer(_))
-                    );
-                if !is_pointer {
-                    return Err(Error::bitcode(
-                        "getelementptr constant expression result is not a pointer",
-                    ));
-                }
-                let mut operands = Vec::new();
-                let mut index = 2;
-                while index < record.operands.len() {
-                    let operand_ty = self.type_at(record.operands.at(index)?)?;
-                    let value = self.resolve_const_in(
-                        record.operands.at(index + 1)? as u32,
-                        locals,
-                        local_base,
-                    )?;
-                    operands.push(GepIndex {
-                        ty: operand_ty,
-                        value: Operand::constant(operand_ty, value),
-                    });
-                    index += 2;
-                }
-                // The first operand is the pointer, not an index.
-                if let Some((_, indices)) = operands.split_first_mut() {
-                    self.module.normalize_gep_indices(source_ty, ty, indices);
-                }
-                let mut operands = operands.into_iter();
-                let ptr = operands
-                    .next()
-                    .ok_or_else(|| Error::bitcode("getelementptr constant has no pointer"))?;
-                ConstKind::Expr(ConstExpr::Gep(Box::new(GepExpr {
-                    flags: flags as u32,
-                    inrange: None,
-                    source_ty,
-                    ptr: ptr.value,
-                    indices: operands.collect(),
-                })))
+            CST_CE_GEP
+            | CST_CE_GEP_OLD
+            | CST_CE_INBOUNDS_GEP
+            | CST_CE_GEP_WITH_INRANGE
+            | CST_CE_GEP_WITH_INRANGE_OLD => {
+                self.read_constant_gep(code, ty, &record.operands, locals, local_base)?
             }
             CST_STRING | CST_CSTRING => {
                 let mut bytes: Vec<u8> = record.operands.iter().map(|b| *b as u8).collect();
@@ -8113,6 +8014,15 @@ impl Reader {
                 }
             }
             CST_AGGREGATE => {
+                if record.operands.is_empty() {
+                    return Err(Error::bitcode("Invalid aggregate record"));
+                }
+                if !matches!(
+                    self.module.types.get(ty),
+                    Type::Array { .. } | Type::Struct { .. } | Type::Vector { .. }
+                ) {
+                    return Ok((ConstKind::Poison, None));
+                }
                 let mut elements = Vec::new();
                 for operand in &record.operands {
                     elements.push(self.resolve_const_in(*operand as u32, locals, local_base)?);
@@ -8126,7 +8036,16 @@ impl Reader {
                     Type::Vector { elem, .. } => *elem,
                     _ => return Err(Error::bitcode("data constant without an aggregate type")),
                 };
-                let is_float = matches!(self.module.types.get(elem_ty), Type::Float(_));
+                // `ConstantDataSequential::isElementTypeCompatible`.
+                let is_float = match self.module.types.get(elem_ty) {
+                    Type::Int(8 | 16 | 32 | 64) | Type::Byte(8 | 16 | 32 | 64) => false,
+                    Type::Float(kind) if kind.bits() <= 64 => true,
+                    _ => return Err(Error::bitcode("Invalid type for value")),
+                };
+                // As for strings.
+                if record.operands.iter().all(|operand| *operand == 0) {
+                    return Ok((ConstKind::ZeroInitializer, None));
+                }
                 for operand in &record.operands {
                     let kind = if is_float {
                         ConstKind::Float(*operand)
@@ -8141,6 +8060,103 @@ impl Reader {
             other => return Err(Error::bitcode(format!("unsupported constant code {other}"))),
         };
         Ok((kind, pending))
+    }
+
+    /// The operation of a binary constant expression, or None when C++ reads
+    /// poison: `getDecodedBinaryOpcode`.
+    fn constant_binop(&self, code: u64, ty: TypeId) -> Option<BinOp> {
+        let scalar = self.module.types.vector_element(ty).unwrap_or(ty);
+        let is_float = match self.module.types.get(scalar) {
+            Type::Float(_) => true,
+            Type::Int(_) => false,
+            _ => return None,
+        };
+        binop_from_code(u32::try_from(code).ok()?, is_float).ok()
+    }
+
+    fn read_constant_gep(
+        &mut self,
+        code: u64,
+        ty: TypeId,
+        record: &Operands,
+        locals: Option<&[ConstId]>,
+        local_base: u32,
+    ) -> Result<ConstKind> {
+        if record.len() < 2 {
+            return Err(Error::bitcode(
+                "Constant GEP record must have at least two elements",
+            ));
+        }
+        let old = matches!(code, CST_CE_GEP_OLD | CST_CE_INBOUNDS_GEP);
+        let (source_ty, mut next) = if old && record.len().is_multiple_of(2) {
+            let base_slot = record.at(0)?;
+            self.type_at(base_slot)?;
+            let source_ty = self
+                .slot_pointee(base_slot)
+                .ok_or_else(|| Error::bitcode("Missing element type for old-style constant GEP"))?;
+            (source_ty, 0)
+        } else {
+            (self.type_at(record.at(0)?)?, 1)
+        };
+        let mut inrange = None;
+        let flags = match code {
+            CST_CE_INBOUNDS_GEP => 1,
+            CST_CE_GEP_OLD => 0,
+            // The index of an old `inrange` is dropped.
+            CST_CE_GEP_WITH_INRANGE_OLD => record.at(1)? & 1,
+            _ => record.at(1)?,
+        };
+        if !old {
+            next += 1;
+        }
+        if code == CST_CE_GEP_WITH_INRANGE {
+            let bit_width = record.at(2)?;
+            if bit_width <= 64 {
+                inrange = Some((
+                    i128::from(decode_signed(record.at(3)?)),
+                    i128::from(decode_signed(record.at(4)?)),
+                ));
+                next = 5;
+            } else {
+                let words = bit_width.div_ceil(64).saturating_mul(2);
+                next = usize::try_from(words).map_or(usize::MAX, |words| words.saturating_add(5));
+            }
+        }
+        let pointers = |reader: &Self, ty: TypeId| {
+            let scalar = reader.module.types.vector_element(ty).unwrap_or(ty);
+            matches!(reader.module.types.get(scalar), Type::Pointer(_))
+        };
+        if !pointers(self, ty) {
+            return Err(Error::bitcode(
+                "getelementptr constant expression result is not a pointer",
+            ));
+        }
+        let mut operands = Vec::with_capacity(record.len().saturating_sub(next) / 2);
+        while next < record.len() {
+            let ty = self.type_at(record.at(next)?)?;
+            let value = self.resolve_const_in(record.at(next + 1)? as u32, locals, local_base)?;
+            operands.push(GepIndex {
+                ty,
+                value: Operand::constant(ty, value),
+            });
+            next += 2;
+        }
+        if operands.is_empty() {
+            return Err(Error::bitcode("Invalid gep with no operands"));
+        }
+        let ptr = operands.remove(0);
+        if !pointers(self, ptr.ty) {
+            return Err(Error::bitcode(
+                "GEP base operand must be pointer or vector of pointer",
+            ));
+        }
+        Ok(ConstKind::Expr(ConstExpr::Gep(Box::new(GepExpr {
+            flags: (flags & 0b111) as u32,
+            inrange,
+            source_ty,
+            ptr: ptr.value,
+            indices: operands,
+        }))))
     }
 
     fn note_block_address(&mut self, id: ConstId, function: u32, block: u32) {
@@ -11644,25 +11660,8 @@ fn icmp_from_code(code: u32) -> Result<IcmpPred> {
 }
 
 fn fcmp_from_code(code: u32) -> Result<FcmpPred> {
-    Ok(match code {
-        0 => FcmpPred::False,
-        1 => FcmpPred::Oeq,
-        2 => FcmpPred::Ogt,
-        3 => FcmpPred::Oge,
-        4 => FcmpPred::Olt,
-        5 => FcmpPred::Ole,
-        6 => FcmpPred::One,
-        7 => FcmpPred::Ord,
-        8 => FcmpPred::Uno,
-        9 => FcmpPred::Ueq,
-        10 => FcmpPred::Ugt,
-        11 => FcmpPred::Uge,
-        12 => FcmpPred::Ult,
-        13 => FcmpPred::Ule,
-        14 => FcmpPred::Une,
-        15 => FcmpPred::True,
-        _ => return Err(Error::bitcode(format!("unknown fcmp predicate {code}"))),
-    })
+    FcmpPred::from_code(u64::from(code))
+        .ok_or_else(|| Error::bitcode(format!("unknown fcmp predicate {code}")))
 }
 
 fn decode_summary_flags(raw: u64, version: u64) -> SummaryFlags {
@@ -12708,7 +12707,7 @@ mod tests {
     }
 
     #[test]
-    fn a_constant_that_holds_itself_is_an_error() {
+    fn a_constant_that_holds_itself_is_an_error_only_where_it_is_used() {
         // v0 = [v1], v1 = [v0].
         let mut reader = test_reader(Vec::new());
         let i32_ty = reader.module.types.int(32);
@@ -12729,8 +12728,18 @@ mod tests {
                 record(CST_AGGREGATE, vec![0]),
             ],
         };
-        let error = reader.read_constants(&block, true).expect_err("a cycle");
-        assert_eq!(error.message, "cyclic constant reference");
+        reader
+            .read_constants(&block, true)
+            .expect("BitcodeReader.cpp does not look at a constant without a user");
+        for value in &reader.values {
+            let ValueRef::Constant(id) = value else {
+                panic!("a constant");
+            };
+            assert_eq!(
+                reader.module.initializer_problem(*id).as_deref(),
+                Some("cyclic constant reference")
+            );
+        }
     }
 
     #[test]
@@ -12807,6 +12816,8 @@ mod tests {
         let mut reader = test_reader(Vec::new());
         let ptr = reader.module.types.pointer();
         reader.types.push(ptr);
+        let base = reader.module.const_poison(ptr);
+        reader.values.push(ValueRef::Constant(base));
 
         let cases = [
             (
@@ -12815,30 +12826,12 @@ mod tests {
                 "invalid cast constant expression record",
             ),
             (
-                CST_CE_CAST,
-                vec![99, 0, 0],
-                "unknown cast constant expression opcode",
-            ),
-            (
                 CST_CE_GEP,
                 Vec::new(),
-                "invalid getelementptr constant expression record",
+                "Constant GEP record must have at least two elements",
             ),
-            (
-                CST_CE_GEP,
-                vec![0, 0],
-                "invalid getelementptr constant expression record",
-            ),
-            (
-                CST_CE_GEP,
-                vec![0, 0, 0, 0, 0],
-                "invalid getelementptr constant expression record",
-            ),
-            (
-                CST_CE_GEP,
-                vec![0, 8, 0, 0, 0, 0],
-                "unsupported getelementptr constant expression flags",
-            ),
+            (CST_CE_GEP, vec![0, 0], "Invalid gep with no operands"),
+            (CST_CE_GEP, vec![0, 0, 0, 0, 0], "Invalid record"),
         ];
         for (code, operands, needle) in cases {
             let record = Record {
@@ -12851,6 +12844,22 @@ mod tests {
                 .expect_err("malformed constant expression must fail");
             assert!(error.message.contains(needle), "{code}: {error}");
         }
+    }
+
+    #[test]
+    fn an_unknown_constant_cast_is_poison() {
+        // `getDecodedCastOpcode` fails: BitcodeReader.cpp uses poison and
+        // does not look at the operand.
+        let mut reader = test_reader(Vec::new());
+        let ptr = reader.module.types.pointer();
+        reader.types.push(ptr);
+        let record = Record {
+            code: CST_CE_CAST,
+            operands: vec![99, 0, 0].into(),
+            blob: None,
+        };
+        let kind = reader.read_constant_kind(CST_CE_CAST, ptr, &record);
+        assert!(matches!(kind, Ok(ConstKind::Poison)));
     }
 
     #[test]
@@ -13063,9 +13072,13 @@ mod tests {
                 value: Operand::constant(ty, id),
             }),
         );
+        reader.fold_constant_slots(&[id]);
+        reader.values.push(ValueRef::Constant(id));
+        reader.check_initializers().expect("nothing uses it");
+        reader.pending_prefixes.push((FuncId::from_raw(0), 0));
         let error = reader
-            .fold_constant_slots(&[id])
-            .expect_err("self-referential constant must fail");
+            .check_initializers()
+            .expect_err("a function that uses it must fail");
         assert!(error.message.contains("cyclic constant"), "{error}");
     }
 

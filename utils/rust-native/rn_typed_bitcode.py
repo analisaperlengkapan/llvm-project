@@ -57,6 +57,12 @@ whose `.ll` files are `llvm-dis` output from the C++ oracle):
   removed_constexprs_in_order
                     `or` constant expressions in two phis that share an edge
                     and in the instructions before and after them
+  old_constants     functions that each return one constant which LLVM reads as
+                    instructions, as poison or folded, a node of one, and
+                    constants without a user that would be errors
+  old_constant_in_initializer, short_vector_in_initializer
+                    a global whose initializer holds a `mul` constant
+                    expression, or has one element for two lanes
 In every pointer variant the lowest pointer slot of the type table is an
 unrelated i64*, so a reader that takes the element type from the opaque
 pointer type instead of the pointer's own type ID reads i64.
@@ -87,6 +93,9 @@ Scaling shapes (rn_scale.py), N given:
                         constant expression
   phi_removed_constexprs
                         a phi of N `or` constant expressions, one per edge
+  nested_removed_constexprs
+                        a function that returns an array of N `mul` constant
+                        expressions, each an operand of the next
 """
 import sys
 
@@ -109,6 +118,8 @@ CST_INLINEASM_OLD2, CALL_EXPLICIT_TYPE = 23, 1 << 15
 CST_CE_CAST, CAST_BITCAST, TYPE_FLOAT = 11, 11, 3
 CST_CE_BINOP, BINOP_OR, CAST_PTRTOINT = 10, 11, 9
 CST_CE_EXTRACTELT, CST_CE_INSERTELT, CST_POISON = 14, 15, 26
+CST_FLOAT, CST_CE_GEP, CST_CE_INBOUNDS_GEP, CST_CE_CMP = 6, 32, 20, 17
+BINOP_MUL, BINOP_XOR, TYPE_OPAQUE_POINTER = 2, 12, 25
 INST_BINOP, BINOP_ADD = 2, 0
 INST_DECLAREBLOCKS, INST_CAST, INST_EXTRACTELT, INST_RET, INST_BR = 1, 3, 6, 10, 11
 INST_SWITCH = 12
@@ -710,6 +721,147 @@ def removed_constexprs_in_order() -> bytes:
     return module(body)
 
 
+# Types of `constants_module` by name: (code, operands), where a name in the
+# operands stands for its number.
+CONSTANT_TYPES = {
+    "void": (TYPE_VOID, []),
+    "metadata": (TYPE_METADATA, []),
+    "i1": (TYPE_INTEGER, [1]),
+    "i8": (TYPE_INTEGER, [8]),
+    "i32": (TYPE_INTEGER, [32]),
+    "i64": (TYPE_INTEGER, [64]),
+    "float": (TYPE_FLOAT, []),
+    "ptr": (TYPE_OPAQUE_POINTER, [0]),
+    "2 x i32": (TYPE_VECTOR, [2, "i32"]),
+    "2 x i64": (TYPE_VECTOR, [2, "i64"]),
+    "2 x float": (TYPE_VECTOR, [2, "float"]),
+    "2 x ptr": (TYPE_VECTOR, [2, "ptr"]),
+    "vscale x 2 x i64": (TYPE_VECTOR, [2, "i64", 1]),
+    "[2 x i32]": (TYPE_ARRAY, [2, "i32"]),
+    "{ i32, ptr }": (TYPE_STRUCT_ANON, [0, "i32", "ptr"]),
+}
+
+
+def constants_module(constants, returned=(), initializer=None, node=None, local=(), array=2) -> bytes:
+    """@0, a variable of i8, then one function for each constant in `returned`,
+    or a variable with `initializer`. Constants are (name, type, code, operands):
+    a name in the operands stands for that constant or type, or for @0. The
+    last function has the constants in `local` for itself and returns the last
+    of them. Metadata !0 is a node of the constant `node`. The type
+    [`array` x i32] is there, too."""
+    constant_types = CONSTANT_TYPES | {f"[{array} x i32]": (TYPE_ARRAY, [array, "i32"])}
+    names = list(constant_types)
+    type_of = {name: ty for name, ty, _, _ in [*constants, *local]}
+    types = [(code, [names.index(op) if isinstance(op, str) else op for op in ops])
+             for code, ops in constant_types.values()]
+    returned = [*returned, *([local[-1][0]] if local else [])]
+    first_function_type = len(types)
+    types += [(TYPE_FUNCTION, [0, names.index(type_of[name])]) for name in returned]
+    values = {"@0": 0}
+    first = 1 + len(returned) + (initializer is not None)
+    values |= {constant[0]: first + k for k, constant in enumerate([*constants, *local])}
+
+    def write_constants(w, constants):
+        w.enter(CONSTANTS_BLOCK, 3)
+        for _, ty, code, ops in constants:
+            w.record(CST_SETTYPE, [names.index(ty)])
+            w.record(code, [values[op] if op in values else names.index(op) if isinstance(op, str) else op
+                            for op in ops])
+        w.end()
+
+    def body(w):
+        w.types(types)
+        # GLOBALVAR: [type, isconst | explicit type << 1, initid, linkage, align, section]
+        w.record(MODULE_GLOBALVAR, [names.index("i8"), 2, 0, 0, 0, 0])
+        if initializer is not None:
+            w.record(MODULE_GLOBALVAR, [names.index(type_of[initializer]), 2, values[initializer] + 1, 0, 0, 0])
+        for k in range(len(returned)):
+            define(w, first_function_type + k)
+        write_constants(w, constants)
+        if node is not None:
+            w.enter(METADATA_BLOCK, 3)
+            w.record(METADATA_VALUE, [names.index(type_of[node]), values[node]])
+            w.record(METADATA_NODE, [1])
+            w.record(METADATA_NAME, list(b"n"))
+            w.record(METADATA_NAMED_NODE, [1])
+            w.end()
+        for k, name in enumerate(returned):
+            w.enter(FUNCTION_BLOCK, 3)
+            w.record(INST_DECLAREBLOCKS, [1])
+            next_value = first + len(constants)
+            if local and k == len(returned) - 1:
+                write_constants(w, local)
+                next_value += len(local)
+            w.record(INST_RET, [next_value - values[name]])
+            w.end()
+
+    return module(body)
+
+
+def old_constants() -> bytes:
+    constants = [
+        ("one", "i32", CST_INTEGER, [2]),
+        ("two", "i32", CST_INTEGER, [4]),
+        ("one wide", "i64", CST_INTEGER, [2]),
+        ("2^32", "i64", CST_INTEGER, [2 << 32]),
+        ("1.0", "float", CST_FLOAT, [0x3F800000]),
+        # mul nsw i32 1, 2, defined after its users
+        ("vector", "2 x i32", CST_AGGREGATE, ["mul", "sum"]),
+        ("struct", "{ i32, ptr }", CST_AGGREGATE, ["mul", "@0"]),
+        ("array", "[2 x i32]", CST_AGGREGATE, ["one", "mul"]),
+        ("sum", "i32", CST_CE_BINOP, [BINOP_ADD, "mul", "one"]),
+        ("mul", "i32", CST_CE_BINOP, [BINOP_MUL, "one", "two", 2]),
+        # `or` never had flags in a constant expression.
+        ("or", "i32", CST_CE_BINOP, [BINOP_OR, "one", "two", 1]),
+        ("floats", "2 x float", CST_AGGREGATE, ["1.0", "1.0"]),
+        ("fadd", "2 x float", CST_CE_BINOP, [BINOP_ADD, "floats", "floats"]),
+        # A cast that does not exist is poison, and an offset of poison none.
+        ("poison", "i64", CST_CE_CAST, [40, "i64", "one wide"]),
+        ("pointers", "2 x ptr", CST_AGGREGATE, ["@0", "@0"]),
+        ("no offset", "2 x ptr", CST_CE_GEP, ["i8", 0, "2 x ptr", "pointers", "i64", "poison"]),
+        ("inbounds", "2 x ptr", CST_CE_INBOUNDS_GEP, ["i8", "2 x ptr", "pointers", "i64", "one wide"]),
+        ("scalable", "2 x ptr", CST_CE_GEP,
+         ["vscale x 2 x i64", 0, "2 x ptr", "pointers", "i64", "one wide"]),
+        ("zeros", "vscale x 2 x i64", CST_NULL, []),
+        ("lane", "i64", CST_CE_EXTRACTELT, ["vscale x 2 x i64", "zeros", "i64", "2^32"]),
+        # Without a user, these are no errors.
+        ("cycle", "i32", CST_CE_BINOP, [BINOP_XOR, "cycle", "one"]),
+        ("short", "2 x i32", CST_AGGREGATE, ["one"]),
+    ]
+    predicates = [(f"fcmp {k}", "i1", CST_CE_CMP, ["float", "1.0", "1.0", k]) for k in range(16)]
+    returned = ["vector", "struct", "array", "or", "fadd", "no offset", "inbounds", "scalable", "lane"]
+    returned += [name for name, *_ in predicates]
+    # insertelement (<2 x i32> <i32 0, i32 0>, i32 0, i32 2)
+    local = [
+        ("data", "2 x i32", CST_DATA, [0, 0]),
+        ("zero", "i32", CST_NULL, []),
+        ("inserted", "2 x i32", CST_CE_INSERTELT, ["data", "zero", "i32", "two"]),
+    ]
+    return constants_module([*constants, *predicates], returned, node="mul", local=local)
+
+
+def nested_removed_constexprs(n) -> bytes:
+    constants = [("0", "i32", CST_INTEGER, [2])]
+    constants += [(str(k), "i32", CST_CE_BINOP, [BINOP_MUL, str(k - 1), "0"]) for k in range(1, n + 1)]
+    constants += [("array", f"[{n} x i32]", CST_AGGREGATE, [str(k) for k in range(1, n + 1)])]
+    return constants_module(constants, ["array"], array=n)
+
+
+def old_constant_in_initializer() -> bytes:
+    return constants_module([
+        ("one", "i32", CST_INTEGER, [2]),
+        ("mul", "i32", CST_CE_BINOP, [BINOP_MUL, "one", "one"]),
+        ("array", "[2 x i32]", CST_AGGREGATE, ["one", "mul"]),
+    ], initializer="array")
+
+
+def short_vector_in_initializer() -> bytes:
+    return constants_module([
+        ("one", "i32", CST_INTEGER, [2]),
+        ("vector", "2 x i32", CST_AGGREGATE, ["one"]),
+    ], initializer="vector")
+
+
 def x86_intrcc_declaration(param) -> bytes:
     """declare x86_intrcc void @f(PARAM...), PARAM i32* or i32."""
     def body(w):
@@ -852,6 +1004,9 @@ FIXTURES = {
     "shared_unit_lists": shared_unit_lists,
     "forward_struct_in_signature": forward_struct_in_signature,
     "removed_constexprs_in_order": removed_constexprs_in_order,
+    "old_constants": old_constants,
+    "old_constant_in_initializer": old_constant_in_initializer,
+    "short_vector_in_initializer": short_vector_in_initializer,
     "old_global_variables": lambda: old_global_variables([5, 6, 5]),
     "old_global_variables_null": lambda: old_global_variables([0, 5, 0, 6, 5]),
 }
@@ -868,6 +1023,7 @@ SHAPES = {
     "removed_constexpr_per_function": removed_constexpr_per_function,
     "switch_phi_constexprs": switch_phi_constexprs,
     "phi_removed_constexprs": phi_removed_constexprs,
+    "nested_removed_constexprs": nested_removed_constexprs,
 }
 
 

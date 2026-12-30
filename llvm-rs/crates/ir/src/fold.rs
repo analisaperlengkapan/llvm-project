@@ -12,7 +12,7 @@ use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr};
 use crate::inst::{BinOp, CastOp};
 use crate::module::{
     Module, ScalableTypes, for_each_const_expr_operand, for_each_const_expr_operand_mut, int_mask,
-    is_removed_const_expr, is_supported_cast_op, operand_const_id,
+    is_supported_cast_op, operand_const_id, removed_const_expr,
 };
 use crate::ty::{FloatKind, Type, TypeId};
 use crate::value::Operand;
@@ -55,18 +55,21 @@ pub(crate) struct FoldState {
     /// Where a lane of an `insertelement` below others was found. Without
     /// this, n extracts from n of them cost n * n.
     found_lanes: llvm_rust_support::FastHashMap<(ConstId, u128), Lane>,
-    /// Constants from bitcode that hold an expression LLVM no longer has.
-    /// They become instructions, which are not folded.
-    removed: llvm_rust_support::FastHashSet<ConstId>,
+    /// Constants from bitcode that hold an operation which is no constant
+    /// expression in LLVM any more, with the name of the first one. They
+    /// become instructions, which are not folded.
+    removed: llvm_rust_support::FastHashMap<ConstId, &'static str>,
+    /// Constants from bitcode that nothing can use, and why.
+    invalid: llvm_rust_support::FastHashMap<ConstId, &'static str>,
     scalable_types: ScalableTypes,
 }
 
 /// Slots of [`Module::fold_constant_slots`], and the vectors they stand for.
 pub type LongVectors = llvm_rust_support::FastHashMap<ConstId, ConstId>;
 
-/// A constant that refers to itself through its operands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CyclicConstant;
+/// Why a constant that refers to itself through its operands is invalid.
+/// LLVM does not end when something uses it.
+const CYCLIC: &str = "cyclic constant reference";
 
 impl Default for FoldState {
     fn default() -> Self {
@@ -78,9 +81,19 @@ impl Default for FoldState {
             splat_values: Default::default(),
             found_lanes: Default::default(),
             removed: Default::default(),
+            invalid: Default::default(),
             scalable_types: Default::default(),
         }
     }
+}
+
+/// Whether an instruction can use a constant from bitcode as it is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NeedsInstructions {
+    No,
+    Yes,
+    /// Nothing can use it, and why.
+    Invalid(&'static str),
 }
 
 /// The scalar class of a type that a bitcast can convert.
@@ -148,7 +161,7 @@ impl Module {
         &mut self,
         slots: std::ops::Range<u32>,
         mut folded: impl FnMut(ConstId, ConstId),
-    ) -> Result<LongVectors, CyclicConstant> {
+    ) -> LongVectors {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum State {
             New,
@@ -185,7 +198,7 @@ impl Module {
                             _ => {}
                         }
                         if cyclic {
-                            return Err(CyclicConstant);
+                            self.folds.invalid.insert(id, CYCLIC);
                         }
                     }
                     State::Open => {
@@ -199,7 +212,7 @@ impl Module {
                 }
             }
         }
-        Ok(long)
+        long
     }
 
     fn fold_constant_slot(
@@ -223,37 +236,28 @@ impl Module {
                 _ => {}
             }
         }
-        let is_removed = |module: &Self, id: ConstId| module.folds.removed.contains(&id);
-        let any_removed = !self.folds.removed.is_empty();
+        let mut problem = self.invalid_operand(id);
+        if problem.is_none() {
+            if let Some(operation) = self.removed_operation(id) {
+                self.folds.removed.insert(id, operation);
+                return;
+            }
+            problem = self.invalid_elements(id);
+        }
+        if let Some(problem) = problem {
+            // Nothing may walk the operands of one that holds itself.
+            self.constants[id].kind = ConstKind::Poison;
+            self.folds.invalid.insert(id, problem);
+            return;
+        }
         let ty = self.constant(id).ty;
         match &self.constant(id).kind {
             ConstKind::Aggregate(elements) => {
-                if any_removed && elements.iter().any(|element| is_removed(self, *element)) {
-                    self.folds.removed.insert(id);
-                } else if let Some(kind) = self.uniform_aggregate(ty, elements) {
+                if let Some(kind) = self.uniform_aggregate(ty, elements) {
                     self.constants[id].kind = kind;
                 }
             }
-            ConstKind::Expr(expr) => {
-                let mut removed = is_removed_const_expr(expr);
-                if any_removed && !removed {
-                    for_each_const_expr_operand(expr, |operand| {
-                        removed |=
-                            operand_const_id(*operand).is_some_and(|id| is_removed(self, id));
-                    });
-                }
-                let source_ty = match expr {
-                    ConstExpr::Gep(gep) => Some(gep.source_ty),
-                    _ => None,
-                };
-                removed |= source_ty.is_some_and(|source_ty| {
-                    let scalable = &mut self.folds.scalable_types;
-                    scalable.contains(&self.types, source_ty)
-                });
-                if removed {
-                    self.folds.removed.insert(id);
-                    return;
-                }
+            ConstKind::Expr(_) => {
                 // The expression stays in its slot: nothing refers to it
                 // while it folds.
                 let ConstKind::Expr(expr) =
@@ -273,11 +277,169 @@ impl Module {
                             kind => kind.clone(),
                         }
                     }
-                    None => ConstKind::Expr(expr),
+                    None => ConstKind::Expr(match expr {
+                        ConstExpr::Gep(mut gep) => {
+                            self.normalize_gep_indices(gep.source_ty, ty, &mut gep.indices);
+                            ConstExpr::Gep(gep)
+                        }
+                        expr => expr,
+                    }),
                 };
             }
             _ => {}
         }
+    }
+
+    /// Why nothing can use this constant from bitcode, if it holds itself or
+    /// an operand is invalid. The operands are folded.
+    fn invalid_operand(&self, id: ConstId) -> Option<&'static str> {
+        let invalid = &self.folds.invalid;
+        if invalid.is_empty() {
+            return None;
+        }
+        let mut found = invalid.get(&id).copied();
+        self.for_each_operand_of_const(id, |operand| {
+            found = found.or_else(|| invalid.get(&operand).copied());
+        });
+        found
+    }
+
+    /// Why an aggregate from bitcode does not fit its type, if so.
+    fn invalid_elements(&self, id: ConstId) -> Option<&'static str> {
+        let constant = self.constant(id);
+        let ConstKind::Aggregate(elements) = &constant.kind else {
+            return None;
+        };
+        let has_type = |id: &ConstId, ty: TypeId| self.constant(*id).ty == ty;
+        let (count, types_fit, wrong_count, wrong_type) = match self.types.get(constant.ty) {
+            Type::Struct { fields, .. } => (
+                fields.len() as u64,
+                elements
+                    .iter()
+                    .zip(fields)
+                    .all(|(id, ty)| has_type(id, *ty)),
+                "Invalid number of elements in struct initializer",
+                "Incorrect type in struct initializer",
+            ),
+            Type::Array { elem, len } => (
+                *len,
+                elements.iter().all(|id| has_type(id, *elem)),
+                "Invalid number of elements in array initializer",
+                "Incorrect type in array initializer",
+            ),
+            Type::Vector { elem, len, .. } => (
+                u64::from(*len),
+                elements.iter().all(|id| has_type(id, *elem)),
+                "Invalid number of elements in vector initializer",
+                "Incorrect type in vector initializer",
+            ),
+            _ => return None,
+        };
+        if elements.len() as u64 != count {
+            Some(wrong_count)
+        } else if !types_fit {
+            Some(wrong_type)
+        } else {
+            None
+        }
+    }
+
+    /// The first operation in this constant that is no constant expression
+    /// any more, in the order in which LLVM creates them. The operands are
+    /// folded.
+    fn removed_operation(&mut self, id: ConstId) -> Option<&'static str> {
+        let removed = &self.folds.removed;
+        if !removed.is_empty() {
+            let mut found = None;
+            self.for_each_operand_of_const(id, |operand| {
+                found = found.or_else(|| removed.get(&operand).copied());
+            });
+            if found.is_some() {
+                return found;
+            }
+        }
+        match &self.constants[id].kind {
+            // `isSupportedGetElementPtr`.
+            ConstKind::Expr(ConstExpr::Gep(gep)) => {
+                let scalable = &mut self.folds.scalable_types;
+                let scalable = scalable.contains(&self.types, gep.source_ty);
+                scalable.then_some("getelementptr")
+            }
+            ConstKind::Expr(expr) => removed_const_expr(expr),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn for_each_operand_of_const(&self, id: ConstId, mut visit: impl FnMut(ConstId)) {
+        match &self.constant(id).kind {
+            ConstKind::Aggregate(elements) => elements.iter().copied().for_each(visit),
+            ConstKind::Expr(expr) => for_each_const_expr_operand(expr, |operand| {
+                operand_const_id(*operand).into_iter().for_each(&mut visit);
+            }),
+            _ => {}
+        }
+    }
+
+    /// Whether an instruction could use a constant that has to become
+    /// instructions, or an invalid one. Constants that an upgrade made after
+    /// the blocks of constants were read are looked at here: each has its
+    /// operands before it.
+    pub(crate) fn find_removed_const_exprs(&mut self) -> bool {
+        let mut scalable = std::mem::take(&mut self.folds.scalable_types);
+        let any = self
+            .constants
+            .iter()
+            .any(|(_, constant)| match &constant.kind {
+                ConstKind::Expr(ConstExpr::Gep(gep)) => {
+                    scalable.contains(&self.types, gep.source_ty)
+                }
+                ConstKind::Expr(expr) => removed_const_expr(expr).is_some(),
+                _ => false,
+            });
+        self.folds.scalable_types = scalable;
+        if any {
+            let ids: Vec<ConstId> = self.constants.iter().map(|(id, _)| id).collect();
+            for id in ids {
+                if !self.folds.removed.contains_key(&id)
+                    && let Some(operation) = self.removed_operation(id)
+                {
+                    self.folds.removed.insert(id, operation);
+                }
+            }
+        }
+        any || !self.folds.invalid.is_empty()
+    }
+
+    pub(crate) fn needs_instructions(&self, id: ConstId) -> NeedsInstructions {
+        if let Some(problem) = self.folds.invalid.get(&id) {
+            NeedsInstructions::Invalid(problem)
+        } else if self.folds.removed.contains_key(&id) {
+            NeedsInstructions::Yes
+        } else {
+            NeedsInstructions::No
+        }
+    }
+
+    pub(crate) fn operand_needs_instructions(&self, operand: Operand) -> bool {
+        operand_const_id(operand)
+            .is_some_and(|id| self.needs_instructions(id) != NeedsInstructions::No)
+    }
+
+    /// Whether [`Module::initializer_problem`] has an answer for any constant.
+    pub fn has_unusable_constants(&self) -> bool {
+        !self.folds.removed.is_empty() || !self.folds.invalid.is_empty()
+    }
+
+    /// `BitcodeReader::getValueForInitializer`: why a global value cannot
+    /// refer to this constant from bitcode, if so.
+    pub fn initializer_problem(&self, id: ConstId) -> Option<String> {
+        if let Some(problem) = self.folds.invalid.get(&id) {
+            return Some((*problem).to_string());
+        }
+        let operation = self.folds.removed.get(&id)?;
+        Some(format!(
+            "Value referenced by initializer is an unsupported constant expression of type {operation}"
+        ))
     }
 
     /// `UpgradeBitCastExpr`: old bitcode can cast a pointer to another
@@ -701,13 +863,15 @@ impl Module {
                         None => Lane::Unknown(vector),
                     };
                 }
-                _ if in_range => {
-                    return match self.splat_value(vector) {
-                        Some(value) => Lane::Known(value),
-                        None => Lane::Unknown(vector),
-                    };
+                kind => {
+                    // `getAggregateElement` has the low 32 bits of the index.
+                    let same_in_all_lanes = !matches!(kind, ConstKind::Expr(_));
+                    let in_range = in_range
+                        || same_in_all_lanes
+                            && u64::try_from(lane).is_ok_and(|lane| (lane as u32) < len);
+                    let value = in_range.then(|| self.splat_value(vector)).flatten();
+                    return value.map_or(Lane::Unknown(vector), Lane::Known);
                 }
-                _ => return Lane::Unknown(vector),
             }
         }
     }

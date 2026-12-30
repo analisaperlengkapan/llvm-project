@@ -11,8 +11,8 @@ use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, ConstantPool};
 use crate::debug::{DebugKind, DebugNode};
 use crate::function::{BlockId, FuncId, Function, LOCAL_SLOT_PREFIX, LocalId};
 use crate::inst::{
-    Attribute, BinOp, CastOp, FastMath, FcmpPred, GepIndex, IcmpPred, InstId, InstKind,
-    Instruction, IntFlags, MetadataAttachment,
+    Attribute, BinOp, CastOp, FastMath, GepIndex, InstId, InstKind, Instruction, IntFlags,
+    MetadataAttachment,
 };
 use crate::layout::{LayoutSpecs, TypeLayouts};
 use crate::linkage::{Linkage, Visibility};
@@ -971,8 +971,6 @@ pub struct Module {
     pub named_metadata: NamedMetadataList,
     /// Set while `expand_removed_const_exprs` works on a function.
     expansion_names: Option<ExpansionNames>,
-    /// Filled while `expand_removed_const_exprs` runs.
-    scalable_types: ScalableTypes,
     /// Reset with the data layout.
     type_layouts: RwLock<TypeLayouts>,
     metadata_liveness_cache: OnceLock<(Vec<MetadataId>, FastHashSet<MetadataId>)>,
@@ -5257,30 +5255,16 @@ impl Module {
         }
     }
 
-    /// Materializes old constant expressions that modern IR only allows as
-    /// instructions (`icmp`, `fcmp`, `select`, `fneg`).
-    pub fn expand_removed_const_exprs(&mut self) {
-        // An expansion starts at a removed expression or at a GEP over a
-        // scalable vector (see expand_removed_const_expr), and each, nested
-        // or not, is a constant of its own. Without one there is nothing to
-        // expand, and the walk below would rebuild every block's instruction
-        // list for nothing: 6% of llvm-dis on the bench corpus.
-        let mut scalable = ScalableTypes::default();
-        let any_root = self
-            .constants
-            .iter()
-            .any(|(_, constant)| match &constant.kind {
-                ConstKind::Expr(expr) => {
-                    is_removed_const_expr(expr)
-                        || matches!(expr, ConstExpr::Gep(gep)
-                        if scalable.contains(&self.types, gep.source_ty))
-                }
-                _ => false,
-            });
-        if !any_root {
-            return;
+    /// Replaces the constants from old bitcode that LLVM can only create as
+    /// instructions, where instructions use them. An error is about a
+    /// constant that nothing can use.
+    pub fn expand_removed_const_exprs(&mut self) -> Result<()> {
+        // Without one there is nothing to expand, and the walk below would
+        // rebuild every block's instruction list for nothing: 6% of llvm-dis
+        // on the bench corpus.
+        if !self.find_removed_const_exprs() {
+            return Ok(());
         }
-        self.scalable_types = scalable;
         let function_ids: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
         for fid in function_ids {
             if self.functions[fid].is_declaration {
@@ -5303,7 +5287,7 @@ impl Module {
             let mut edges = Vec::new();
             for block in blocks {
                 let original = std::mem::take(&mut self.functions[fid].blocks[block].insts);
-                self.expand_phi_const_exprs(fid, block, &original, &mut edges);
+                self.expand_phi_const_exprs(fid, block, &original, &mut edges)?;
                 reordered.clear();
                 reordered.reserve(original.len());
                 for &inst in &original {
@@ -5316,13 +5300,17 @@ impl Module {
                         &mut self.functions[fid].insts[inst].kind,
                         InstKind::Ret { value: None },
                     );
+                    let mut result = Ok(());
                     for_each_operand_mut(&mut kind, |operand| {
-                        if let Some(expanded) =
-                            self.expand_removed_const_operand(fid, block, *operand, &mut pending)
-                        {
-                            *operand = expanded;
+                        if result.is_err() {
+                            return;
+                        }
+                        match self.expand_operand(fid, block, *operand, &mut pending) {
+                            Ok(expanded) => *operand = expanded.unwrap_or(*operand),
+                            Err(problem) => result = Err(problem),
                         }
                     });
+                    result?;
                     self.functions[fid].insts[inst].kind = kind;
                     reordered.append(&mut pending);
                     reordered.push(inst);
@@ -5333,7 +5321,7 @@ impl Module {
             self.connect_phi_edges(fid, &edges);
         }
         self.expansion_names = None;
-        self.scalable_types = ScalableTypes::default();
+        Ok(())
     }
 
     /// Expands the operands of the phis in `insts`, those of `target`, in a new
@@ -5345,7 +5333,7 @@ impl Module {
         target: BlockId,
         insts: &[InstId],
         edges: &mut Vec<((BlockId, BlockId), BlockId)>,
-    ) {
+    ) -> Result<()> {
         // A target's phis share one edge per predecessor. Most targets have
         // one or two, where a linear scan beats a map; use the map after
         // eight so a target with many predecessors stays linear.
@@ -5397,7 +5385,7 @@ impl Module {
                     }
                     continue;
                 }
-                let value = if self.operand_has_removed_const_expr(operand) {
+                let value = if self.operand_needs_instructions(operand) {
                     let edge = match edge {
                         Some(edge) => edge,
                         None => {
@@ -5417,23 +5405,8 @@ impl Module {
                             edge
                         }
                     };
-                    match operand.kind() {
-                        OperandKind::Const(cid) => match &self.constants[cid].kind {
-                            ConstKind::Expr(expr) => {
-                                let mut pending = Vec::new();
-                                self.expand_removed_const_expr(
-                                    fid,
-                                    edge,
-                                    operand.ty,
-                                    expr.clone(),
-                                    &mut pending,
-                                )
-                                .unwrap_or(operand)
-                            }
-                            _ => operand,
-                        },
-                        _ => operand,
-                    }
+                    self.expand_operand(fid, edge, operand, &mut Vec::new())?
+                        .unwrap_or(operand)
                 } else {
                     operand
                 };
@@ -5453,6 +5426,7 @@ impl Module {
             incoming.truncate(write);
             self.functions[fid].insts[phi].kind = InstKind::Phi { incoming, fastmath };
         }
+        Ok(())
     }
 
     fn connect_phi_edges(&mut self, fid: FuncId, edges: &[((BlockId, BlockId), BlockId)]) {
@@ -5543,80 +5517,6 @@ impl Module {
         }
     }
 
-    fn operand_has_removed_const_expr(&self, operand: Operand) -> bool {
-        fn push_operand(stack: &mut Vec<ConstId>, operand: Operand) {
-            if let OperandKind::Const(id) = operand.kind() {
-                stack.push(id);
-            }
-        }
-
-        let OperandKind::Const(root) = operand.kind() else {
-            return false;
-        };
-        let mut seen = FastHashSet::default();
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
-            if !seen.insert(id) {
-                continue;
-            }
-            let ConstKind::Expr(expr) = &self.constants[id].kind else {
-                continue;
-            };
-            if is_removed_const_expr(expr) {
-                return true;
-            }
-            match expr {
-                ConstExpr::Gep(gep) => {
-                    push_operand(&mut stack, gep.ptr);
-                    for index in &gep.indices {
-                        push_operand(&mut stack, index.value);
-                    }
-                }
-                ConstExpr::Cast { value, .. }
-                | ConstExpr::DsoLocalEquivalent { value }
-                | ConstExpr::NoCfi { value }
-                | ConstExpr::Unary { value, .. } => push_operand(&mut stack, *value),
-                ConstExpr::Select {
-                    cond,
-                    true_value,
-                    false_value,
-                } => {
-                    push_operand(&mut stack, *cond);
-                    push_operand(&mut stack, *true_value);
-                    push_operand(&mut stack, *false_value);
-                }
-                ConstExpr::Cmp { lhs, rhs, .. } | ConstExpr::Binary { lhs, rhs, .. } => {
-                    push_operand(&mut stack, *lhs);
-                    push_operand(&mut stack, *rhs);
-                }
-                ConstExpr::InsertElement {
-                    vector,
-                    value,
-                    index,
-                } => {
-                    push_operand(&mut stack, *vector);
-                    push_operand(&mut stack, *value);
-                    push_operand(&mut stack, *index);
-                }
-                ConstExpr::ExtractElement { vector, index } => {
-                    push_operand(&mut stack, *vector);
-                    push_operand(&mut stack, *index);
-                }
-                ConstExpr::ShuffleVector { lhs, rhs, mask } => {
-                    push_operand(&mut stack, *lhs);
-                    push_operand(&mut stack, *rhs);
-                    push_operand(&mut stack, *mask);
-                }
-                ConstExpr::Ptrauth { operands } => {
-                    for operand in operands {
-                        push_operand(&mut stack, *operand);
-                    }
-                }
-            }
-        }
-        false
-    }
-
     /// A name for a new block or local of `fid`.
     fn unique_value_symbol(&mut self, fid: FuncId, base: &'static str) -> Symbol {
         let mut names = self
@@ -5694,298 +5594,16 @@ impl Module {
         }
     }
 
-    fn expand_removed_const_operand(
+    pub(crate) fn emit_const_expr_inst(
         &mut self,
         fid: FuncId,
         block: BlockId,
-        operand: Operand,
-        pending: &mut Vec<InstId>,
-    ) -> Option<Operand> {
-        let OperandKind::Const(cid) = operand.kind() else {
-            return None;
-        };
-        let expr = match &self.constants[cid].kind {
-            ConstKind::Expr(expr) => expr.clone(),
-            _ => return None,
-        };
-        self.expand_removed_const_expr(fid, block, operand.ty, expr, pending)
-    }
-
-    fn type_has_scalable_vector(&mut self, ty: TypeId) -> bool {
-        self.scalable_types.contains(&self.types, ty)
-    }
-
-    fn expand_removed_const_expr(
-        &mut self,
-        fid: FuncId,
-        block: BlockId,
-        ty: TypeId,
-        expr: ConstExpr,
-        pending: &mut Vec<InstId>,
-    ) -> Option<Operand> {
-        if is_removed_const_expr(&expr) {
-            return match expr {
-                ConstExpr::Cmp {
-                    pred,
-                    is_float,
-                    lhs,
-                    rhs,
-                } => {
-                    let lhs = self
-                        .expand_removed_const_operand(fid, block, lhs, pending)
-                        .unwrap_or(lhs);
-                    let rhs = self
-                        .expand_removed_const_operand(fid, block, rhs, pending)
-                        .unwrap_or(rhs);
-                    let kind = if is_float {
-                        InstKind::FCmp {
-                            pred: FcmpPred::from_code(u64::from(pred))?,
-                            flags: FastMath::default(),
-                            lhs,
-                            rhs,
-                        }
-                    } else {
-                        InstKind::ICmp {
-                            pred: IcmpPred::from_code(u64::from(pred))?,
-                            samesign: false,
-                            lhs,
-                            rhs,
-                        }
-                    };
-                    Some(self.emit_const_expr_inst(fid, block, kind, ty, pending))
-                }
-                ConstExpr::Select {
-                    cond,
-                    true_value,
-                    false_value,
-                } => {
-                    let cond = self
-                        .expand_removed_const_operand(fid, block, cond, pending)
-                        .unwrap_or(cond);
-                    let on_true = self
-                        .expand_removed_const_operand(fid, block, true_value, pending)
-                        .unwrap_or(true_value);
-                    let on_false = self
-                        .expand_removed_const_operand(fid, block, false_value, pending)
-                        .unwrap_or(false_value);
-                    let kind = InstKind::Select {
-                        cond,
-                        on_true,
-                        on_false,
-                        fastmath: FastMath::default(),
-                    };
-                    Some(self.emit_const_expr_inst(fid, block, kind, ty, pending))
-                }
-                ConstExpr::Unary { op: 0, value } => {
-                    let value = self
-                        .expand_removed_const_operand(fid, block, value, pending)
-                        .unwrap_or(value);
-                    let kind = InstKind::FNeg {
-                        flags: FastMath::default(),
-                        value,
-                    };
-                    Some(self.emit_const_expr_inst(fid, block, kind, ty, pending))
-                }
-                ConstExpr::Binary {
-                    op,
-                    lhs,
-                    rhs,
-                    flags,
-                } => {
-                    let lhs = self
-                        .expand_removed_const_operand(fid, block, lhs, pending)
-                        .unwrap_or(lhs);
-                    let rhs = self
-                        .expand_removed_const_operand(fid, block, rhs, pending)
-                        .unwrap_or(rhs);
-                    let (int_flags, fastmath) = if is_float_binop(op) {
-                        (IntFlags::default(), FastMath::from_bits(u64::from(flags)))
-                    } else {
-                        (int_flags_from_const(op, flags), FastMath::default())
-                    };
-                    let kind = InstKind::Binary {
-                        op,
-                        flags: int_flags,
-                        fastmath,
-                        lhs,
-                        rhs,
-                    };
-                    Some(self.emit_const_expr_inst(fid, block, kind, ty, pending))
-                }
-                ConstExpr::Cast { op, value } => {
-                    let value = self
-                        .expand_removed_const_operand(fid, block, value, pending)
-                        .unwrap_or(value);
-                    let kind = InstKind::Cast {
-                        op,
-                        value,
-                        to: ty,
-                        flags: 0,
-                    };
-                    Some(self.emit_const_expr_inst(fid, block, kind, ty, pending))
-                }
-                _ => None,
-            };
-        }
-        match expr {
-            ConstExpr::Gep(gep) if self.type_has_scalable_vector(gep.source_ty) => {
-                let ptr = self
-                    .expand_removed_const_operand(fid, block, gep.ptr, pending)
-                    .unwrap_or(gep.ptr);
-                let indices = gep
-                    .indices
-                    .into_iter()
-                    .map(|mut index| {
-                        index.value = self
-                            .expand_removed_const_operand(fid, block, index.value, pending)
-                            .unwrap_or(index.value);
-                        index
-                    })
-                    .collect();
-                let kind = InstKind::Gep {
-                    flags: gep.flags as u8,
-                    source_ty: gep.source_ty,
-                    ptr,
-                    indices,
-                };
-                Some(self.emit_const_expr_inst(fid, block, kind, ty, pending))
-            }
-            ConstExpr::Cast { op, value } => {
-                let (value, changed) =
-                    match self.expand_removed_const_operand(fid, block, value, pending) {
-                        Some(value) => (value, true),
-                        None => (value, false),
-                    };
-                if !changed {
-                    return None;
-                }
-                let kind = InstKind::Cast {
-                    op,
-                    value,
-                    to: ty,
-                    flags: 0,
-                };
-                Some(self.emit_const_expr_inst(fid, block, kind, ty, pending))
-            }
-            ConstExpr::Binary {
-                op,
-                lhs,
-                rhs,
-                flags,
-            } => {
-                let (lhs, lhs_changed) =
-                    match self.expand_removed_const_operand(fid, block, lhs, pending) {
-                        Some(lhs) => (lhs, true),
-                        None => (lhs, false),
-                    };
-                let (rhs, rhs_changed) =
-                    match self.expand_removed_const_operand(fid, block, rhs, pending) {
-                        Some(rhs) => (rhs, true),
-                        None => (rhs, false),
-                    };
-                if !lhs_changed && !rhs_changed {
-                    return None;
-                }
-                let (int_flags, fastmath) = if is_float_binop(op) {
-                    (IntFlags::default(), FastMath::from_bits(u64::from(flags)))
-                } else {
-                    (int_flags_from_const(op, flags), FastMath::default())
-                };
-                let kind = InstKind::Binary {
-                    op,
-                    flags: int_flags,
-                    fastmath,
-                    lhs,
-                    rhs,
-                };
-                Some(self.emit_const_expr_inst(fid, block, kind, ty, pending))
-            }
-            ConstExpr::ExtractElement { vector, index } => {
-                let (vector, vector_changed) =
-                    match self.expand_removed_const_operand(fid, block, vector, pending) {
-                        Some(vector) => (vector, true),
-                        None => (vector, false),
-                    };
-                let (index, index_changed) =
-                    match self.expand_removed_const_operand(fid, block, index, pending) {
-                        Some(index) => (index, true),
-                        None => (index, false),
-                    };
-                if !vector_changed && !index_changed {
-                    return None;
-                }
-                let kind = InstKind::ExtractElement { vector, index };
-                Some(self.emit_const_expr_inst(fid, block, kind, ty, pending))
-            }
-            ConstExpr::InsertElement {
-                vector,
-                value,
-                index,
-            } => {
-                let (vector, vector_changed) =
-                    match self.expand_removed_const_operand(fid, block, vector, pending) {
-                        Some(vector) => (vector, true),
-                        None => (vector, false),
-                    };
-                let (value, value_changed) =
-                    match self.expand_removed_const_operand(fid, block, value, pending) {
-                        Some(value) => (value, true),
-                        None => (value, false),
-                    };
-                let (index, index_changed) =
-                    match self.expand_removed_const_operand(fid, block, index, pending) {
-                        Some(index) => (index, true),
-                        None => (index, false),
-                    };
-                if !vector_changed && !value_changed && !index_changed {
-                    return None;
-                }
-                let kind = InstKind::InsertElement {
-                    vector,
-                    value,
-                    index,
-                };
-                Some(self.emit_const_expr_inst(fid, block, kind, ty, pending))
-            }
-            ConstExpr::ShuffleVector { lhs, rhs, mask } => {
-                let (first, first_changed) =
-                    match self.expand_removed_const_operand(fid, block, lhs, pending) {
-                        Some(first) => (first, true),
-                        None => (lhs, false),
-                    };
-                let (second, second_changed) =
-                    match self.expand_removed_const_operand(fid, block, rhs, pending) {
-                        Some(second) => (second, true),
-                        None => (rhs, false),
-                    };
-                let (mask, mask_changed) =
-                    match self.expand_removed_const_operand(fid, block, mask, pending) {
-                        Some(mask) => (mask, true),
-                        None => (mask, false),
-                    };
-                if !first_changed && !second_changed && !mask_changed {
-                    return None;
-                }
-                let kind = InstKind::ShuffleVector {
-                    first,
-                    second,
-                    mask,
-                };
-                Some(self.emit_const_expr_inst(fid, block, kind, ty, pending))
-            }
-            _ => None,
-        }
-    }
-
-    fn emit_const_expr_inst(
-        &mut self,
-        fid: FuncId,
-        block: BlockId,
+        name: &'static str,
         kind: InstKind,
         ty: TypeId,
         pending: &mut Vec<InstId>,
     ) -> Operand {
-        let name = self.unique_value_symbol(fid, "constexpr");
+        let name = self.unique_value_symbol(fid, name);
         let function = &mut self.functions[fid];
         let inst = function.add_inst(block, Instruction::new(kind));
         let local = function.add_local(Some(name), ty, inst);
@@ -8205,7 +7823,7 @@ impl Module {
     /// Canonicalizes constant GEP index types the way LLVM's constant folder
     /// does: scalar indices of a vector GEP become splats, while splatted
     /// struct-field indices become scalars.
-    pub fn normalize_gep_indices(
+    pub(crate) fn normalize_gep_indices(
         &mut self,
         source_ty: TypeId,
         result_ty: TypeId,
@@ -8231,17 +7849,11 @@ impl Module {
                     && let OperandKind::Const(value) = index.value.kind()
                 {
                     let vector_ty = self.types.vector(index.ty, len, scalable);
-                    let kind = match self.constant(value).kind {
-                        ConstKind::Int(0) => ConstKind::ZeroInitializer,
-                        ConstKind::Undef => ConstKind::Undef,
-                        ConstKind::Poison => ConstKind::Poison,
-                        _ => ConstKind::Aggregate(vec![value; len as usize]),
-                    };
+                    let splat = self.const_splat(vector_ty, value).unwrap_or_else(|| {
+                        self.const_aggregate(vector_ty, vec![value; len as usize])
+                    });
                     index.ty = vector_ty;
-                    index.value = Operand::constant(
-                        vector_ty,
-                        self.add_constant(Constant::new(vector_ty, kind)),
-                    );
+                    index.value = Operand::constant(vector_ty, splat);
                 }
             }
             if position > 0 && current != INVALID_TYPE {
@@ -9388,7 +9000,7 @@ mod tests {
         );
         module.add_function(function);
 
-        module.expand_removed_const_exprs();
+        module.expand_removed_const_exprs().unwrap();
 
         let text = crate::print::print_module(&module);
         assert!(text.contains("%constexpr = icmp ne i64 1, 0"), "{text}");
@@ -9700,11 +9312,15 @@ fn remap_attachment_list(
     }
 }
 
-fn is_float_binop(op: BinOp) -> bool {
-    matches!(
+/// The instruction for a binary constant expression.
+pub(crate) fn binary_from_const(op: BinOp, lhs: Operand, rhs: Operand, flags: u32) -> InstKind {
+    InstKind::Binary {
         op,
-        BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv | BinOp::FRem
-    )
+        flags: int_flags_from_const(op, flags),
+        fastmath: FastMath::default(),
+        lhs,
+        rhs,
+    }
 }
 
 fn int_flags_from_const(op: BinOp, flags: u32) -> IntFlags {
@@ -9714,8 +9330,6 @@ fn int_flags_from_const(op: BinOp, flags: u32) -> IntFlags {
     } else if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl) {
         int_flags.nuw = flags & 1 != 0;
         int_flags.nsw = flags & 2 != 0;
-    } else if op == BinOp::Or {
-        int_flags.disjoint = flags & 1 != 0;
     }
     int_flags
 }
@@ -9813,12 +9427,16 @@ impl ScalableTypes {
     }
 }
 
-pub(crate) fn is_removed_const_expr(expr: &ConstExpr) -> bool {
+/// The name of the operation of `expr` when it is only an instruction in LLVM
+/// now. A `getelementptr` also depends on its source type.
+pub(crate) fn removed_const_expr(expr: &ConstExpr) -> Option<&'static str> {
     match expr {
-        ConstExpr::Cmp { .. } | ConstExpr::Select { .. } | ConstExpr::Unary { op: 0, .. } => true,
-        ConstExpr::Binary { op, .. } => !is_supported_binop(*op),
-        ConstExpr::Cast { op, .. } => !is_supported_cast_op(*op),
-        _ => false,
+        ConstExpr::Cmp { is_float, .. } => Some(if *is_float { "fcmp" } else { "icmp" }),
+        ConstExpr::Select { .. } => Some("select"),
+        ConstExpr::Unary { op: 0, .. } => Some("fneg"),
+        ConstExpr::Binary { op, .. } => (!is_supported_binop(*op)).then(|| op.as_str()),
+        ConstExpr::Cast { op, .. } => (!is_supported_cast_op(*op)).then(|| op.as_str()),
+        _ => None,
     }
 }
 
