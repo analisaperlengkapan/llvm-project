@@ -61,10 +61,13 @@ jobs:
         run: |
           # upstream-delta --check needs main back to every synced_upstream;
           # ci-fetch-base only deepens to the merge base of this branch.
+          base=$(git rev-parse main)
           for sha in $(sed -n 's/^synced_upstream = "\([0-9a-f]\{40\}\)"$/\1/p' docs/rust-native/port-map.toml | sort -u); do
             for round in $(seq 20); do
-              git merge-base --is-ancestor "$sha" main 2>/dev/null && break
+              git merge-base --is-ancestor "$sha" "$base" 2>/dev/null && break
               git fetch --quiet --no-tags --deepen=2000 https://github.com/llvm/llvm-project.git main
+              # A URL fetch may move main to the fetched tip.
+              git branch -f main "$base"
             done
           done
       - name: Python gate tests
