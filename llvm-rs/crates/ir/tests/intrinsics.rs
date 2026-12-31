@@ -556,6 +556,15 @@ declare <2 x i32> @llvm.vector.extract.v2i32.v4i32(<4 x i32>, i64 immarg) #2
 }
 
 #[test]
+fn a_masked_declaration_that_a_rename_follows_keeps_its_name() {
+    // `.renamed` follows the types of a name that had its upgrade: appending
+    // the address space again would grow the name on every parse.
+    let declaration =
+        "declare <4 x float> @llvm.masked.load.v4f32.p0.renamed(ptr, i16, <4 x i1>, <4 x float>)\n";
+    assert_prints(declaration, declaration.trim_end());
+}
+
+#[test]
 fn a_renamed_declaration_keeps_only_its_calling_convention() {
     assert_prints(
         r#"$c = comdat any

@@ -4797,7 +4797,7 @@ fn upgrade_masked_intrinsics(module: &mut Module) -> core::result::Result<(), Pa
         .filter(|(_, function)| function.is_declaration)
         .filter_map(|(id, function)| {
             let name = module.name(function.name).to_string();
-            let (_, ptr_index, _) = base(&name)?;
+            let (kind, ptr_index, _) = base(&name)?;
             // A malformed declaration may lack the pointer parameter. C++
             // remangles only a declaration whose signature matches the
             // intrinsic, so it leaves this one alone too.
@@ -4805,9 +4805,15 @@ fn upgrade_masked_intrinsics(module: &mut Module) -> core::result::Result<(), Pa
                 return None;
             }
             let addrspace = pointer_addrspace(module, function.local_type(ptr_index as u32))?;
-            let last = name.rsplit('.').next().unwrap_or("");
-            let encoded = last.ends_with(&format!("p{addrspace}"));
-            (!encoded).then(|| (id, format!("{name}.p{addrspace}")))
+            // A name that already says the address space keeps it: `.renamed`
+            // and `.old` follow the types of a name that had its upgrade, and
+            // appending it again would grow the name on every parse.
+            let suffix = format!("p{addrspace}");
+            let encoded = name[kind.len()..]
+                .split('.')
+                .skip(2)
+                .any(|part| part.ends_with(&suffix));
+            (!encoded).then(|| (id, format!("{name}.{suffix}")))
         })
         .collect();
     let mut merges = Vec::new();
