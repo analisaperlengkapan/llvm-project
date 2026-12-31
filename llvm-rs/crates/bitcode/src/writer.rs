@@ -5965,7 +5965,12 @@ fn encode_align(align: Option<u64>) -> u32 {
     }
 }
 
+/// requires: bits < 64
+/// ensures: bits == 0 || ret as u64 & ((1u64 << bits) - 1) == value as u64 & ((1u64 << bits) - 1)
 fn sign_extend(value: u128, bits: u32) -> i64 {
+    if bits == 0 {
+        return 0;
+    }
     if bits >= 64 {
         value as u64 as i64
     } else {
@@ -6313,6 +6318,16 @@ mod tests {
             1
         );
     }
+    #[test]
+    fn a_zero_bit_integer_extends_to_zero() {
+        // `i0` is not a type the parsers accept, but the value of one has no bits to
+        // extend, and extending it is not a shift by 64.
+        assert_eq!(sign_extend(0x7f, 0), 0);
+        assert_eq!(sign_extend(u128::MAX, 0), 0);
+        assert_eq!(sign_extend(0x7f, 8), 0x7f);
+        assert_eq!(sign_extend(0x80, 8), -128);
+    }
+
     #[test]
     fn file_writer_matches_memory_writer() {
         let source = "define i32 @f() {\nentry:\n  ret i32 0\n}\n";
