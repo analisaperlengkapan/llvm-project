@@ -2918,6 +2918,13 @@ fn verify_instruction(
             swifterror,
             ..
         } => {
+            if crate::verify_module::module_flag_value(module, "require-logical-pointer")
+                .is_some_and(|value| value != 0)
+            {
+                let mut error = Error::verify("Non-logical alloca disallowed for this module.");
+                push_dumps(&mut error, &[Dump::Inst(func_id, inst_id, None)]);
+                errors.push(error);
+            }
             if *elem_ty as usize >= module.types.len() {
                 errors.push(malformed("alloca element type is out of range"));
             } else {
@@ -3126,6 +3133,14 @@ fn verify_instruction(
             indices,
             ..
         } => {
+            if crate::verify_module::module_flag_value(module, "require-logical-pointer")
+                .is_some_and(|value| value != 0)
+            {
+                let mut error =
+                    Error::verify("Non-logical getelementptr disallowed for this module.");
+                push_dumps(&mut error, &[Dump::Inst(func_id, inst_id, None)]);
+                errors.push(error);
+            }
             check_operand(module, function, *ptr, errors, "getelementptr pointer");
             for index in indices {
                 check_operand(module, function, index.value, errors, "getelementptr index");

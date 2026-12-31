@@ -102,6 +102,23 @@ fn fail(errors: &mut Vec<VerifyError>, message: impl Into<String>, dump: Option<
     errors.push(error);
 }
 
+/// The integer value of the module flag `name`, as `Module::getModuleFlag`.
+pub(crate) fn module_flag_value(module: &Module, name: &str) -> Option<u128> {
+    let roots = named_roots(module, "llvm.module.flags")?;
+    for &root in roots {
+        let Some(operands) = node_operands(module, root) else {
+            continue;
+        };
+        if operands.len() == 3
+            && operand_string(module, &operands[1]) == Some(name.as_bytes())
+            && let Some((_, value)) = operand_integer(module, &operands[2])
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
 /// `Verifier::visitModuleFlags`.
 fn verify_module_flags(module: &Module, errors: &mut Vec<VerifyError>) {
     let Some(roots) = named_roots(module, "llvm.module.flags") else {

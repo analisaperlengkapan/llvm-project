@@ -148,3 +148,24 @@ fn well_formed_module_metadata_verifies() {
         assert_eq!(verify(source), "", "{source}");
     }
 }
+
+#[test]
+fn require_logical_pointer_rejects_gep_and_alloca() {
+    let source = r#"
+define void @f(ptr %src) {
+entry:
+  %ptr = getelementptr i8, ptr %src, i32 0
+  %tmp = alloca i32
+  ret void
+}
+
+!llvm.module.flags = !{!0}
+!0 = !{i32 1, !"require-logical-pointer", i32 1}
+"#;
+    assert_eq!(
+        verify(source),
+        "Non-logical getelementptr disallowed for this module.\n  %ptr = getelementptr i8, \
+         ptr %src, i32 0\nNon-logical alloca disallowed for this module.\n  %tmp = alloca \
+         i32, align 4\n"
+    );
+}

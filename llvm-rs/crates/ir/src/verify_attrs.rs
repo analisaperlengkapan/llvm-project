@@ -288,6 +288,7 @@ const BOOL_STRINGS: [&str; 8] = [
 fn string_rule(name: &str) -> Option<StringRule> {
     Some(match name {
         "frame-pointer"
+        | "align-loops"
         | "tail-pad-to-size"
         | "tail-pad-value"
         | "patchable-function-prefix"
@@ -350,6 +351,7 @@ fn string_value_ok(name: &str, value: &str) -> bool {
             "all" | "non-leaf" | "none" | "reserved" | "non-leaf-no-reserve"
         ),
         "patchable-function-entry-section" => !value.is_empty(),
+        "align-loops" => parse_unsigned(value).is_some_and(|n| n.is_power_of_two() && n <= 1 << 29),
         "sign-return-address" => matches!(value, "none" | "all" | "non-leaf"),
         "branch-target-enforcement" | "branch-protection-pauth-lr" | "guarded-control-stack" => {
             bool_ok(value)
@@ -1493,6 +1495,15 @@ fn verify_fn_attrs<'a, P>(
         report.fail(format!(
             "invalid value for 'frame-pointer' attribute: {value}"
         ));
+    }
+    if let Some(value) = list.string("align-loops") {
+        match value.parse::<u64>() {
+            Ok(n) if n.is_power_of_two() && n <= 1 << 29 => {}
+            Ok(n) if n.is_power_of_two() => report.fail(format!(
+                "\"align-loops\" is larger than the implementation defined limit: {value}"
+            )),
+            _ => report.fail(format!("\"align-loops\" must be a power of two: {value}")),
+        }
     }
     let takes_unsigned = |name: &str, report: &mut Report<'_>| {
         if let Some(value) = invalid(name) {
