@@ -174,6 +174,46 @@ after
                 self.assertEqual(len(failures), 1, failures)
                 self.assertIn("gone.md leads nowhere", failures[0])
 
+    def test_nested_markers_are_relative_to_the_container(self):
+        path = "docs/rust-native/x.md"
+        text = "1. Outer\n    - Nested\n\n        [Guide](./missing.md)\n"
+        failures = rn_docs.check_links(self.root, {path: text})
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("missing.md leads nowhere", failures[0])
+        text = "1. Outer\n    - Nested\n\n          [Guide](./missing.md)\n"
+        self.assertEqual(rn_docs.check_links(self.root, {path: text}), [])
+
+    def test_tabs_use_visual_columns(self):
+        path = "docs/rust-native/x.md"
+        self.assertEqual(rn_docs.check_links(
+            self.root, {path: "\t[Guide](./missing.md)\n"}), [])
+        failures = rn_docs.check_links(
+            self.root, {path: "-\tExample\n\n      [Guide](./missing.md)\n"})
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("missing.md leads nowhere", failures[0])
+
+    def test_indented_code_after_a_heading(self):
+        path = "docs/rust-native/x.md"
+        self.assertEqual(rn_docs.check_links(
+            self.root, {path: "# Example\n    [Guide](./missing.md)\n"}), [])
+        failures = rn_docs.check_links(
+            self.root, {path: "Paragraph\n    [Guide](./missing.md)\n"})
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("missing.md leads nowhere", failures[0])
+
+    def test_a_heading_closes_an_under_indented_list(self):
+        path = "docs/rust-native/x.md"
+        text = "- Intro\n# Example\n\n    [Guide](./missing.md)\n"
+        self.assertEqual(rn_docs.check_links(self.root, {path: text}), [])
+
+    def test_wide_marker_padding_starts_code_on_the_marker_line(self):
+        path = "docs/rust-native/x.md"
+        text = "10.     [Code](./placeholder.md)\n\n    [Guide](./missing.md)\n"
+        failures = rn_docs.check_links(self.root, {path: text})
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("missing.md leads nowhere", failures[0])
+        self.assertNotIn("placeholder.md", failures[0])
+
     def test_wrapped_reference_definition(self):
         self.write("docs/rust-native/exists.md", "")
         self.write("docs/rust-native/x.md", "[x][g]\n\n[g]:\n  ./exists.md\n")

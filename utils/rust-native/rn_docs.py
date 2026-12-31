@@ -258,13 +258,53 @@ def _local_target(root: Path, path: str, target: str) -> str | None:
     return None
 
 
-LIST_ITEM = re.compile(r"^ {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+")
-FOOTNOTE_DEFINITION = re.compile(r"^ {0,3}\[\^[^\]]+\]:")
+LIST_MARKER = re.compile(r"(?P<marker>(?:[-+*]|\d{1,9}[.)]))(?P<pad>[ \t]*)")
+FOOTNOTE_MARKER = re.compile(r"\[\^[^\]]+\]:")
+ATX_HEADING = re.compile(r"#{1,6}(?:[ \t]|$)")
+THEMATIC_BREAK = re.compile(r"(?:[-*_][ \t]*){3,}$")
 REFERENCE_DEFINITION_LINE = re.compile(r"^ {0,3}\[[^\]]+\]:[ \t]*$")
+TAB_STOP = 4
 
 
-def _indent(line: str) -> int:
-    return len(line) - len(line.lstrip(" \t"))
+def _advance(column: int, text: str) -> int:
+    for char in text:
+        column = column + TAB_STOP - column % TAB_STOP if char == "\t" else column + 1
+    return column
+
+
+def _indent_columns(line: str) -> int:
+    return _advance(0, line[:len(line) - len(line.lstrip(" \t"))])
+
+
+def _marker(line: str) -> tuple[int, int, int, bool, bool] | None:
+    """(indent, content column, marker end, code on this line, has text)."""
+    lead = line[:len(line) - len(line.lstrip(" \t"))]
+    rest = line[len(lead):]
+    indent = _advance(0, lead)
+    match = LIST_MARKER.match(rest)
+    if match:
+        marker = match.group("marker")
+        pad = match.group("pad")
+        if not pad and rest[len(marker):]:
+            return None
+        end = indent + len(marker)
+        padded = _advance(end, pad)
+        padding = padded - end
+        content = end + padding if 1 <= padding <= 4 else end + 1
+        code = padding > 4
+        text = rest[len(marker) + len(pad):]
+        return indent, content, end, code, bool(code or text)
+    match = FOOTNOTE_MARKER.match(rest)
+    if match:
+        return indent, indent + 4, indent + len(match.group(0)), False, True
+    return None
+
+
+def _block_starter(line: str, indent: int) -> bool:
+    if indent > 3:
+        return False
+    rest = line.lstrip(" \t")
+    return bool(ATX_HEADING.match(rest) or THEMATIC_BREAK.match(rest) or rest.startswith(">"))
 
 
 def _prose(text: str) -> str:
@@ -272,8 +312,9 @@ def _prose(text: str) -> str:
 
     Indentation is relative to the active list or footnote: content four
     columns past its content indent is code, while less is a rendered
-    continuation. A container's content indent is where its marker ends,
-    so a wider marker such as ``10.`` moves the code block to the right.
+    continuation. Markers are recognised relative to the container, and
+    columns are visual, so tabs and wide markers use the same stops as
+    Markdown.
     """
     text = re.sub(r"^[ \t]*(`{3,}|~{3,}).*?^[ \t]*\1[ \t]*$", "", text, flags=re.MULTILINE | re.DOTALL)
     text = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
@@ -281,56 +322,66 @@ def _prose(text: str) -> str:
     lines: list[str] = []
     containers: list[int] = []
     previous = ""
-    blank = True
+    paragraph = False
     in_code = False
     code_indent = 0
     for line in text.splitlines():
         if not line.strip():
             lines.append("")
-            blank = True
+            paragraph = False
             continue
-        indent = _indent(line)
+        indent = _indent_columns(line)
         if in_code and indent >= code_indent:
             lines.append("")
             previous = line
-            blank = False
+            paragraph = False
             continue
         in_code = False
         if REFERENCE_DEFINITION_LINE.match(previous) and indent:
             lines.append(line)
-            previous = line
-            blank = False
+            previous, paragraph = line, False
             continue
-        item = LIST_ITEM.match(line) or FOOTNOTE_DEFINITION.match(line)
-        if item:
-            while containers and indent < containers[-1]:
-                containers.pop()
-            content = item.end() if item.re is LIST_ITEM else indent + 4
-            if containers and indent >= containers[-1]:
-                containers.append(content)
-            elif containers:
-                containers[-1] = content
-            else:
-                containers.append(content)
+        if REFERENCE_DEFINITION_LINE.match(line) and not line.lstrip(" \t").startswith("[^"):
             lines.append(line)
-            previous, blank = line, False
+            previous, paragraph = line, False
             continue
-        if blank:
+        marker = _marker(line)
+        if marker:
+            marker_indent, content, _end, code, has_text = marker
+            while containers and marker_indent < containers[-1]:
+                containers.pop()
+            if containers:
+                allowed = containers[-1] <= marker_indent <= containers[-1] + 3
+            else:
+                allowed = marker_indent <= 3
+            if allowed:
+                containers.append(content)
+                if code:
+                    lines.append("")
+                    paragraph = False
+                else:
+                    lines.append(line)
+                    paragraph = has_text
+                previous = line
+                continue
+        if _block_starter(line, indent):
             while containers and indent < containers[-1]:
                 containers.pop()
-        if not containers:
-            code = indent >= 4 and blank
-            threshold = 4
-        else:
-            top = containers[-1]
-            code = indent >= top and blank and indent >= top + 4
-            threshold = top + 4
+            lines.append(line)
+            previous, paragraph = line, False
+            continue
+        if not paragraph:
+            while containers and indent < containers[-1]:
+                containers.pop()
+        top = containers[-1] if containers else 0
+        code = indent >= (top + 4 if containers else 4) and not paragraph
         if code:
             lines.append("")
-            in_code, code_indent = True, threshold
+            in_code, code_indent = True, (top + 4 if containers else 4)
         else:
             lines.append(line)
-        previous, blank = line, False
+            paragraph = True
+        previous = line
     return "\n".join(lines)
 
 
