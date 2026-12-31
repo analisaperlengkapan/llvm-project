@@ -142,9 +142,10 @@ Details:
   it (`oom/timeout/crash: A/B/C`), and xtask fails a campaign whose last
   count is not zero, whether or not an input was saved.
 
-`rn-fuzz.yml` runs every target:
-- daily for 15 minutes each, with the corpus cached across runs;
-- for 2 minutes each on every pull request.
+`rn-fuzz.yml` runs every target in a job of its own, side by side, with its
+corpus cached across runs:
+- daily for 15 minutes each;
+- for 5 minutes each on every pull request, the daily sync's included.
 
 A finding in any target fails the run, and the ruleset requires the run
 before a merge. Every run uploads its findings. Fuzzing starts from random
@@ -193,12 +194,39 @@ A reported miscompile blocks the pass.
 - llvm-test-suite programs, compared at run time (M4+);
 - bootstrap stage comparisons (M11).
 
+## Required checks
+
+What a pull request has to pass before a merge, and the gates each check runs.
+`cargo xtask docs --update` makes the table from the ruleset and the workflows.
+
+<!-- BEGIN GENERATED: required-checks -->
+| Required check | Workflow | Runs |
+| --- | --- | --- |
+| `gate` | `rn-ci.yml` | `python3 -m unittest discover`, `python3 utils/rust-native/audit_tree.py`, `python3 utils/rust-native/rn_docs.py --check`, `python3 utils/rust-native/rn_policy.py --check`, `python3 utils/rust-native/rn_progress.py --check`, `python3 utils/rust-native/upstream_delta.py --check`, `cargo xtask ci --rust-only` |
+| `oracle-gates` | `rn-oracle-gates.yml` | `python3 utils/rust-native/audit_tree.py`, `python3 utils/rust-native/gen_intrinsics.py --check`, `cargo xtask diff`, `cargo xtask lit --check`, `cargo xtask sweep --check`, `python3 utils/rust-native/check_rustc_wrapper.py`, `cargo xtask perf-guard`, `cargo xtask scale --check` |
+| `fuzz` | `rn-fuzz.yml` | `cargo xtask fuzz` |
+<!-- END GENERATED: required-checks -->
+
+`gate` always checks the documents, policy, progress, tree audit and Python
+gate tests. Its Rust job, and the gates of the other two, skip when a pull
+request changes only prose: Markdown in `docs/rust-native/` and `.claude/`,
+and `AGENTS.md`, `CLAUDE.md` and `README.md`
+(`utils/rust-native/rn_changed.py`). Everything else runs them, the ledgers in
+`status/` included. The check fails when a gate was skipped for any other
+reason.
+
+An administrator applies the ruleset with
+`utils/rust-native/apply-rulesets.sh rust-native`, and can inspect it in
+Settings → Rules → Rulesets.
+
+The ruleset is an anti-accident control, not a security boundary:
+`required_approving_review_count` is zero, so anyone who can write to the
+repository can change a workflow, the checker or the ruleset. A security
+boundary needs CODEOWNERS and a second identity. The same applies to the
+inline action pins: GitHub workflow dependency lockfiles can replace the
+remote-action pin policy after an ADR, but they do not cover local actions or
+reusable workflows, so `rn_policy.py` still checks those.
+
 ## Generated status files
 
-| File | Producer |
-| --- | --- |
-| `status/lit-ledger.json` | `cargo xtask lit --update` |
-| `status/perf-baseline.{json,md}` | `cargo xtask bench --update` |
-| `status/m0-rebaseline.md` | M0 record of the differential and lit re-baseline |
-| `status/upstream-backlog.md` | `cargo xtask upstream-delta --write` |
-| `status/progress.md` | `cargo xtask progress --update`, and each command above |
+[`status/README.md`](status/README.md) says which command makes each file.

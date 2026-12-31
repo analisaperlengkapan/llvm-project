@@ -31,8 +31,8 @@ Keep it short: details live in `docs/rust-native/`.
   heap, 3% in peak RSS on the rustc input), the scaling probe (no tool grows
   faster than its input), and the unsafe ratchet (`unsafe_code`
   is forbidden; exceptions need an ADR). Changes reach `rust-native` only
-  through pull requests from `rn/*` branches, merged once `gate`,
-  `oracle-gates` and `fuzz` pass (repository ruleset,
+  through pull requests from `rn/*` branches that are up to date with it,
+  merged once `gate`, `oracle-gates` and `fuzz` pass (repository ruleset,
   `utils/rust-native/rulesets/`).
 - **R3: Every ported component has an entry** in `docs/rust-native/port-map.toml`
   (C++ paths, test dirs, last synced upstream commit).
@@ -81,7 +81,7 @@ utils/rust-native/  audit, lit overlay, benchmarks, upstream sync
 
 ```sh
 python3 utils/rust-native/audit_tree.py           # layout + R1
-cd llvm-rs && cargo xtask ci                       # fmt, clippy, tests
+cd llvm-rs && cargo xtask ci                       # fmt, clippy, tests, documents, policy
 cargo xtask oracle                                 # build the C++ oracle (once)
 cargo xtask diff                                   # differential vs oracle
 cargo xtask lit --check                            # llvm/test ledger ratchet
@@ -92,6 +92,7 @@ cargo xtask scale --check                          # every tool linear: N vs 8N 
 cargo xtask bench                                  # wall time + RSS vs same-revision C++
 cargo xtask upstream-delta                         # upstream changes to port
 cargo xtask progress                               # the open milestone's exit gate, condition by condition
+cargo xtask docs --update                          # generated tables of the documents
 cargo xtask fuzz all --keep-going                  # fuzz targets (R7), nightly + cargo-fuzz
 ```
 

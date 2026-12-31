@@ -6,7 +6,9 @@
 
 Checks, in order:
 
-  1. Pruned paths (prune-list.txt) contain no file that upstream has.
+  1. Pruned paths (prune-list.txt) contain no file that upstream has, and
+     every other file of upstream is here or under an oracle path. No path is
+     both.
   2. Every tracked top-level entry is either an oracle path or owned by the
      branch. A new upstream top-level directory must be classified explicitly.
   3. Rule R1: oracle paths (oracle-paths.txt) are byte-identical to the
@@ -220,6 +222,21 @@ def read_list(name: str) -> list[str]:
     return [line.strip() for line in lines if line.strip() and not line.startswith("#")]
 
 
+def is_under(path: str, roots: list[str]) -> bool:
+    return any(path == root or path.startswith(f"{root}/") for root in roots)
+
+
+def unclassified(upstream: set[str], tracked: set[str], prune: list[str], oracle: list[str]) -> list[str]:
+    """Paths of the lists that contradict each other, and upstream paths that
+    are gone although no list says so, by their first two components."""
+    failures = [f"both pruned and an oracle path: {path}"
+                for path in sorted({*(p for p in prune if is_under(p, oracle)),
+                                    *(p for p in oracle if is_under(p, prune))})]
+    gone = {"/".join(path.split("/")[:2]) for path in upstream - tracked
+            if not is_under(path, prune) and not is_under(path, oracle)}
+    return failures + [f"upstream path neither here nor in prune-list.txt: {path}" for path in sorted(gone)[:20]]
+
+
 def git(*args: str) -> str:
     result = subprocess.run(
         ["git", "-C", str(REPO_ROOT), *args],
@@ -255,12 +272,14 @@ def main() -> int:
     tracked = set(filter(None, git("ls-files", "-z").split("\0")))
 
     # 1. Pruned paths: nothing that upstream has may remain.
-    upstream_pruned = set(filter(None, git("ls-tree", "-r", "-z", "--name-only", base, "--", *prune).split("\0")))
+    upstream = set(filter(None, git("ls-tree", "-r", "-z", "--name-only", base).split("\0")))
+    upstream_pruned = {path for path in upstream if is_under(path, prune)}
     leftovers = sorted(tracked & upstream_pruned)
     for path in leftovers[:20]:
         failures.append(f"pruned upstream file still tracked: {path}")
     if len(leftovers) > 20:
         failures.append(f"... and {len(leftovers) - 20} more pruned files")
+    failures.extend(unclassified(upstream, tracked, prune, oracle))
 
     # 2. Top-level classification.
     oracle_top = {path.split("/", 1)[0] for path in oracle}
@@ -311,7 +330,8 @@ def main() -> int:
     print(f"rust-native tree audit passed (upstream base {base[:12]}): "
           f"{len(prune)} pruned paths clean, {len(oracle)} oracle paths identical (R1), "
           f"{len(RUSTC_TARGETS)} rustc targets and {len(REQUIRED_TOOLS)} tools present, "
-          f"{entries} open divergences cited by tests.")
+          f"{entries} open divergences cited by tests, {len(tracked):,} tracked files "
+          f"({sum(path.startswith('llvm/test/') for path in tracked):,} in llvm/test).")
     return 0
 
 
