@@ -369,3 +369,69 @@ define void @f(ptr %p, i32 %x) {
         ]
     );
 }
+
+#[test]
+fn memprof_and_callsite_metadata_are_checked() {
+    let source = r#"
+declare ptr @malloc(i64)
+
+define ptr @f() {
+  %a = call ptr @malloc(i64 1), !memprof !0, !callsite !6
+  %b = call ptr @malloc(i64 1), !memprof !1, !callsite !6
+  %c = call ptr @malloc(i64 1), !memprof !2, !callsite !6
+  %d = call ptr @malloc(i64 1), !memprof !3, !callsite !6
+  %e = call ptr @malloc(i64 1), !memprof !4, !callsite !6
+  %g = call ptr @malloc(i64 1), !memprof !5
+  %h = call ptr @malloc(i64 1), !callsite !7
+  ret ptr %a
+}
+
+define void @not_call(i32 %x) {
+  %z = add i32 %x, %x, !memprof !0, !callsite !6
+  ret void
+}
+
+!0 = !{}
+!1 = !{!8}
+!2 = !{null, !"cold"}
+!3 = !{i64 0, !"cold"}
+!4 = !{!9, !"default", !"tag"}
+!5 = !{!9, !"default"}
+!6 = !{i64 123}
+!7 = !{!"wrongtype"}
+!8 = !{!0, !"default", i64 0}
+!9 = !{i64 234}
+"#;
+    assert_eq!(
+        messages(source),
+        [
+            "!memprof annotations should have at least 1 metadata operand (MemInfoBlock)",
+            "call stack metadata should have at least 1 operand",
+            "Not all !memprof MemInfoBlock operands 2 to N are MDNode",
+            "Each !memprof MemInfoBlock should have at least 2 operands",
+            "!memprof MemInfoBlock first operand should be an MDNode",
+            "!memprof metadata requires !callsite metadata",
+            "Each !memprof MemInfoBlock should have at least 2 operands",
+            "!memprof MemInfoBlock first operand should be an MDNode",
+            "call stack metadata operand should be constant integer",
+            "!memprof metadata should only exist on calls",
+            "!memprof annotations should have at least 1 metadata operand (MemInfoBlock)",
+            "!callsite metadata should only exist on calls",
+        ]
+    );
+    assert_eq!(
+        messages(
+            r#"
+declare ptr @malloc(i64)
+define ptr @f() {
+  %a = call ptr @malloc(i64 1), !memprof !0, !callsite !2
+  ret ptr %a
+}
+!0 = !{!1}
+!1 = !{null, !"cold"}
+!2 = !{i64 1}
+"#
+        ),
+        ["!memprof MemInfoBlock first operand should not be null"]
+    );
+}

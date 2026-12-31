@@ -93,6 +93,8 @@ pub(crate) fn verify_instruction_metadata(
             "llvm.access.group" => access_group(module, node, errors),
             "callee_type" => callee_type(module, func_id, inst_id, instruction, node, errors),
             "annotation" => annotation(module, node, errors),
+            "memprof" => memprof(module, func_id, inst_id, instruction, node, errors),
+            "callsite" => callsite(module, func_id, inst_id, instruction, node, errors),
             "mem.cache_hint" => mem_cache_hint(module, func_id, inst_id, instruction, node, errors),
             "amdgpu.cfs" => amdgpu_cfs(module, func_id, inst_id, node, errors),
             "amdgpu.expected.active.lanes" => {
@@ -842,6 +844,163 @@ fn access_group(module: &Module, node: MetadataId, errors: &mut Vec<VerifyError>
             return;
         }
     }
+}
+
+fn call_stack(module: &Module, node: MetadataId, errors: &mut Vec<VerifyError>) {
+    let Some(operands) = node_operands(module, node) else {
+        return;
+    };
+    if operands.is_empty() {
+        fail_metadata(
+            errors,
+            node,
+            "call stack metadata should have at least 1 operand",
+        );
+    }
+    for operand in operands {
+        if integer_constant(module, operand).is_none() {
+            fail_metadata(
+                errors,
+                node,
+                "call stack metadata operand should be constant integer",
+            );
+        }
+    }
+}
+
+fn memprof(
+    module: &Module,
+    func_id: FuncId,
+    inst_id: InstId,
+    instruction: &Instruction,
+    node: MetadataId,
+    errors: &mut Vec<VerifyError>,
+) {
+    let is_call = is_call_base(instruction);
+    if !is_call {
+        fail_inst(
+            errors,
+            func_id,
+            inst_id,
+            "!memprof metadata should only exist on calls",
+        );
+    } else if !module
+        .functions
+        .get(func_id)
+        .inst_metadata
+        .get(inst_id)
+        .metadata
+        .iter()
+        .any(|attachment| attachment.kind == "callsite")
+    {
+        fail_inst(
+            errors,
+            func_id,
+            inst_id,
+            "!memprof metadata requires !callsite metadata",
+        );
+    }
+    let Some(operands) = node_operands(module, node) else {
+        return;
+    };
+    if operands.is_empty() {
+        fail_metadata(
+            errors,
+            node,
+            "!memprof annotations should have at least 1 metadata operand (MemInfoBlock)",
+        );
+    }
+    for operand in operands {
+        let Some(info) = is_node(module, operand) else {
+            continue;
+        };
+        let Some(block) = node_operands(module, info) else {
+            continue;
+        };
+        if block.len() < 2 {
+            fail_metadata(
+                errors,
+                info,
+                "Each !memprof MemInfoBlock should have at least 2 operands",
+            );
+        }
+        let Some(first) = block.first() else {
+            continue;
+        };
+        if matches!(first, MetadataOperand::Null) {
+            fail_metadata(
+                errors,
+                info,
+                "!memprof MemInfoBlock first operand should not be null",
+            );
+        } else if let Some(stack) = is_node(module, first) {
+            call_stack(module, stack, errors);
+        } else {
+            fail_metadata(
+                errors,
+                info,
+                "!memprof MemInfoBlock first operand should be an MDNode",
+            );
+        }
+        if block
+            .get(1)
+            .is_some_and(|operand| metadata_string(module, operand).is_none())
+        {
+            fail_metadata(
+                errors,
+                info,
+                "!memprof MemInfoBlock second operand should be an MDString",
+            );
+        }
+        for operand in block.iter().skip(2) {
+            let Some(pair) = is_node(module, operand) else {
+                fail_metadata(
+                    errors,
+                    info,
+                    "Not all !memprof MemInfoBlock operands 2 to N are MDNode",
+                );
+                continue;
+            };
+            let Some(pair) = node_operands(module, pair) else {
+                continue;
+            };
+            if pair.len() != 2 {
+                fail_metadata(
+                    errors,
+                    info,
+                    "Not all !memprof MemInfoBlock operands 2 to N are MDNode with 2 operands",
+                );
+            } else if pair
+                .iter()
+                .any(|operand| integer_constant(module, operand).is_none())
+            {
+                fail_metadata(
+                    errors,
+                    info,
+                    "Not all !memprof MemInfoBlock operands 2 to N are MDNode with ConstantInt operands",
+                );
+            }
+        }
+    }
+}
+
+fn callsite(
+    module: &Module,
+    func_id: FuncId,
+    inst_id: InstId,
+    instruction: &Instruction,
+    node: MetadataId,
+    errors: &mut Vec<VerifyError>,
+) {
+    if !is_call_base(instruction) {
+        fail_inst(
+            errors,
+            func_id,
+            inst_id,
+            "!callsite metadata should only exist on calls",
+        );
+    }
+    call_stack(module, node, errors);
 }
 
 fn mem_cache_hint(
