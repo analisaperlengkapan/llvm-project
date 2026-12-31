@@ -2228,6 +2228,7 @@ fn verify_function(
             let before = errors.len();
             verify_instruction(
                 module,
+                func_id,
                 function,
                 inst_id,
                 inst,
@@ -2615,6 +2616,7 @@ fn verify_inline_asm_call(
 
 fn verify_instruction(
     module: &Module,
+    func_id: FuncId,
     function: &Function,
     inst_id: InstId,
     inst: &Instruction,
@@ -2903,7 +2905,7 @@ fn verify_instruction(
                         errors.push(error);
                     } else {
                         verify_masked_memory_alignment(module, data, errors);
-                        verify_intrinsic_call(module, data, errors);
+                        verify_intrinsic_call(module, func_id, inst_id, data, errors);
                         verify_inline_asm_call(module, function, inst_id, inst, checked, errors);
                         verify_call_result(module, data, errors);
                     }
@@ -3036,7 +3038,7 @@ fn verify_instruction(
                     if let Some(error) = call_value_error(module, data) {
                         errors.push(error);
                     } else {
-                        verify_intrinsic_call(module, data, errors);
+                        verify_intrinsic_call(module, func_id, inst_id, data, errors);
                         verify_inline_asm_call(module, function, inst_id, inst, checked, errors);
                         verify_call_result(module, data, errors);
                     }

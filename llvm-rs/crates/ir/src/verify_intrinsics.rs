@@ -5,7 +5,8 @@
 use llvm_rust_support::Error;
 
 use crate::constant::ConstKind;
-use crate::inst::{CallData, FcmpPred};
+use crate::function::FuncId;
+use crate::inst::{CallData, CastOp, FcmpPred, InstId, InstKind};
 use crate::intrinsic_types::Intrinsic;
 use crate::module::{Metadata, Module};
 use crate::ty::{Type, TypeId};
@@ -22,6 +23,9 @@ const CHECKED: &[&str] = &[
     "llvm.vector.shuffle",
     "llvm.vector.repeat",
     "llvm.experimental.memset.pattern",
+    "llvm.gcroot",
+    "llvm.gcwrite",
+    "llvm.gcread",
     "llvm.scmp.",
     "llvm.ucmp.",
     "llvm.amdgcn.mfma.scale.",
@@ -36,6 +40,8 @@ const CONSTRAINED: &str = "llvm.experimental.constrained.";
 /// Checks a call whose arguments already match its function type.
 pub(crate) fn verify_intrinsic_call(
     module: &Module,
+    caller: FuncId,
+    inst_id: InstId,
     data: &CallData,
     errors: &mut Vec<VerifyError>,
 ) {
@@ -73,9 +79,16 @@ pub(crate) fn verify_intrinsic_call(
     {
         return;
     }
-    let call = Call { module, data };
+    let call = Call {
+        module,
+        caller,
+        inst_id,
+        data,
+    };
     let error = match intrinsic.base_name() {
         "llvm.is.fpclass" => call.fpclass(),
+        "llvm.gcroot" => call.gcroot(),
+        "llvm.gcwrite" | "llvm.gcread" => call.gc_access(),
         "llvm.stepvector" => call.stepvector(),
         "llvm.sponentry" => call.sponentry(),
         "llvm.mask.beforefirst" => call.mask_beforefirst(),
@@ -162,12 +175,102 @@ const WMMA_SCALE: PackedMatrices = PackedMatrices {
 
 struct Call<'a> {
     module: &'a Module,
+    caller: FuncId,
+    inst_id: InstId,
     data: &'a CallData,
 }
 
 impl Call<'_> {
     fn arg_type(&self, index: usize) -> Option<&Type> {
         Some(self.module.types.get(self.data.args.get(index)?.ty))
+    }
+
+    /// The error that C++ reports with the call itself as the value.
+    fn call_error(&self, message: &'static str) -> VerifyError {
+        let mut error = Error::verify(message);
+        push_dumps(&mut error, &[Dump::Inst(self.caller, self.inst_id, None)]);
+        error
+    }
+
+    fn caller_has_gc(&self) -> bool {
+        self.module
+            .functions
+            .try_get(self.caller)
+            .and_then(|function| function.gc())
+            .is_some_and(|gc| !gc.is_empty())
+    }
+
+    /// The alloca that an argument reaches through `stripPointerCasts`.
+    fn alloca_argument(&self, index: usize) -> Option<InstId> {
+        let function = self.module.functions.try_get(self.caller)?;
+        let mut operand = *self.data.args.get(index)?;
+        let mut steps = 0;
+        loop {
+            match operand.kind() {
+                OperandKind::Local(id) => {
+                    steps += 1;
+                    if steps > function.insts.len() {
+                        return None;
+                    }
+                    let inst_id = function.local(id).def()?;
+                    match &function.insts[inst_id].kind {
+                        InstKind::Cast {
+                            op: CastOp::BitCast | CastOp::AddrSpaceCast,
+                            value,
+                            ..
+                        } => operand = *value,
+                        InstKind::Gep { ptr, indices, .. }
+                            if indices
+                                .iter()
+                                .all(|index| integer(self.module, index.value) == Some(0)) =>
+                        {
+                            operand = *ptr;
+                        }
+                        InstKind::Alloca { .. } => return Some(inst_id),
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// `Intrinsic::gcroot`.
+    fn gcroot(&self) -> Option<VerifyError> {
+        let alloca = match self.alloca_argument(0) {
+            Some(alloca) => alloca,
+            None => {
+                return Some(self.call_error("llvm.gcroot parameter #1 must be an alloca."));
+            }
+        };
+        let root = *self.data.args.get(1)?;
+        if !matches!(
+            root.kind(),
+            OperandKind::Const(_) | OperandKind::Global(_) | OperandKind::Function(_)
+        ) {
+            return Some(self.call_error("llvm.gcroot parameter #2 must be a constant."));
+        }
+        let function = self.module.functions.try_get(self.caller)?;
+        let InstKind::Alloca { elem_ty, .. } = &function.insts[alloca].kind else {
+            return None;
+        };
+        if !matches!(self.module.types.get(*elem_ty), Type::Pointer(_))
+            && matches!(
+                root.kind(),
+                OperandKind::Const(id) if self.module.constant(id).kind == ConstKind::Null
+            )
+        {
+            return Some(self.call_error(
+                "llvm.gcroot parameter #1 must either be a pointer alloca, or argument #2 \
+                 must be a non-null constant.",
+            ));
+        }
+        (!self.caller_has_gc()).then(|| self.call_error("Enclosing function does not use GC."))
+    }
+
+    /// `Intrinsic::gcwrite` and `Intrinsic::gcread` only require a GC function.
+    fn gc_access(&self) -> Option<VerifyError> {
+        (!self.caller_has_gc()).then(|| self.call_error("Enclosing function does not use GC."))
     }
 
     fn result(&self) -> &Type {
