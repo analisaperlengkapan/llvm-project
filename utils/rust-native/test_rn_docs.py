@@ -162,7 +162,8 @@ after
                      "    - [x](./gone.md)\n",
                      "An example:\n\n    [x](./gone.md)\n",
                      "- Example:\n\n      [x](./gone.md)\n",
-                     "10. Example:\n\n        [x](./gone.md)\n"):
+                     "10. Example:\n\n        [x](./gone.md)\n",
+                     "   - Example:\n\n    [x](./gone.md)\n"):
             with self.subTest(text=text):
                 self.assertEqual(rn_docs.check_links(self.root, {path: text}), [])
         for text in ("1. References\n    - [Guide](./gone.md)\n",
