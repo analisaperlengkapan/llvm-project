@@ -206,3 +206,39 @@ entry:
         ]
     );
 }
+
+#[test]
+fn amdgpu_intrinsic_operands_are_checked() {
+    let source = r#"
+define void @inreg(i32 %b) {
+  call void @llvm.amdgcn.init.exec.from.input(i32 %b, i32 0)
+  ret void
+}
+
+define void @lds(ptr addrspace(1) %g, ptr addrspace(3) %l) {
+  call void @llvm.amdgcn.load.to.lds.p1(ptr addrspace(1) %g, ptr addrspace(3) %l, i32 3, i32 0, i32 0)
+  ret void
+}
+
+define void @prefetch(ptr addrspace(3) %p, ptr addrspace(1) %q) {
+  call void @llvm.amdgcn.s.prefetch.data.p3(ptr addrspace(3) %p, i32 31)
+  call void @llvm.amdgcn.global.prefetch(ptr addrspace(1) %q, i32 64)
+  ret void
+}
+
+define void @av(ptr addrspace(1) %p) {
+  %v = call i32 @llvm.amdgcn.av.load.b32.p1(ptr addrspace(1) %p, metadata i32 0)
+  ret void
+}
+"#;
+    assert_eq!(
+        messages(source),
+        [
+            "only inreg arguments to the parent function are valid as inputs to this intrinsic",
+            "invalid data size for load-to-LDS intrinsic; must be 1, 2, 4, 12, or 16",
+            "llvm.amdgcn.s.prefetch.data only supports global or constant memory",
+            "immarg value 64 for arg 1 out of range set",
+            "the last argument to av load/store intrinsics must be a metadata string",
+        ]
+    );
+}

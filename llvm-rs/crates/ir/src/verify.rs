@@ -3524,6 +3524,11 @@ fn verify_instruction(
             successor,
         } => {
             check_token_operand(module, function, *catch_pad, errors, "catchret operand");
+            if !token_is_pad(function, *catch_pad, true) {
+                let mut error = Error::verify("CatchReturnInst needs to be provided a CatchPad");
+                push_dumps(&mut error, &[Dump::Inst(func_id, inst_id, None)]);
+                errors.push(error);
+            }
             check_block(function, *successor, errors, "catchret successor");
         }
         InstKind::CleanupRet {
@@ -3531,6 +3536,12 @@ fn verify_instruction(
             unwind_dest,
         } => {
             check_token_operand(module, function, *cleanup_pad, errors, "cleanupret operand");
+            if !token_is_pad(function, *cleanup_pad, false) {
+                let mut error =
+                    Error::verify("CleanupReturnInst needs to be provided a CleanupPad");
+                push_dumps(&mut error, &[Dump::Inst(func_id, inst_id, None)]);
+                errors.push(error);
+            }
             if let Some(unwind_dest) = unwind_dest {
                 check_block(
                     function,
@@ -4125,6 +4136,20 @@ fn verify_block_address(
     }
     if !function.is_block_defined(block) {
         errors.push(Error::verify("blockaddress block is not defined"));
+    }
+}
+
+fn token_is_pad(function: &Function, operand: Operand, catch: bool) -> bool {
+    let OperandKind::Local(id) = operand.kind() else {
+        return false;
+    };
+    let Some(definition) = function.local(id).def() else {
+        return false;
+    };
+    match function.insts[definition].kind {
+        InstKind::CatchPad { .. } => catch,
+        InstKind::CleanupPad { .. } => !catch,
+        _ => false,
     }
 }
 

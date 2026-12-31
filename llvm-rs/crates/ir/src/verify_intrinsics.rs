@@ -25,6 +25,26 @@ const CHECKED: &[&str] = &[
     "llvm.experimental.memset.pattern",
     "llvm.experimental.gc.relocate.",
     "llvm.aarch64.range.prefetch",
+    "llvm.structured.alloca",
+    "llvm.nvvm.cp.async.bulk.global.to.shared.cta",
+    "llvm.amdgcn.init.exec.from.input",
+    "llvm.amdgcn.load.to.lds",
+    "llvm.amdgcn.load.async.to.lds",
+    "llvm.amdgcn.global.load.lds",
+    "llvm.amdgcn.global.load.async.lds",
+    "llvm.amdgcn.raw.buffer.load.lds",
+    "llvm.amdgcn.raw.buffer.load.async.lds",
+    "llvm.amdgcn.raw.ptr.buffer.load.lds",
+    "llvm.amdgcn.raw.ptr.buffer.load.async.lds",
+    "llvm.amdgcn.struct.buffer.load.lds",
+    "llvm.amdgcn.struct.buffer.load.async.lds",
+    "llvm.amdgcn.struct.ptr.buffer.load.lds",
+    "llvm.amdgcn.struct.ptr.buffer.load.async.lds",
+    "llvm.amdgcn.s.prefetch.data",
+    "llvm.amdgcn.global.prefetch",
+    "llvm.amdgcn.flat.prefetch",
+    "llvm.amdgcn.av.load.",
+    "llvm.amdgcn.av.store.",
     "llvm.gcroot",
     "llvm.gcwrite",
     "llvm.gcread",
@@ -66,6 +86,157 @@ pub(crate) fn verify_intrinsic_call(
     let name = module.name(function.name);
     // Most calls are of none of these: look the others up only.
     if !CHECKED.iter().any(|prefix| name.starts_with(prefix)) {
+        return;
+    }
+    if name.starts_with("llvm.amdgcn.init.exec.from.input") {
+        let inreg = data.args.first().is_some_and(|arg| match arg.kind() {
+            OperandKind::Local(id) => {
+                let function = module.functions.get(caller);
+                let local = function.local(id);
+                local.is_param()
+                    && function
+                        .param_attrs(id as usize)
+                        .iter()
+                        .any(|attr| attr.0.split_whitespace().any(|word| word == "inreg"))
+            }
+            _ => false,
+        });
+        if !inreg {
+            let call = Call {
+                module,
+                caller,
+                inst_id,
+                data,
+            };
+            errors.push(call.call_error(
+                "only inreg arguments to the parent function are valid as inputs to this intrinsic",
+            ));
+        }
+        return;
+    }
+    if name.starts_with("llvm.amdgcn.") && name.contains("load") && name.contains(".lds") {
+        let size = data.args.get(2).and_then(|arg| integer(module, *arg));
+        if !matches!(size, Some(1 | 2 | 4 | 12 | 16)) {
+            let call = Call {
+                module,
+                caller,
+                inst_id,
+                data,
+            };
+            errors.push(call.call_error(
+                "invalid data size for load-to-LDS intrinsic; must be 1, 2, 4, 12, or 16",
+            ));
+        }
+        return;
+    }
+    if name.starts_with("llvm.amdgcn.s.prefetch.data") {
+        let addrspace = data
+            .args
+            .first()
+            .and_then(|arg| match module.types.get(arg.ty) {
+                Type::Pointer(addrspace) => Some(*addrspace),
+                _ => None,
+            });
+        if !addrspace.is_some_and(|addrspace| {
+            addrspace == 0 || addrspace == 1 || addrspace == 4 || addrspace > 9
+        }) {
+            let call = Call {
+                module,
+                caller,
+                inst_id,
+                data,
+            };
+            errors.push(
+                call.call_error(
+                    "llvm.amdgcn.s.prefetch.data only supports global or constant memory",
+                ),
+            );
+        }
+        return;
+    }
+    if name.starts_with("llvm.amdgcn.global.prefetch")
+        || name.starts_with("llvm.amdgcn.flat.prefetch")
+    {
+        if let Some(value) = data.args.get(1).and_then(|arg| integer(module, *arg))
+            && value > 63
+        {
+            let call = Call {
+                module,
+                caller,
+                inst_id,
+                data,
+            };
+            errors
+                .push(call.call_error(format!("immarg value {value} for arg 1 out of range set")));
+        }
+        return;
+    }
+    if name.starts_with("llvm.amdgcn.av.load.") || name.starts_with("llvm.amdgcn.av.store.") {
+        let is_string = data.args.last().is_some_and(|arg| match arg.kind() {
+            OperandKind::Metadata(id) => match module.metadata(id) {
+                Metadata::Node { operands, .. } => {
+                    operands.len() == 1
+                        && operands.first().is_some_and(|operand| {
+                            operand.child().is_some_and(|child| {
+                                matches!(module.metadata(child), Metadata::String(_))
+                            })
+                        })
+                }
+                _ => false,
+            },
+            _ => false,
+        });
+        if !is_string {
+            let call = Call {
+                module,
+                caller,
+                inst_id,
+                data,
+            };
+            errors.push(call.call_error(
+                "the last argument to av load/store intrinsics must be a metadata string",
+            ));
+        }
+        return;
+    }
+    if name.starts_with("llvm.nvvm.cp.async.bulk.global.to.shared.cta") {
+        let ignore_oob = data
+            .args
+            .get(8)
+            .and_then(|arg| integer(module, *arg))
+            .is_some_and(|value| value != 0);
+        let flag = data.args.last().and_then(|arg| integer(module, *arg));
+        if ignore_oob && flag.is_some_and(|value| value != 0) {
+            let call = Call {
+                module,
+                caller,
+                inst_id,
+                data,
+            };
+            errors.push(
+                call.call_error(
+                    "flag_valid_pattern must be 0 (disabled) when ignore_oob is enabled",
+                ),
+            );
+        }
+        return;
+    }
+    if name.starts_with("llvm.structured.alloca") {
+        let has_element_type = data
+            .ret_attrs
+            .iter()
+            .any(|attr| attr.0.starts_with("elementtype"));
+        if !has_element_type {
+            let call = Call {
+                module,
+                caller,
+                inst_id,
+                data,
+            };
+            errors.push(
+                call.call_error("@llvm.structured.alloca calls require elementtype attribute."),
+            );
+        }
         return;
     }
     if name.starts_with("llvm.aarch64.range.prefetch") {
@@ -396,7 +567,7 @@ impl Call<'_> {
     }
 
     /// The error that C++ reports with the call itself as the value.
-    fn call_error(&self, message: &'static str) -> VerifyError {
+    fn call_error(&self, message: impl Into<String>) -> VerifyError {
         let mut error = Error::verify(message);
         push_dumps(&mut error, &[Dump::Inst(self.caller, self.inst_id, None)]);
         error
