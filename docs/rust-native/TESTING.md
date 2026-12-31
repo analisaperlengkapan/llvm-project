@@ -202,7 +202,7 @@ What a pull request has to pass before a merge, and the gates each check runs.
 <!-- BEGIN GENERATED: required-checks -->
 | Required check | Workflow | Runs |
 | --- | --- | --- |
-| `gate` | `rn-ci.yml` | `python3 -m unittest discover`, `python3 utils/rust-native/audit_tree.py`, `python3 utils/rust-native/rn_docs.py --check`, `python3 utils/rust-native/rn_policy.py --check`, `python3 utils/rust-native/rn_progress.py --check`, `cargo xtask ci --rust-only` |
+| `gate` | `rn-ci.yml` | `python3 -m unittest discover`, `python3 utils/rust-native/audit_tree.py`, `python3 utils/rust-native/rn_docs.py --check`, `python3 utils/rust-native/rn_policy.py --check`, `python3 utils/rust-native/rn_progress.py --check`, `python3 utils/rust-native/upstream_delta.py --check`, `cargo xtask ci --rust-only` |
 | `oracle-gates` | `rn-oracle-gates.yml` | `python3 utils/rust-native/audit_tree.py`, `python3 utils/rust-native/gen_intrinsics.py --check`, `cargo xtask diff`, `cargo xtask lit --check`, `cargo xtask sweep --check`, `python3 utils/rust-native/check_rustc_wrapper.py`, `cargo xtask perf-guard`, `cargo xtask scale --check` |
 | `fuzz` | `rn-fuzz.yml` | `cargo xtask fuzz` |
 <!-- END GENERATED: required-checks -->

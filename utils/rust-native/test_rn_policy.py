@@ -305,15 +305,55 @@ class Actions(Policy):
                    "jobs:\n    call:\n        uses: ./.github/workflows/shared.yml\n")
         self.assertEqual(policy.check_actions(self.root), [])
 
-    def test_uses_in_a_flow_collection_is_rejected(self):
+    def test_document_markers_and_unsupported_shapes_fail_closed(self):
+        cases = (
+            "jobs:\n  t:\n    steps:\n      - &step\n        uses: actions/checkout@v4\n      - *step\n",
+            "jobs:\n  t:\n    steps:\n      - run: echo hi\n        more text\n      - uses: actions/checkout@v4\n",
+        )
+        for workflow in cases:
+            with self.subTest(workflow=workflow):
+                self.write(".github/workflows/a.yaml", workflow)
+                self.fails(policy.check_actions, "cannot parse YAML")
+
+    def test_a_document_marker_does_not_hide_a_step(self):
+        self.write(".github/workflows/a.yaml",
+                   "---\njobs:\n  t:\n    steps:\n      - uses: actions/checkout@v4\n")
+        self.fails(policy.check_actions, "not pinned to a full commit hash")
+
+    def test_top_level_flow_and_runs_flow_are_parsed(self):
         for workflow in (
-            "jobs:\n  t:\n    steps: [{uses: ./.github/actions/a}]\n",
-            "jobs:\n  t:\n    steps:\n      - {uses: actions/checkout@v7}\n",
+            "{on: push, jobs: {t: {steps: [{uses: actions/checkout@v4}]}}}\n",
+            "name: x\nruns: {using: composite, steps: [{uses: actions/checkout@v4}]}\n",
         ):
             with self.subTest(workflow=workflow):
                 self.write(".github/workflows/a.yaml", workflow)
-                self.fails(policy.check_actions,
-                           "uses in a flow collection is not checked; write it as a block")
+                self.fails(policy.check_actions, "not pinned to a full commit hash")
+
+    def test_extra_indent_after_a_sequence_dash_keeps_its_step(self):
+        self.write(".github/workflows/a.yaml",
+                   "jobs:\n  t:\n    steps:\n      -   name: x\n"
+                   "          uses: actions/checkout@v4\n")
+        self.fails(policy.check_actions, "not pinned to a full commit hash")
+
+    def test_flow_run_string_with_uses_is_not_an_action(self):
+        self.write(".github/workflows/a.yaml",
+                   'jobs:\n  t:\n    steps:\n      - {run: "echo uses: x"}\n')
+        self.assertEqual(policy.check_actions(self.root), [])
+
+    def test_uses_in_a_flow_step_is_checked(self):
+        self.write(".github/actions/a/action.yml")
+        self.write(".github/workflows/a.yaml",
+                   "jobs:\n  t:\n    steps: [{uses: ./.github/actions/a}]\n")
+        self.assertEqual(policy.check_actions(self.root), [])
+        for workflow, part in (
+            ("jobs:\n  t:\n    steps: [{uses: ./.github/actions/gone}]\n",
+             "there is no action ./.github/actions/gone"),
+            ("jobs:\n  t:\n    steps:\n      - {uses: actions/checkout@v7}\n",
+             "not pinned to a full commit hash"),
+        ):
+            with self.subTest(workflow=workflow):
+                self.write(".github/workflows/a.yaml", workflow)
+                self.fails(policy.check_actions, part)
 
     def test_a_flow_uses_in_a_block_scalar_is_only_text(self):
         self.write(".github/workflows/a.yaml",

@@ -188,6 +188,7 @@ class RequiredChecks(unittest.TestCase):
                 "python3 utils/rust-native/rn_docs.py --check",
                 "python3 utils/rust-native/rn_policy.py --check",
                 "python3 utils/rust-native/rn_progress.py --check",
+                "python3 utils/rust-native/upstream_delta.py --check",
                 "python3 -m unittest discover",
                 "cargo xtask ci --rust-only",
             ],

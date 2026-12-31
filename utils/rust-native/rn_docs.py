@@ -208,7 +208,7 @@ def link_targets(prose: str) -> list[str]:
 
 
 REFERENCE_DEFINITION = re.compile(
-    r"^ {0,3}\[([^\]]+)\]:[ \t]*(?:<([^>]+)>|(\S+))", re.MULTILINE)
+    r"^ {0,3}\[([^\]]+)\]:[ \t]*(?:\n[ \t]+)?(?:<([^>]+)>|(\S+))", re.MULTILINE)
 REFERENCE_LINK = re.compile(r"!?\[([^\]]*)\]\[([^\]]*)\]")
 HTML_TARGET = re.compile(r"""\b(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
 
@@ -219,7 +219,7 @@ def _label(text: str) -> str:
 
 def _reference_definitions(prose: str) -> dict[str, str]:
     return {_label(match[1]): match[2] or match[3]
-            for match in REFERENCE_DEFINITION.finditer(prose)}
+            for match in REFERENCE_DEFINITION.finditer(prose) if not match[1].startswith("^")}
 
 
 def _reference_targets(prose: str, definitions: dict[str, str]) -> list[str]:
@@ -233,8 +233,11 @@ def _reference_targets(prose: str, definitions: dict[str, str]) -> list[str]:
 
 
 def _html_targets(prose: str) -> list[str]:
-    return [next(group for group in match.groups() if group is not None)
-            for match in HTML_TARGET.finditer(prose)]
+    targets = []
+    for tag in re.findall(r"<[^>]*>", prose, re.DOTALL):
+        for match in HTML_TARGET.finditer(tag):
+            targets.append(next(group for group in match.groups() if group is not None))
+    return targets
 
 
 def _local_target(root: Path, path: str, target: str) -> str | None:
@@ -255,10 +258,28 @@ def _local_target(root: Path, path: str, target: str) -> str | None:
     return None
 
 
+def _prose(text: str) -> str:
+    """Remove code and HTML comments, which are examples, not links."""
+    text = re.sub(r"^[ \t]*(`{3,}|~{3,}).*?^[ \t]*\1[ \t]*$", "", text, flags=re.MULTILINE | re.DOTALL)
+    text = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
+    text = re.sub(r"`[^`\n]*`", "", text)
+    lines = []
+    previous = ""
+    for line in text.splitlines():
+        if line.startswith(("    ", "\t")) and not re.match(
+                r"^ {0,3}\[[^\]]+\]:[ \t]*$", previous):
+            lines.append("")
+        else:
+            lines.append(line)
+        if line.strip():
+            previous = line
+    return "\n".join(lines)
+
+
 def check_links(root: Path, texts: dict[str, str]) -> list[str]:
     failures = []
     for path, text in texts.items():
-        prose = re.sub(r"^ *```.*?^ *```$|`[^`\n]*`", "", text, flags=re.MULTILINE | re.DOTALL)
+        prose = _prose(text)
         definitions = _reference_definitions(prose)
         targets = [*link_targets(prose), *definitions.values(), *_reference_targets(prose, definitions),
                    *_html_targets(prose)]

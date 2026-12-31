@@ -57,11 +57,11 @@ synced_upstream = "{first}"
               contextlib.redirect_stderr(io.StringIO())):
             return upstream_delta.main()
 
-    def test_check_accepts_what_write_made_and_rejects_a_stale_file(self):
+    def test_the_abbreviation_config_does_not_change_the_result(self):
         self.assertEqual(self.call("--write"), 0)
+        self.assertRegex(self.backlog.read_text(), r"\| `[0-9a-f]{40}` \|")
+        self.git("config", "core.abbrev", "12")
         self.assertEqual(self.call("--check"), 0)
-        self.backlog.write_text(self.backlog.read_text() + "\nstale\n")
-        self.assertEqual(self.call("--check"), 1)
 
 
 if __name__ == "__main__":

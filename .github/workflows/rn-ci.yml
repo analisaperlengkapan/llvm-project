@@ -57,6 +57,17 @@ jobs:
           git branch -f main refs/remotes/upstream/main
           # rn_policy.py checks R8 against origin/rust-native.
           git fetch --quiet --no-tags origin +refs/heads/rust-native:refs/remotes/origin/rust-native
+      - name: Fetch history for the upstream backlog
+        run: |
+          # upstream-delta --check needs main back to every synced_upstream;
+          # ci-fetch-base only deepens to the merge base of this branch.
+          for sha in $(sed -n 's/^synced_upstream = "\([0-9a-f]\{40\}\)"$/\1/p' docs/rust-native/port-map.toml | sort -u); do
+            for round in $(seq 20); do
+              git merge-base --is-ancestor "$sha" main 2>/dev/null && break
+              git fetch --quiet --no-tags --deepen=2000 https://github.com/llvm/llvm-project.git main
+              git branch -f main FETCH_HEAD
+            done
+          done
       - name: Python gate tests
         run: python3 -m unittest discover -q -p 'test_*.py' -s utils/rust-native
       - name: Documents, policy, progress and tree audit
@@ -65,6 +76,7 @@ jobs:
           python3 utils/rust-native/rn_docs.py --check
           python3 utils/rust-native/rn_policy.py --check
           python3 utils/rust-native/rn_progress.py --check
+          python3 utils/rust-native/upstream_delta.py --check
 
   # fmt, clippy, tests and determinism; no documents, policy or audit.
   rust:

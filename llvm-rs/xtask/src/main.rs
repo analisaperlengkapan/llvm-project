@@ -213,6 +213,7 @@ fn ci(args: &[OsString]) -> Result {
     python("rn_docs.py", &["--check".into()])?;
     python("rn_policy.py", &["--check".into()])?;
     python("rn_progress.py", &["--check".into()])?;
+    python("upstream_delta.py", &["--check".into()])?;
     println!("xtask ci: all gates passed");
     Ok(())
 }

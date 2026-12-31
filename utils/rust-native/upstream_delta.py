@@ -59,7 +59,7 @@ def main() -> int:
         if git("merge-base", "--is-ancestor", synced, upstream, check=False).returncode != 0:
             missing_history.append((component["id"], synced))
             continue
-        log = git("log", "--no-merges", "--format=%h%x09%ad%x09%s", "--date=short",
+        log = git("log", "--no-merges", "--format=%H%x09%ad%x09%s", "--date=short",
                   f"{synced}..{upstream}", "--", *component["cpp"], *component["tests"]).stdout
         commits = [line.split("\t", 2) for line in log.splitlines() if line]
         total += len(commits)
@@ -88,7 +88,8 @@ def main() -> int:
         lines.append("")
 
     text = "\n".join(lines)
-    print(text)
+    if not args.write and not args.check:
+        print(text)
     print(f"upstream-delta: {total} upstream commits to review", file=sys.stderr)
     if args.write:
         BACKLOG.write_text(text)

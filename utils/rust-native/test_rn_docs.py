@@ -143,6 +143,28 @@ after
         self.write("docs/rust-native/c.md", '[c](gone.md "title")')
         self.fails("docs/rust-native/c.md", "gone.md leads nowhere")
 
+    def test_footnotes_and_unrendered_html_are_not_links(self):
+        self.write("docs/rust-native/x.md", "[^note]: See the appendix.\n")
+        self.assertEqual(rn_docs.check_links(self.root, {"docs/rust-native/x.md": (self.root / "docs/rust-native/x.md").read_text()}), [])
+        for text in ("~~~html\n<img src=\"example.png\">\n~~~\n",
+                     "<!-- <img src=\"example.png\"> -->\n",
+                     "    <img src=\"example.png\">\n"):
+            with self.subTest(text):
+                self.assertEqual(rn_docs.check_links(self.root, {"docs/rust-native/x.md": text}), [])
+        self.write("docs/rust-native/x.md", "[^note]: [x](./gone.md)\n")
+        failures = rn_docs.check_links(self.root, {"docs/rust-native/x.md": (self.root / "docs/rust-native/x.md").read_text()})
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("gone.md leads nowhere", failures[0])
+
+    def test_wrapped_reference_definition(self):
+        self.write("docs/rust-native/exists.md", "")
+        self.write("docs/rust-native/x.md", "[x][g]\n\n[g]:\n  ./exists.md\n")
+        self.assertEqual(rn_docs.check_links(self.root, {"docs/rust-native/x.md": (self.root / "docs/rust-native/x.md").read_text()}), [])
+        self.write("docs/rust-native/x.md", "[x][g]\n\n[g]:\n  ./missing.md\n")
+        failures = rn_docs.check_links(self.root, {"docs/rust-native/x.md": (self.root / "docs/rust-native/x.md").read_text()})
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("missing.md leads nowhere", failures[0])
+
     def test_reference_links_and_html(self):
         self.write("docs/rust-native/a b.md", "")
         cases = (

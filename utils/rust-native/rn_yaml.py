@@ -6,8 +6,9 @@
 
 The gate only needs the block structure: mappings, sequences, quoted keys,
 anchors/tags before a key, explicit `? key` entries, flow collections and
-block scalars. It is deliberately not a general YAML parser: a shape it does
-not understand is kept as an opaque value, so callers can fail closed.
+block scalars. It is deliberately not a general YAML parser. A construct it
+does not understand raises `YamlError`, so callers fail closed; a partial tree
+is never returned as a complete document.
 """
 
 from __future__ import annotations
@@ -15,9 +16,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 
+class YamlError(ValueError):
+    """A construct this parser does not understand."""
+
+
 @dataclass
 class Node:
-    """A parsed YAML node. `value` is raw for flow and scalar nodes."""
+    """A parsed YAML node. `value` is raw for scalar nodes."""
 
     kind: str
     line: int
@@ -35,6 +40,13 @@ class _Line:
 
 def _is_item(text: str) -> bool:
     return text == "-" or text.startswith("- ")
+
+
+def _quote_start(text: str, index: int) -> bool:
+    prefix = text[:index]
+    if not prefix.strip():
+        return True
+    return prefix.rstrip()[-1] in "[{,:?-"
 
 
 def _strip_props(text: str) -> str:
@@ -62,7 +74,7 @@ def _find_colon(text: str) -> int:
                 continue
             elif quote == '"' and char == '"':
                 quote = None
-        elif char in "'\"":
+        elif char in "'\"" and _quote_start(text, index):
             quote = char
         elif char == ":":
             return index
@@ -79,7 +91,8 @@ def _unquote(text: str) -> str:
     return text
 
 
-def _balanced_flow(text: str) -> bool:
+def _flow_end(text: str) -> int:
+    """The index of the bracket that closes the flow collection at 0."""
     stack: list[str] = []
     quote = None
     index = 0
@@ -96,26 +109,100 @@ def _balanced_flow(text: str) -> bool:
                 continue
             elif quote == '"' and char == '"':
                 quote = None
-        elif char in "'\"":
+        elif char in "'\"" and _quote_start(text, index):
             quote = char
         elif char in "[{":
             stack.append(char)
         elif char in "]}":
-            if stack and {"[": "]", "{": "}"}[stack[-1]] == char:
-                stack.pop()
+            if not stack or {"[": "]", "{": "}"}[stack[-1]] != char:
+                raise YamlError(f"unbalanced flow collection: {text!r}")
+            stack.pop()
             if not stack:
-                return True
+                return index
         index += 1
-    return not stack
+    raise YamlError(f"unclosed flow collection: {text!r}")
+
+
+def _split_flow(text: str) -> list[str]:
+    parts = []
+    start = 0
+    stack: list[str] = []
+    quote = None
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if quote == "'" and char == "'":
+                if index + 1 < len(text) and text[index + 1] == "'":
+                    index += 2
+                    continue
+                quote = None
+            elif quote == '"' and char == "\\":
+                index += 2
+                continue
+            elif quote == '"' and char == '"':
+                quote = None
+        elif char in "'\"" and _quote_start(text, index):
+            quote = char
+        elif char in "[{":
+            stack.append(char)
+        elif char in "]}":
+            if not stack or {"[": "]", "{": "}"}[stack[-1]] != char:
+                raise YamlError(f"unbalanced flow collection: {text!r}")
+            stack.pop()
+        elif char == "," and not stack:
+            parts.append(text[start:index])
+            start = index + 1
+        index += 1
+    if stack or quote:
+        raise YamlError(f"unbalanced flow collection: {text!r}")
+    parts.append(text[start:])
+    return parts
+
+
+def _flow_value(text: str, number: int) -> Node:
+    text = _strip_props(text)
+    if text.startswith("*"):
+        raise YamlError(f"alias {text!r} at line {number} is not resolved")
+    if text.startswith(("[", "{")):
+        return _parse_flow(text, number)
+    return Node("scalar", number, value=_unquote(text))
+
+
+def _parse_flow(text: str, number: int) -> Node:
+    text = text.strip()
+    if not text or text[0] not in "[{":
+        raise YamlError(f"not a flow collection at line {number}: {text!r}")
+    end = _flow_end(text)
+    if text[end + 1:].strip():
+        raise YamlError(f"trailing text after a flow collection at line {number}")
+    inner = text[1:end]
+    parts = [part.strip() for part in _split_flow(inner)]
+    parts = [part for part in parts if part]
+    if text[0] == "[":
+        return Node("sequence", number, items=[_flow_value(part, number) for part in parts])
+    entries = []
+    for part in parts:
+        colon = _find_colon(part)
+        if colon <= 0:
+            raise YamlError(f"flow mapping entry without a key at line {number}: {part!r}")
+        key = _unquote(_strip_props(part[:colon]))
+        entries.append((key, number, _flow_value(part[colon + 1:], number)))
+    return Node("mapping", number, entries=entries)
 
 
 def _consume_flow(lines: list[_Line], index: int, raw: str, number: int) -> tuple[Node, int]:
     text = raw
     cursor = index
-    while not _balanced_flow(text) and cursor + 1 < len(lines):
-        cursor += 1
-        text += "\n" + lines[cursor].text
-    return Node("flow", number, value=text), cursor + 1
+    while True:
+        try:
+            node = _parse_flow(text, number)
+            return node, cursor + 1
+        except YamlError:
+            if cursor + 1 >= len(lines):
+                raise
+            cursor += 1
+            text += "\n" + lines[cursor].text
 
 
 def _consume_block(lines: list[_Line], index: int, indent: int) -> int:
@@ -137,6 +224,8 @@ def _looks_like_mapping(text: str) -> bool:
 
 def _value(lines: list[_Line], index: int, raw: str, number: int, indent: int) -> tuple[Node, int]:
     raw = _strip_props(raw)
+    if raw.startswith("*"):
+        raise YamlError(f"alias {raw!r} at line {number} is not resolved")
     if raw.startswith(("|", ">")):
         return Node("block", number), _consume_block(lines, index, indent)
     if raw.startswith(("[", "{")):
@@ -184,15 +273,20 @@ def _parse_sequence(lines: list[_Line], index: int, indent: int) -> tuple[Node, 
     number = lines[index].number if index < len(lines) else 0
     while index < len(lines) and lines[index].indent == indent and _is_item(lines[index].text):
         line = lines[index]
-        content = line.text[1:].lstrip()
+        after = line.text[1:]
+        leading = len(after) - len(after.lstrip(" "))
+        content = after.lstrip()
+        content_indent = indent + 1 + leading
         probe = _strip_props(content)
         if not probe:
             child, index = _value(lines, index, "", line.number, indent)
+        elif probe.startswith("*"):
+            raise YamlError(f"alias {probe!r} at line {line.number} is not resolved")
         elif probe.startswith("?") or _looks_like_mapping(probe):
             # The first key of a block mapping is on the `- ` line; the rest
-            # are at the item's child indentation.
-            lines[index] = _Line(indent + 2, probe, line.number)
-            child, index = _parse_mapping(lines, index, indent + 2)
+            # are at the item's content column, which may be past `- `.
+            lines[index] = _Line(content_indent, probe, line.number)
+            child, index = _parse_mapping(lines, index, content_indent)
         else:
             child, index = _value(lines, index, content, line.number, indent)
         items.append(child)
@@ -207,6 +301,10 @@ def _parse_block(lines: list[_Line], index: int, indent: int) -> tuple[Node, int
     return _parse_mapping(lines, index, indent)
 
 
+def _skip_marker(text: str) -> bool:
+    return text in ("---", "...") or text.startswith("%")
+
+
 def parse(text: str) -> Node:
     """Parse a comment-free YAML document into a small node tree."""
     lines = []
@@ -216,7 +314,23 @@ def parse(text: str) -> Node:
             continue
         indent = len(body) - len(body.lstrip(" "))
         lines.append(_Line(indent, body.strip(), number))
-    if not lines:
+    # Directives and document markers are not part of the node tree. More
+    # than one document is outside this parser's subset.
+    index = 0
+    while index < len(lines) and _skip_marker(lines[index].text):
+        if lines[index].text == "---" and any(line.text == "---" for line in lines[index + 1:]):
+            raise YamlError("more than one YAML document")
+        index += 1
+    if index >= len(lines):
         return Node("mapping", 0)
-    node, _ = _parse_block(lines, 0, lines[0].indent)
+    if lines[index].text.startswith(("[", "{")):
+        node, index = _consume_flow(lines, index, lines[index].text, lines[index].number)
+    else:
+        node, index = _parse_block(lines, index, lines[index].indent)
+    while index < len(lines) and _skip_marker(lines[index].text):
+        if lines[index].text == "---":
+            raise YamlError("more than one YAML document")
+        index += 1
+    if index < len(lines):
+        raise YamlError(f"unparsed YAML at line {lines[index].number}: {lines[index].text!r}")
     return node

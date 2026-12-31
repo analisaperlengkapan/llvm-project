@@ -384,11 +384,6 @@ def local_workflow_ok(root: Path, target: Path) -> bool:
     return "workflow_call" in events
 
 
-def _flow_has_uses(value: str) -> bool:
-    """Whether an opaque flow collection contains a `uses` key."""
-    return bool(re.search(r"(?:^|[,\[{\s])[\"']?uses[\"']?\s*:", value))
-
-
 def _step_action(root: Path, value: str) -> str | None:
     """Why a step-level `uses` is invalid, or None when it is valid."""
     if not value:
@@ -420,11 +415,6 @@ def _job_action(root: Path, value: str) -> str | None:
 
 
 def _check_steps(root: Path, path: Path, node: rn_yaml.Node, failures: list[str]) -> None:
-    if node.kind == "flow":
-        if _flow_has_uses(node.value):
-            failures.append(f"{path.relative_to(root)}: uses in a flow collection is not checked; "
-                            "write it as a block")
-        return
     if node.kind == "mapping":
         # The tests and some hand-written workflows put the keys of a step
         # directly under `steps:`; treat a direct `uses` there as a step.
@@ -438,11 +428,6 @@ def _check_steps(root: Path, path: Path, node: rn_yaml.Node, failures: list[str]
     if node.kind != "sequence":
         return
     for item in node.items:
-        if item.kind == "flow":
-            if _flow_has_uses(item.value):
-                failures.append(f"{path.relative_to(root)}: uses in a flow collection is not checked; "
-                                "write it as a block")
-            continue
         if item.kind != "mapping":
             continue
         for key, _line, child in item.entries:
@@ -455,19 +440,9 @@ def _check_steps(root: Path, path: Path, node: rn_yaml.Node, failures: list[str]
 
 
 def _check_jobs(root: Path, path: Path, node: rn_yaml.Node, failures: list[str]) -> None:
-    if node.kind == "flow":
-        if _flow_has_uses(node.value):
-            failures.append(f"{path.relative_to(root)}: uses in a flow collection is not checked; "
-                            "write it as a block")
-        return
     if node.kind != "mapping":
         return
     for _job_id, _line, job in node.entries:
-        if job.kind == "flow":
-            if _flow_has_uses(job.value):
-                failures.append(f"{path.relative_to(root)}: uses in a flow collection is not checked; "
-                                "write it as a block")
-            continue
         if job.kind != "mapping":
             continue
         for key, _key_line, child in job.entries:
@@ -490,12 +465,24 @@ def check_actions(root: Path) -> list[str]:
         except (IndexError, ValueError) as error:
             failures.append(f"{path.relative_to(root)}: cannot parse YAML: {error}")
             continue
+        if document.kind != "mapping":
+            failures.append(f"{path.relative_to(root)}: YAML root is not a mapping")
+            continue
         for key, _line, child in document.entries:
             if key == "jobs":
-                _check_jobs(root, path, child, failures)
+                if child.kind != "mapping":
+                    failures.append(f"{path.relative_to(root)}: jobs is not a mapping")
+                else:
+                    _check_jobs(root, path, child, failures)
             elif key == "steps":
-                _check_steps(root, path, child, failures)
-            elif key == "runs" and child.kind == "mapping":
+                if child.kind not in ("mapping", "sequence"):
+                    failures.append(f"{path.relative_to(root)}: steps is not a sequence")
+                else:
+                    _check_steps(root, path, child, failures)
+            elif key == "runs":
+                if child.kind != "mapping":
+                    failures.append(f"{path.relative_to(root)}: runs is not a mapping")
+                    continue
                 for run_key, _run_line, run_child in child.entries:
                     if run_key == "steps":
                         _check_steps(root, path, run_child, failures)
