@@ -95,6 +95,12 @@ enum BitOutput {
 }
 
 /// Bit-level writer producing a complete bitcode stream.
+///
+/// `bit` counts the bits of `cur` that are taken, and a word is pushed before the
+/// thirty-second one, so every shift by it stays inside a word. That is the invariant
+/// `cargo verif` needs to rule out the shift overflow in `write_bits` and its fast paths.
+///
+/// invariant: self.bit < 32
 #[derive(Debug)]
 pub struct BitWriter {
     output: BitOutput,

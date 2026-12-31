@@ -114,6 +114,9 @@ fn format_payload(payload: u128) -> String {
 /// (exponent field zero, integer bit set) is the value with exponent field
 /// one, and an unnormal (another exponent, integer bit clear) is a NaN. C++
 /// has no other way to hold the value, so constants keep these bits.
+/// ensures: ret & !((1u128 << 80) - 1) == 0
+/// ensures: ret & ((1u128 << 64) - 1) == bits & ((1u128 << 64) - 1)
+/// ensures: canonical_x86_fp80(ret) == ret
 pub fn canonical_x86_fp80(bits: u128) -> u128 {
     const INTEGER: u128 = 1 << 63;
     const EXPONENT: u128 = 0x7fff << 64;

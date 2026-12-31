@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 use crate::{ClearForReuse, FastHashMap};
 
 /// Returns true when `name` can be printed without quotes.
+/// ensures: !ret || !name.is_empty()
+/// ensures: name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_digit()) || ret
 pub fn is_unquoted_name(name: &str) -> bool {
     if name.is_empty() {
         return false;
