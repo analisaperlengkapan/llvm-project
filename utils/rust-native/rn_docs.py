@@ -263,32 +263,74 @@ FOOTNOTE_DEFINITION = re.compile(r"^ {0,3}\[\^[^\]]+\]:")
 REFERENCE_DEFINITION_LINE = re.compile(r"^ {0,3}\[[^\]]+\]:[ \t]*$")
 
 
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" \t"))
+
+
 def _prose(text: str) -> str:
     """Remove code and HTML comments, which are examples, not links.
 
-    Indentation means a code block only outside a list or footnote: inside
-    one it is continuation content, and Markdown still renders its links.
+    Indentation is relative to the active list or footnote: content four
+    columns past its content indent is code, while less is a rendered
+    continuation. A container's content indent is where its marker ends,
+    so a wider marker such as ``10.`` moves the code block to the right.
     """
     text = re.sub(r"^[ \t]*(`{3,}|~{3,}).*?^[ \t]*\1[ \t]*$", "", text, flags=re.MULTILINE | re.DOTALL)
     text = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
     text = re.sub(r"`[^`\n]*`", "", text)
-    lines = []
+    lines: list[str] = []
+    containers: list[int] = []
     previous = ""
-    in_container = False
+    blank = True
+    in_code = False
+    code_indent = 0
     for line in text.splitlines():
         if not line.strip():
             lines.append("")
+            blank = True
             continue
-        if line.startswith(("    ", "\t")):
-            if in_container or REFERENCE_DEFINITION_LINE.match(previous):
-                lines.append(line)
-            else:
-                lines.append("")
+        indent = _indent(line)
+        if in_code and indent >= code_indent:
+            lines.append("")
             previous = line
+            blank = False
             continue
-        lines.append(line)
-        in_container = bool(LIST_ITEM.match(line) or FOOTNOTE_DEFINITION.match(line))
-        previous = line
+        in_code = False
+        if REFERENCE_DEFINITION_LINE.match(previous) and indent:
+            lines.append(line)
+            previous = line
+            blank = False
+            continue
+        item = LIST_ITEM.match(line) or FOOTNOTE_DEFINITION.match(line)
+        if item:
+            while containers and indent < containers[-1]:
+                containers.pop()
+            content = item.end() if item.re is LIST_ITEM else indent + 4
+            if containers and indent >= containers[-1]:
+                containers.append(content)
+            elif containers:
+                containers[-1] = content
+            else:
+                containers.append(content)
+            lines.append(line)
+            previous, blank = line, False
+            continue
+        if blank:
+            while containers and indent < containers[-1]:
+                containers.pop()
+        if not containers:
+            code = indent >= 4 and blank
+            threshold = 4
+        else:
+            top = containers[-1]
+            code = indent >= top and blank and indent >= top + 4
+            threshold = top + 4
+        if code:
+            lines.append("")
+            in_code, code_indent = True, threshold
+        else:
+            lines.append(line)
+        previous, blank = line, False
     return "\n".join(lines)
 
 

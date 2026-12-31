@@ -160,10 +160,13 @@ after
         path = "docs/rust-native/x.md"
         for text in ("    [x](./gone.md)\n",
                      "    - [x](./gone.md)\n",
-                     "An example:\n\n    [x](./gone.md)\n"):
+                     "An example:\n\n    [x](./gone.md)\n",
+                     "- Example:\n\n      [x](./gone.md)\n",
+                     "10. Example:\n\n        [x](./gone.md)\n"):
             with self.subTest(text=text):
                 self.assertEqual(rn_docs.check_links(self.root, {path: text}), [])
         for text in ("1. References\n    - [Guide](./gone.md)\n",
+                     "10. Example:\n    [Guide](./gone.md)\n",
                      "[^1]: Footnote.\n    continuation [x](./gone.md)\n"):
             with self.subTest(text=text):
                 failures = rn_docs.check_links(self.root, {path: text})
