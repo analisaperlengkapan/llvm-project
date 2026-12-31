@@ -6130,11 +6130,6 @@ define ptr @f_thunk(ptr %this, ...) {
 fn allows_matching_musttail_ellipsis_and_float_select_fastmath() {
     let cases = [
         r#"declare ptr @f(ptr, ...)
-define ptr @f_thunk(ptr %this) {
-  %rv = musttail call ptr (ptr, ...) @f(ptr %this)
-  ret ptr %rv
-}"#,
-        r#"declare ptr @f(ptr, ...)
 define ptr @f_thunk(ptr %this, ...) {
   %rv = musttail call ptr (ptr, ...) @f(ptr %this, ...)
   ret ptr %rv

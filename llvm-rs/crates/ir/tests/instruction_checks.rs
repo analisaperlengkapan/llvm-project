@@ -82,3 +82,71 @@ entry:
         ]
     );
 }
+
+#[test]
+fn musttail_calls_match_their_caller_and_successor() {
+    let source = r#"
+declare x86_stdcallcc void @cc()
+declare void @params(i32)
+declare void @intty(i8)
+declare void @varargs(ptr, ...)
+declare { i32, i32 } @retty(i32)
+declare void @byval(ptr)
+declare i32 @value()
+declare void @abi(ptr byval(i32) align 8)
+
+define void @bad_cc() {
+  musttail call x86_stdcallcc void @cc()
+  ret void
+}
+
+define void @bad_params() {
+  musttail call void @params(i32 0)
+  ret void
+}
+
+define void @bad_types(i32 %a) {
+  musttail call void @intty(i8 0)
+  ret void
+}
+
+define void @bad_varargs(ptr %a) {
+  musttail call void (ptr, ...) @varargs(ptr %a)
+  ret void
+}
+
+define void @bad_retty(i32 %a) {
+  %r = musttail call { i32, i32 } @retty(i32 %a)
+  ret void
+}
+
+define void @bad_abi(ptr byval(i32) align 4 %a) {
+  musttail call void @abi(ptr byval(i32) align 8 %a)
+  ret void
+}
+
+define i32 @bad_ret() {
+  %v = musttail call i32 @value()
+  %w = add i32 %v, 1
+  ret i32 %w
+}
+
+define void @inline_asm() {
+  musttail call void asm "ret", ""()
+  ret void
+}
+"#;
+    assert_eq!(
+        messages(source),
+        [
+            "cannot guarantee tail call due to mismatched calling conv",
+            "cannot guarantee tail call due to mismatched parameter counts",
+            "cannot guarantee tail call due to mismatched parameter types",
+            "cannot guarantee tail call due to mismatched varargs",
+            "cannot guarantee tail call due to mismatched return types",
+            "cannot guarantee tail call due to mismatched ABI impacting function attributes",
+            "musttail call must precede a ret",
+            "cannot use musttail call with inline asm",
+        ]
+    );
+}

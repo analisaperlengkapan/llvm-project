@@ -2573,6 +2573,7 @@ fn verify_function(
                 module,
                 func_id,
                 function,
+                block_id,
                 inst_id,
                 inst,
                 function.inst_result(inst_id),
@@ -2875,6 +2876,176 @@ pub(crate) fn switch_case_key(module: &Module, case: crate::constant::ConstId) -
 /// `Verifier::verifyInlineAsmCall`, for calls, invokes and callbrs whose
 /// callee is inline asm, with the `unwind` check of `visitCallBrInst`. Like
 /// C++'s `Check`, it reports the first failure of a call and stops.
+fn verify_musttail_call(
+    module: &Module,
+    func_id: FuncId,
+    function: &Function,
+    block_id: BlockId,
+    inst_id: InstId,
+    data: &CallData,
+    errors: &mut Vec<VerifyError>,
+) {
+    let fail = |message: &str, errors: &mut Vec<VerifyError>| {
+        let mut error = Error::verify(message);
+        push_dumps(&mut error, &[Dump::Inst(func_id, inst_id, None)]);
+        errors.push(error);
+    };
+    if let OperandKind::Const(callee) = data.callee.kind()
+        && matches!(
+            module
+                .constants
+                .try_get(callee)
+                .map(|constant| &constant.kind),
+            Some(ConstKind::InlineAsm(_))
+        )
+    {
+        fail("cannot use musttail call with inline asm", errors);
+    }
+    let Type::Function {
+        ret: caller_ret,
+        params: caller_params,
+        varargs: caller_varargs,
+    } = module.types.get(function.ty)
+    else {
+        return;
+    };
+    let Type::Function {
+        ret: callee_ret,
+        params: callee_params,
+        varargs: callee_varargs,
+    } = module.types.get(data.fn_ty)
+    else {
+        return;
+    };
+    let fail = |message: &str, errors: &mut Vec<VerifyError>| {
+        let mut error = Error::verify(message);
+        push_dumps(&mut error, &[Dump::Inst(func_id, inst_id, None)]);
+        errors.push(error);
+    };
+    if caller_varargs != callee_varargs {
+        fail(
+            "cannot guarantee tail call due to mismatched varargs",
+            errors,
+        );
+    }
+    if caller_ret != callee_ret {
+        fail(
+            "cannot guarantee tail call due to mismatched return types",
+            errors,
+        );
+    }
+    if function.calling_conv != data.calling_conv {
+        fail(
+            "cannot guarantee tail call due to mismatched calling conv",
+            errors,
+        );
+    }
+    let next = function.blocks[block_id]
+        .insts
+        .iter()
+        .position(|&id| id == inst_id)
+        .and_then(|index| function.blocks[block_id].insts.get(index + 1).copied());
+    let ret = next.and_then(|next| match function.insts[next].kind {
+        InstKind::Ret { value } => Some(value),
+        _ => None,
+    });
+    let Some(ret) = ret else {
+        fail("musttail call must precede a ret", errors);
+        return;
+    };
+    let result = function.inst_result(inst_id);
+    let returns_call = match ret {
+        None => true,
+        Some(value) => match (value.kind(), result) {
+            (OperandKind::Local(local), Some(result)) => local == result,
+            (OperandKind::Const(id), _) => matches!(
+                module.constants.try_get(id).map(|constant| &constant.kind),
+                Some(ConstKind::Undef)
+            ),
+            _ => false,
+        },
+    };
+    if !returns_call {
+        fail("musttail call result must be returned", errors);
+    }
+    let intrinsic = match data.callee.kind() {
+        OperandKind::Function(id) => module
+            .functions
+            .try_get(id)
+            .and_then(|function| Intrinsic::lookup(module.name(function.name))),
+        _ => None,
+    };
+    if intrinsic.is_none() {
+        if caller_params.len() != callee_params.len() {
+            fail(
+                "cannot guarantee tail call due to mismatched parameter counts",
+                errors,
+            );
+        }
+        for (index, (caller, callee)) in caller_params.iter().zip(callee_params).enumerate() {
+            if caller != callee {
+                fail(
+                    "cannot guarantee tail call due to mismatched parameter types",
+                    errors,
+                );
+                break;
+            }
+            let caller_abi = abi_attributes(function.param_attrs(index));
+            let callee_abi = abi_attributes(
+                data.arg_attrs
+                    .get(index)
+                    .map(|attrs| attrs.as_slice())
+                    .unwrap_or_default(),
+            );
+            if caller_abi != callee_abi {
+                let mut error = Error::verify(
+                    "cannot guarantee tail call due to mismatched ABI impacting function attributes",
+                );
+                push_dumps(
+                    &mut error,
+                    &[Dump::Inst(func_id, inst_id, Some(index as u32))],
+                );
+                errors.push(error);
+            }
+        }
+    }
+}
+
+fn abi_attributes(attrs: &[crate::inst::Attribute]) -> Vec<String> {
+    const NAMES: [&str; 11] = [
+        "sret",
+        "byval",
+        "inalloca",
+        "inreg",
+        "swiftself",
+        "swiftasync",
+        "swifterror",
+        "preallocated",
+        "byref",
+        "align",
+        "allocalign",
+    ];
+    let mut out = Vec::new();
+    for attr in attrs {
+        if attr
+            .0
+            .split_whitespace()
+            .any(|word| word.split('(').next() == Some("align"))
+        {
+            out.push(attr.0.clone());
+            continue;
+        }
+        for word in attr.0.split_whitespace() {
+            let name = word.split('(').next().unwrap_or(word);
+            if NAMES.contains(&name) {
+                out.push(word.to_string());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 fn verify_inline_asm_call(
     module: &Module,
     function: &Function,
@@ -2961,6 +3132,7 @@ fn verify_instruction(
     module: &Module,
     func_id: FuncId,
     function: &Function,
+    block_id: BlockId,
     inst_id: InstId,
     inst: &Instruction,
     result: Option<LocalId>,
@@ -3240,6 +3412,9 @@ fn verify_instruction(
             verify_gep(module, result_ty, *source_ty, ptr.ty, indices, errors);
         }
         InstKind::Call { tail, data } => {
+            if *tail == TailKind::MustTail {
+                verify_musttail_call(module, func_id, function, block_id, inst_id, data, errors);
+            }
             let CallData {
                 callee,
                 args,
