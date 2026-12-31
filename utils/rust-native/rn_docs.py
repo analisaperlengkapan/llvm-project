@@ -258,21 +258,37 @@ def _local_target(root: Path, path: str, target: str) -> str | None:
     return None
 
 
+LIST_ITEM = re.compile(r"^ {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+")
+FOOTNOTE_DEFINITION = re.compile(r"^ {0,3}\[\^[^\]]+\]:")
+REFERENCE_DEFINITION_LINE = re.compile(r"^ {0,3}\[[^\]]+\]:[ \t]*$")
+
+
 def _prose(text: str) -> str:
-    """Remove code and HTML comments, which are examples, not links."""
+    """Remove code and HTML comments, which are examples, not links.
+
+    Indentation means a code block only outside a list or footnote: inside
+    one it is continuation content, and Markdown still renders its links.
+    """
     text = re.sub(r"^[ \t]*(`{3,}|~{3,}).*?^[ \t]*\1[ \t]*$", "", text, flags=re.MULTILINE | re.DOTALL)
     text = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
     text = re.sub(r"`[^`\n]*`", "", text)
     lines = []
     previous = ""
+    in_container = False
     for line in text.splitlines():
-        if line.startswith(("    ", "\t")) and not re.match(
-                r"^ {0,3}\[[^\]]+\]:[ \t]*$", previous):
+        if not line.strip():
             lines.append("")
-        else:
-            lines.append(line)
-        if line.strip():
+            continue
+        if line.startswith(("    ", "\t")):
+            if in_container or REFERENCE_DEFINITION_LINE.match(previous):
+                lines.append(line)
+            else:
+                lines.append("")
             previous = line
+            continue
+        lines.append(line)
+        in_container = bool(LIST_ITEM.match(line) or FOOTNOTE_DEFINITION.match(line))
+        previous = line
     return "\n".join(lines)
 
 

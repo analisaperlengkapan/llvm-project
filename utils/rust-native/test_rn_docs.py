@@ -156,6 +156,20 @@ after
         self.assertEqual(len(failures), 1, failures)
         self.assertIn("gone.md leads nowhere", failures[0])
 
+    def test_indented_code_and_container_continuations(self):
+        path = "docs/rust-native/x.md"
+        for text in ("    [x](./gone.md)\n",
+                     "    - [x](./gone.md)\n",
+                     "An example:\n\n    [x](./gone.md)\n"):
+            with self.subTest(text=text):
+                self.assertEqual(rn_docs.check_links(self.root, {path: text}), [])
+        for text in ("1. References\n    - [Guide](./gone.md)\n",
+                     "[^1]: Footnote.\n    continuation [x](./gone.md)\n"):
+            with self.subTest(text=text):
+                failures = rn_docs.check_links(self.root, {path: text})
+                self.assertEqual(len(failures), 1, failures)
+                self.assertIn("gone.md leads nowhere", failures[0])
+
     def test_wrapped_reference_definition(self):
         self.write("docs/rust-native/exists.md", "")
         self.write("docs/rust-native/x.md", "[x][g]\n\n[g]:\n  ./exists.md\n")
