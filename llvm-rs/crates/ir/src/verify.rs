@@ -1127,6 +1127,17 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
         // Verifier::verifyNoAliasScopeDecl checks the declarations' lists
         // after the function's instructions.
         let mut scope_declarations = Vec::new();
+        let amdgpu = crate::verify_intrinsics::target_is_amdgpu(module);
+        let mut inst_blocks = vec![None; function.insts.len()];
+        if amdgpu {
+            for (block_id, block) in function.blocks.iter() {
+                for &inst in &block.insts {
+                    if inst.index() < inst_blocks.len() {
+                        inst_blocks[inst.index()] = Some(block_id);
+                    }
+                }
+            }
+        }
         for (inst_id, instruction) in function.insts.iter() {
             let inst_metadata = function.inst_metadata.get(inst_id);
             // visitCallBase returns before visitInstruction and
@@ -1163,6 +1174,16 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                     inst_metadata.metadata,
                     errors,
                 );
+                if amdgpu {
+                    crate::verify_intrinsics::verify_amdgpu_alloca(
+                        module,
+                        function_id,
+                        inst_id,
+                        instruction,
+                        inst_blocks[inst_id.index()],
+                        errors,
+                    );
+                }
                 verify_attachments(module, inst_metadata.nodes(), errors);
                 for attachment in inst_metadata.metadata {
                     if matches!(attachment.kind.as_str(), "alias.scope" | "noalias") {
@@ -1221,9 +1242,15 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
             scope_lists.verify(module, id, true, errors);
         }
     }
+    let amdgpu = crate::verify_intrinsics::target_is_amdgpu(module);
     for (id, global) in module.globals.iter() {
         verify_attachments(module, global.metadata().iter().map(|a| a.node), errors);
         verify_global_metadata(module, id, global, errors);
+        if amdgpu && global.addrspace == 13 {
+            let mut error = Error::verify("global variable on amdgpu must not be in addrspace(13)");
+            push_dumps(&mut error, &[Dump::Global(id)]);
+            errors.push(error);
+        }
     }
 }
 

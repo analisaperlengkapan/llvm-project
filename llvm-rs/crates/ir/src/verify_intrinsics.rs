@@ -5,8 +5,8 @@
 use llvm_rust_support::Error;
 
 use crate::constant::ConstKind;
-use crate::function::FuncId;
-use crate::inst::{CallData, CastOp, FcmpPred, InstId, InstKind};
+use crate::function::{BlockId, FuncId};
+use crate::inst::{CallData, CastOp, FcmpPred, InstId, InstKind, Instruction};
 use crate::intrinsic_types::Intrinsic;
 use crate::module::{Metadata, Module};
 use crate::ty::{Type, TypeId};
@@ -24,6 +24,7 @@ const CHECKED: &[&str] = &[
     "llvm.vector.repeat",
     "llvm.experimental.memset.pattern",
     "llvm.experimental.gc.relocate.",
+    "llvm.aarch64.range.prefetch",
     "llvm.gcroot",
     "llvm.gcwrite",
     "llvm.gcread",
@@ -65,6 +66,29 @@ pub(crate) fn verify_intrinsic_call(
     let name = module.name(function.name);
     // Most calls are of none of these: look the others up only.
     if !CHECKED.iter().any(|prefix| name.starts_with(prefix)) {
+        return;
+    }
+    if name.starts_with("llvm.aarch64.range.prefetch") {
+        let call = Call {
+            module,
+            caller,
+            inst_id,
+            data,
+        };
+        for (index, message) in [
+            (
+                1,
+                "write argument to llvm.aarch64.range.prefetch must be 0 or 1",
+            ),
+            (
+                2,
+                "stream argument to llvm.aarch64.range.prefetch must be 0 or 1",
+            ),
+        ] {
+            if data.args.get(index).and_then(|arg| integer(module, *arg)) >= Some(2) {
+                errors.push(call.call_error(message));
+            }
+        }
         return;
     }
     if name.starts_with("llvm.experimental.gc.relocate.") {
@@ -173,6 +197,52 @@ fn integer(module: &Module, operand: Operand) -> Option<u128> {
 
 /// The test mask has only the ten FPClassTest bits. C++ reports it with no
 /// value after it.
+/// `Triple::isAMDGPU`: the arch is `amdgpu` or the legacy `amdgcn`.
+pub(crate) fn target_is_amdgpu(module: &Module) -> bool {
+    module.target_triple.as_deref().is_some_and(|triple| {
+        triple
+            .split('-')
+            .next()
+            .is_some_and(|arch| arch == "amdgcn" || arch.starts_with("amdgpu"))
+    })
+}
+
+/// `verifyAMDGPUAlloca`: the address spaces an alloca may use.
+pub(crate) fn verify_amdgpu_alloca(
+    module: &Module,
+    caller: FuncId,
+    inst_id: InstId,
+    instruction: &Instruction,
+    block: Option<BlockId>,
+    errors: &mut Vec<VerifyError>,
+) {
+    if !target_is_amdgpu(module) {
+        return;
+    }
+    let InstKind::Alloca {
+        addrspace, count, ..
+    } = instruction.kind
+    else {
+        return;
+    };
+    if addrspace != 5 && addrspace != 13 {
+        let mut error = Error::verify("alloca on amdgpu must be in addrspace(5) or addrspace(13)");
+        push_dumps(&mut error, &[Dump::Inst(caller, inst_id, None)]);
+        errors.push(error);
+        return;
+    }
+    if addrspace == 13 {
+        let entry = module.functions.get(caller).entry();
+        let static_alloca =
+            entry == block && count.is_none_or(|count| integer(module, count).is_some());
+        if !static_alloca {
+            let mut error = Error::verify("dynamic alloca on amdgpu must be in addrspace(5)");
+            push_dumps(&mut error, &[Dump::Inst(caller, inst_id, None)]);
+            errors.push(error);
+        }
+    }
+}
+
 fn is_pointer_or_pointer_vector(module: &Module, ty: TypeId) -> bool {
     match module.types.get(ty) {
         Type::Pointer(_) => true,
