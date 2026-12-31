@@ -435,3 +435,48 @@ define ptr @f() {
         ["!memprof MemInfoBlock first operand should not be null"]
     );
 }
+
+#[test]
+fn tbaa_struct_fields_are_checked() {
+    let source = r#"
+define void @size_not_integer(ptr %p) {
+  store i8 1, ptr %p, align 1, !tbaa.struct !0
+  ret void
+}
+
+define void @offset_not_integer(ptr %p) {
+  store i8 1, ptr %p, align 1, !tbaa.struct !1
+  ret void
+}
+
+define void @offsets_not_increasing(ptr %p) {
+  store i8 1, ptr %p, align 1, !tbaa.struct !2
+  ret void
+}
+
+define void @tag_not_node(ptr %p) {
+  store i8 1, ptr %p, align 1, !tbaa.struct !3
+  ret void
+}
+
+define void @null_tag_is_valid(ptr %p) {
+  store i8 1, ptr %p, align 1, !tbaa.struct !4
+  ret void
+}
+
+!0 = !{i64 0, !"size", null}
+!1 = !{!"offset", i64 4, null}
+!2 = !{i64 4, i64 4, null, i64 0, i64 4, null}
+!3 = !{i64 0, i64 4, !"int"}
+!4 = !{i64 0, i64 4, null}
+"#;
+    assert_eq!(
+        messages(source),
+        [
+            "!tbaa.struct field size must be a constant integer",
+            "!tbaa.struct field offset must be a constant integer",
+            "!tbaa.struct field offsets must be non-decreasing",
+            "!tbaa.struct field tag must be null or an MDNode",
+        ]
+    );
+}

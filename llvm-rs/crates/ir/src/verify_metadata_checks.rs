@@ -93,6 +93,7 @@ pub(crate) fn verify_instruction_metadata(
             "llvm.access.group" => access_group(module, node, errors),
             "callee_type" => callee_type(module, func_id, inst_id, instruction, node, errors),
             "annotation" => annotation(module, node, errors),
+            "tbaa.struct" => tbaa_struct(module, func_id, inst_id, node, errors),
             "memprof" => memprof(module, func_id, inst_id, instruction, node, errors),
             "callsite" => callsite(module, func_id, inst_id, instruction, node, errors),
             "mem.cache_hint" => mem_cache_hint(module, func_id, inst_id, instruction, node, errors),
@@ -1001,6 +1002,66 @@ fn callsite(
         );
     }
     call_stack(module, node, errors);
+}
+
+fn tbaa_struct(
+    module: &Module,
+    func_id: FuncId,
+    inst_id: InstId,
+    node: MetadataId,
+    errors: &mut Vec<VerifyError>,
+) {
+    let Some(operands) = node_operands(module, node) else {
+        return;
+    };
+    if operands.len() % 3 != 0 {
+        fail_inst(
+            errors,
+            func_id,
+            inst_id,
+            "!tbaa.struct operands must come in groups of three",
+        );
+    }
+    let mut previous: Option<u128> = None;
+    for at in (0..operands.len() - operands.len() % 3).step_by(3) {
+        let triple = &operands[at..at + 3];
+        let offset = integer_constant(module, &triple[0]);
+        if offset.is_none() {
+            fail_inst(
+                errors,
+                func_id,
+                inst_id,
+                "!tbaa.struct field offset must be a constant integer",
+            );
+        }
+        if integer_constant(module, &triple[1]).is_none() {
+            fail_inst(
+                errors,
+                func_id,
+                inst_id,
+                "!tbaa.struct field size must be a constant integer",
+            );
+        }
+        if !matches!(triple[2], MetadataOperand::Null) && is_node(module, &triple[2]).is_none() {
+            fail_inst(
+                errors,
+                func_id,
+                inst_id,
+                "!tbaa.struct field tag must be null or an MDNode",
+            );
+        }
+        if let Some((_, offset)) = offset {
+            if previous.is_some_and(|previous| previous > offset) {
+                fail_inst(
+                    errors,
+                    func_id,
+                    inst_id,
+                    "!tbaa.struct field offsets must be non-decreasing",
+                );
+            }
+            previous = Some(offset);
+        }
+    }
 }
 
 fn mem_cache_hint(
