@@ -54,6 +54,23 @@ impl Symbol {
 ///
 /// The open-addressed table stores symbol indices rather than owned keys, so
 /// interning a name allocates only when the arena grows.
+///
+/// A handle is an index into `names`, the text it names is the slice of `storage` that the pair
+/// there gives, and a bucket holds one more than such a handle, because zero is what ends a
+/// probe. A name is only ever pushed whole, so both ends of every slice fall on a character
+/// boundary; and `u32` is what a handle and a pair are made of, which is what bounds the two.
+///
+/// What cannot be said here is that a handle came from *this* interner: `resolve` and
+/// `is_unquoted` would take a foreign one, which `Symbol::from_raw` can hand out and no field of
+/// a `Symbol` can rule out, so verif reports those two and nothing else can retire them.
+///
+/// invariant: self.unquoted.len() == self.names.len()
+/// invariant: self.names.len() <= u32::MAX as usize + 1
+/// invariant: self.storage.len() <= u32::MAX as usize * 2
+/// invariant: (0..self.names.len()).all(|i| self.names[i].0 as u64 + self.names[i].1 as u64 <= self.storage.len() as u64)
+/// invariant: (0..self.buckets.len()).all(|i| self.buckets[i] as usize <= self.names.len())
+/// invariant: self.buckets.is_empty() || self.names.len() < self.buckets.len()
+/// invariant: (0..self.names.len()).all(|i| self.storage.is_char_boundary(self.names[i].0 as usize) && self.storage.is_char_boundary(self.names[i].0 as usize + self.names[i].1 as usize))
 pub struct Interner {
     storage: String,
     names: Vec<(u32, u32)>,
@@ -364,6 +381,7 @@ impl Interner {
         }
     }
 
+    /// requires: !self.buckets.is_empty()
     #[inline]
     fn find(&self, name: &str, hash: u64) -> Option<Symbol> {
         let mask = self.buckets.len() - 1;
@@ -381,6 +399,8 @@ impl Interner {
         }
     }
 
+    /// requires: !self.buckets.is_empty()
+    /// requires: symbol.0 as usize < self.names.len()
     #[inline]
     fn insert(&mut self, symbol: Symbol, hash: u64) {
         let mask = self.buckets.len() - 1;
