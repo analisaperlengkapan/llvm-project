@@ -169,3 +169,24 @@ entry:
          i32, align 4\n"
     );
 }
+
+#[test]
+fn errno_tbaa_requires_a_struct_tag_root() {
+    assert_eq!(
+        verify("!llvm.errno.tbaa = !{}\n").lines().next(),
+        Some("llvm.errno.tbaa must have at least one operand")
+    );
+    let source = r#"
+!llvm.errno.tbaa = !{!0}
+!0 = !{!1, i64 0, !1}
+!1 = !{!"int", !2, i64 0}
+!2 = !{!"omnipotent char", !3, i64 0}
+!3 = !{!"Simple C/C++ TBAA"}
+"#;
+    assert_eq!(
+        verify(source).lines().next(),
+        Some(
+            "Malformed struct tag metadata: base and access-type should be non-null and point to Metadata nodes"
+        )
+    );
+}

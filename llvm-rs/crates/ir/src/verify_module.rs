@@ -17,6 +17,41 @@ pub(crate) fn verify_module_metadata(module: &Module, errors: &mut Vec<VerifyErr
     verify_single_string_entries(module, "llvm.ident", errors);
     verify_single_string_entries(module, "llvm.commandline", errors);
     verify_raw_sections(module, errors);
+    verify_errno_tbaa(module, errors);
+}
+
+/// `Verifier::visitModuleErrnoTBAA`: the root is a struct tag, checked for
+/// the malformed base and access-type operands that llvm-as reports.
+fn verify_errno_tbaa(module: &Module, errors: &mut Vec<VerifyError>) {
+    let Some(index) = module
+        .named_metadata
+        .iter()
+        .position(|(symbol, _)| module.name(*symbol) == "llvm.errno.tbaa")
+    else {
+        return;
+    };
+    let roots = &module.named_metadata[index].1;
+    if roots.is_empty() {
+        let mut error = Error::verify("llvm.errno.tbaa must have at least one operand");
+        push_dumps(&mut error, &[Dump::NamedMetadata(index as u32)]);
+        errors.push(error);
+        return;
+    }
+    for root in roots {
+        let Some(operands) = node_operands(module, *root) else {
+            continue;
+        };
+        if operands.len() > 1
+            && operand_node(module, &operands[0]).is_some()
+            && operand_node(module, &operands[1]).is_none()
+        {
+            let mut error = Error::verify(
+                "Malformed struct tag metadata: base and access-type should be non-null and point to Metadata nodes",
+            );
+            push_dumps(&mut error, &[Dump::Metadata(*root)]);
+            errors.push(error);
+        }
+    }
 }
 
 /// The roots of the named metadata `name`, if the module has it.
