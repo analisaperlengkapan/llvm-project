@@ -745,7 +745,7 @@ fn verify_type(
 
 /// `Value::stripPointerCasts` for a constant. A global or a function comes
 /// back as such, however the module holds it.
-fn strip_pointer_casts(module: &Module, mut value: OperandKind) -> OperandKind {
+pub(crate) fn strip_pointer_casts(module: &Module, mut value: OperandKind) -> OperandKind {
     while let OperandKind::Const(id) = value {
         value = match &module.constant(id).kind {
             ConstKind::Global(global) => OperandKind::Global(*global),

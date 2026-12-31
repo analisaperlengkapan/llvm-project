@@ -1118,6 +1118,24 @@ needs no test.
 - **Reason:** ADR-0010 exception 1.
 - **Upstream:** not reported yet. Found in a review of the port.
 
+## D-0058: a "CG Profile" module flag whose value is not a node
+
+- **Input:** `llvm-as` on
+  ```llvm
+  !llvm.module.flags = !{!0}
+  !0 = !{i32 1, !"CG Profile", !""}
+  ```
+- **C++** (oracle at upstream 5fcf0e1e3fd1, assertions on): the `Error`
+  merge behavior accepts any value in `visitModuleFlag`'s switch, then the
+  `"CG Profile"` branch does `cast<MDNode>(Op->getOperand(2))` on the
+  `MDString`, which fails the assertion `isa<MDNode>(Val)`. Without
+  assertions, it reads the string as a node.
+- **Rust:** leaves the entries alone when the value is not a node, so the
+  module verifies. The `Append` and `AppendUnique` behaviors still reject a
+  non-node value before the name is looked at, as in C++.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found while porting `visitModuleFlag`.
+
 ## Closed
 
 None yet.

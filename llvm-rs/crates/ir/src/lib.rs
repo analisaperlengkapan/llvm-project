@@ -39,6 +39,7 @@ mod verify_attrs;
 mod verify_debug;
 mod verify_globals;
 mod verify_intrinsics;
+mod verify_module;
 
 pub use attrs::{
     ALLOCKIND_ALIGNED, ALLOCKIND_ALLOC, ALLOCKIND_FREE, ALLOCKIND_REALLOC, ALLOCKIND_UNINITIALIZED,

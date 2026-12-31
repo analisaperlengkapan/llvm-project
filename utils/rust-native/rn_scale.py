@@ -1058,11 +1058,12 @@ def module_flags(n):
 
 @shape(4000)
 def module_flags_shared_wide_node(n):
-    # n module-flag roots name one wide node. Looking at the root's shape must
-    # not clone its operands before rejecting it.
+    # n module flags share one wide value node. Looking at a flag's shape must
+    # not clone the node's operands.
     operands = ", ".join("i32 0" for _ in range(n))
-    s = "!llvm.module.flags = !{" + ", ".join("!0" for _ in range(n)) + "}\n"
-    return s + f'!0 = !{{i32 2, !"Debug Info Version", i32 3, {operands}}}\n'
+    s = "!llvm.module.flags = !{" + ", ".join(f"!{k + 1}" for k in range(n)) + "}\n"
+    s += f"!0 = !{{{operands}}}\n"
+    return s + "".join(f'!{k + 1} = !{{i32 5, !"f{k}", !0}}\n' for k in range(n))
 
 
 @shape(2000)

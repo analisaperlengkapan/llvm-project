@@ -3750,7 +3750,7 @@ fn escaped_metadata_names_are_decoded_and_reencoded() {
 !llvm\2Emodule.flags = !{!0}
 !llvm\20flags = !{!1}
 !\31foo = !{!2}
-!0 = !{i32 1}
+!0 = !{i32 1, !"x", i32 0}
 !1 = !{i32 2}
 !2 = !{i32 3}
 "#;

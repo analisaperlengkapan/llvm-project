@@ -508,6 +508,7 @@ pub fn verify_module_tail(
     crate::verify_globals::verify_aliases(module, &mut errors);
     verify_metadata(module, &mut errors);
     crate::verify_debug::verify_debug_info(module, &mut errors);
+    crate::verify_module::verify_module_metadata(module, &mut errors);
     render_dumps(module, &mut errors);
 
     if errors.is_empty() {
