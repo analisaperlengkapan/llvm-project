@@ -694,9 +694,19 @@ pub(crate) struct AttrCheckCache {
     stripped: FastHashMap<(usize, LocalId), Operand>,
     /// The parameter attributes a function's callers have to look at.
     callee_params: FastHashMap<FuncId, Kinds>,
+    /// `elementtype` type spellings, resolved by scanning the type table once.
+    elementtype_types: FastHashMap<String, Option<TypeId>>,
 }
 
 impl AttrCheckCache {
+    pub(crate) fn elementtype_type(&mut self, text: &str) -> Option<Option<TypeId>> {
+        self.elementtype_types.get(text).copied()
+    }
+
+    pub(crate) fn record_elementtype_type(&mut self, text: &str, ty: Option<TypeId>) {
+        self.elementtype_types.insert(text.to_string(), ty);
+    }
+
     /// The facts of a list.
     pub(crate) fn facts(&mut self, module: &Module, attrs: &[Attribute]) -> AttrFacts {
         match attrs {

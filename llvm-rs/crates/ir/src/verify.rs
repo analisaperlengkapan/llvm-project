@@ -3439,7 +3439,7 @@ fn verify_instruction(
                     } else {
                         verify_masked_memory_alignment(module, data, errors);
                         verify_call_abi(module, func_id, inst_id, data, errors);
-                        verify_intrinsic_call(module, func_id, inst_id, data, errors);
+                        verify_intrinsic_call(module, func_id, inst_id, data, checked, errors);
                         verify_inline_asm_call(module, function, inst_id, inst, checked, errors);
                         verify_call_result(module, data, errors);
                     }
@@ -3573,7 +3573,7 @@ fn verify_instruction(
                         errors.push(error);
                     } else {
                         verify_call_abi(module, func_id, inst_id, data, errors);
-                        verify_intrinsic_call(module, func_id, inst_id, data, errors);
+                        verify_intrinsic_call(module, func_id, inst_id, data, checked, errors);
                         verify_inline_asm_call(module, function, inst_id, inst, checked, errors);
                         verify_call_result(module, data, errors);
                     }

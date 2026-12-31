@@ -12,6 +12,7 @@ use crate::module::{Metadata, Module};
 use crate::ty::{Type, TypeId};
 use crate::value::{Operand, OperandKind};
 use crate::verify::{Dump, VerifyError, push_dumps, with_arg_dump, without_dump};
+use crate::verify_attrs::AttrCheckCache;
 
 /// How the names of the intrinsics below start.
 const CHECKED: &[&str] = &[
@@ -26,6 +27,7 @@ const CHECKED: &[&str] = &[
     "llvm.experimental.gc.relocate.",
     "llvm.aarch64.range.prefetch",
     "llvm.structured.alloca",
+    "llvm.structured.gep",
     "llvm.nvvm.cp.async.bulk.global.to.shared.cta",
     "llvm.amdgcn.init.exec.from.input",
     "llvm.amdgcn.load.to.lds",
@@ -66,6 +68,64 @@ const CHECKED: &[&str] = &[
     "llvm.fptrunc.round",
 ];
 
+fn elementtype_text(attr: &str) -> Option<&str> {
+    attr.strip_prefix("elementtype(")?.strip_suffix(')')
+}
+
+fn resolve_elementtype(
+    module: &Module,
+    checked: &mut AttrCheckCache,
+    text: &str,
+) -> Option<TypeId> {
+    if let Some(name) = text.strip_prefix('%') {
+        return module.types.lookup_named(name);
+    }
+    if let Some(ty) = checked.elementtype_type(text) {
+        return ty;
+    }
+    let mut found = None;
+    let mut spelling = String::new();
+    for (id, _) in module.types.iter() {
+        spelling.clear();
+        crate::ty::write_type(&mut spelling, &module.types, id);
+        if spelling == text {
+            found = Some(id);
+            break;
+        }
+    }
+    checked.record_elementtype_type(text, found);
+    found
+}
+
+fn indexed_type(module: &Module, ty: TypeId, index: Operand) -> Option<TypeId> {
+    let integer = module.types.get(index.ty).int_bits().is_some();
+    match module.types.get(ty) {
+        Type::Struct { fields, .. } => {
+            if !is_i32_or_i32_vector(module, index.ty) {
+                return None;
+            }
+            let constant = match index.kind() {
+                OperandKind::Const(id) => match module.constant(id).kind {
+                    ConstKind::Int(value) => value,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            fields.get(usize::try_from(constant).ok()?).copied()
+        }
+        Type::Array { elem, .. } | Type::Vector { elem, .. } if integer => Some(*elem),
+        _ => None,
+    }
+}
+
+fn is_i32_or_i32_vector(module: &Module, ty: TypeId) -> bool {
+    match module.types.get(ty) {
+        Type::Int(bits) => *bits == 32,
+        Type::Vector { elem, .. } => matches!(module.types.get(*elem), Type::Int(32)),
+        _ => false,
+    }
+}
+
 /// The operations with a rounding mode and an exception behaviour.
 const CONSTRAINED: &str = "llvm.experimental.constrained.";
 
@@ -75,6 +135,7 @@ pub(crate) fn verify_intrinsic_call(
     caller: FuncId,
     inst_id: InstId,
     data: &CallData,
+    checked: &mut AttrCheckCache,
     errors: &mut Vec<VerifyError>,
 ) {
     let OperandKind::Function(id) = data.callee.kind() else {
@@ -236,6 +297,45 @@ pub(crate) fn verify_intrinsic_call(
             errors.push(
                 call.call_error("@llvm.structured.alloca calls require elementtype attribute."),
             );
+        }
+        return;
+    }
+    if name.starts_with("llvm.structured.gep") {
+        let call = Call {
+            module,
+            caller,
+            inst_id,
+            data,
+        };
+        let Some(element_type) = data
+            .arg_attrs
+            .first()
+            .and_then(|attrs| attrs.iter().find_map(|attr| elementtype_text(&attr.0)))
+            .and_then(|text| resolve_elementtype(module, checked, text))
+        else {
+            errors.push(
+                call.call_error("Intrinsic first parameter is missing an ElementType attribute"),
+            );
+            return;
+        };
+        let mut ty = element_type;
+        for value in data.args.iter().skip(1) {
+            let Some(next) = indexed_type(module, ty, *value) else {
+                let mut error = call.call_error("Invalid index for structured gep");
+                push_dumps(
+                    &mut error,
+                    &[match value.kind() {
+                        OperandKind::Local(local) => Dump::Param(caller, local),
+                        OperandKind::Const(constant) => Dump::Constant(constant),
+                        OperandKind::Global(global) => Dump::Global(global),
+                        OperandKind::Function(id) => Dump::Function(id),
+                        OperandKind::Metadata(id) => Dump::Metadata(id),
+                    }],
+                );
+                errors.push(error);
+                return;
+            };
+            ty = next;
         }
         return;
     }

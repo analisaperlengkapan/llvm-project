@@ -242,3 +242,30 @@ define void @av(ptr addrspace(1) %p) {
         ]
     );
 }
+
+#[test]
+fn structured_gep_indices_are_checked() {
+    let source = r#"
+%S = type { i32, i32 }
+
+
+define void @f(ptr %p, i32 %index) {
+  %a = call ptr (ptr, ...) @llvm.structured.gep.p0(ptr elementtype(%S) %p, i32 0, i32 0)
+  %b = call ptr (ptr, ...) @llvm.structured.gep.p0(ptr elementtype(%S) %p, i32 2)
+  %c = call ptr (ptr, ...) @llvm.structured.gep.p0(ptr elementtype(%S) %p, i32 %index)
+  %d = call ptr (ptr, ...) @llvm.structured.gep.p0(ptr elementtype({ i32, i32 }) %p, i64 0)
+  %e = call ptr (ptr, ...) @llvm.structured.gep.p0(ptr %p, i32 0)
+  ret void
+}
+"#;
+    assert_eq!(
+        messages(source),
+        [
+            "Invalid index for structured gep",
+            "Invalid index for structured gep",
+            "Invalid index for structured gep",
+            "Invalid index for structured gep",
+            "Intrinsic first parameter is missing an ElementType attribute",
+        ]
+    );
+}
