@@ -35,6 +35,7 @@ const CHECKED: &[&str] = &[
     "llvm.reloc.none",
     "llvm.vector.partial.reduce.",
     "llvm.get.dynamic.area.offset",
+    "llvm.threadlocal.address",
     "llvm.scmp.",
     "llvm.ucmp.",
     "llvm.amdgcn.mfma.scale.",
@@ -112,6 +113,7 @@ pub(crate) fn verify_intrinsic_call(
             call.partial_reduce()
         }
         "llvm.get.dynamic.area.offset" => call.dynamic_area_offset(),
+        "llvm.threadlocal.address" => call.threadlocal_address(),
         "llvm.stepvector" => call.stepvector(),
         "llvm.sponentry" => call.sponentry(),
         "llvm.mask.beforefirst" => call.mask_beforefirst(),
@@ -407,6 +409,23 @@ impl Call<'_> {
                  accumulator vector.",
             )
         })
+    }
+
+    fn threadlocal_address(&self) -> Option<VerifyError> {
+        let operand = *self.data.args.first()?;
+        match operand.kind() {
+            OperandKind::Global(id) => {
+                (!self.module.globals[id].tls_model.is_thread_local()).then(|| {
+                    self.call_error("llvm.threadlocal.address operand isThreadLocal() must be true")
+                })
+            }
+            OperandKind::Function(_) => Some(
+                self.call_error("llvm.threadlocal.address operand isThreadLocal() must be true"),
+            ),
+            _ => Some(
+                self.call_error("llvm.threadlocal.address first argument must be a GlobalValue"),
+            ),
+        }
     }
 
     fn dynamic_area_offset(&self) -> Option<VerifyError> {

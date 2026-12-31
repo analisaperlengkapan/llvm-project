@@ -79,6 +79,10 @@ pub(crate) fn verify_instruction_metadata(
             "llvm.access.group" => access_group(module, node, errors),
             "callee_type" => callee_type(module, func_id, inst_id, instruction, node, errors),
             "annotation" => annotation(module, node, errors),
+            "amdgpu.cfs" => amdgpu_cfs(module, func_id, inst_id, node, errors),
+            "amdgpu.expected.active.lanes" => {
+                amdgpu_expected_active_lanes(module, func_id, inst_id, node, errors)
+            }
             _ => {}
         }
     }
@@ -606,6 +610,75 @@ fn callee_type(
             return;
         }
     }
+}
+
+fn amdgpu_operand(
+    module: &Module,
+    func_id: FuncId,
+    inst_id: InstId,
+    node: MetadataId,
+    message: &'static str,
+    errors: &mut Vec<VerifyError>,
+) -> Option<u128> {
+    let operands = node_operands(module, node)?;
+    if operands.len() != 1 {
+        let mut error = Error::verify(format!("{message} must have exactly one operand"));
+        push_dumps(
+            &mut error,
+            &[Dump::Inst(func_id, inst_id, None), Dump::Metadata(node)],
+        );
+        errors.push(error);
+        return None;
+    }
+    match integer_constant(module, &operands[0]) {
+        Some((32, value)) => Some(value),
+        _ => {
+            let mut error = Error::verify(format!("{message} operand must be an i32 constant"));
+            push_dumps(
+                &mut error,
+                &[Dump::Inst(func_id, inst_id, None), Dump::Metadata(node)],
+            );
+            errors.push(error);
+            None
+        }
+    }
+}
+
+fn amdgpu_cfs(
+    module: &Module,
+    func_id: FuncId,
+    inst_id: InstId,
+    node: MetadataId,
+    errors: &mut Vec<VerifyError>,
+) {
+    let Some(value) = amdgpu_operand(module, func_id, inst_id, node, "!amdgpu.cfs", errors) else {
+        return;
+    };
+    if value > 3 {
+        let mut error = Error::verify("!amdgpu.cfs operand must be in the range [0, 3]");
+        push_dumps(
+            &mut error,
+            &[Dump::Inst(func_id, inst_id, None), Dump::Metadata(node)],
+        );
+        errors.push(error);
+    }
+}
+
+fn amdgpu_expected_active_lanes(
+    module: &Module,
+    func_id: FuncId,
+    inst_id: InstId,
+    node: MetadataId,
+    errors: &mut Vec<VerifyError>,
+) {
+    amdgpu_operand(
+        module,
+        func_id,
+        inst_id,
+        node,
+        "!amdgpu.expected.active.lanes",
+        errors,
+    );
 }
 
 fn annotation(module: &Module, node: MetadataId, errors: &mut Vec<VerifyError>) {

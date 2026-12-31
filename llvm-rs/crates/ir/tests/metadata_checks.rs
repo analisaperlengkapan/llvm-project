@@ -238,3 +238,29 @@ define void @g() !annotation !1 {
         ]
     );
 }
+
+#[test]
+fn amdgpu_metadata_checks_its_constant() {
+    let source = r#"
+define i32 @f(ptr %p) {
+  %a = load i32, ptr %p, !amdgpu.cfs !0
+  %b = load i32, ptr %p, !amdgpu.cfs !1
+  %c = load i32, ptr %p, !amdgpu.cfs !2
+  %d = load i32, ptr %p, !amdgpu.cfs !3
+  ret i32 %a
+}
+
+!0 = !{}
+!1 = !{!"str"}
+!2 = !{i32 4}
+!3 = !{i32 3}
+"#;
+    assert_eq!(
+        messages(source),
+        [
+            "!amdgpu.cfs must have exactly one operand",
+            "!amdgpu.cfs operand must be an i32 constant",
+            "!amdgpu.cfs operand must be in the range [0, 3]",
+        ]
+    );
+}

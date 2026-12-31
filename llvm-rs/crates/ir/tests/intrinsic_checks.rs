@@ -153,3 +153,27 @@ define i64 @f() {
         ["get_dynamic_area_offset result type must match alloca address space width"]
     );
 }
+
+#[test]
+fn threadlocal_address_needs_a_thread_local_global() {
+    let source = r#"
+@var = global i32 0
+@tls = thread_local global i32 0
+
+declare ptr @llvm.threadlocal.address(ptr)
+
+define void @f(ptr %arg) {
+  %a = call ptr @llvm.threadlocal.address(ptr %arg)
+  %b = call ptr @llvm.threadlocal.address(ptr @var)
+  %c = call ptr @llvm.threadlocal.address(ptr @tls)
+  ret void
+}
+"#;
+    assert_eq!(
+        messages(source),
+        [
+            "llvm.threadlocal.address first argument must be a GlobalValue",
+            "llvm.threadlocal.address operand isThreadLocal() must be true",
+        ]
+    );
+}

@@ -1656,6 +1656,67 @@ pub(crate) fn is_first_class_type(module: &Module, ty: TypeId) -> bool {
     )
 }
 
+/// `Type::isTokenLikeTy`.
+fn is_token_like(module: &Module, ty: TypeId) -> bool {
+    match module.types.get(ty) {
+        Type::Token => true,
+        Type::Target { name, .. } => &**name == "amdgpu.stridemark",
+        _ => false,
+    }
+}
+
+/// `Value::MaximumAlignment`, in bytes.
+const MAXIMUM_ALIGNMENT: u64 = 1 << 29;
+
+/// The calling-convention and ABI-alignment checks of `visitCallBase`.
+fn verify_call_abi(
+    module: &Module,
+    func_id: FuncId,
+    inst_id: InstId,
+    data: &CallData,
+    errors: &mut Vec<VerifyError>,
+) {
+    if !is_callable_cc(data.calling_conv) {
+        let mut error = Error::verify("calling convention does not permit calls");
+        push_dumps(&mut error, &[Dump::Inst(func_id, inst_id, None)]);
+        errors.push(error);
+    }
+    let is_intrinsic = match data.callee.kind() {
+        OperandKind::Function(id) => module
+            .functions
+            .try_get(id)
+            .is_some_and(|function| module.name(function.name).starts_with("llvm.")),
+        _ => false,
+    };
+    if is_intrinsic {
+        return;
+    }
+    let Type::Function { ret, params, .. } = module.types.get(data.fn_ty) else {
+        return;
+    };
+    let mut check = |ty: TypeId, message: &str| {
+        if module.is_sized_type(ty) && module.abi_alignment(ty) > MAXIMUM_ALIGNMENT {
+            let mut error = Error::verify(format!(
+                "Incorrect alignment of {message} to called function!"
+            ));
+            push_dumps(&mut error, &[Dump::Inst(func_id, inst_id, None)]);
+            errors.push(error);
+        }
+    };
+    check(*ret, "return type");
+    for param in params {
+        check(*param, "argument passed");
+    }
+}
+
+/// `isCallableCC`.
+fn is_callable_cc(cc: u32) -> bool {
+    !matches!(
+        cc,
+        71 | 76 | 87 | 88 | 89 | 90 | 91 | 93 | 95 | 96 | 104 | 105 | 124 | 128
+    )
+}
+
 fn scalar_shape(module: &Module, ty: TypeId) -> Option<(TypeId, Option<u32>)> {
     if !module.types.is_valid(ty) {
         return None;
@@ -2931,6 +2992,7 @@ fn verify_instruction(
                         errors.push(error);
                     } else {
                         verify_masked_memory_alignment(module, data, errors);
+                        verify_call_abi(module, func_id, inst_id, data, errors);
                         verify_intrinsic_call(module, func_id, inst_id, data, errors);
                         verify_inline_asm_call(module, function, inst_id, inst, checked, errors);
                         verify_call_result(module, data, errors);
@@ -3064,6 +3126,7 @@ fn verify_instruction(
                     if let Some(error) = call_value_error(module, data) {
                         errors.push(error);
                     } else {
+                        verify_call_abi(module, func_id, inst_id, data, errors);
                         verify_intrinsic_call(module, func_id, inst_id, data, errors);
                         verify_inline_asm_call(module, function, inst_id, inst, checked, errors);
                         verify_call_result(module, data, errors);
@@ -3132,6 +3195,12 @@ fn verify_instruction(
         }
         InstKind::Resume { value } => {
             check_operand(module, function, *value, errors, "resume value");
+            if function.personality().is_none() {
+                let mut error =
+                    Error::verify("ResumeInst needs to be in a function with a personality.");
+                push_dumps(&mut error, &[Dump::Inst(func_id, inst_id, None)]);
+                errors.push(error);
+            }
         }
         InstKind::CatchSwitch { data } => {
             let parent_pad = &data.parent_pad;
@@ -3201,10 +3270,12 @@ fn verify_instruction(
             }
         }
         InstKind::Phi { incoming, .. } => {
-            if let Some(ty) = result_ty
-                && !is_first_class_type(module, ty)
-            {
-                errors.push(Error::verify("phi node must have first class type"));
+            if let Some(ty) = result_ty {
+                if is_token_like(module, ty) {
+                    errors.push(Error::verify("PHI nodes cannot have token type!"));
+                } else if !is_first_class_type(module, ty) {
+                    errors.push(Error::verify("phi node must have first class type"));
+                }
             }
             let expected = result.map(|local| function.local_type(local));
             for (value, block) in incoming {
