@@ -30,6 +30,18 @@ pub(crate) fn verify_instruction_metadata(
         let node = attachment.node;
         match attachment.kind.as_str() {
             "fpmath" => fpmath(module, func_id, inst_id, result_ty, node, errors),
+            "range" => range_metadata(
+                module,
+                func_id,
+                inst_id,
+                instruction,
+                result_ty,
+                node,
+                errors,
+            ),
+            "noalias.addrspace" => {
+                noalias_addrspace(module, func_id, inst_id, instruction, node, errors)
+            }
             "nonnull" => nonnull(
                 module,
                 func_id,
@@ -120,6 +132,279 @@ fn fail_metadata(errors: &mut Vec<VerifyError>, node: MetadataId, message: &'sta
 
 fn fail(errors: &mut Vec<VerifyError>, message: &'static str) {
     errors.push(Error::verify(message));
+}
+
+/// Which value `verifyRangeLikeMetadata` is checking.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RangeLike {
+    Range,
+    NoaliasAddrspace,
+    AbsoluteSymbol,
+}
+
+/// What a range-like metadata error points at.
+#[derive(Clone, Copy)]
+pub(crate) enum RangeDump {
+    Metadata,
+    Value,
+}
+
+pub(crate) struct RangeError {
+    pub dump: RangeDump,
+    pub message: &'static str,
+}
+
+fn apint_max(bits: u32) -> u128 {
+    if bits >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << bits) - 1
+    }
+}
+
+fn signed_gt(left: u128, right: u128, bits: u32) -> bool {
+    if bits >= 128 {
+        return (left as i128) > (right as i128);
+    }
+    let sign = 1u128 << (bits - 1);
+    let left_negative = left & sign != 0;
+    if left_negative != (right & sign != 0) {
+        return !left_negative;
+    }
+    left > right
+}
+
+/// `ConstantRange::contains`: equal ends mean the empty set at zero and the
+/// full set at the maximum value.
+fn range_contains(low: u128, high: u128, value: u128, _bits: u32) -> bool {
+    if low == high {
+        return low != 0;
+    }
+    if low < high {
+        low <= value && value < high
+    } else {
+        value >= low || value < high
+    }
+}
+
+fn range_full(low: u128, high: u128) -> bool {
+    low == high && low != 0
+}
+
+fn range_empty(low: u128, high: u128) -> bool {
+    low == high && low == 0
+}
+
+fn ranges_overlap(a: (u128, u128), b: (u128, u128), bits: u32) -> bool {
+    let (a_low, a_high) = a;
+    let (b_low, b_high) = b;
+    if range_empty(a_low, a_high) || range_empty(b_low, b_high) {
+        return false;
+    }
+    if range_full(a_low, a_high) || range_full(b_low, b_high) {
+        return true;
+    }
+    range_contains(a_low, a_high, b_low, bits) || range_contains(b_low, b_high, a_low, bits)
+}
+
+/// `Verifier::verifyRangeLikeMetadata`: the first error it would report.
+pub(crate) fn range_like_error(
+    module: &Module,
+    node: MetadataId,
+    ty_bits: u32,
+    kind: RangeLike,
+) -> Option<RangeError> {
+    let operands = node_operands(module, node)?;
+    if operands.len() % 2 != 0 {
+        return Some(RangeError {
+            dump: RangeDump::Metadata,
+            message: "Unfinished range!",
+        });
+    }
+    let count = operands.len() / 2;
+    if count == 0 {
+        return Some(RangeError {
+            dump: RangeDump::Metadata,
+            message: "It should have at least one range!",
+        });
+    }
+    let mut last = None;
+    let mut first = None;
+    for index in 0..count {
+        let Some((low_bits, low)) = integer_constant(module, &operands[2 * index]) else {
+            return Some(RangeError {
+                dump: RangeDump::Value,
+                message: "The lower limit must be an integer!",
+            });
+        };
+        let Some((high_bits, high)) = integer_constant(module, &operands[2 * index + 1]) else {
+            return Some(RangeError {
+                dump: RangeDump::Value,
+                message: "The upper limit must be an integer!",
+            });
+        };
+        if low_bits != high_bits {
+            return Some(RangeError {
+                dump: RangeDump::Value,
+                message: "Range pair types must match!",
+            });
+        }
+        let type_matches = match kind {
+            RangeLike::NoaliasAddrspace => high_bits == 32,
+            _ => high_bits == ty_bits,
+        };
+        if !type_matches {
+            return Some(RangeError {
+                dump: RangeDump::Value,
+                message: if kind == RangeLike::NoaliasAddrspace {
+                    "noalias.addrspace type must be i32!"
+                } else {
+                    "Range types must match instruction type!"
+                },
+            });
+        }
+        if low == high && low != 0 && low != apint_max(low_bits) {
+            return Some(RangeError {
+                dump: RangeDump::Value,
+                message: "The upper and lower limits cannot be the same value",
+            });
+        }
+        if range_empty(low, high) || (kind != RangeLike::AbsoluteSymbol && range_full(low, high)) {
+            return Some(RangeError {
+                dump: RangeDump::Metadata,
+                message: "Range must not be empty!",
+            });
+        }
+        if let Some((last_low, last_high)) = last {
+            if ranges_overlap((low, high), (last_low, last_high), low_bits) {
+                return Some(RangeError {
+                    dump: RangeDump::Metadata,
+                    message: "Intervals are overlapping",
+                });
+            }
+            if !signed_gt(low, last_low, low_bits) {
+                return Some(RangeError {
+                    dump: RangeDump::Metadata,
+                    message: "Intervals are not in order",
+                });
+            }
+            if high == last_low || low == last_high {
+                return Some(RangeError {
+                    dump: RangeDump::Metadata,
+                    message: "Intervals are contiguous",
+                });
+            }
+        }
+        last = Some((low, high));
+        first.get_or_insert((low, high));
+    }
+    if count > 2
+        && let (Some(first), Some(last)) = (first, last)
+    {
+        if ranges_overlap(first, last, ty_bits) {
+            return Some(RangeError {
+                dump: RangeDump::Metadata,
+                message: "Intervals are overlapping",
+            });
+        }
+        if first.1 == last.0 || first.0 == last.1 {
+            return Some(RangeError {
+                dump: RangeDump::Metadata,
+                message: "Intervals are contiguous",
+            });
+        }
+    }
+    None
+}
+
+pub(crate) fn scalar_int_bits(module: &Module, ty: TypeId) -> Option<u32> {
+    match module.types.get(ty) {
+        Type::Vector { elem, .. } => module.types.get(*elem).int_bits(),
+        other => other.int_bits(),
+    }
+}
+
+fn push_range_error(
+    func_id: FuncId,
+    inst_id: InstId,
+    node: MetadataId,
+    dump: RangeDump,
+    message: &'static str,
+    errors: &mut Vec<VerifyError>,
+) {
+    let mut error = Error::verify(message);
+    match dump {
+        RangeDump::Metadata => push_dumps(&mut error, &[Dump::Metadata(node)]),
+        RangeDump::Value => push_dumps(&mut error, &[Dump::Inst(func_id, inst_id, None)]),
+    }
+    errors.push(error);
+}
+
+fn range_metadata(
+    module: &Module,
+    func_id: FuncId,
+    inst_id: InstId,
+    instruction: &Instruction,
+    result_ty: Option<TypeId>,
+    node: MetadataId,
+    errors: &mut Vec<VerifyError>,
+) {
+    let allowed = matches!(
+        instruction.kind,
+        InstKind::Load { .. }
+            | InstKind::Call { .. }
+            | InstKind::Invoke { .. }
+            | InstKind::Phi { .. }
+    );
+    if !allowed {
+        push_range_error(
+            func_id,
+            inst_id,
+            node,
+            RangeDump::Value,
+            "Ranges are only for loads, calls, invokes and phi nodes!",
+            errors,
+        );
+        return;
+    }
+    let Some(bits) = result_ty.and_then(|ty| scalar_int_bits(module, ty)) else {
+        return;
+    };
+    if let Some(error) = range_like_error(module, node, bits, RangeLike::Range) {
+        push_range_error(func_id, inst_id, node, error.dump, error.message, errors);
+    }
+}
+
+fn noalias_addrspace(
+    module: &Module,
+    func_id: FuncId,
+    inst_id: InstId,
+    instruction: &Instruction,
+    node: MetadataId,
+    errors: &mut Vec<VerifyError>,
+) {
+    let allowed = matches!(
+        instruction.kind,
+        InstKind::Load { .. }
+            | InstKind::Store { .. }
+            | InstKind::AtomicRmw { .. }
+            | InstKind::CmpXchg { .. }
+            | InstKind::Call { .. }
+    );
+    if !allowed {
+        push_range_error(
+            func_id,
+            inst_id,
+            node,
+            RangeDump::Value,
+            "noalias.addrspace are only for memory operations!",
+            errors,
+        );
+        return;
+    }
+    if let Some(error) = range_like_error(module, node, 0, RangeLike::NoaliasAddrspace) {
+        push_range_error(func_id, inst_id, node, error.dump, error.message, errors);
+    }
 }
 
 pub(crate) fn node_operands(module: &Module, id: MetadataId) -> Option<&[MetadataOperand]> {

@@ -285,3 +285,55 @@ fn global_metadata_kinds_check_their_operands() {
         ]
     );
 }
+
+#[test]
+fn range_metadata_checks_placement_and_intervals() {
+    let source = r#"
+define void @f(ptr %p) {
+  store i8 0, ptr %p, !range !0
+  %a = load i8, ptr %p, !range !1
+  %b = load i8, ptr %p, !range !2
+  ret void
+}
+
+!0 = !{i8 0, i8 1}
+!1 = !{i8 0, i8 0}
+!2 = !{i8 0, i8 2, i8 1, i8 3}
+"#;
+    assert_eq!(
+        messages(source),
+        [
+            "Ranges are only for loads, calls, invokes and phi nodes!",
+            "Range must not be empty!",
+            "Intervals are overlapping",
+        ]
+    );
+}
+
+#[test]
+fn noalias_addrspace_needs_i32_pairs() {
+    let source = r#"
+define i64 @f(ptr %p, i64 %v) {
+  %r = atomicrmw add ptr %p, i64 %v seq_cst, !noalias.addrspace !0
+  ret i64 %r
+}
+
+!0 = !{i64 1, i64 5}
+"#;
+    assert_eq!(messages(source), ["noalias.addrspace type must be i32!"]);
+}
+
+#[test]
+fn absolute_symbol_uses_the_index_width() {
+    let source = r#"
+target datalayout = "p0:64:64"
+
+@g = external global i32, !absolute_symbol !0
+
+!0 = !{i32 1, i32 2}
+"#;
+    assert_eq!(
+        messages(source),
+        ["Range types must match instruction type!"]
+    );
+}

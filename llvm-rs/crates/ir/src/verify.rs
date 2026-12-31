@@ -311,6 +311,38 @@ fn call_value_error(module: &Module, data: &CallData) -> Option<VerifyError> {
         })
 }
 
+fn verify_function_absolute_symbol(
+    module: &Module,
+    id: FuncId,
+    function: &Function,
+    errors: &mut Vec<VerifyError>,
+) {
+    let bits = module.layout_specs().index_size_in_bits(function.addrspace) as u32;
+    for attachment in function.metadata() {
+        if attachment.kind != "absolute_symbol" {
+            continue;
+        }
+        let Some(error) = crate::verify_metadata_checks::range_like_error(
+            module,
+            attachment.node,
+            bits,
+            crate::verify_metadata_checks::RangeLike::AbsoluteSymbol,
+        ) else {
+            continue;
+        };
+        let mut verify_error = Error::verify(error.message);
+        match error.dump {
+            crate::verify_metadata_checks::RangeDump::Metadata => {
+                push_dumps(&mut verify_error, &[Dump::Metadata(attachment.node)]);
+            }
+            crate::verify_metadata_checks::RangeDump::Value => {
+                push_dumps(&mut verify_error, &[Dump::Function(id)]);
+            }
+        }
+        errors.push(verify_error);
+    }
+}
+
 /// `Verifier::verifyFunctionMetadata`: what the attachments of a function or
 /// a declaration must have in them. It ends at the first error, unless that
 /// is one of `verifyUnknownProfileMetadata`.
@@ -1086,6 +1118,7 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
     let mut scope_lists = ScopeListErrors::default();
     for (function_id, function) in module.functions.iter() {
         verify_attachments(module, function.metadata().iter().map(|a| a.node), errors);
+        verify_function_absolute_symbol(module, function_id, function, errors);
         crate::verify_metadata_checks::verify_function_annotation(
             module,
             function.metadata(),
@@ -1205,6 +1238,24 @@ fn push_global_metadata_error(
     errors.push(error);
 }
 
+fn push_global_range_error(
+    errors: &mut Vec<VerifyError>,
+    id: GlobalId,
+    node: MetadataId,
+    error: crate::verify_metadata_checks::RangeError,
+) {
+    let mut verify_error = Error::verify(error.message);
+    match error.dump {
+        crate::verify_metadata_checks::RangeDump::Metadata => {
+            push_dumps(&mut verify_error, &[Dump::Metadata(node)]);
+        }
+        crate::verify_metadata_checks::RangeDump::Value => {
+            push_dumps(&mut verify_error, &[Dump::Global(id)]);
+        }
+    }
+    errors.push(verify_error);
+}
+
 /// `Verifier::visitGlobalValue` for the metadata kinds of a global object.
 fn verify_global_metadata(
     module: &Module,
@@ -1317,6 +1368,17 @@ fn verify_global_metadata(
                         "values should not reference themselves",
                         Some(node),
                     );
+                }
+            }
+            "absolute_symbol" => {
+                let bits = module.layout_specs().index_size_in_bits(global.addrspace) as u32;
+                if let Some(error) = crate::verify_metadata_checks::range_like_error(
+                    module,
+                    node,
+                    bits,
+                    crate::verify_metadata_checks::RangeLike::AbsoluteSymbol,
+                ) {
+                    push_global_range_error(errors, id, node, error);
                 }
             }
             "elf_section_properties" => {
