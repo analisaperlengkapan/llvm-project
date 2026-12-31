@@ -11,106 +11,106 @@ Synced to `ef06fe5930a5`. Paths: `llvm/include/llvm/ADT`, `llvm/lib/Support/APIn
 
 | Commit | Date | Subject |
 | --- | --- | --- |
-| `bfee28340a` | 2026-12-29 | [ADT] Compute the shift of PointerUnion::isNull() at compile time (NFC) (#256464) |
-| `5811fff5ae` | 2026-12-28 | [ADT][CodeGen][NFC] Make PointerIntPair actually constexpr (#256934) |
-| `9db3dfde07` | 2026-12-28 | [ADT] Remove DeltaAlgorithm and DAGDeltaAlgorithm (#256951) |
-| `17fffdbb9b` | 2026-12-22 | [ADT] Enable MSVC empty-base optimization for ilist_iterator (#253933) |
-| `a3d24e4a4e` | 2026-12-20 | [llvm] Remove unused private type aliases (NFC) (#254670) |
-| `a01c0f9d66` | 2026-12-12 | [ADT] Simplify RadixTree::findOrCreate and the prefix iterator. NFC (#251818) |
-| `24efb17cb1` | 2026-12-11 | [ADT] Use block numbers for DepthFirstTraversal visited set (NFC). (#250732) |
-| `c333558c49` | 2026-12-10 | [ADT][NFC] Remove duplicate LLVM_ABI annotations in SmallVector (#250967) |
-| `c039547e10` | 2026-12-10 | [ADT][NFC] Export SmallVector template instantiation (#250802) |
+| `bfee28340a062eee957cc56800fcab97474d0250` | 2026-12-29 | [ADT] Compute the shift of PointerUnion::isNull() at compile time (NFC) (#256464) |
+| `5811fff5aef3cfff42818e9225a1259e26305688` | 2026-12-28 | [ADT][CodeGen][NFC] Make PointerIntPair actually constexpr (#256934) |
+| `9db3dfde0781bf91b670b4dce02c7544e389e0e8` | 2026-12-28 | [ADT] Remove DeltaAlgorithm and DAGDeltaAlgorithm (#256951) |
+| `17fffdbb9bcc09195b85f7ce5fbc378c4ae681b1` | 2026-12-22 | [ADT] Enable MSVC empty-base optimization for ilist_iterator (#253933) |
+| `a3d24e4a4eb6066c4f3cb0cab31c452994c1c635` | 2026-12-20 | [llvm] Remove unused private type aliases (NFC) (#254670) |
+| `a01c0f9d6627cecc041dbc2bf2b8e30d4c0190cb` | 2026-12-12 | [ADT] Simplify RadixTree::findOrCreate and the prefix iterator. NFC (#251818) |
+| `24efb17cb1b897588b3d02bb2d2462ae663dc017` | 2026-12-11 | [ADT] Use block numbers for DepthFirstTraversal visited set (NFC). (#250732) |
+| `c333558c49a9b047c11ff4222d8370cf8d343295` | 2026-12-10 | [ADT][NFC] Remove duplicate LLVM_ABI annotations in SmallVector (#250967) |
+| `c039547e10e4e6c1174e5b7b9d4d6de6335038ba` | 2026-12-10 | [ADT][NFC] Export SmallVector template instantiation (#250802) |
 
 ## ir-core (M1, 84 commits)
 
-Synced to `ef06fe5930a5`. Paths: `llvm/lib/IR/Module.cpp`, `llvm/lib/IR/Function.cpp`, `llvm/lib/IR/Instructions.cpp`, `llvm/lib/IR/Constants.cpp`, `llvm/lib/IR/Type.cpp`, `llvm/lib/IR/Attributes.cpp`, `llvm/lib/IR/Metadata.cpp`, `llvm/lib/IR/LLVMContextImpl.h`, `llvm/lib/IR/DebugInfoMetadata.cpp`, `llvm/lib/IR/InlineAsm.cpp`, `llvm/lib/IR/DataLayout.cpp`, `llvm/include/llvm/IR`, `llvm/include/llvm/BinaryFormat/Dwarf.def`
+Synced to `ef06fe5930a5`. Paths: `llvm/lib/IR/Module.cpp`, `llvm/lib/IR/Function.cpp`, `llvm/lib/IR/Instructions.cpp`, `llvm/lib/IR/Constants.cpp`, `llvm/lib/IR/ConstantFold.cpp`, `llvm/lib/IR/Type.cpp`, `llvm/lib/IR/Attributes.cpp`, `llvm/lib/IR/Metadata.cpp`, `llvm/lib/IR/LLVMContextImpl.h`, `llvm/lib/IR/DebugInfoMetadata.cpp`, `llvm/lib/IR/InlineAsm.cpp`, `llvm/lib/IR/DataLayout.cpp`, `llvm/include/llvm/IR`, `llvm/include/llvm/BinaryFormat/Dwarf.def`
 
 | Commit | Date | Subject |
 | --- | --- | --- |
-| `3985873b19` | 2026-12-30 | Verifier: Treat amdgpu_ls and amdgpu_es like other shader conventions (#257226) |
-| `4f5ca3bc72` | 2026-12-29 | IR: Add CallingConv::supportsVarArgs (#257192) |
-| `236f064e7d` | 2026-12-28 | [ConstantRange][KnownFPClass] Add KnownFPClass::to(Un)SignedRange (#247058) |
-| `cc528733d3` | 2026-12-28 | [Support] Remove global state from debug counters (#252005) |
-| `cb6b15145f` | 2026-12-27 | [AMDGPU] Remove the R600 backend (#255956) |
-| `b130df8176` | 2026-12-27 | RuntimeLibcalls: Add missing attributes to strdup functions (#255918) |
-| `f5f66d5395` | 2026-12-24 | [StructuralHash] Hash ConstantDataArray and ConstantDataVector contents (#253978) |
-| `0569f86201` | 2026-12-23 | [NFC] Fix FunctionTest.InstructionNumbers unittest (#255895) |
-| `0a3178ce2b` | 2026-12-23 | [PatternMatch] Introduce m_ShiftAmt (NFCI) (#255315) |
-| `03a97c6008` | 2026-12-23 | [AMDGPU] Remove S_SETPRIO_INC_WG (#255217) |
-| `bb9f2b716d` | 2026-12-23 | [MLIR][LLVM] Import DLTI entries from the parsed LLVM DataLayout (#252735) |
-| `d4d4ef3c87` | 2026-12-23 | RuntimeLibcalls: Make exp10 availabilty more accurate (#255175) |
-| `91fd2f3842` | 2026-12-23 | RuntimeLibcalls: Make C23 math function availability more accurate (#255174) |
-| `983c7ca2e7` | 2026-12-23 | RuntimeLibcalls: Make the __*_finite functions glibc exclusive (#254060) |
-| `a76f91b245` | 2026-12-23 | AMDGPU: Allow th=7 in prefetch intrinsics for gfx1260 (#255247) |
-| `f590d11e7a` | 2026-12-22 | [X86][ACE] Add ACE_OP_FP16/32 outer product support (#252724) |
-| `941d2feab6` | 2026-12-22 | [AMDGPU] Preserve load monitor memory effects (#254222) |
-| `3ba4dbd3ad` | 2026-12-22 | [X86] Add Packed ML-DSA Butterfly instructions support (#253440) |
-| `fbe3cb6628` | 2026-12-22 | RuntimeLibcalls: Remove C89 float from 32-bit MSVC (#254865) |
-| `6d59202e40` | 2026-12-21 | [IR] Drop decreasing tbaa.struct offsets in AutoUpgrade (#255025) |
-| `5221e18fbd` | 2026-12-21 | [IR] Move `CoroInstr.h` to the IR library to resolve layering violations (#254828) |
-| `6d3b530bb7` | 2026-12-21 | [llvm] Update unit tests to be GEP canonicalization agnostic (#254937) |
-| `0613db905a` | 2026-12-21 | [IR] Mark stepvector as nocreateundeforpoison (#254605) |
-| `5ce96c5482` | 2026-12-21 | [IR] Support zero-index GEP in canonicalization (#254824) |
-| `7cad6e127c` | 2026-12-21 | CodeGen: Add "align-loops" function attribute for -falign-loops (#254007) |
-| `7af5407881` | 2026-12-19 | [NFC][InstCombine] Match null pointers explicitly (#253545) |
-| `28427a0638` | 2026-12-19 | [SLP]Vectorize calls with linear pointer args |
-| `e55ed9b513` | 2026-12-19 | Revert "[LLVM/Clang/MLIR] Overload Switch-ABI coroutine intrinsics over pointer address space" (#254436) |
-| `427b661652` | 2026-12-19 | [LLVM][IR] Preserve native integer widths greater than 255 in DataLayout (#252732) |
-| `9d46e9dee4` | 2026-12-19 | [NVPTX] Add llvm.nvvm.isspacep.param intrinsic (#242563) |
-| `3c9b648d62` | 2026-12-18 | [LLVM/Clang/MLIR] Overload Switch-ABI coroutine intrinsics over pointer address space (#245324) |
-| `8a7cf2a0c4` | 2026-12-19 | AMDGPU: Add wmma-16x16x4-f32-insts feature (#254050) |
-| `eea18f4f18` | 2026-12-18 | [AMDGPU] Guard buffer_wbinvl1 intrinsics with a target feature (#253919) |
-| `d0532db19d` | 2026-12-18 | [IR] Only ignore `llvm.assume` in `hasAddressTaken` (#252327) |
-| `4adeeb3f9a` | 2026-12-18 | [IRBuilder] Deprecate disableGEPCanonicalization() (#254183) |
-| `9690b7e6c8` | 2026-12-18 | [AsmParser] Add support for GEP canonicalization (#254094) |
-| `ba92b8ab2b` | 2026-12-18 | [IR] Accept `nonnull` attribute on vectors of pointers (#239236) |
-| `d2196ad03c` | 2026-12-17 | Revert "[IR] Make optnone imply noipa" (#253866) |
-| `54abf62e17` | 2026-12-17 | LTO with linker scripts, LLVM part (#239438) |
-| `9bb8917e1a` | 2026-12-17 | [IR] Make optnone imply noipa (#228254) |
-| `8e5988094d` | 2026-12-17 | [llvm-c] Add BuildPtrAdd and BuildScaledPtrAdd APIs (#253741) |
-| `add2158505` | 2026-12-17 | [Mem2Reg] Generalize to handle structured alloca (#247848) |
-| `552675fe28` | 2026-12-17 | [IR] Upgrade `captures(ret: ...)` attribute in older bitcode (#252599) |
-| `f5369089b0` | 2026-12-17 | Revert "AddressSanitizer: Declare runtime functions with RuntimeLibcallsInfo" (#253604) |
-| `5b624f716c` | 2026-12-17 | RuntimeLibcalls: Mark libcall functions nonlazybind with RtLibUseGOT (#253116) |
-| `b3b5df8285` | 2026-12-16 | [LLVM] Remove most remaining uses of knowledge retention (#242272) |
-| `b4c67340b6` | 2026-12-16 | AVR: Lower cmpxchg inline with interrupts disabled (#253167) |
-| `39b4dd76c7` | 2026-12-16 | AMDGPU: Add export-insts feature (#253209) |
-| `82bff7fe84` | 2026-12-16 | [SPIR-V] Support SPV_EXT_float8 floating-point conversions (#248982) |
-| `f40100c42c` | 2026-12-16 | RuntimeLibcalls: Stop reporting __sync_* calls as generically available (#253050) |
-| `0a07618979` | 2026-12-15 | [llvm] Remove unused and write-only member variables (NFC) (#253092) |
-| `8602277fba` | 2026-12-15 | [AMDGPU][NFC] Comment Fix: Don't claim soffset is excluded from bounds checks (#247776) |
-| `65988c15ab` | 2026-12-16 | RuntimeLibcalls: Add more math functions from TargetLibraryInfo (#252670) |
-| `73eda8636d` | 2026-12-15 | [verify] Emit global linkage in verify error (#252509) |
-| `b660141dbd` | 2026-12-15 | [IR] Accept byte <-> pointer casts in `isBitOrNoopPointerCastable` (#250182) |
-| `4723d0432f` | 2026-12-15 | [AMDGPU] Guard dot intrinsics with target features (#252467) |
-| `a76338ac07` | 2026-12-15 | [LSROA] Support arrays, vectors, and nested structs (#218846) |
-| `72a04b85b2` | 2026-12-15 | [Hexagon] Remaining HMX ISA, intrinsics, and builtins up to v85 (#251177) |
-| `075149156a` | 2026-12-15 | [X86] Support AVX10.3 (1/4)  (#248433) |
-| `14d1f2bbc1` | 2026-12-15 | [Verifier] Forbid immarg range at call-site (#252729) |
-| `10ca6edfad` | 2026-12-15 | [IR] Store Instruction's DbgMarker as a 32-bit index. NFC (#251357) |
-| `4be7232374` | 2026-12-15 | RuntimeLibcalls: Separate known symbols from emittable libcalls (#249982) |
-| `774de88add` | 2026-12-14 | [AMDGPU] Replace llvm.amdgcn.fdot2c.f32.bf16 with fdot2.f32.bf16 (#252469) |
-| `108028bf82` | 2026-12-14 | AddressSanitizer: Declare runtime functions with RuntimeLibcallsInfo (#248132) |
-| `7d024d744e` | 2026-12-14 | [AMDGPU] Move v_wmma_f32_16x16x4_f32 to wmma-n16-insts (#252421) |
-| `e3cbb7d03a` | 2026-12-14 | Revert "[IR][CodeGen] Declare the GenericCycleInfo instantiations before use" (#252480) |
-| `735b9e02ef` | 2026-12-14 | [IR][CodeGen] Declare the GenericCycleInfo instantiations before use (#250683) |
-| `5b0834b0d1` | 2026-12-14 | [GlobalISel] Honour denormal modes when folding (#244899) |
-| `b20d3c89ef` | 2026-12-14 | [llvm] Reorder Constant/isVectorTy checks (#252120) |
-| `2767efc893` | 2026-12-14 | [AMDGPU] Remove r600 read_tidig and read_tgid intrinsics (#250494) |
-| `db88380934` | 2026-12-13 | [IR] Don't permit LLVMContext implicit option modifications (#251871) |
-| `598fd6f5eb` | 2026-12-12 | [PatternMatch] Strip unused m_SelectCst (NFC) (#251853) |
-| `146f237b28` | 2026-12-11 | [UnitTests] Enable GEP canonicalization (#251534) |
-| `ac29bd5be8` | 2026-12-11 | [IR] Read FP elements of ConstantDataSequential as integers (#250404) |
-| `357b7aa203` | 2026-12-11 | [NVPTX] Add support for s2g + relaxed intrinsics (#247979) |
-| `6a81e5cdfd` | 2026-12-10 | [WPD] Don't export WPD decisions when using regular LTO (#245267) |
-| `6b011e190a` | 2026-12-10 | [NVPTX][MLIR][NVVM] Add support for locality domain special registers (#250112) |
-| `29eda8910b` | 2026-12-09 | [PowerPC] Add SafeStack runtime libcall to PowerPC Linux (#246142) |
-| `78cd6318ff` | 2026-12-09 | [Sparc] Pass and return long double in memory with soft-float (#247422) |
-| `8c9accfff4` | 2026-12-09 | [IR] Add Instruction::getNumber (#245072) |
-| `1b8f348ff2` | 2026-12-09 | [AMDGPU] Remove r600 OpenCL intrinsics (#250080) |
-| `607991e503` | 2026-12-08 | [NFC][AMDGPU][docs] Weaken wave_id commitments to compute ABIs (#250397) |
-| `279cd8019e` | 2026-12-08 | [AMDGPU] Add an intrinsic and builtin to access the dispatch index (#247800) |
-| `fe8c471a2a` | 2026-12-08 | [SampleProfile] Propagate import hints during inlining (#243577) |
+| `3985873b19c821fb2903ead2baf92d21a4c450da` | 2026-12-30 | Verifier: Treat amdgpu_ls and amdgpu_es like other shader conventions (#257226) |
+| `4f5ca3bc722950c08105282d5922920686431754` | 2026-12-29 | IR: Add CallingConv::supportsVarArgs (#257192) |
+| `236f064e7d3ccf9ec9ef4a048967361ffdbce04e` | 2026-12-28 | [ConstantRange][KnownFPClass] Add KnownFPClass::to(Un)SignedRange (#247058) |
+| `cc528733d383bd80cc7a9ede31c74bbf439a047a` | 2026-12-28 | [Support] Remove global state from debug counters (#252005) |
+| `cb6b15145ff3ce2ade5dc401129902f459e44ef6` | 2026-12-27 | [AMDGPU] Remove the R600 backend (#255956) |
+| `b130df8176fcfd967b3f60d14a092f749e89b3b3` | 2026-12-27 | RuntimeLibcalls: Add missing attributes to strdup functions (#255918) |
+| `f5f66d5395d086a29576598eafd8385ba04fa7b5` | 2026-12-24 | [StructuralHash] Hash ConstantDataArray and ConstantDataVector contents (#253978) |
+| `0569f86201eb9ed88912078f019060b78b4b6e0d` | 2026-12-23 | [NFC] Fix FunctionTest.InstructionNumbers unittest (#255895) |
+| `0a3178ce2bd7b70206828469f1231c4c6e104706` | 2026-12-23 | [PatternMatch] Introduce m_ShiftAmt (NFCI) (#255315) |
+| `03a97c6008583830c995a5dee2bc1b6ffe8a32aa` | 2026-12-23 | [AMDGPU] Remove S_SETPRIO_INC_WG (#255217) |
+| `bb9f2b716dfba8fbaa2c03739e1c3f70b592d4b6` | 2026-12-23 | [MLIR][LLVM] Import DLTI entries from the parsed LLVM DataLayout (#252735) |
+| `d4d4ef3c8748842256b4bfa5625201bb81afbc85` | 2026-12-23 | RuntimeLibcalls: Make exp10 availabilty more accurate (#255175) |
+| `91fd2f384272c53596530016b44c420a362bd15e` | 2026-12-23 | RuntimeLibcalls: Make C23 math function availability more accurate (#255174) |
+| `983c7ca2e7ead72c204574763701ed31faefe015` | 2026-12-23 | RuntimeLibcalls: Make the __*_finite functions glibc exclusive (#254060) |
+| `a76f91b245e3e70ec46f733009f72badef7fd4b3` | 2026-12-23 | AMDGPU: Allow th=7 in prefetch intrinsics for gfx1260 (#255247) |
+| `f590d11e7af81bd7edab5ad1bf8e717233a16c62` | 2026-12-22 | [X86][ACE] Add ACE_OP_FP16/32 outer product support (#252724) |
+| `941d2feab61c8e422c793eed07bfd8d5e65dfaa7` | 2026-12-22 | [AMDGPU] Preserve load monitor memory effects (#254222) |
+| `3ba4dbd3adfc9f1c073e04dfa948eacd456bc29b` | 2026-12-22 | [X86] Add Packed ML-DSA Butterfly instructions support (#253440) |
+| `fbe3cb6628b0339aab5cd67dd496db4d4d0bbbcb` | 2026-12-22 | RuntimeLibcalls: Remove C89 float from 32-bit MSVC (#254865) |
+| `6d59202e40d23063cd84410944cf1a65fd65e1eb` | 2026-12-21 | [IR] Drop decreasing tbaa.struct offsets in AutoUpgrade (#255025) |
+| `5221e18fbd207b6b35392f248bfd515fc04ae42f` | 2026-12-21 | [IR] Move `CoroInstr.h` to the IR library to resolve layering violations (#254828) |
+| `6d3b530bb7da06262f814dcea37454a56c1982f8` | 2026-12-21 | [llvm] Update unit tests to be GEP canonicalization agnostic (#254937) |
+| `0613db905aab389091b05c1d6567033df257ddc0` | 2026-12-21 | [IR] Mark stepvector as nocreateundeforpoison (#254605) |
+| `5ce96c5482895aa1a03c62bedd9d7be7cd4b08fe` | 2026-12-21 | [IR] Support zero-index GEP in canonicalization (#254824) |
+| `7cad6e127c69739fce8e0e6f502c4de215cc53e2` | 2026-12-21 | CodeGen: Add "align-loops" function attribute for -falign-loops (#254007) |
+| `7af54078819262d464a67393fb76e1d55bfc91cc` | 2026-12-19 | [NFC][InstCombine] Match null pointers explicitly (#253545) |
+| `28427a0638b5505132d7fbc7b78a5fac0a7108ea` | 2026-12-19 | [SLP]Vectorize calls with linear pointer args |
+| `e55ed9b513f04990f7d95530a567847dc08b932f` | 2026-12-19 | Revert "[LLVM/Clang/MLIR] Overload Switch-ABI coroutine intrinsics over pointer address space" (#254436) |
+| `427b661652afd6e1ce4b7035d1366a54bde0a436` | 2026-12-19 | [LLVM][IR] Preserve native integer widths greater than 255 in DataLayout (#252732) |
+| `9d46e9dee4c42435bb9e4008a2647eac329e8efb` | 2026-12-19 | [NVPTX] Add llvm.nvvm.isspacep.param intrinsic (#242563) |
+| `3c9b648d6249890ea7f279d8336a6132fdffa358` | 2026-12-18 | [LLVM/Clang/MLIR] Overload Switch-ABI coroutine intrinsics over pointer address space (#245324) |
+| `8a7cf2a0c40ec0e5acba74c35374c8b1bbf31e57` | 2026-12-19 | AMDGPU: Add wmma-16x16x4-f32-insts feature (#254050) |
+| `eea18f4f18e84c24fb73252b9ee8fe4561ee7093` | 2026-12-18 | [AMDGPU] Guard buffer_wbinvl1 intrinsics with a target feature (#253919) |
+| `d0532db19d7c17bbdd2b8751d2b1d571f2ee467f` | 2026-12-18 | [IR] Only ignore `llvm.assume` in `hasAddressTaken` (#252327) |
+| `4adeeb3f9a42d614cbd5c5f81046d424c6e4aae1` | 2026-12-18 | [IRBuilder] Deprecate disableGEPCanonicalization() (#254183) |
+| `9690b7e6c88cd7cfd1f020b9c686df95fd536e82` | 2026-12-18 | [AsmParser] Add support for GEP canonicalization (#254094) |
+| `ba92b8ab2bfe1024356231a7eb8793872dd584e1` | 2026-12-18 | [IR] Accept `nonnull` attribute on vectors of pointers (#239236) |
+| `d2196ad03c3dc68e017c479886031520142bed88` | 2026-12-17 | Revert "[IR] Make optnone imply noipa" (#253866) |
+| `54abf62e177265a8c04bf0aba9bef73ce5062f94` | 2026-12-17 | LTO with linker scripts, LLVM part (#239438) |
+| `9bb8917e1af2a6abcdcd113b6223d0e1a6b416b0` | 2026-12-17 | [IR] Make optnone imply noipa (#228254) |
+| `8e5988094d40f9f2338ee2dd6414a8675e49f6e8` | 2026-12-17 | [llvm-c] Add BuildPtrAdd and BuildScaledPtrAdd APIs (#253741) |
+| `add21585055686201e1e3a82d21efcdce7e4fcf2` | 2026-12-17 | [Mem2Reg] Generalize to handle structured alloca (#247848) |
+| `552675fe281732e2aa09ef88e7894d70128ab3e8` | 2026-12-17 | [IR] Upgrade `captures(ret: ...)` attribute in older bitcode (#252599) |
+| `f5369089b0df91affe418d1ea848583325e22268` | 2026-12-17 | Revert "AddressSanitizer: Declare runtime functions with RuntimeLibcallsInfo" (#253604) |
+| `5b624f716cd49a515b877ad54414854f9bc93d2d` | 2026-12-17 | RuntimeLibcalls: Mark libcall functions nonlazybind with RtLibUseGOT (#253116) |
+| `b3b5df8285589924a4939e77d62700fde28be966` | 2026-12-16 | [LLVM] Remove most remaining uses of knowledge retention (#242272) |
+| `b4c67340b69a8f9290c428830908b6c299e415a0` | 2026-12-16 | AVR: Lower cmpxchg inline with interrupts disabled (#253167) |
+| `39b4dd76c7e42a69b086b8c3e9729f5bac395dfd` | 2026-12-16 | AMDGPU: Add export-insts feature (#253209) |
+| `82bff7fe84025adbbe3f39c7aa78006f503bbf2c` | 2026-12-16 | [SPIR-V] Support SPV_EXT_float8 floating-point conversions (#248982) |
+| `f40100c42c1b248a74816345178cf3f65a374cf6` | 2026-12-16 | RuntimeLibcalls: Stop reporting __sync_* calls as generically available (#253050) |
+| `0a07618979c70748b41c1673637d426773675cca` | 2026-12-15 | [llvm] Remove unused and write-only member variables (NFC) (#253092) |
+| `8602277fba83edbac4c4b96204a729693f659144` | 2026-12-15 | [AMDGPU][NFC] Comment Fix: Don't claim soffset is excluded from bounds checks (#247776) |
+| `65988c15ab366c1a43c8abac39fbe5580403d96a` | 2026-12-16 | RuntimeLibcalls: Add more math functions from TargetLibraryInfo (#252670) |
+| `73eda8636d436b65ca6cdd9b175bf9c633578fd4` | 2026-12-15 | [verify] Emit global linkage in verify error (#252509) |
+| `b660141dbdd173270efca6efb2f7ae636982549a` | 2026-12-15 | [IR] Accept byte <-> pointer casts in `isBitOrNoopPointerCastable` (#250182) |
+| `4723d0432f97e9c12322fc47f456becb81945e30` | 2026-12-15 | [AMDGPU] Guard dot intrinsics with target features (#252467) |
+| `a76338ac0747045b4eeaa73e572c3a7f78a2e691` | 2026-12-15 | [LSROA] Support arrays, vectors, and nested structs (#218846) |
+| `72a04b85b280eff9f04d48b2213a7d6356ad2305` | 2026-12-15 | [Hexagon] Remaining HMX ISA, intrinsics, and builtins up to v85 (#251177) |
+| `075149156a90abfcc3375f48da3f00b748fa5b79` | 2026-12-15 | [X86] Support AVX10.3 (1/4)  (#248433) |
+| `14d1f2bbc17bc307fcd4577513572f8fbb1e9693` | 2026-12-15 | [Verifier] Forbid immarg range at call-site (#252729) |
+| `10ca6edfade90e4f219d56eb590795b1f7c23000` | 2026-12-15 | [IR] Store Instruction's DbgMarker as a 32-bit index. NFC (#251357) |
+| `4be72323749e331ad4c8117e9c250ab5a1309ed0` | 2026-12-15 | RuntimeLibcalls: Separate known symbols from emittable libcalls (#249982) |
+| `774de88addabd36c1dcd5f02748b338c673ef0ab` | 2026-12-14 | [AMDGPU] Replace llvm.amdgcn.fdot2c.f32.bf16 with fdot2.f32.bf16 (#252469) |
+| `108028bf8243699383d5a5cb6db261fef86e3e65` | 2026-12-14 | AddressSanitizer: Declare runtime functions with RuntimeLibcallsInfo (#248132) |
+| `7d024d744e44bb38ef21438bc3304a012865a54a` | 2026-12-14 | [AMDGPU] Move v_wmma_f32_16x16x4_f32 to wmma-n16-insts (#252421) |
+| `e3cbb7d03ada23a9b930f7bd33e1ef40a8e3e656` | 2026-12-14 | Revert "[IR][CodeGen] Declare the GenericCycleInfo instantiations before use" (#252480) |
+| `735b9e02eff65639ccef8c364b66e61657cbfcc8` | 2026-12-14 | [IR][CodeGen] Declare the GenericCycleInfo instantiations before use (#250683) |
+| `5b0834b0d193d1348850863a786f923fdb4fc4d6` | 2026-12-14 | [GlobalISel] Honour denormal modes when folding (#244899) |
+| `b20d3c89ef9d2f664d6c4c7e6317e2f4b589a2af` | 2026-12-14 | [llvm] Reorder Constant/isVectorTy checks (#252120) |
+| `2767efc89352bab9b87aee66e599f0729583c3f5` | 2026-12-14 | [AMDGPU] Remove r600 read_tidig and read_tgid intrinsics (#250494) |
+| `db883809348f472bc5f16f29015581e4e2978af1` | 2026-12-13 | [IR] Don't permit LLVMContext implicit option modifications (#251871) |
+| `598fd6f5eb4e5231a51566b44ab205321a0ef15b` | 2026-12-12 | [PatternMatch] Strip unused m_SelectCst (NFC) (#251853) |
+| `146f237b28c0049464b08b7fd450a08e52100ed3` | 2026-12-11 | [UnitTests] Enable GEP canonicalization (#251534) |
+| `ac29bd5be8377a727318bc06d8745c2f5b706af2` | 2026-12-11 | [IR] Read FP elements of ConstantDataSequential as integers (#250404) |
+| `357b7aa20330357a4f2055dbd2d75ec8f46335c7` | 2026-12-11 | [NVPTX] Add support for s2g + relaxed intrinsics (#247979) |
+| `6a81e5cdfd4fa155dc86d2123c0fc1a212ea4bb3` | 2026-12-10 | [WPD] Don't export WPD decisions when using regular LTO (#245267) |
+| `6b011e190ab0dd12d9277c58fb35eb00d67c61eb` | 2026-12-10 | [NVPTX][MLIR][NVVM] Add support for locality domain special registers (#250112) |
+| `29eda8910b52f2b173a88e28e01dd99a32de0804` | 2026-12-09 | [PowerPC] Add SafeStack runtime libcall to PowerPC Linux (#246142) |
+| `78cd6318ffcac9dfda9c976edb74bb913d2e48fd` | 2026-12-09 | [Sparc] Pass and return long double in memory with soft-float (#247422) |
+| `8c9accfff4aeab23e84095970d6b81c00388422a` | 2026-12-09 | [IR] Add Instruction::getNumber (#245072) |
+| `1b8f348ff2aff3e1f43f329d3ebc32505c9b66ee` | 2026-12-09 | [AMDGPU] Remove r600 OpenCL intrinsics (#250080) |
+| `607991e503af86d9ad818319bfc62135bdad3497` | 2026-12-08 | [NFC][AMDGPU][docs] Weaken wave_id commitments to compute ABIs (#250397) |
+| `279cd8019eee2b9b10d14fc3814d7f7ce73ec783` | 2026-12-08 | [AMDGPU] Add an intrinsic and builtin to access the dispatch index (#247800) |
+| `fe8c471a2a59c9a8b58f5ea59c003f58f6ecba21` | 2026-12-08 | [SampleProfile] Propagate import hints during inlining (#243577) |
 
 ## asmparser (M1, 8 commits)
 
@@ -118,14 +118,14 @@ Synced to `334b050eeef1`. Paths: `llvm/lib/AsmParser`, `llvm/include/llvm/AsmPar
 
 | Commit | Date | Subject |
 | --- | --- | --- |
-| `166de958b7` | 2026-12-22 | [AsmParser] Check for invalid vector GEPs in parser (#254971) |
-| `5ce96c5482` | 2026-12-21 | [IR] Support zero-index GEP in canonicalization (#254824) |
-| `7cad6e127c` | 2026-12-21 | CodeGen: Add "align-loops" function attribute for -falign-loops (#254007) |
-| `e55ed9b513` | 2026-12-19 | Revert "[LLVM/Clang/MLIR] Overload Switch-ABI coroutine intrinsics over pointer address space" (#254436) |
-| `3c9b648d62` | 2026-12-18 | [LLVM/Clang/MLIR] Overload Switch-ABI coroutine intrinsics over pointer address space (#245324) |
-| `9690b7e6c8` | 2026-12-18 | [AsmParser] Add support for GEP canonicalization (#254094) |
-| `54abf62e17` | 2026-12-17 | LTO with linker scripts, LLVM part (#239438) |
-| `14d1f2bbc1` | 2026-12-15 | [Verifier] Forbid immarg range at call-site (#252729) |
+| `166de958b7622073e9198172e9786faae7aa43a3` | 2026-12-22 | [AsmParser] Check for invalid vector GEPs in parser (#254971) |
+| `5ce96c5482895aa1a03c62bedd9d7be7cd4b08fe` | 2026-12-21 | [IR] Support zero-index GEP in canonicalization (#254824) |
+| `7cad6e127c69739fce8e0e6f502c4de215cc53e2` | 2026-12-21 | CodeGen: Add "align-loops" function attribute for -falign-loops (#254007) |
+| `e55ed9b513f04990f7d95530a567847dc08b932f` | 2026-12-19 | Revert "[LLVM/Clang/MLIR] Overload Switch-ABI coroutine intrinsics over pointer address space" (#254436) |
+| `3c9b648d6249890ea7f279d8336a6132fdffa358` | 2026-12-18 | [LLVM/Clang/MLIR] Overload Switch-ABI coroutine intrinsics over pointer address space (#245324) |
+| `9690b7e6c88cd7cfd1f020b9c686df95fd536e82` | 2026-12-18 | [AsmParser] Add support for GEP canonicalization (#254094) |
+| `54abf62e177265a8c04bf0aba9bef73ce5062f94` | 2026-12-17 | LTO with linker scripts, LLVM part (#239438) |
+| `14d1f2bbc17bc307fcd4577513572f8fbb1e9693` | 2026-12-15 | [Verifier] Forbid immarg range at call-site (#252729) |
 
 ## asmwriter (M1, 8 commits)
 
@@ -133,14 +133,14 @@ Synced to `334b050eeef1`. Paths: `llvm/lib/IR/AsmWriter.cpp`
 
 | Commit | Date | Subject |
 | --- | --- | --- |
-| `5ce96c5482` | 2026-12-21 | [IR] Support zero-index GEP in canonicalization (#254824) |
-| `7cad6e127c` | 2026-12-21 | CodeGen: Add "align-loops" function attribute for -falign-loops (#254007) |
-| `e55ed9b513` | 2026-12-19 | Revert "[LLVM/Clang/MLIR] Overload Switch-ABI coroutine intrinsics over pointer address space" (#254436) |
-| `3c9b648d62` | 2026-12-18 | [LLVM/Clang/MLIR] Overload Switch-ABI coroutine intrinsics over pointer address space (#245324) |
-| `9690b7e6c8` | 2026-12-18 | [AsmParser] Add support for GEP canonicalization (#254094) |
-| `54abf62e17` | 2026-12-17 | LTO with linker scripts, LLVM part (#239438) |
-| `73eda8636d` | 2026-12-15 | [verify] Emit global linkage in verify error (#252509) |
-| `14d1f2bbc1` | 2026-12-15 | [Verifier] Forbid immarg range at call-site (#252729) |
+| `5ce96c5482895aa1a03c62bedd9d7be7cd4b08fe` | 2026-12-21 | [IR] Support zero-index GEP in canonicalization (#254824) |
+| `7cad6e127c69739fce8e0e6f502c4de215cc53e2` | 2026-12-21 | CodeGen: Add "align-loops" function attribute for -falign-loops (#254007) |
+| `e55ed9b513f04990f7d95530a567847dc08b932f` | 2026-12-19 | Revert "[LLVM/Clang/MLIR] Overload Switch-ABI coroutine intrinsics over pointer address space" (#254436) |
+| `3c9b648d6249890ea7f279d8336a6132fdffa358` | 2026-12-18 | [LLVM/Clang/MLIR] Overload Switch-ABI coroutine intrinsics over pointer address space (#245324) |
+| `9690b7e6c88cd7cfd1f020b9c686df95fd536e82` | 2026-12-18 | [AsmParser] Add support for GEP canonicalization (#254094) |
+| `54abf62e177265a8c04bf0aba9bef73ce5062f94` | 2026-12-17 | LTO with linker scripts, LLVM part (#239438) |
+| `73eda8636d436b65ca6cdd9b175bf9c633578fd4` | 2026-12-15 | [verify] Emit global linkage in verify error (#252509) |
+| `14d1f2bbc17bc307fcd4577513572f8fbb1e9693` | 2026-12-15 | [Verifier] Forbid immarg range at call-site (#252729) |
 
 ## verifier (M1, 16 commits)
 
@@ -148,22 +148,22 @@ Synced to `ef06fe5930a5`. Paths: `llvm/lib/IR/Verifier.cpp`
 
 | Commit | Date | Subject |
 | --- | --- | --- |
-| `3985873b19` | 2026-12-30 | Verifier: Treat amdgpu_ls and amdgpu_es like other shader conventions (#257226) |
-| `4f5ca3bc72` | 2026-12-29 | IR: Add CallingConv::supportsVarArgs (#257192) |
-| `a76f91b245` | 2026-12-23 | AMDGPU: Allow th=7 in prefetch intrinsics for gfx1260 (#255247) |
-| `166de958b7` | 2026-12-22 | [AsmParser] Check for invalid vector GEPs in parser (#254971) |
-| `5221e18fbd` | 2026-12-21 | [IR] Move `CoroInstr.h` to the IR library to resolve layering violations (#254828) |
-| `7f00690243` | 2026-12-21 | [IR][Verifier] Forbid zero-sized types as memset.pattern values (#254831) |
-| `7cad6e127c` | 2026-12-21 | CodeGen: Add "align-loops" function attribute for -falign-loops (#254007) |
-| `9c67e477ac` | 2026-12-20 | [ThinLTO][KCFI] Preserve !kcfi_type on imported declarations (#254477) |
-| `85ac3f5ebc` | 2026-12-19 | [Verifier] Verify loop.dependence masks have i1 results. (#250784) |
-| `e55ed9b513` | 2026-12-19 | Revert "[LLVM/Clang/MLIR] Overload Switch-ABI coroutine intrinsics over pointer address space" (#254436) |
-| `3c9b648d62` | 2026-12-18 | [LLVM/Clang/MLIR] Overload Switch-ABI coroutine intrinsics over pointer address space (#245324) |
-| `1cbf0eab57` | 2026-12-18 | [IR][RISCV] Add explicit align to vp.{load,store,gather,scatter}. NFC (#254176) |
-| `ba92b8ab2b` | 2026-12-18 | [IR] Accept `nonnull` attribute on vectors of pointers (#239236) |
-| `73eda8636d` | 2026-12-15 | [verify] Emit global linkage in verify error (#252509) |
-| `a76338ac07` | 2026-12-15 | [LSROA] Support arrays, vectors, and nested structs (#218846) |
-| `14d1f2bbc1` | 2026-12-15 | [Verifier] Forbid immarg range at call-site (#252729) |
+| `3985873b19c821fb2903ead2baf92d21a4c450da` | 2026-12-30 | Verifier: Treat amdgpu_ls and amdgpu_es like other shader conventions (#257226) |
+| `4f5ca3bc722950c08105282d5922920686431754` | 2026-12-29 | IR: Add CallingConv::supportsVarArgs (#257192) |
+| `a76f91b245e3e70ec46f733009f72badef7fd4b3` | 2026-12-23 | AMDGPU: Allow th=7 in prefetch intrinsics for gfx1260 (#255247) |
+| `166de958b7622073e9198172e9786faae7aa43a3` | 2026-12-22 | [AsmParser] Check for invalid vector GEPs in parser (#254971) |
+| `5221e18fbd207b6b35392f248bfd515fc04ae42f` | 2026-12-21 | [IR] Move `CoroInstr.h` to the IR library to resolve layering violations (#254828) |
+| `7f00690243a6100ea9719e87b1f570114bd6def9` | 2026-12-21 | [IR][Verifier] Forbid zero-sized types as memset.pattern values (#254831) |
+| `7cad6e127c69739fce8e0e6f502c4de215cc53e2` | 2026-12-21 | CodeGen: Add "align-loops" function attribute for -falign-loops (#254007) |
+| `9c67e477acc93d85bdd4305ecd1ede663ce2003d` | 2026-12-20 | [ThinLTO][KCFI] Preserve !kcfi_type on imported declarations (#254477) |
+| `85ac3f5ebc849576a44a9069595deb589fc36075` | 2026-12-19 | [Verifier] Verify loop.dependence masks have i1 results. (#250784) |
+| `e55ed9b513f04990f7d95530a567847dc08b932f` | 2026-12-19 | Revert "[LLVM/Clang/MLIR] Overload Switch-ABI coroutine intrinsics over pointer address space" (#254436) |
+| `3c9b648d6249890ea7f279d8336a6132fdffa358` | 2026-12-18 | [LLVM/Clang/MLIR] Overload Switch-ABI coroutine intrinsics over pointer address space (#245324) |
+| `1cbf0eab57202ac5d53569e115a776bdc6f4e211` | 2026-12-18 | [IR][RISCV] Add explicit align to vp.{load,store,gather,scatter}. NFC (#254176) |
+| `ba92b8ab2bfe1024356231a7eb8793872dd584e1` | 2026-12-18 | [IR] Accept `nonnull` attribute on vectors of pointers (#239236) |
+| `73eda8636d436b65ca6cdd9b175bf9c633578fd4` | 2026-12-15 | [verify] Emit global linkage in verify error (#252509) |
+| `a76338ac0747045b4eeaa73e572c3a7f78a2e691` | 2026-12-15 | [LSROA] Support arrays, vectors, and nested structs (#218846) |
+| `14d1f2bbc17bc307fcd4577513572f8fbb1e9693` | 2026-12-15 | [Verifier] Forbid immarg range at call-site (#252729) |
 
 ## autoupgrade (M1, 14 commits)
 
@@ -171,20 +171,20 @@ Synced to `ef06fe5930a5`. Paths: `llvm/lib/IR/AutoUpgrade.cpp`
 
 | Commit | Date | Subject |
 | --- | --- | --- |
-| `cb6b15145f` | 2026-12-27 | [AMDGPU] Remove the R600 backend (#255956) |
-| `6d59202e40` | 2026-12-21 | [IR] Drop decreasing tbaa.struct offsets in AutoUpgrade (#255025) |
-| `5ce96c5482` | 2026-12-21 | [IR] Support zero-index GEP in canonicalization (#254824) |
-| `7cad6e127c` | 2026-12-21 | CodeGen: Add "align-loops" function attribute for -falign-loops (#254007) |
-| `9c67e477ac` | 2026-12-20 | [ThinLTO][KCFI] Preserve !kcfi_type on imported declarations (#254477) |
-| `e55ed9b513` | 2026-12-19 | Revert "[LLVM/Clang/MLIR] Overload Switch-ABI coroutine intrinsics over pointer address space" (#254436) |
-| `3c9b648d62` | 2026-12-18 | [LLVM/Clang/MLIR] Overload Switch-ABI coroutine intrinsics over pointer address space (#245324) |
-| `9690b7e6c8` | 2026-12-18 | [AsmParser] Add support for GEP canonicalization (#254094) |
-| `54abf62e17` | 2026-12-17 | LTO with linker scripts, LLVM part (#239438) |
-| `552675fe28` | 2026-12-17 | [IR] Upgrade `captures(ret: ...)` attribute in older bitcode (#252599) |
-| `8169cbeb5e` | 2026-12-17 | [Bitcode] Do not skip call-site upgrades for calls with !prof (#253374) |
-| `14d1f2bbc1` | 2026-12-15 | [Verifier] Forbid immarg range at call-site (#252729) |
-| `774de88add` | 2026-12-14 | [AMDGPU] Replace llvm.amdgcn.fdot2c.f32.bf16 with fdot2.f32.bf16 (#252469) |
-| `ac29bd5be8` | 2026-12-11 | [IR] Read FP elements of ConstantDataSequential as integers (#250404) |
+| `cb6b15145ff3ce2ade5dc401129902f459e44ef6` | 2026-12-27 | [AMDGPU] Remove the R600 backend (#255956) |
+| `6d59202e40d23063cd84410944cf1a65fd65e1eb` | 2026-12-21 | [IR] Drop decreasing tbaa.struct offsets in AutoUpgrade (#255025) |
+| `5ce96c5482895aa1a03c62bedd9d7be7cd4b08fe` | 2026-12-21 | [IR] Support zero-index GEP in canonicalization (#254824) |
+| `7cad6e127c69739fce8e0e6f502c4de215cc53e2` | 2026-12-21 | CodeGen: Add "align-loops" function attribute for -falign-loops (#254007) |
+| `9c67e477acc93d85bdd4305ecd1ede663ce2003d` | 2026-12-20 | [ThinLTO][KCFI] Preserve !kcfi_type on imported declarations (#254477) |
+| `e55ed9b513f04990f7d95530a567847dc08b932f` | 2026-12-19 | Revert "[LLVM/Clang/MLIR] Overload Switch-ABI coroutine intrinsics over pointer address space" (#254436) |
+| `3c9b648d6249890ea7f279d8336a6132fdffa358` | 2026-12-18 | [LLVM/Clang/MLIR] Overload Switch-ABI coroutine intrinsics over pointer address space (#245324) |
+| `9690b7e6c88cd7cfd1f020b9c686df95fd536e82` | 2026-12-18 | [AsmParser] Add support for GEP canonicalization (#254094) |
+| `54abf62e177265a8c04bf0aba9bef73ce5062f94` | 2026-12-17 | LTO with linker scripts, LLVM part (#239438) |
+| `552675fe281732e2aa09ef88e7894d70128ab3e8` | 2026-12-17 | [IR] Upgrade `captures(ret: ...)` attribute in older bitcode (#252599) |
+| `8169cbeb5e7a140b70fd0cfcc1f580a687308288` | 2026-12-17 | [Bitcode] Do not skip call-site upgrades for calls with !prof (#253374) |
+| `14d1f2bbc17bc307fcd4577513572f8fbb1e9693` | 2026-12-15 | [Verifier] Forbid immarg range at call-site (#252729) |
+| `774de88addabd36c1dcd5f02748b338c673ef0ab` | 2026-12-14 | [AMDGPU] Replace llvm.amdgcn.fdot2c.f32.bf16 with fdot2.f32.bf16 (#252469) |
+| `ac29bd5be8377a727318bc06d8745c2f5b706af2` | 2026-12-11 | [IR] Read FP elements of ConstantDataSequential as integers (#250404) |
 
 ## intrinsics (M2, 1 commits)
 
@@ -192,7 +192,7 @@ Synced to `9b8fbbe26435`. Paths: `llvm/include/llvm/IR/Intrinsics.td`, `llvm/inc
 
 | Commit | Date | Subject |
 | --- | --- | --- |
-| `3985873b19` | 2026-12-30 | Verifier: Treat amdgpu_ls and amdgpu_es like other shader conventions (#257226) |
+| `3985873b19c821fb2903ead2baf92d21a4c450da` | 2026-12-30 | Verifier: Treat amdgpu_ls and amdgpu_es like other shader conventions (#257226) |
 
 ## module-summary (M8, 16 commits)
 
@@ -200,22 +200,22 @@ Synced to `334b050eeef1`. Paths: `llvm/lib/IR/ModuleSummaryIndex.cpp`, `llvm/lib
 
 | Commit | Date | Subject |
 | --- | --- | --- |
-| `6d59202e40` | 2026-12-21 | [IR] Drop decreasing tbaa.struct offsets in AutoUpgrade (#255025) |
-| `5ce96c5482` | 2026-12-21 | [IR] Support zero-index GEP in canonicalization (#254824) |
-| `7cad6e127c` | 2026-12-21 | CodeGen: Add "align-loops" function attribute for -falign-loops (#254007) |
-| `9c67e477ac` | 2026-12-20 | [ThinLTO][KCFI] Preserve !kcfi_type on imported declarations (#254477) |
-| `e55ed9b513` | 2026-12-19 | Revert "[LLVM/Clang/MLIR] Overload Switch-ABI coroutine intrinsics over pointer address space" (#254436) |
-| `3c9b648d62` | 2026-12-18 | [LLVM/Clang/MLIR] Overload Switch-ABI coroutine intrinsics over pointer address space (#245324) |
-| `9690b7e6c8` | 2026-12-18 | [AsmParser] Add support for GEP canonicalization (#254094) |
-| `54abf62e17` | 2026-12-17 | LTO with linker scripts, LLVM part (#239438) |
-| `552675fe28` | 2026-12-17 | [IR] Upgrade `captures(ret: ...)` attribute in older bitcode (#252599) |
-| `8169cbeb5e` | 2026-12-17 | [Bitcode] Do not skip call-site upgrades for calls with !prof (#253374) |
-| `bd7aee8ec1` | 2026-12-16 | [ThinLTO] Optionally import noinline callees at critical call sites (#229540) |
-| `14d1f2bbc1` | 2026-12-15 | [Verifier] Forbid immarg range at call-site (#252729) |
-| `774de88add` | 2026-12-14 | [AMDGPU] Replace llvm.amdgcn.fdot2c.f32.bf16 with fdot2.f32.bf16 (#252469) |
-| `ac29bd5be8` | 2026-12-11 | [IR] Read FP elements of ConstantDataSequential as integers (#250404) |
-| `198656e897` | 2026-12-08 | [IR] Define !callees for empty lists and non-function operands (#221550) |
-| `b7b29373cb` | 2026-12-08 | [Analysis] Use make_isa_range to improve code (NFC) (#249820) |
+| `6d59202e40d23063cd84410944cf1a65fd65e1eb` | 2026-12-21 | [IR] Drop decreasing tbaa.struct offsets in AutoUpgrade (#255025) |
+| `5ce96c5482895aa1a03c62bedd9d7be7cd4b08fe` | 2026-12-21 | [IR] Support zero-index GEP in canonicalization (#254824) |
+| `7cad6e127c69739fce8e0e6f502c4de215cc53e2` | 2026-12-21 | CodeGen: Add "align-loops" function attribute for -falign-loops (#254007) |
+| `9c67e477acc93d85bdd4305ecd1ede663ce2003d` | 2026-12-20 | [ThinLTO][KCFI] Preserve !kcfi_type on imported declarations (#254477) |
+| `e55ed9b513f04990f7d95530a567847dc08b932f` | 2026-12-19 | Revert "[LLVM/Clang/MLIR] Overload Switch-ABI coroutine intrinsics over pointer address space" (#254436) |
+| `3c9b648d6249890ea7f279d8336a6132fdffa358` | 2026-12-18 | [LLVM/Clang/MLIR] Overload Switch-ABI coroutine intrinsics over pointer address space (#245324) |
+| `9690b7e6c88cd7cfd1f020b9c686df95fd536e82` | 2026-12-18 | [AsmParser] Add support for GEP canonicalization (#254094) |
+| `54abf62e177265a8c04bf0aba9bef73ce5062f94` | 2026-12-17 | LTO with linker scripts, LLVM part (#239438) |
+| `552675fe281732e2aa09ef88e7894d70128ab3e8` | 2026-12-17 | [IR] Upgrade `captures(ret: ...)` attribute in older bitcode (#252599) |
+| `8169cbeb5e7a140b70fd0cfcc1f580a687308288` | 2026-12-17 | [Bitcode] Do not skip call-site upgrades for calls with !prof (#253374) |
+| `bd7aee8ec113de7a226c8165e900d33b3c2ba966` | 2026-12-16 | [ThinLTO] Optionally import noinline callees at critical call sites (#229540) |
+| `14d1f2bbc17bc307fcd4577513572f8fbb1e9693` | 2026-12-15 | [Verifier] Forbid immarg range at call-site (#252729) |
+| `774de88addabd36c1dcd5f02748b338c673ef0ab` | 2026-12-14 | [AMDGPU] Replace llvm.amdgcn.fdot2c.f32.bf16 with fdot2.f32.bf16 (#252469) |
+| `ac29bd5be8377a727318bc06d8745c2f5b706af2` | 2026-12-11 | [IR] Read FP elements of ConstantDataSequential as integers (#250404) |
+| `198656e8974a53d8c07148e58f06e41632ecf70b` | 2026-12-08 | [IR] Define !callees for empty lists and non-function operands (#221550) |
+| `b7b29373cb3a75bc88a81aba8ffaf074c7b7d4b8` | 2026-12-08 | [Analysis] Use make_isa_range to improve code (NFC) (#249820) |
 
 ## bitstream (M1, 6 commits)
 
@@ -223,12 +223,12 @@ Synced to `334b050eeef1`. Paths: `llvm/lib/Bitstream`, `llvm/include/llvm/Bitstr
 
 | Commit | Date | Subject |
 | --- | --- | --- |
-| `6d59202e40` | 2026-12-21 | [IR] Drop decreasing tbaa.struct offsets in AutoUpgrade (#255025) |
-| `9c67e477ac` | 2026-12-20 | [ThinLTO][KCFI] Preserve !kcfi_type on imported declarations (#254477) |
-| `552675fe28` | 2026-12-17 | [IR] Upgrade `captures(ret: ...)` attribute in older bitcode (#252599) |
-| `8169cbeb5e` | 2026-12-17 | [Bitcode] Do not skip call-site upgrades for calls with !prof (#253374) |
-| `774de88add` | 2026-12-14 | [AMDGPU] Replace llvm.amdgcn.fdot2c.f32.bf16 with fdot2.f32.bf16 (#252469) |
-| `ac29bd5be8` | 2026-12-11 | [IR] Read FP elements of ConstantDataSequential as integers (#250404) |
+| `6d59202e40d23063cd84410944cf1a65fd65e1eb` | 2026-12-21 | [IR] Drop decreasing tbaa.struct offsets in AutoUpgrade (#255025) |
+| `9c67e477acc93d85bdd4305ecd1ede663ce2003d` | 2026-12-20 | [ThinLTO][KCFI] Preserve !kcfi_type on imported declarations (#254477) |
+| `552675fe281732e2aa09ef88e7894d70128ab3e8` | 2026-12-17 | [IR] Upgrade `captures(ret: ...)` attribute in older bitcode (#252599) |
+| `8169cbeb5e7a140b70fd0cfcc1f580a687308288` | 2026-12-17 | [Bitcode] Do not skip call-site upgrades for calls with !prof (#253374) |
+| `774de88addabd36c1dcd5f02748b338c673ef0ab` | 2026-12-14 | [AMDGPU] Replace llvm.amdgcn.fdot2c.f32.bf16 with fdot2.f32.bf16 (#252469) |
+| `ac29bd5be8377a727318bc06d8745c2f5b706af2` | 2026-12-11 | [IR] Read FP elements of ConstantDataSequential as integers (#250404) |
 
 ## bitcode-reader (M1, 7 commits)
 
@@ -236,13 +236,13 @@ Synced to `334b050eeef1`. Paths: `llvm/lib/Bitcode/Reader`, `llvm/include/llvm/B
 
 | Commit | Date | Subject |
 | --- | --- | --- |
-| `6d59202e40` | 2026-12-21 | [IR] Drop decreasing tbaa.struct offsets in AutoUpgrade (#255025) |
-| `9c67e477ac` | 2026-12-20 | [ThinLTO][KCFI] Preserve !kcfi_type on imported declarations (#254477) |
-| `54abf62e17` | 2026-12-17 | LTO with linker scripts, LLVM part (#239438) |
-| `552675fe28` | 2026-12-17 | [IR] Upgrade `captures(ret: ...)` attribute in older bitcode (#252599) |
-| `8169cbeb5e` | 2026-12-17 | [Bitcode] Do not skip call-site upgrades for calls with !prof (#253374) |
-| `774de88add` | 2026-12-14 | [AMDGPU] Replace llvm.amdgcn.fdot2c.f32.bf16 with fdot2.f32.bf16 (#252469) |
-| `ac29bd5be8` | 2026-12-11 | [IR] Read FP elements of ConstantDataSequential as integers (#250404) |
+| `6d59202e40d23063cd84410944cf1a65fd65e1eb` | 2026-12-21 | [IR] Drop decreasing tbaa.struct offsets in AutoUpgrade (#255025) |
+| `9c67e477acc93d85bdd4305ecd1ede663ce2003d` | 2026-12-20 | [ThinLTO][KCFI] Preserve !kcfi_type on imported declarations (#254477) |
+| `54abf62e177265a8c04bf0aba9bef73ce5062f94` | 2026-12-17 | LTO with linker scripts, LLVM part (#239438) |
+| `552675fe281732e2aa09ef88e7894d70128ab3e8` | 2026-12-17 | [IR] Upgrade `captures(ret: ...)` attribute in older bitcode (#252599) |
+| `8169cbeb5e7a140b70fd0cfcc1f580a687308288` | 2026-12-17 | [Bitcode] Do not skip call-site upgrades for calls with !prof (#253374) |
+| `774de88addabd36c1dcd5f02748b338c673ef0ab` | 2026-12-14 | [AMDGPU] Replace llvm.amdgcn.fdot2c.f32.bf16 with fdot2.f32.bf16 (#252469) |
+| `ac29bd5be8377a727318bc06d8745c2f5b706af2` | 2026-12-11 | [IR] Read FP elements of ConstantDataSequential as integers (#250404) |
 
 ## bitcode-writer (M1, 7 commits)
 
@@ -250,13 +250,13 @@ Synced to `334b050eeef1`. Paths: `llvm/lib/Bitcode/Writer`, `llvm/include/llvm/B
 
 | Commit | Date | Subject |
 | --- | --- | --- |
-| `6d59202e40` | 2026-12-21 | [IR] Drop decreasing tbaa.struct offsets in AutoUpgrade (#255025) |
-| `9c67e477ac` | 2026-12-20 | [ThinLTO][KCFI] Preserve !kcfi_type on imported declarations (#254477) |
-| `54abf62e17` | 2026-12-17 | LTO with linker scripts, LLVM part (#239438) |
-| `552675fe28` | 2026-12-17 | [IR] Upgrade `captures(ret: ...)` attribute in older bitcode (#252599) |
-| `8169cbeb5e` | 2026-12-17 | [Bitcode] Do not skip call-site upgrades for calls with !prof (#253374) |
-| `774de88add` | 2026-12-14 | [AMDGPU] Replace llvm.amdgcn.fdot2c.f32.bf16 with fdot2.f32.bf16 (#252469) |
-| `ac29bd5be8` | 2026-12-11 | [IR] Read FP elements of ConstantDataSequential as integers (#250404) |
+| `6d59202e40d23063cd84410944cf1a65fd65e1eb` | 2026-12-21 | [IR] Drop decreasing tbaa.struct offsets in AutoUpgrade (#255025) |
+| `9c67e477acc93d85bdd4305ecd1ede663ce2003d` | 2026-12-20 | [ThinLTO][KCFI] Preserve !kcfi_type on imported declarations (#254477) |
+| `54abf62e177265a8c04bf0aba9bef73ce5062f94` | 2026-12-17 | LTO with linker scripts, LLVM part (#239438) |
+| `552675fe281732e2aa09ef88e7894d70128ab3e8` | 2026-12-17 | [IR] Upgrade `captures(ret: ...)` attribute in older bitcode (#252599) |
+| `8169cbeb5e7a140b70fd0cfcc1f580a687308288` | 2026-12-17 | [Bitcode] Do not skip call-site upgrades for calls with !prof (#253374) |
+| `774de88addabd36c1dcd5f02748b338c673ef0ab` | 2026-12-14 | [AMDGPU] Replace llvm.amdgcn.fdot2c.f32.bf16 with fdot2.f32.bf16 (#252469) |
+| `ac29bd5be8377a727318bc06d8745c2f5b706af2` | 2026-12-11 | [IR] Read FP elements of ConstantDataSequential as integers (#250404) |
 
 ## tool-llvm-as (M1, 8 commits)
 
@@ -264,14 +264,14 @@ Synced to `334b050eeef1`. Paths: `llvm/tools/llvm-as`
 
 | Commit | Date | Subject |
 | --- | --- | --- |
-| `5ce96c5482` | 2026-12-21 | [IR] Support zero-index GEP in canonicalization (#254824) |
-| `7cad6e127c` | 2026-12-21 | CodeGen: Add "align-loops" function attribute for -falign-loops (#254007) |
-| `e55ed9b513` | 2026-12-19 | Revert "[LLVM/Clang/MLIR] Overload Switch-ABI coroutine intrinsics over pointer address space" (#254436) |
-| `3c9b648d62` | 2026-12-18 | [LLVM/Clang/MLIR] Overload Switch-ABI coroutine intrinsics over pointer address space (#245324) |
-| `9690b7e6c8` | 2026-12-18 | [AsmParser] Add support for GEP canonicalization (#254094) |
-| `54abf62e17` | 2026-12-17 | LTO with linker scripts, LLVM part (#239438) |
-| `14d1f2bbc1` | 2026-12-15 | [Verifier] Forbid immarg range at call-site (#252729) |
-| `db88380934` | 2026-12-13 | [IR] Don't permit LLVMContext implicit option modifications (#251871) |
+| `5ce96c5482895aa1a03c62bedd9d7be7cd4b08fe` | 2026-12-21 | [IR] Support zero-index GEP in canonicalization (#254824) |
+| `7cad6e127c69739fce8e0e6f502c4de215cc53e2` | 2026-12-21 | CodeGen: Add "align-loops" function attribute for -falign-loops (#254007) |
+| `e55ed9b513f04990f7d95530a567847dc08b932f` | 2026-12-19 | Revert "[LLVM/Clang/MLIR] Overload Switch-ABI coroutine intrinsics over pointer address space" (#254436) |
+| `3c9b648d6249890ea7f279d8336a6132fdffa358` | 2026-12-18 | [LLVM/Clang/MLIR] Overload Switch-ABI coroutine intrinsics over pointer address space (#245324) |
+| `9690b7e6c88cd7cfd1f020b9c686df95fd536e82` | 2026-12-18 | [AsmParser] Add support for GEP canonicalization (#254094) |
+| `54abf62e177265a8c04bf0aba9bef73ce5062f94` | 2026-12-17 | LTO with linker scripts, LLVM part (#239438) |
+| `14d1f2bbc17bc307fcd4577513572f8fbb1e9693` | 2026-12-15 | [Verifier] Forbid immarg range at call-site (#252729) |
+| `db883809348f472bc5f16f29015581e4e2978af1` | 2026-12-13 | [IR] Don't permit LLVMContext implicit option modifications (#251871) |
 
 ## tool-llvm-dis (M1, 7 commits)
 
@@ -279,10 +279,10 @@ Synced to `334b050eeef1`. Paths: `llvm/tools/llvm-dis`
 
 | Commit | Date | Subject |
 | --- | --- | --- |
-| `6d59202e40` | 2026-12-21 | [IR] Drop decreasing tbaa.struct offsets in AutoUpgrade (#255025) |
-| `9c67e477ac` | 2026-12-20 | [ThinLTO][KCFI] Preserve !kcfi_type on imported declarations (#254477) |
-| `552675fe28` | 2026-12-17 | [IR] Upgrade `captures(ret: ...)` attribute in older bitcode (#252599) |
-| `8169cbeb5e` | 2026-12-17 | [Bitcode] Do not skip call-site upgrades for calls with !prof (#253374) |
-| `774de88add` | 2026-12-14 | [AMDGPU] Replace llvm.amdgcn.fdot2c.f32.bf16 with fdot2.f32.bf16 (#252469) |
-| `db88380934` | 2026-12-13 | [IR] Don't permit LLVMContext implicit option modifications (#251871) |
-| `ac29bd5be8` | 2026-12-11 | [IR] Read FP elements of ConstantDataSequential as integers (#250404) |
+| `6d59202e40d23063cd84410944cf1a65fd65e1eb` | 2026-12-21 | [IR] Drop decreasing tbaa.struct offsets in AutoUpgrade (#255025) |
+| `9c67e477acc93d85bdd4305ecd1ede663ce2003d` | 2026-12-20 | [ThinLTO][KCFI] Preserve !kcfi_type on imported declarations (#254477) |
+| `552675fe281732e2aa09ef88e7894d70128ab3e8` | 2026-12-17 | [IR] Upgrade `captures(ret: ...)` attribute in older bitcode (#252599) |
+| `8169cbeb5e7a140b70fd0cfcc1f580a687308288` | 2026-12-17 | [Bitcode] Do not skip call-site upgrades for calls with !prof (#253374) |
+| `774de88addabd36c1dcd5f02748b338c673ef0ab` | 2026-12-14 | [AMDGPU] Replace llvm.amdgcn.fdot2c.f32.bf16 with fdot2.f32.bf16 (#252469) |
+| `db883809348f472bc5f16f29015581e4e2978af1` | 2026-12-13 | [IR] Don't permit LLVMContext implicit option modifications (#251871) |
+| `ac29bd5be8377a727318bc06d8745c2f5b706af2` | 2026-12-11 | [IR] Read FP elements of ConstantDataSequential as integers (#250404) |

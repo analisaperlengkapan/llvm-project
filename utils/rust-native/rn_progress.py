@@ -29,10 +29,10 @@ The report depends on files of the repository only, and not on the code.
 prints the report, writes it to docs/rust-native/status/progress.md, or fails
 if that file is not the report for this tree. `cargo xtask` writes it after
 each command that records a status file. Two branches that each record one can
-merge without a conflict into counts that are too low. So `cargo xtask ci`
-only warns about an old report, which the next such command repairs: a gate
-would stop every pull request for it. A tree that no report can be made for
-fails in the unit tests.
+merge without a conflict into counts that are too low. The ruleset therefore
+merges only a branch that has the tip of rust-native, and `cargo xtask ci`
+fails on an old report: it is one of the branch, and `--update` repairs it. A
+tree that no report can be made for fails in the unit tests, too.
 """
 
 from __future__ import annotations

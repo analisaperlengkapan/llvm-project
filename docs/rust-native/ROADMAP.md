@@ -20,7 +20,7 @@ Every milestone has:
 Rules for all milestones:
 
 - Do not start milestone N+1 work before N's exit gate passes. Exception:
-  spikes, marked `spike:` in commit titles, that do not merge into crates.
+  spikes, titled `rust-native: spike: ...` (R8), that do not merge into crates.
 - Every exit gate includes R1–R8 (`/AGENTS.md`).
 - Performance gates refer to ADR-0007. Correctness gates refer to TESTING.md.
 - Effort figures assume one developer working with agents. They are orders of

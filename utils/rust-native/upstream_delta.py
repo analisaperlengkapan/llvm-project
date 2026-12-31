@@ -31,7 +31,9 @@ def git(*args: str, check: bool = True) -> subprocess.CompletedProcess:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--upstream", default="main", help="upstream mirror ref (default: main)")
-    parser.add_argument("--write", action="store_true", help=f"write {BACKLOG.relative_to(REPO_ROOT)}")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--write", action="store_true", help=f"write {BACKLOG.relative_to(REPO_ROOT)}")
+    mode.add_argument("--check", action="store_true", help=f"fail if {BACKLOG.relative_to(REPO_ROOT)} is stale")
     args = parser.parse_args()
 
     upstream = git("rev-parse", args.upstream).stdout.strip()
@@ -57,7 +59,7 @@ def main() -> int:
         if git("merge-base", "--is-ancestor", synced, upstream, check=False).returncode != 0:
             missing_history.append((component["id"], synced))
             continue
-        log = git("log", "--no-merges", "--format=%h%x09%ad%x09%s", "--date=short",
+        log = git("log", "--no-merges", "--format=%H%x09%ad%x09%s", "--date=short",
                   f"{synced}..{upstream}", "--", *component["cpp"], *component["tests"]).stdout
         commits = [line.split("\t", 2) for line in log.splitlines() if line]
         total += len(commits)
@@ -86,11 +88,22 @@ def main() -> int:
         lines.append("")
 
     text = "\n".join(lines)
-    print(text)
+    if not args.write and not args.check:
+        print(text)
     print(f"upstream-delta: {total} upstream commits to review", file=sys.stderr)
     if args.write:
         BACKLOG.write_text(text)
         print(f"upstream-delta: wrote {BACKLOG.relative_to(REPO_ROOT)}", file=sys.stderr)
+    elif args.check:
+        try:
+            current = BACKLOG.read_text()
+        except FileNotFoundError:
+            current = None
+        if current != text:
+            print(f"upstream-delta: {BACKLOG.relative_to(REPO_ROOT)} is stale; "
+                  "run `cargo xtask upstream-delta --write`", file=sys.stderr)
+            return 1
+        print(f"upstream-delta: {BACKLOG.relative_to(REPO_ROOT)} is current", file=sys.stderr)
     return 0
 
 

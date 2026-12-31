@@ -5,6 +5,8 @@
 # 4 vCPU, 16 GB RAM, 6 h per job). `oracle-gates`, the check that the
 # rust-native ruleset requires before a merge, passes when all of them did.
 # utils/rust-native/test_required_checks.py keeps a new job from being left out.
+# Only a pull request that changes nothing but prose skips the gates
+# (utils/rust-native/rn_changed.py).
 #
 # The oracle depends only on the upstream commit rust-native is based on, so it
 # is built once per upstream sync (45 minutes on 4 vCPU, usually by the daily
@@ -45,9 +47,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Code or only prose? The required check at the end lets the gates be skipped
+  # only for prose; without an answer from this job they run.
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The merge of the pull request, and its first parent, the base.
+          fetch-depth: 2
+          sparse-checkout: utils/rust-native
+      - name: What the pull request changes
+        id: changes
+        run: python3 utils/rust-native/rn_changed.py >> "$GITHUB_OUTPUT"
+
   # Finds the upstream commit, and builds its oracle if the cache has none, so
   # that the jobs below do not each build it.
   oracle:
+    needs: changes
+    if: needs.changes.outputs.code != 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     outputs:
@@ -116,6 +137,8 @@ jobs:
         uses: ./.github/actions/rn-oracle
         with:
           base: ${{ needs.oracle.outputs.base }}
+      - name: The intrinsic table is that of the oracle
+        run: python3 utils/rust-native/gen_intrinsics.py --check
       - name: Differential corpus
         working-directory: llvm-rs
         run: cargo xtask diff
@@ -190,6 +213,8 @@ jobs:
 
   # The probe compares llvm-rs with itself, so it needs no oracle.
   scaling:
+    needs: changes
+    if: needs.changes.outputs.code != 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -214,7 +239,7 @@ jobs:
   # The required check. GitHub takes a skipped job for a passed one, so this
   # one runs whatever became of the others, also when the run is cancelled.
   oracle-gates:
-    needs: [oracle, correctness, perf-guard, scaling]
+    needs: [changes, oracle, correctness, perf-guard, scaling]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -222,9 +247,13 @@ jobs:
       - name: Every gate passed
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
+          CODE: ${{ needs.changes.outputs.code }}
         run: |
-          echo "$RESULTS"
+          echo "code=$CODE: $RESULTS"
           [ -n "$RESULTS" ]
           for result in $RESULTS; do
-            [ "$result" = success ]
+            case $CODE:$result in
+              *:success | false:skipped) ;;
+              *) exit 1 ;;
+            esac
           done

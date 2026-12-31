@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from audit_tree import check_divergences, read_sources, test_module_spans
+from audit_tree import check_divergences, read_sources, test_module_spans, unclassified
 
 REGISTRY = """# Observable divergences
 
@@ -123,6 +123,26 @@ pub fn after() {}
         [(start, end)] = test_module_spans(source)
         self.assertEqual(source[start:].split("\n", 1)[0], "#[cfg(test)]")
         self.assertEqual(source[end:], "\n\npub fn after() {}\n")
+
+
+class Unclassified(unittest.TestCase):
+    PRUNE, ORACLE = ["clang", "utils/bazel"], ["llvm", "utils/docs"]
+
+    def check(self, *upstream: str, tracked: tuple = (), prune: tuple = ()) -> list[str]:
+        return unclassified(set(upstream), set(tracked), [*self.PRUNE, *prune], self.ORACLE)
+
+    def test_every_upstream_path_is_pruned_an_oracle_path_or_here(self):
+        # That oracle paths are the same as upstream's is rule R1.
+        self.assertEqual(self.check("clang/a", "utils/bazel/b", "llvm/c", "README.md", tracked=("README.md",)), [])
+
+    def test_a_path_that_left_the_prune_list_but_did_not_come_back(self):
+        self.assertEqual(self.check("mlir/lib/a", "mlir/lib/b", "clang-tools-extra/x"), [
+            "upstream path neither here nor in prune-list.txt: clang-tools-extra/x",
+            "upstream path neither here nor in prune-list.txt: mlir/lib"])
+
+    def test_a_path_in_both_lists(self):
+        self.assertEqual(self.check(prune=("llvm/test", "utils")), [
+            "both pruned and an oracle path: llvm/test", "both pruned and an oracle path: utils/docs"])
 
 
 class ReadSources(unittest.TestCase):

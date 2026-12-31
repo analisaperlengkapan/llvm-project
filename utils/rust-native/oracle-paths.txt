@@ -6,7 +6,7 @@
 # last merged from `main`. Only utils/rust-native/sync-upstream.sh changes them.
 #
 # Read by: utils/rust-native/audit_tree.py (CI rule R1),
-#          utils/rust-native/guard-oracle.py (Claude Code PreToolUse hook).
+#          .claude/hooks/guard_oracle.py (Claude Code PreToolUse hook).
 
 llvm
 lld

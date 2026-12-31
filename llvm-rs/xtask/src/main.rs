@@ -16,8 +16,9 @@ use std::process::{Command, ExitCode, Stdio};
 const USAGE: &str = "\
 usage: cargo xtask <command> [args]
 
-  ci              fmt --check, clippy -D warnings, tests, determinism, tree audit
-                  (with its unit tests)
+  ci [--rust-only]  fmt --check, clippy -D warnings, tests, determinism; also
+                  the Python unit tests, tree audit, documents, policy and
+                  progress report unless --rust-only
   oracle [assert|perf]  configure and build the C++ oracle (build/oracle-assert,
                   build/oracle-perf; both by default). RN_ORACLE_LINK_JOBS
                   sets parallel links (default 12; use 2 on a 16 GB machine)
@@ -57,6 +58,8 @@ usage: cargo xtask <command> [args]
   progress [args]  how far the open milestone is, from docs/rust-native/status
                   (rn_progress.py; --check/--update). Every command above that
                   records a status file (--update, --write) updates it, too
+  docs --check|--update  the documents against what they describe: generated
+                  tables, links, commands and status files (rn_docs.py)
 ";
 
 /// Tools the oracle must provide for lit, the differential check and the benchmarks.
@@ -77,7 +80,7 @@ fn main() -> ExitCode {
     };
     let rest: Vec<OsString> = args.collect();
     let result = match command.to_str().unwrap_or("") {
-        "ci" => ci(),
+        "ci" => ci(&rest),
         "oracle" => oracle(&rest),
         "diff" => diff(),
         "lit" => lit(&rest),
@@ -91,6 +94,7 @@ fn main() -> ExitCode {
         "audit" => python("audit_tree.py", &rest),
         "upstream-delta" => python("upstream_delta.py", &rest),
         "progress" => python("rn_progress.py", &rest),
+        "docs" => python("rn_docs.py", &rest),
         "help" | "-h" | "--help" => {
             print!("{USAGE}");
             Ok(())
@@ -181,7 +185,11 @@ fn build_release_tools() -> Result {
     run(cargo().args(["build", "--release", "-p", "llvm-rust-tools"]))
 }
 
-fn ci() -> Result {
+fn ci(args: &[OsString]) -> Result {
+    let rust_only = args.iter().any(|arg| arg == "--rust-only");
+    if args.iter().any(|arg| arg != "--rust-only") {
+        return Err(format!("usage: cargo xtask ci [--rust-only]\n{USAGE}"));
+    }
     run(cargo().args(["fmt", "--all", "--check"]))?;
     run(cargo().args([
         "clippy",
@@ -193,15 +201,19 @@ fn ci() -> Result {
     ]))?;
     run(cargo().args(["test", "--workspace"]))?;
     determinism()?;
+    if rust_only {
+        println!("xtask ci --rust-only: Rust gates passed");
+        return Ok(());
+    }
     // Unit tests of the Python gate scripts, then the tree audit itself.
     run(Command::new("python3")
         .args(["-m", "unittest", "discover", "-q", "-p", "test_*.py", "-s"])
         .arg(repo_root().join("utils/rust-native")))?;
     python("audit_tree.py", &[])?;
-    // No gate: see rn_progress.py.
-    if python("rn_progress.py", &["--check".into()]).is_err() {
-        println!("::warning::docs/rust-native/status/progress.md is out of date");
-    }
+    python("rn_docs.py", &["--check".into()])?;
+    python("rn_policy.py", &["--check".into()])?;
+    python("rn_progress.py", &["--check".into()])?;
+    python("upstream_delta.py", &["--check".into()])?;
     println!("xtask ci: all gates passed");
     Ok(())
 }
