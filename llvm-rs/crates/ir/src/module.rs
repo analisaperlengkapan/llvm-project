@@ -2465,6 +2465,18 @@ impl Module {
         self.ordered_metadata_with_live().1
     }
 
+    /// Drops the index that `llvm-as` does not write: one without an entry or
+    /// a flag (`WriteOutputFile`), which would make an empty summary block.
+    pub fn drop_index_with_no_entry_or_flag(&mut self) {
+        if self
+            .summary
+            .as_ref()
+            .is_some_and(|summary| summary.entries.is_empty() && summary.flags == 0)
+        {
+            self.summary = None;
+        }
+    }
+
     /// Caches the metadata traversal for a verify-then-write pipeline.
     ///
     /// The module must not change structurally after this call. The writer
