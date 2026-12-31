@@ -342,6 +342,8 @@ def _prose(text: str) -> str:
             previous, paragraph = line, False
             continue
         if REFERENCE_DEFINITION_LINE.match(line) and not line.lstrip(" \t").startswith("[^"):
+            while containers and indent < containers[-1]:
+                containers.pop()
             lines.append(line)
             previous, paragraph = line, False
             continue
