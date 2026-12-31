@@ -437,7 +437,10 @@ fn work_group_error(
 }
 
 /// The text of an `MDString`.
-fn metadata_string<'a>(module: &'a Module, operand: &MetadataOperand) -> Option<&'a [u8]> {
+pub(crate) fn metadata_string<'a>(
+    module: &'a Module,
+    operand: &MetadataOperand,
+) -> Option<&'a [u8]> {
     match operand {
         MetadataOperand::Inline(id) | MetadataOperand::Node(id) => match module.metadata(*id) {
             Metadata::String(text) => Some(text.as_ref()),
@@ -448,7 +451,10 @@ fn metadata_string<'a>(module: &'a Module, operand: &MetadataOperand) -> Option<
 }
 
 /// The type and the value of a `ConstantAsMetadata`.
-fn metadata_constant(module: &Module, operand: &MetadataOperand) -> Option<(TypeId, ConstId)> {
+pub(crate) fn metadata_constant(
+    module: &Module,
+    operand: &MetadataOperand,
+) -> Option<(TypeId, ConstId)> {
     match operand {
         MetadataOperand::Inline(id) | MetadataOperand::Node(id) => match module.metadata(*id) {
             Metadata::Value { ty, value } => Some((*ty, *value)),
@@ -1078,8 +1084,13 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
     // of them. Verify each once and repeat its errors for every user, so the
     // cost does not grow with the product of the two.
     let mut scope_lists = ScopeListErrors::default();
-    for (_, function) in module.functions.iter() {
+    for (function_id, function) in module.functions.iter() {
         verify_attachments(module, function.metadata().iter().map(|a| a.node), errors);
+        crate::verify_metadata_checks::verify_function_annotation(
+            module,
+            function.metadata(),
+            errors,
+        );
         // Verifier::verifyNoAliasScopeDecl checks the declarations' lists
         // after the function's instructions.
         let mut scope_declarations = Vec::new();
@@ -1104,6 +1115,21 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                 _ => false,
             };
             if !call_failed {
+                let result_ty = function.inst_result(inst_id).and_then(|local| {
+                    function
+                        .locals
+                        .get(local as usize)
+                        .map(|_| function.local_type(local))
+                });
+                crate::verify_metadata_checks::verify_instruction_metadata(
+                    module,
+                    function_id,
+                    inst_id,
+                    instruction,
+                    result_ty,
+                    inst_metadata.metadata,
+                    errors,
+                );
                 verify_attachments(module, inst_metadata.nodes(), errors);
                 for attachment in inst_metadata.metadata {
                     if matches!(attachment.kind.as_str(), "alias.scope" | "noalias") {

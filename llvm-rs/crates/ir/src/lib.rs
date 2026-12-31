@@ -39,6 +39,7 @@ mod verify_attrs;
 mod verify_debug;
 mod verify_globals;
 mod verify_intrinsics;
+mod verify_metadata_checks;
 mod verify_module;
 
 pub use attrs::{

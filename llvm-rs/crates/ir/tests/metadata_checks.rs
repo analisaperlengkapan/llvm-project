@@ -1,0 +1,240 @@
+//! The per-kind metadata checks of `Verifier::visitInstruction`, with the
+//! messages of C++ llvm-as.
+
+use llvm_rust_ir::{parse_module, verify_module};
+
+fn messages(source: &str) -> Vec<String> {
+    let module = parse_module(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+    verify_module(&module)
+        .err()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|error| error.message)
+        .collect()
+}
+
+#[test]
+fn fpmath_checks_match_cxx() {
+    let source = r#"
+define void @f(i32 %i, float %f) {
+  %s = add i32 %i, %i, !fpmath !0
+  %t = fadd float %f, %f, !fpmath !1
+  %u = fadd float %f, %f, !fpmath !2
+  %v = fadd float %f, %f, !fpmath !3
+  %w = fadd float %f, %f, !fpmath !4
+  %x = fadd float %f, %f, !fpmath !5
+  ret void
+}
+
+!0 = !{ float 1.0 }
+!1 = !{ }
+!2 = !{ float 1.0, float 1.0 }
+!3 = !{ i32 1 }
+!4 = !{ float -1.0 }
+!5 = !{ double 1.0 }
+"#;
+    assert_eq!(
+        messages(source),
+        [
+            "fpmath requires a floating point result!",
+            "fpmath takes one operand!",
+            "fpmath takes one operand!",
+            "invalid fpmath accuracy!",
+            "fpmath accuracy not a positive number!",
+            "fpmath accuracy must have float type",
+        ]
+    );
+}
+
+#[test]
+fn nonnull_and_noundef_check_the_instruction_kind() {
+    let source = r#"
+declare ptr @dummy()
+
+define void @f(ptr %p) {
+  %a = load i32, ptr %p, !nonnull !0
+  %b = call ptr @dummy(), !nonnull !0
+  %c = load ptr, ptr %p, !nonnull !1
+  store i32 0, ptr %p, !noundef !0
+  ret void
+}
+
+!0 = !{}
+!1 = !{i32 0}
+"#;
+    assert_eq!(
+        messages(source),
+        [
+            "nonnull applies only to pointer types",
+            "nonnull applies only to load instructions or phi nodes, use attributes for \
+             calls or invokes",
+            "nonnull metadata must be empty",
+            "noundef applies only to load instructions or phi nodes",
+        ]
+    );
+}
+
+#[test]
+fn align_checks_the_value() {
+    let source = r#"
+define ptr @f(ptr %x) {
+  %a = load ptr, ptr %x, !align !0
+  %b = load ptr, ptr %x, !align !1
+  %c = load ptr, ptr %x, !align !2
+  %d = load ptr, ptr %x, !align !3
+  %e = load ptr, ptr %x, !align !4
+  ret ptr %e
+}
+
+!0 = !{}
+!1 = !{i32 2}
+!2 = !{i64 3}
+!3 = !{i64 8589934592}
+!4 = !{i64 2}
+"#;
+    assert_eq!(
+        messages(source),
+        [
+            "align takes one operand!",
+            "align metadata value must be an i64!",
+            "align metadata value must be a power of 2!",
+            "alignment is larger that implementation defined limit",
+        ]
+    );
+}
+
+#[test]
+fn dereferenceable_and_nofreeobj_check_the_instruction_kind() {
+    let source = r#"
+declare ptr @dummy()
+
+define void @f(ptr %p, i8 %v) {
+  %a = call ptr @dummy(), !dereferenceable !0
+  %b = inttoptr i8 %v to ptr, !dereferenceable !1
+  %c = inttoptr i8 %v to ptr, !nofreeobj !2
+  ret void
+}
+
+!0 = !{}
+!1 = !{!"str"}
+!2 = !{i32 0}
+"#;
+    assert_eq!(
+        messages(source),
+        [
+            "dereferenceable, dereferenceable_or_null apply only to load and inttoptr \
+             instructions, use attributes for calls or invokes",
+            "dereferenceable, dereferenceable_or_null metadata value must be an i64!",
+            "nofreeobj metadata must be empty",
+        ]
+    );
+}
+
+#[test]
+fn nofpclass_checks_the_mask() {
+    let source = r#"
+define void @f(ptr %p) {
+  %a = load i32, ptr %p, !nofpclass !0
+  %b = load float, ptr %p, !nofpclass !1
+  %c = load float, ptr %p, !nofpclass !2
+  %d = load float, ptr %p, !nofpclass !3
+  %e = load float, ptr %p, !nofpclass !4
+  %g = load float, ptr %p, !nofpclass !5
+  ret void
+}
+
+!0 = !{i32 3}
+!1 = !{i64 1}
+!2 = !{i32 0}
+!3 = !{i32 1024}
+!4 = !{i32 3}
+!5 = !{i32 1, i32 2}
+"#;
+    assert_eq!(
+        messages(source),
+        [
+            "nofpclass only applies to floating-point typed loads",
+            "nofpclass entry must be a constant i32",
+            "'nofpclass' must have at least one test bit set",
+            "Invalid value for 'nofpclass' test mask",
+            "nofpclass must have exactly one entry",
+        ]
+    );
+}
+
+#[test]
+fn access_group_checks_scopes() {
+    let source = r#"
+define void @f(ptr %p) {
+  load i8, ptr %p, !llvm.access.group !0
+  load i8, ptr %p, !llvm.access.group !1
+  load i8, ptr %p, !llvm.access.group !2
+  load i8, ptr %p, !llvm.access.group !3
+  ret void
+}
+
+!0 = !{}
+!1 = !{!0}
+!2 = !{!"foo"}
+!3 = distinct !{}
+"#;
+    assert_eq!(
+        messages(source),
+        [
+            "Access scope must be 'distinct'",
+            "Access scope list contains invalid access scope",
+            "Access scope list must consist of MDNodes",
+        ]
+    );
+}
+
+#[test]
+fn callee_type_checks_callgraph_nodes() {
+    let source = r#"
+define void @f(ptr %p) {
+  call void %p(), !callee_type !0
+  call void %p(), !callee_type !2
+  call void %p(), !callee_type !4
+  ret void
+}
+
+!0 = !{i64 0, !"_ZTSFiPvcE"}
+!1 = !{!"_ZTSFicE"}
+!2 = !{!2}
+!3 = !{i64 1, !"_ZTSFicE"}
+!4 = !{!3}
+"#;
+    assert_eq!(
+        messages(source),
+        [
+            "The callee_type metadata must be a list of callgraph metadata nodes",
+            "The operand of callgraph metadata for functions must be an MDString",
+            "Well-formed callgraph metadata must contain exactly one operand",
+        ]
+    );
+}
+
+#[test]
+fn annotation_checks_strings() {
+    let source = r#"
+define void @f(ptr %p) {
+  %a = alloca ptr, !annotation !0
+  ret void, !annotation !1
+}
+
+!0 = !{}
+!1 = !{i32 10}
+
+define void @g() !annotation !1 {
+  ret void
+}
+"#;
+    assert_eq!(
+        messages(source),
+        [
+            "annotation must have at least one operand",
+            "operands must be a string or a tuple of strings",
+            "operands must be a string or a tuple of strings",
+        ]
+    );
+}
