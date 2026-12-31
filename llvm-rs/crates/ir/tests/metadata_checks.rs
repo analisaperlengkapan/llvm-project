@@ -337,3 +337,35 @@ target datalayout = "p0:64:64"
         ["Range types must match instruction type!"]
     );
 }
+
+#[test]
+fn mem_cache_hint_checks_operands_and_pairs() {
+    let source = r#"
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+
+define void @f(ptr %p, i32 %x) {
+  %z = add i32 %x, %x, !mem.cache_hint !{i32 0, !{!"nvvm.l1_eviction", !"first"}}
+  %a = load i32, ptr %p, !mem.cache_hint !{i32 0}
+  %b = load i32, ptr %p, !mem.cache_hint !{i32 1, !{}}
+  %c = load i32, ptr %p, !mem.cache_hint !{i32 0, !{!"k"}}
+  call void @llvm.memcpy.p0.p0.i64(ptr %p, ptr %p, i64 8, i1 false), !mem.cache_hint !{i32 0, !{!"k", !"a"}, i32 0, !{!"k", !"a"}}
+  call void @llvm.memcpy.p0.p0.i64(ptr %p, ptr %p, i64 8, i1 false), !mem.cache_hint !{i32 1, !{!"k", !"a"}, i32 0, !{!"k", !"a"}}
+  call void @llvm.memcpy.p0.p0.i64(ptr %p, ptr %p, i64 8, i1 false), !mem.cache_hint !{i32 2, !{!"k", !"a"}}
+  call void @llvm.memcpy.p0.p0.i64(ptr %p, ptr %p, i64 8, i1 false), !mem.cache_hint !{i32 0, !{!"k", !"a", !"k", i32 1}}
+  ret void
+}
+"#;
+    assert_eq!(
+        messages(source),
+        [
+            "!mem.cache_hint is only valid on memory operations",
+            "!mem.cache_hint must have even number of operands (operand_no, hint_node pairs)",
+            "!mem.cache_hint operand number is out of range",
+            "!mem.cache_hint hint node must have even number of operands (key-value pairs)",
+            "!mem.cache_hint contains duplicate operand number",
+            "!mem.cache_hint operand numbers must be in increasing order",
+            "!mem.cache_hint operand number must refer to a pointer operand",
+            "!mem.cache_hint hint node contains duplicate key",
+        ]
+    );
+}

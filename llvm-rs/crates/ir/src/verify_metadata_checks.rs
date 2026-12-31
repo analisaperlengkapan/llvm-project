@@ -1,14 +1,16 @@
 //! The per-kind metadata checks of `Verifier::visitInstruction`, ported from
 //! `llvm/lib/IR/Verifier.cpp`. The messages are those of C++ llvm-as.
 
-use llvm_rust_support::Error;
+use llvm_rust_support::{Error, FastHashSet};
 
 use crate::constant::ConstKind;
 use crate::function::FuncId;
 use crate::inst::InstId;
 use crate::inst::{CastOp, InstKind, Instruction, MetadataAttachment};
+use crate::intrinsic_types::Intrinsic;
 use crate::module::{Metadata, MetadataId, MetadataOperand, Module};
 use crate::ty::{FloatKind, Type, TypeId};
+use crate::value::OperandKind;
 use crate::verify::{Dump, VerifyError, metadata_constant, metadata_string, push_dumps};
 
 /// `Value::MaximumAlignment`.
@@ -91,6 +93,7 @@ pub(crate) fn verify_instruction_metadata(
             "llvm.access.group" => access_group(module, node, errors),
             "callee_type" => callee_type(module, func_id, inst_id, instruction, node, errors),
             "annotation" => annotation(module, node, errors),
+            "mem.cache_hint" => mem_cache_hint(module, func_id, inst_id, instruction, node, errors),
             "amdgpu.cfs" => amdgpu_cfs(module, func_id, inst_id, node, errors),
             "amdgpu.expected.active.lanes" => {
                 amdgpu_expected_active_lanes(module, func_id, inst_id, node, errors)
@@ -838,6 +841,187 @@ fn access_group(module: &Module, node: MetadataId, errors: &mut Vec<VerifyError>
             );
             return;
         }
+    }
+}
+
+fn mem_cache_hint(
+    module: &Module,
+    func_id: FuncId,
+    inst_id: InstId,
+    instruction: &Instruction,
+    node: MetadataId,
+    errors: &mut Vec<VerifyError>,
+) {
+    let memory = matches!(
+        instruction.kind,
+        InstKind::Load { .. }
+            | InstKind::Store { .. }
+            | InstKind::AtomicRmw { .. }
+            | InstKind::CmpXchg { .. }
+            | InstKind::Call { .. }
+            | InstKind::Invoke { .. }
+            | InstKind::CallBr { .. }
+    );
+    if !memory {
+        fail_inst(
+            errors,
+            func_id,
+            inst_id,
+            "!mem.cache_hint is only valid on memory operations",
+        );
+        return;
+    }
+    let Some(operands) = node_operands(module, node) else {
+        return;
+    };
+    if operands.len() % 2 != 0 {
+        fail_metadata(
+            errors,
+            node,
+            "!mem.cache_hint must have even number of operands (operand_no, hint_node pairs)",
+        );
+    }
+    let call_args = match &instruction.kind {
+        InstKind::Call { data, .. }
+        | InstKind::Invoke { data, .. }
+        | InstKind::CallBr { data, .. } => Some(data.as_ref()),
+        _ => None,
+    };
+    if let Some(data) = call_args {
+        let intrinsic = match data.callee.kind() {
+            OperandKind::Function(id) => module
+                .functions
+                .try_get(id)
+                .and_then(|function| Intrinsic::lookup(module.name(function.name))),
+            _ => None,
+        };
+        if intrinsic.is_none() {
+            fail_inst(
+                errors,
+                func_id,
+                inst_id,
+                "!mem.cache_hint is not supported on non-intrinsic calls",
+            );
+        }
+    }
+    let mut operands_of_instruction: Vec<crate::value::Operand> = Vec::new();
+    match call_args {
+        Some(data) => operands_of_instruction.extend(data.args.iter().copied()),
+        None => crate::module::for_each_operand(&instruction.kind, |operand| {
+            operands_of_instruction.push(*operand);
+        }),
+    }
+    let mut seen = FastHashSet::default();
+    let mut last: Option<u64> = None;
+    let mut index = 0;
+    while index + 1 < operands.len() {
+        let Some((bits, value)) = integer_constant(module, &operands[index]) else {
+            fail_metadata(
+                errors,
+                node,
+                "!mem.cache_hint must alternate between i32 operand numbers and metadata hint nodes",
+            );
+            index += 2;
+            continue;
+        };
+        let negative = bits > 0 && value >= 1u128 << (bits - 1);
+        if bits != 32 || negative {
+            fail_metadata(
+                errors,
+                node,
+                "!mem.cache_hint operand number must be non-negative",
+            );
+            index += 2;
+            continue;
+        }
+        let operand_no = value as u64;
+        if operand_no >= operands_of_instruction.len() as u64 {
+            fail_inst(
+                errors,
+                func_id,
+                inst_id,
+                "!mem.cache_hint operand number is out of range",
+            );
+            index += 2;
+            continue;
+        }
+        if !is_pointer_or_pointer_vector(module, operands_of_instruction[operand_no as usize].ty) {
+            fail_inst(
+                errors,
+                func_id,
+                inst_id,
+                "!mem.cache_hint operand number must refer to a pointer operand",
+            );
+        }
+        if !seen.insert(operand_no) {
+            fail_metadata(
+                errors,
+                node,
+                "!mem.cache_hint contains duplicate operand number",
+            );
+        } else if last.is_some_and(|last| operand_no <= last) {
+            fail_metadata(
+                errors,
+                node,
+                "!mem.cache_hint operand numbers must be in increasing order",
+            );
+        }
+        last = Some(operand_no);
+        let Some(hint) = is_node(module, &operands[index + 1]) else {
+            fail_metadata(
+                errors,
+                node,
+                "!mem.cache_hint must alternate between i32 operand numbers and metadata hint nodes",
+            );
+            index += 2;
+            continue;
+        };
+        let Some(pairs) = node_operands(module, hint) else {
+            index += 2;
+            continue;
+        };
+        if pairs.len() % 2 != 0 {
+            fail_metadata(
+                errors,
+                hint,
+                "!mem.cache_hint hint node must have even number of operands (key-value pairs)",
+            );
+        }
+        let mut keys = FastHashSet::default();
+        let mut pair = 0;
+        while pair + 1 < pairs.len() {
+            let Some(key) = metadata_string(module, &pairs[pair]) else {
+                fail_metadata(errors, hint, "!mem.cache_hint key must be a string");
+                pair += 2;
+                continue;
+            };
+            if !keys.insert(key) {
+                fail_metadata(
+                    errors,
+                    hint,
+                    "!mem.cache_hint hint node contains duplicate key",
+                );
+            }
+            let value = &pairs[pair + 1];
+            if metadata_string(module, value).is_none() && integer_constant(module, value).is_none()
+            {
+                fail_metadata(
+                    errors,
+                    hint,
+                    "!mem.cache_hint value must be a string or integer",
+                );
+            }
+            pair += 2;
+        }
+        index += 2;
+    }
+}
+
+fn is_pointer_or_pointer_vector(module: &Module, ty: TypeId) -> bool {
+    match module.types.get(ty) {
+        Type::Pointer(_) => true,
+        Type::Vector { elem, .. } => matches!(module.types.get(*elem), Type::Pointer(_)),
+        _ => false,
     }
 }
 
