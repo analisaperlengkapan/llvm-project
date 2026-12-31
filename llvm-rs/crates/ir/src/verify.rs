@@ -1193,6 +1193,9 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                 }
             }
         }
+        if !function.is_declaration {
+            crate::verify_dominance::verify_function(module, function_id, function, errors);
+        }
         // verifyNoAliasScopeDecl: a declaration's own checks end the whole
         // walk; errors in a list's scopes are reported and the walk goes on.
         for argument in scope_declarations {
