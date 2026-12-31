@@ -1185,8 +1185,172 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
             scope_lists.verify(module, id, true, errors);
         }
     }
-    for (_, global) in module.globals.iter() {
+    for (id, global) in module.globals.iter() {
         verify_attachments(module, global.metadata().iter().map(|a| a.node), errors);
+        verify_global_metadata(module, id, global, errors);
+    }
+}
+
+fn push_global_metadata_error(
+    errors: &mut Vec<VerifyError>,
+    id: GlobalId,
+    message: &str,
+    node: Option<MetadataId>,
+) {
+    let mut error = Error::verify(message);
+    match node {
+        Some(node) => push_dumps(&mut error, &[Dump::Global(id), Dump::Metadata(node)]),
+        None => push_dumps(&mut error, &[Dump::Global(id)]),
+    }
+    errors.push(error);
+}
+
+/// `Verifier::visitGlobalValue` for the metadata kinds of a global object.
+fn verify_global_metadata(
+    module: &Module,
+    id: GlobalId,
+    global: &crate::module::Global,
+    errors: &mut Vec<VerifyError>,
+) {
+    for attachment in global.metadata() {
+        let node = attachment.node;
+        let Some(operands) = crate::verify_metadata_checks::node_operands(module, node) else {
+            continue;
+        };
+        let kind = attachment.kind.as_str();
+        match kind {
+            "associated" => {
+                if operands.len() != 1 {
+                    push_global_metadata_error(
+                        errors,
+                        id,
+                        "associated metadata must have one operand",
+                        Some(node),
+                    );
+                    continue;
+                }
+                if matches!(operands[0], MetadataOperand::Null) {
+                    push_global_metadata_error(
+                        errors,
+                        id,
+                        "associated metadata must have a global value",
+                        Some(node),
+                    );
+                    continue;
+                }
+                let Some((ty, value)) = metadata_constant(module, &operands[0]) else {
+                    push_global_metadata_error(
+                        errors,
+                        id,
+                        "associated metadata must be ValueAsMetadata",
+                        Some(node),
+                    );
+                    continue;
+                };
+                if !matches!(module.types.get(ty), Type::Pointer(_)) {
+                    push_global_metadata_error(
+                        errors,
+                        id,
+                        "associated value must be pointer typed",
+                        Some(node),
+                    );
+                }
+                if matches!(module.constant(value).kind, ConstKind::Global(global) if global == id)
+                {
+                    push_global_metadata_error(
+                        errors,
+                        id,
+                        "global values should not associate to themselves",
+                        Some(node),
+                    );
+                }
+            }
+            "implicit.ref" => {
+                if global.init.is_none() {
+                    push_global_metadata_error(
+                        errors,
+                        id,
+                        "ref metadata must not be placed on a declaration",
+                        None,
+                    );
+                }
+                if operands.len() != 1 {
+                    push_global_metadata_error(
+                        errors,
+                        id,
+                        "ref metadata must have one operand",
+                        Some(node),
+                    );
+                    continue;
+                }
+                if matches!(operands[0], MetadataOperand::Null) {
+                    push_global_metadata_error(
+                        errors,
+                        id,
+                        "ref metadata must be ValueAsMetadata",
+                        Some(node),
+                    );
+                    continue;
+                }
+                let Some((ty, value)) = metadata_constant(module, &operands[0]) else {
+                    push_global_metadata_error(
+                        errors,
+                        id,
+                        "ref metadata must be ValueAsMetadata",
+                        Some(node),
+                    );
+                    continue;
+                };
+                if !matches!(module.types.get(ty), Type::Pointer(_)) {
+                    push_global_metadata_error(
+                        errors,
+                        id,
+                        "ref value must be pointer typed",
+                        Some(node),
+                    );
+                }
+                if matches!(module.constant(value).kind, ConstKind::Global(global) if global == id)
+                {
+                    push_global_metadata_error(
+                        errors,
+                        id,
+                        "values should not reference themselves",
+                        Some(node),
+                    );
+                }
+            }
+            "elf_section_properties" => {
+                if operands.len() != 2 {
+                    push_global_metadata_error(
+                        errors,
+                        id,
+                        "elf_section_properties metadata must have two operands",
+                        Some(node),
+                    );
+                    continue;
+                }
+                for (index, field) in ["type", "entsize"].into_iter().enumerate() {
+                    match metadata_constant(module, &operands[index]) {
+                        None => push_global_metadata_error(
+                            errors,
+                            id,
+                            &format!("{field} field must be ConstantAsMetadata"),
+                            Some(node),
+                        ),
+                        Some((ty, _)) if !matches!(module.types.get(ty), Type::Int(_)) => {
+                            push_global_metadata_error(
+                                errors,
+                                id,
+                                &format!("{field} field must be ConstantInt"),
+                                Some(node),
+                            );
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 

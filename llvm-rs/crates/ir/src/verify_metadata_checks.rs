@@ -122,7 +122,7 @@ fn fail(errors: &mut Vec<VerifyError>, message: &'static str) {
     errors.push(Error::verify(message));
 }
 
-fn node_operands(module: &Module, id: MetadataId) -> Option<&[MetadataOperand]> {
+pub(crate) fn node_operands(module: &Module, id: MetadataId) -> Option<&[MetadataOperand]> {
     match module.metadata(id) {
         Metadata::Node { operands, .. } => Some(operands),
         _ => None,

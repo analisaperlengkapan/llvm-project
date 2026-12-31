@@ -264,3 +264,24 @@ define i32 @f(ptr %p) {
         ]
     );
 }
+
+#[test]
+fn global_metadata_kinds_check_their_operands() {
+    let source = r#"
+@g1 = global i32 0, !associated !0
+@g2 = global i32 0, !implicit.ref !1
+@g3 = global i32 0, !elf_section_properties !2
+
+!0 = !{i32 1}
+!1 = !{ptr @g2}
+!2 = !{i32 0}
+"#;
+    assert_eq!(
+        messages(source),
+        [
+            "associated value must be pointer typed",
+            "values should not reference themselves",
+            "elf_section_properties metadata must have two operands",
+        ]
+    );
+}
