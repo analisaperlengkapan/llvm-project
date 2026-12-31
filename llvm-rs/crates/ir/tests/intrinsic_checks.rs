@@ -177,3 +177,32 @@ define void @f(ptr %arg) {
         ]
     );
 }
+
+#[test]
+fn gc_relocate_checks_its_index_and_result_type() {
+    let source = r#"
+declare void @foo()
+declare token @llvm.experimental.gc.statepoint.p0(i64, i32, ptr, i32, i32, ...)
+
+define ptr addrspace(1) @out_of_bounds(ptr addrspace(1) %a) gc "statepoint-example" {
+entry:
+  %token = call token (i64, i32, ptr, i32, i32, ...) @llvm.experimental.gc.statepoint.p0(i64 0, i32 0, ptr @foo, i32 0, i32 0, i32 0, i32 0) ["gc-live" (ptr addrspace(1) %a)]
+  %reloc = call ptr addrspace(1) @llvm.experimental.gc.relocate.p1(token %token, i32 1, i32 0)
+  ret ptr addrspace(1) %reloc
+}
+
+define void @wrong_type(ptr addrspace(1) %a) gc "statepoint-example" {
+entry:
+  %token = call token (i64, i32, ptr, i32, i32, ...) @llvm.experimental.gc.statepoint.p0(i64 0, i32 0, ptr @foo, i32 0, i32 0, i32 0, i32 0) ["gc-live" (ptr addrspace(1) %a)]
+  %reloc = call ptr @llvm.experimental.gc.relocate.p1(token %token, i32 0, i32 0)
+  ret void
+}
+"#;
+    assert_eq!(
+        messages(source),
+        [
+            "gc.relocate: statepoint base index out of bounds",
+            "gc.relocate: must return the type of the relocated value",
+        ]
+    );
+}

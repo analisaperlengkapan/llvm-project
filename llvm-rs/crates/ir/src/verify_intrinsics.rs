@@ -23,6 +23,7 @@ const CHECKED: &[&str] = &[
     "llvm.vector.shuffle",
     "llvm.vector.repeat",
     "llvm.experimental.memset.pattern",
+    "llvm.experimental.gc.relocate.",
     "llvm.gcroot",
     "llvm.gcwrite",
     "llvm.gcread",
@@ -64,6 +65,18 @@ pub(crate) fn verify_intrinsic_call(
     let name = module.name(function.name);
     // Most calls are of none of these: look the others up only.
     if !CHECKED.iter().any(|prefix| name.starts_with(prefix)) {
+        return;
+    }
+    if name.starts_with("llvm.experimental.gc.relocate.") {
+        check_gc_relocate(
+            &Call {
+                module,
+                caller,
+                inst_id,
+                data,
+            },
+            errors,
+        );
         return;
     }
     // C++ replaces this one by llvm.is.fpclass, which has an immediate mask.
@@ -160,6 +173,108 @@ fn integer(module: &Module, operand: Operand) -> Option<u128> {
 
 /// The test mask has only the ten FPClassTest bits. C++ reports it with no
 /// value after it.
+fn is_pointer_or_pointer_vector(module: &Module, ty: TypeId) -> bool {
+    match module.types.get(ty) {
+        Type::Pointer(_) => true,
+        Type::Vector { elem, .. } => matches!(module.types.get(*elem), Type::Pointer(_)),
+        _ => false,
+    }
+}
+
+/// `Verifier::visitIntrinsicCall` for `llvm.experimental.gc.relocate`.
+fn check_gc_relocate(call: &Call<'_>, errors: &mut Vec<VerifyError>) {
+    if !is_pointer_or_pointer_vector(call.module, call.data.ret_ty) {
+        errors.push(call.call_error("gc.relocate must return a pointer or a vector of pointers"));
+        return;
+    }
+    let function = call.module.functions.get(call.caller);
+    let token = call.data.args.first().copied();
+    let statepoint = match token.map(Operand::kind) {
+        Some(OperandKind::Local(id)) => {
+            let def = function.local(id).def();
+            match def.map(|def| &function.insts[def].kind) {
+                Some(InstKind::Call { data, .. }) => match data.callee.kind() {
+                    OperandKind::Function(id)
+                        if call
+                            .module
+                            .name(call.module.functions.get(id).name)
+                            .starts_with("llvm.experimental.gc.statepoint") =>
+                    {
+                        Some(data.as_ref())
+                    }
+                    _ => None,
+                },
+                // An invoke statepoint reaches its landingpad on an edge; the
+                // token and bounds are checked through that predecessor.
+                Some(InstKind::LandingPad { .. }) => return,
+                _ => None,
+            }
+        }
+        Some(OperandKind::Const(id)) => match call.module.constants.get(id).kind {
+            ConstKind::Undef => return,
+            _ => return,
+        },
+        _ => None,
+    };
+    let Some(statepoint) = statepoint else {
+        errors.push(call.call_error("gc relocate is incorrectly tied to the statepoint"));
+        return;
+    };
+    let Some(base) = call
+        .data
+        .args
+        .get(1)
+        .and_then(|arg| integer(call.module, *arg))
+    else {
+        errors.push(call.call_error("gc.relocate operand #2 must be integer offset"));
+        return;
+    };
+    let Some(derived) = call
+        .data
+        .args
+        .get(2)
+        .and_then(|arg| integer(call.module, *arg))
+    else {
+        errors.push(call.call_error("gc.relocate operand #3 must be integer offset"));
+        return;
+    };
+    let bundle = statepoint
+        .operand_bundles
+        .iter()
+        .find(|bundle| bundle.tag == "gc-live");
+    if let Some(bundle) = bundle {
+        if base >= bundle.inputs.len() as u128 {
+            errors.push(call.call_error("gc.relocate: statepoint base index out of bounds"));
+            return;
+        }
+        if derived >= bundle.inputs.len() as u128 {
+            errors.push(call.call_error("gc.relocate: statepoint derived index out of bounds"));
+            return;
+        }
+    }
+    let input = |index: u128| {
+        let index = usize::try_from(index).ok()?;
+        bundle
+            .and_then(|bundle| bundle.inputs.get(index).copied())
+            .or_else(|| statepoint.args.get(index).copied())
+    };
+    let Some(base_value) = input(base) else {
+        return;
+    };
+    let Some(derived_value) = input(derived) else {
+        return;
+    };
+    if !is_pointer_or_pointer_vector(call.module, base_value.ty)
+        || !is_pointer_or_pointer_vector(call.module, derived_value.ty)
+    {
+        errors.push(call.call_error("gc.relocate: relocated value must be a pointer"));
+        return;
+    }
+    if call.data.ret_ty != derived_value.ty {
+        errors.push(call.call_error("gc.relocate: must return the type of the relocated value"));
+    }
+}
+
 fn fpclass_mask_error(mask: u128) -> Option<VerifyError> {
     (mask & !0x3ff != 0).then(|| {
         without_dump(Error::verify(
