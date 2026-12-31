@@ -53,8 +53,8 @@ jobs:
         run: |
           # audit_tree.py compares oracle paths with `git merge-base HEAD main`.
           # Straight from llvm/llvm-project: this fork's main mirror may lag.
-          bash utils/rust-native/ci-fetch-base.sh https://github.com/llvm/llvm-project.git main refs/remotes/upstream/main
-          git branch -f main refs/remotes/upstream/main
+          base=$(bash utils/rust-native/ci-fetch-base.sh https://github.com/llvm/llvm-project.git main refs/remotes/upstream/main)
+          git branch -f main "$base"
           # rn_policy.py checks R8 against origin/rust-native.
           git fetch --quiet --no-tags origin +refs/heads/rust-native:refs/remotes/origin/rust-native
       - name: Fetch history for the upstream backlog
