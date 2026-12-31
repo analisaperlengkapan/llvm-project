@@ -480,3 +480,37 @@ define void @null_tag_is_valid(ptr %p) {
         ]
     );
 }
+
+#[test]
+fn tbaa_access_types_are_checked() {
+    let source = r#"
+define void @root_access(ptr %p) {
+  store i32 0, ptr %p, align 4, !tbaa !0
+  ret void
+}
+
+define void @cyclic_access(ptr %p) {
+  store i32 1, ptr %p, align 4, !tbaa !3
+  ret void
+}
+
+define void @acyclic_access(ptr %p) {
+  store i32 2, ptr %p, align 4, !tbaa !5
+  ret void
+}
+
+!0 = !{!1, !1, i64 0}
+!1 = !{!"Simple C/C++ TBAA"}
+!2 = distinct !{!2, i64 4, !"self"}
+!3 = !{!2, !2, i64 0, i64 4}
+!4 = !{!1, i64 4, !"int"}
+!5 = !{!4, !4, i64 0, i64 4}
+"#;
+    assert_eq!(
+        messages(source),
+        [
+            "Access type node must be a valid scalar type",
+            "Cycle detected in access type parent chain",
+        ]
+    );
+}

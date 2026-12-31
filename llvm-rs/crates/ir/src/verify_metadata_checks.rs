@@ -93,6 +93,7 @@ pub(crate) fn verify_instruction_metadata(
             "llvm.access.group" => access_group(module, node, errors),
             "callee_type" => callee_type(module, func_id, inst_id, instruction, node, errors),
             "annotation" => annotation(module, node, errors),
+            "tbaa" => tbaa(module, func_id, inst_id, instruction, node, errors),
             "tbaa.struct" => tbaa_struct(module, func_id, inst_id, node, errors),
             "memprof" => memprof(module, func_id, inst_id, instruction, node, errors),
             "callsite" => callsite(module, func_id, inst_id, instruction, node, errors),
@@ -1002,6 +1003,182 @@ fn callsite(
         );
     }
     call_stack(module, node, errors);
+}
+
+fn tbaa(
+    module: &Module,
+    func_id: FuncId,
+    inst_id: InstId,
+    instruction: &Instruction,
+    node: MetadataId,
+    errors: &mut Vec<VerifyError>,
+) {
+    let Some(operands) = node_operands(module, node) else {
+        return;
+    };
+    if operands.is_empty() {
+        fail_inst(
+            errors,
+            func_id,
+            inst_id,
+            "TBAA metadata cannot have 0 operands",
+        );
+        return;
+    }
+    if !matches!(
+        instruction.kind,
+        InstKind::Load { .. }
+            | InstKind::Store { .. }
+            | InstKind::Call { .. }
+            | InstKind::Invoke { .. }
+            | InstKind::CallBr { .. }
+            | InstKind::VaArg { .. }
+            | InstKind::AtomicRmw { .. }
+            | InstKind::CmpXchg { .. }
+    ) {
+        fail_inst(
+            errors,
+            func_id,
+            inst_id,
+            "This instruction shall not have a TBAA access tag!",
+        );
+    }
+    let base = is_node(module, &operands[0]);
+    if base.is_none() || operands.len() < 3 {
+        fail_inst(
+            errors,
+            func_id,
+            inst_id,
+            "Old-style TBAA is no longer allowed, use struct-path TBAA instead",
+        );
+        return;
+    }
+    let access = operands.get(1).and_then(|operand| is_node(module, operand));
+    let new_format = access.is_some_and(|access| new_format_tbaa(module, access));
+    let expected = if new_format {
+        "Access tag metadata must have either 4 or 5 operands"
+    } else {
+        "Struct tag metadata must have either 3 or 4 operands"
+    };
+    let count_ok = if new_format {
+        matches!(operands.len(), 4 | 5)
+    } else {
+        operands.len() < 5
+    };
+    if !count_ok {
+        fail_inst(errors, func_id, inst_id, expected);
+    }
+    if new_format
+        && operands
+            .get(3)
+            .is_some_and(|operand| integer_constant(module, operand).is_none())
+    {
+        fail_inst(
+            errors,
+            func_id,
+            inst_id,
+            "Access size field must be a constant",
+        );
+    }
+    let immutable = if new_format { 4 } else { 3 };
+    if operands.len() == immutable + 1 {
+        match integer_constant(module, &operands[immutable]) {
+            None => fail_inst(
+                errors,
+                func_id,
+                inst_id,
+                "Immutability tag on struct tag metadata must be a constant",
+            ),
+            Some((_, value)) if value > 1 => fail_inst(
+                errors,
+                func_id,
+                inst_id,
+                "Immutability part of the struct tag metadata must be either 0 or 1",
+            ),
+            Some(_) => {}
+        }
+    }
+    let (Some(_), Some(access)) = (base, access) else {
+        fail_inst(
+            errors,
+            func_id,
+            inst_id,
+            "Malformed struct tag metadata: base and access-type should be non-null and point to Metadata nodes",
+        );
+        return;
+    };
+    if new_format {
+        if !acyclic_tbaa_parents(module, access) {
+            fail_inst(
+                errors,
+                func_id,
+                inst_id,
+                "Cycle detected in access type parent chain",
+            );
+        }
+    } else if !valid_scalar_tbaa(module, access, &mut FastHashSet::default()) {
+        fail_inst(
+            errors,
+            func_id,
+            inst_id,
+            "Access type node must be a valid scalar type",
+        );
+    }
+    if integer_constant(module, &operands[2]).is_none() {
+        fail_inst(errors, func_id, inst_id, "Offset must be constant integer");
+    }
+}
+
+fn new_format_tbaa(module: &Module, node: MetadataId) -> bool {
+    node_operands(module, node)
+        .is_some_and(|operands| operands.len() >= 3 && is_node(module, &operands[0]).is_some())
+}
+
+fn acyclic_tbaa_parents(module: &Module, node: MetadataId) -> bool {
+    let mut visited = FastHashSet::default();
+    let mut current = Some(node);
+    while let Some(node) = current {
+        if !visited.insert(node) {
+            return false;
+        }
+        let Some(operands) = node_operands(module, node) else {
+            return true;
+        };
+        current = if new_format_tbaa(module, node) {
+            is_node(module, &operands[0])
+        } else if operands.len() < 2 {
+            None
+        } else {
+            is_node(module, &operands[1])
+        };
+    }
+    true
+}
+
+fn valid_scalar_tbaa(
+    module: &Module,
+    node: MetadataId,
+    visited: &mut FastHashSet<MetadataId>,
+) -> bool {
+    let Some(operands) = node_operands(module, node) else {
+        return false;
+    };
+    if !matches!(operands.len(), 2 | 3) || metadata_string(module, &operands[0]).is_none() {
+        return false;
+    }
+    if operands.len() == 3
+        && integer_constant(module, &operands[2]).is_none_or(|(_, value)| value != 0)
+    {
+        return false;
+    }
+    let Some(parent) = is_node(module, &operands[1]) else {
+        return false;
+    };
+    if !visited.insert(parent) {
+        return false;
+    }
+    node_operands(module, parent).is_some_and(|operands| operands.len() < 2)
+        || valid_scalar_tbaa(module, parent, visited)
 }
 
 fn tbaa_struct(
