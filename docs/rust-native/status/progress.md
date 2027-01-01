@@ -52,14 +52,14 @@ From `lit-ledger.json`, at upstream `5fcf0e1e3fd1`.
 
 ## Every IR file in llvm/test
 
-At upstream `5fcf0e1e3fd1`, 47,008 of 49,501 files (95.0%) give what C++ LLVM
+At upstream `5fcf0e1e3fd1`, 47,086 of 49,501 files (95.1%) give what C++ LLVM
 gives. C++ has no answer for 193 more. The files that differ are in `ir-sweep.txt`:
 
 | State | Files | They |
 | --- | ---: | --- |
-| text | 1,822 | print another text |
-| message | 156 | fail with another message |
-| accepts | 158 | fail only in C++ |
+| text | 1,808 | print another text |
+| message | 201 | fail with another message |
+| accepts | 49 | fail only in C++ |
 | rejects | 357 | fail only in llvm-rs |
 | crash | 0 | crash llvm-rs |
 
