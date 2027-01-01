@@ -535,7 +535,9 @@ fn check_gc_relocate(call: &Call<'_>, errors: &mut Vec<VerifyError>) {
         Some(OperandKind::Local(id)) => {
             let def = function.local(id).def();
             match def.map(|def| &function.insts[def].kind) {
-                Some(InstKind::Call { data, .. }) => match data.callee.kind() {
+                Some(InstKind::Call { data, .. })
+                | Some(InstKind::Invoke { data, .. })
+                | Some(InstKind::CallBr { data, .. }) => match data.callee.kind() {
                     OperandKind::Function(id)
                         if call
                             .module

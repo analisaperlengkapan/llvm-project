@@ -124,3 +124,25 @@ define void @f(ptr %slot, ptr %value) gc "test" {
 "#;
     assert!(verify_module(&parse(source)).is_ok());
 }
+
+#[test]
+fn gc_relocate_accepts_an_invoke_statepoint_token() {
+    let source = r#"
+declare void @func()
+declare ptr @fake_personality_function()
+
+define i1 @test(ptr addrspace(1) %p) gc "statepoint-example" personality ptr @fake_personality_function {
+entry:
+  %token = invoke token (i64, i32, ptr, i32, i32, ...) @llvm.experimental.gc.statepoint.p0(i64 0, i32 0, ptr elementtype(void ()) @func, i32 0, i32 0, i32 0, i32 0) ["gc-live"(ptr addrspace(1) %p)] to label %normal unwind label %unwind
+normal:
+  %pnew = call ptr addrspace(1) @llvm.experimental.gc.relocate.p1(token %token, i32 0, i32 0)
+  %cmp = icmp eq ptr addrspace(1) %pnew, null
+  ret i1 %cmp
+unwind:
+  %lpad = landingpad { ptr, i32 }
+          cleanup
+  resume { ptr, i32 } %lpad
+}
+"#;
+    assert!(verify_module(&parse(source)).is_ok());
+}

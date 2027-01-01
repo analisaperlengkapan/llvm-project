@@ -2986,6 +2986,33 @@ fn verify_musttail_call(
     if !returns_call {
         fail("musttail call result must be returned", errors);
     }
+    // tailcc and swifttailcc have their own rules: only the ABI attributes are
+    // checked, the callee may add parameters (swiftasync), and varargs are
+    // refused.
+    if matches!(data.calling_conv, 18 | 20) {
+        let cc = if data.calling_conv == 18 {
+            "tailcc"
+        } else {
+            "swifttailcc"
+        };
+        for index in 0..caller_params.len() {
+            fail_tail_cc_attributes(function.param_attrs(index), cc, "caller", errors);
+        }
+        for index in 0..callee_params.len() {
+            let attrs = data
+                .arg_attrs
+                .get(index)
+                .map(|attrs| attrs.as_slice())
+                .unwrap_or_default();
+            fail_tail_cc_attributes(attrs, cc, "callee", errors);
+        }
+        if *caller_varargs {
+            errors.push(Error::verify(format!(
+                "cannot guarantee {cc} tail call for varargs function"
+            )));
+        }
+        return;
+    }
     let intrinsic = match data.callee.kind() {
         OperandKind::Function(id) => module
             .functions
@@ -3029,8 +3056,27 @@ fn verify_musttail_call(
     }
 }
 
+/// `Verifier::verifyTailCCMustTailAttrs`: these ABI attributes have no place in
+/// a `tailcc` or `swifttailcc` musttail call.
+fn fail_tail_cc_attributes(
+    attrs: &[crate::inst::Attribute],
+    cc: &str,
+    role: &str,
+    errors: &mut Vec<VerifyError>,
+) {
+    const FORBIDDEN: [&str; 5] = ["inalloca", "inreg", "swifterror", "preallocated", "byref"];
+    let abi = abi_attributes(attrs);
+    for name in FORBIDDEN {
+        if abi.iter().any(|attr| attr.split('(').next() == Some(name)) {
+            errors.push(Error::verify(format!(
+                "{name} attribute not allowed in {cc} musttail {role}"
+            )));
+        }
+    }
+}
+
 fn abi_attributes(attrs: &[crate::inst::Attribute]) -> Vec<String> {
-    const NAMES: [&str; 11] = [
+    const NAMES: [&str; 9] = [
         "sret",
         "byval",
         "inalloca",
@@ -3040,25 +3086,26 @@ fn abi_attributes(attrs: &[crate::inst::Attribute]) -> Vec<String> {
         "swifterror",
         "preallocated",
         "byref",
-        "align",
-        "allocalign",
     ];
     let mut out = Vec::new();
+    let mut alignments = Vec::new();
     for attr in attrs {
-        if attr
-            .0
-            .split_whitespace()
-            .any(|word| word.split('(').next() == Some("align"))
-        {
-            out.push(attr.0.clone());
-            continue;
-        }
-        for word in attr.0.split_whitespace() {
+        let words: Vec<&str> = attr.0.split_whitespace().collect();
+        for (index, word) in words.iter().enumerate() {
             let name = word.split('(').next().unwrap_or(word);
             if NAMES.contains(&name) {
-                out.push(word.to_string());
+                out.push((*word).to_string());
+            } else if name == "align" {
+                alignments.push(words[index..].join(" "));
             }
         }
+    }
+    // `align` is ABI-affecting only together with `byval` or `byref`.
+    let by_address = out
+        .iter()
+        .any(|word| matches!(word.split('(').next(), Some("byval" | "byref")));
+    if by_address {
+        out.extend(alignments);
     }
     out.sort();
     out

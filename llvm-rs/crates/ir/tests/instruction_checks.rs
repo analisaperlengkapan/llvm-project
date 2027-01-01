@@ -150,3 +150,69 @@ define void @inline_asm() {
         ]
     );
 }
+
+#[test]
+fn swifttailcc_musttail_refuses_an_inreg_parameter() {
+    let source = r#"
+declare swifttailcc void @simple()
+
+define swifttailcc void @inreg(ptr inreg) {
+  musttail call swifttailcc void @simple()
+  ret void
+}
+"#;
+    assert_eq!(
+        messages(source),
+        ["inreg attribute not allowed in swifttailcc musttail caller"]
+    );
+}
+
+#[test]
+fn swifttailcc_musttail_accepts_other_prototypes() {
+    let source = r#"
+define swifttailcc void @valid_attrs(ptr sret(i64) %ret, ptr byval(i8) %byval, ptr swiftself %self, ptr swiftasync %ctx) {
+  musttail call swifttailcc void @valid_attrs(ptr sret(i64) %ret, ptr byval(i8) %byval, ptr swiftself %self, ptr swiftasync %ctx)
+  ret void
+}
+
+define swifttailcc void @mismatch_parms() {
+  musttail call swifttailcc void @valid_attrs(ptr sret(i64) undef, ptr byval(i8) undef, ptr swiftself undef, ptr swiftasync undef)
+  ret void
+}
+"#;
+    let module = parse_module(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+    assert!(verify_module(&module).is_ok());
+}
+
+#[test]
+fn tailcc_musttail_refuses_varargs() {
+    let source = r#"
+declare tailcc void @varargs(...)
+
+define tailcc void @call_varargs(...) {
+  musttail call tailcc void(...) @varargs(...)
+  ret void
+}
+"#;
+    assert!(
+        messages(source)
+            .iter()
+            .any(|message| message == "cannot guarantee tailcc tail call for varargs function"),
+        "{:?}",
+        messages(source)
+    );
+}
+
+#[test]
+fn musttail_ignores_an_alignment_without_byval() {
+    let source = r#"
+declare void @callee(ptr)
+
+define void @caller(ptr %0) {
+  musttail call void @callee(ptr noundef nonnull align 8 dereferenceable(28) undef)
+  ret void
+}
+"#;
+    let module = parse_module(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+    assert!(verify_module(&module).is_ok());
+}
