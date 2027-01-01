@@ -13,8 +13,25 @@ use crate::ty::{FloatKind, Type, TypeId};
 use crate::value::OperandKind;
 use crate::verify::{Dump, VerifyError, metadata_constant, metadata_string, push_dumps};
 
+/// Nodes that a shared attachment points at reach the per-instruction checks
+/// once: a wide node is walked once, not once per instruction that uses it.
+#[derive(Default)]
+pub(crate) struct MetadataCheckCache {
+    tbaa_struct_ok: FastHashSet<MetadataId>,
+}
+
+impl MetadataCheckCache {
+    fn tbaa_struct_ok(&self, node: MetadataId) -> bool {
+        self.tbaa_struct_ok.contains(&node)
+    }
+
+    fn record_tbaa_struct_ok(&mut self, node: MetadataId) {
+        self.tbaa_struct_ok.insert(node);
+    }
+}
+
 /// `Value::MaximumAlignment`.
-const MAXIMUM_ALIGNMENT: u128 = 1 << 29;
+const MAXIMUM_ALIGNMENT: u128 = 1 << 32;
 
 /// `fcAllFlags`.
 const FP_CLASS_ALL: u128 = 0x3ff;
@@ -26,6 +43,7 @@ pub(crate) fn verify_instruction_metadata(
     instruction: &Instruction,
     result_ty: Option<TypeId>,
     attachments: &[MetadataAttachment],
+    checked: &mut MetadataCheckCache,
     errors: &mut Vec<VerifyError>,
 ) {
     for attachment in attachments {
@@ -94,7 +112,7 @@ pub(crate) fn verify_instruction_metadata(
             "callee_type" => callee_type(module, func_id, inst_id, instruction, node, errors),
             "annotation" => annotation(module, node, errors),
             "tbaa" => tbaa(module, func_id, inst_id, instruction, node, errors),
-            "tbaa.struct" => tbaa_struct(module, func_id, inst_id, node, errors),
+            "tbaa.struct" => tbaa_struct(module, func_id, inst_id, node, checked, errors),
             "memprof" => memprof(module, func_id, inst_id, instruction, node, errors),
             "callsite" => callsite(module, func_id, inst_id, instruction, node, errors),
             "mem.cache_hint" => mem_cache_hint(module, func_id, inst_id, instruction, node, errors),
@@ -170,7 +188,7 @@ fn apint_max(bits: u32) -> u128 {
 }
 
 fn signed_gt(left: u128, right: u128, bits: u32) -> bool {
-    if bits >= 128 {
+    if bits == 0 || bits >= 128 {
         return (left as i128) > (right as i128);
     }
     let sign = 1u128 << (bits - 1);
@@ -1186,11 +1204,16 @@ fn tbaa_struct(
     func_id: FuncId,
     inst_id: InstId,
     node: MetadataId,
+    checked: &mut MetadataCheckCache,
     errors: &mut Vec<VerifyError>,
 ) {
+    if checked.tbaa_struct_ok(node) {
+        return;
+    }
     let Some(operands) = node_operands(module, node) else {
         return;
     };
+    let before = errors.len();
     if operands.len() % 3 != 0 {
         fail_inst(
             errors,
@@ -1238,6 +1261,9 @@ fn tbaa_struct(
             }
             previous = Some(offset);
         }
+    }
+    if errors.len() == before {
+        checked.record_tbaa_struct_ok(node);
     }
 }
 
@@ -1321,8 +1347,7 @@ fn mem_cache_hint(
             index += 2;
             continue;
         };
-        let negative = bits > 0 && value >= 1u128 << (bits - 1);
-        if bits != 32 || negative {
+        if bits != 32 || value >= 1u128 << 31 {
             fail_metadata(
                 errors,
                 node,

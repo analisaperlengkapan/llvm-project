@@ -145,8 +145,9 @@ pub(crate) fn verify_intrinsic_call(
         return;
     };
     let name = module.name(function.name);
-    // Most calls are of none of these: look the others up only.
-    if !CHECKED.iter().any(|prefix| name.starts_with(prefix)) {
+    // Most calls are of none of these: look the others up only, and the
+    // prefixes only for names that can start with one.
+    if !name.starts_with("llvm.") || !CHECKED.iter().any(|prefix| name.starts_with(prefix)) {
         return;
     }
     if name.starts_with("llvm.amdgcn.init.exec.from.input") {
