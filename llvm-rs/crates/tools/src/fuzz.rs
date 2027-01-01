@@ -129,6 +129,12 @@ pub fn roundtrip(data: &[u8]) {
         panic!("the module read back from bitcode does not verify: {errors:?}\n{text}");
     }
     let first_text = print_module(&first);
+    // llvm-as writes a module summary only when its index has an entry or a
+    // flag (`WriteOutputFile`); a summary that keeps only module hashes or
+    // block counts is dropped by C++ as well, so the next cycle differs.
+    if summary_is_left_out(&first) {
+        return;
+    }
     let bytes = match write_bitcode(&mut first) {
         // Reading bitcode gives every function an entry, with a summary or
         // not: an index without entries is written once, in C++ too.
@@ -146,6 +152,15 @@ pub fn roundtrip(data: &[u8]) {
 /// Parses `data` as textual IR; `None` if it does not parse.
 fn parse(data: &[u8]) -> Option<Module> {
     parse_module_bytes(data, false).ok()
+}
+
+/// Whether `llvm-as` would leave the summary out: an index is written only
+/// when it has an entry or a flag, and flag 4 is reserved.
+fn summary_is_left_out(module: &Module) -> bool {
+    module
+        .summary
+        .as_ref()
+        .is_some_and(|summary| summary.entries.is_empty() && summary.flags & !4 == 0)
 }
 
 /// Whether writing bitcode stopped at a function that the module's summary
