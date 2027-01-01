@@ -892,15 +892,15 @@ def records_on_one_instruction(n):
 
 @shape(4000)
 def tbaa_shared_wide_node(n):
-    # n instructions share one wide `!tbaa` node. The legacy-TBAA upgrade runs
-    # before invalid tags are stripped, so it must look the node up in its
-    # cache before cloning its operands.
-    operands = ", ".join("i64 0" for _ in range(n))
+    # n instructions share one wide `!tbaa.struct` node (n/3 field triples; a
+    # `!tbaa` tag itself takes at most five operands). The tag is looked up in
+    # the node cache before its fields are read, so sharing it must not clone
+    # it once per instruction.
+    triples = ", ".join("i64 0, i64 8, null" for _ in range(max(n // 3, 1)))
     s = "define void @f() {\n"
-    s += "".join("  store i32 0, ptr null, !tbaa !0\n" for _ in range(n))
+    s += "".join("  store i32 0, ptr null, !tbaa.struct !0\n" for _ in range(n))
     s += "  ret void\n}\n"
-    s += f'!0 = !{{!"x", !1, {operands}}}\n'
-    return s + '!1 = !{!"root"}\n'
+    return s + f"!0 = !{{{triples}}}\n"
 
 
 @shape(4000)
@@ -909,11 +909,11 @@ def debug_shared_wide_attachment(n):
     # valid debug info. Checking that attachment's graph for locations must
     # not walk the wide tuple once per instruction: only `!dbg` locations can
     # fail that check.
-    operands = ", ".join("i64 0" for _ in range(n))
+    triples = ", ".join("i64 0, i64 8, null" for _ in range(max(n // 3, 1)))
     s = "define void @f() !dbg !4 {\n"
-    s += "".join("  store i32 0, ptr null, !tbaa !10\n" for _ in range(n))
+    s += "".join("  store i32 0, ptr null, !tbaa.struct !10\n" for _ in range(n))
     s += "  ret void\n}\n" + DEBUG_HEAD
-    s += f'!10 = !{{!"x", !11, {operands}}}\n!11 = !{{!"root"}}\n'
+    s += f"!10 = !{{{triples}}}\n"
     return s
 
 

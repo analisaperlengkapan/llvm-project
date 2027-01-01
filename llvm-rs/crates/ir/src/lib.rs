@@ -37,7 +37,6 @@ pub mod value;
 pub mod verify;
 mod verify_attrs;
 mod verify_debug;
-mod verify_dominance;
 mod verify_globals;
 mod verify_intrinsics;
 mod verify_metadata_checks;

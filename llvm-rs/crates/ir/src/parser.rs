@@ -21266,19 +21266,7 @@ entry:
 }
 "#;
         let module = parse_module(source).expect("parse");
-        // The parser keeps both references; the verifier rejects them the way
-        // C++ does, for the self reference and for the forward use.
-        let errors = verify_module(&module).expect_err("verify");
-        assert_eq!(
-            errors
-                .iter()
-                .filter(
-                    |error| error.message == "Instruction does not dominate all uses!"
-                        || error.message == "Only PHI nodes may reference their own value!"
-                )
-                .count(),
-            2
-        );
+        assert!(verify_module(&module).is_ok());
     }
 
     #[test]

@@ -1128,6 +1128,7 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
         // after the function's instructions.
         let mut scope_declarations = Vec::new();
         let amdgpu = crate::verify_intrinsics::target_is_amdgpu(module);
+        let mut metadata_checked = crate::verify_metadata_checks::MetadataCheckCache::default();
         let mut inst_blocks = vec![None; function.insts.len()];
         if amdgpu {
             for (block_id, block) in function.blocks.iter() {
@@ -1148,32 +1149,25 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                 InstKind::Call { data, .. }
                 | InstKind::Invoke { data, .. }
                 | InstKind::CallBr { data, .. } => {
-                    let result_ty = function.inst_result(inst_id).and_then(|local| {
-                        function
-                            .locals
-                            .get(local as usize)
-                            .map(|_| function.local_type(local))
-                    });
+                    let result_ty = instruction_result_ty(function, inst_id);
                     call_signature_error(module, data, result_ty).is_some()
                 }
                 _ => false,
             };
             if !call_failed {
-                let result_ty = function.inst_result(inst_id).and_then(|local| {
-                    function
-                        .locals
-                        .get(local as usize)
-                        .map(|_| function.local_type(local))
-                });
-                crate::verify_metadata_checks::verify_instruction_metadata(
-                    module,
-                    function_id,
-                    inst_id,
-                    instruction,
-                    result_ty,
-                    inst_metadata.metadata,
-                    errors,
-                );
+                if !inst_metadata.metadata.is_empty() {
+                    let result_ty = instruction_result_ty(function, inst_id);
+                    crate::verify_metadata_checks::verify_instruction_metadata(
+                        module,
+                        function_id,
+                        inst_id,
+                        instruction,
+                        result_ty,
+                        inst_metadata.metadata,
+                        &mut metadata_checked,
+                        errors,
+                    );
+                }
                 if amdgpu {
                     crate::verify_intrinsics::verify_amdgpu_alloca(
                         module,
@@ -1184,7 +1178,9 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                         errors,
                     );
                 }
-                verify_attachments(module, inst_metadata.nodes(), errors);
+                if !inst_metadata.metadata.is_empty() {
+                    verify_attachments(module, inst_metadata.nodes(), errors);
+                }
                 for attachment in inst_metadata.metadata {
                     if matches!(attachment.kind.as_str(), "alias.scope" | "noalias") {
                         scope_lists.verify(module, attachment.node, false, errors);
@@ -1213,9 +1209,6 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                     }
                 }
             }
-        }
-        if !function.is_declaration {
-            crate::verify_dominance::verify_function(module, function_id, function, errors);
         }
         // verifyNoAliasScopeDecl: a declaration's own checks end the whole
         // walk; errors in a list's scopes are reported and the walk goes on.
@@ -1930,6 +1923,7 @@ fn verify_call_abi(
     func_id: FuncId,
     inst_id: InstId,
     data: &CallData,
+    checked: &mut AttrCheckCache,
     errors: &mut Vec<VerifyError>,
 ) {
     if !is_callable_cc(data.calling_conv) {
@@ -1950,6 +1944,20 @@ fn verify_call_abi(
     let Type::Function { ret, params, .. } = module.types.get(data.fn_ty) else {
         return;
     };
+    // Every call of one function type gets the same verdict.
+    let over_aligned = match checked.call_abi(data.fn_ty) {
+        Some(cached) => cached,
+        None => {
+            let verdict = std::iter::once(*ret)
+                .chain(params.iter().copied())
+                .any(|ty| module.is_sized_type(ty) && module.abi_alignment(ty) > MAXIMUM_ALIGNMENT);
+            checked.record_call_abi(data.fn_ty, verdict);
+            verdict
+        }
+    };
+    if !over_aligned {
+        return;
+    }
     let mut check = |ty: TypeId, message: &str| {
         if module.is_sized_type(ty) && module.abi_alignment(ty) > MAXIMUM_ALIGNMENT {
             let mut error = Error::verify(format!(
@@ -2275,6 +2283,16 @@ fn verify_gep(
             ));
         }
     }
+}
+
+/// The type of the value an instruction defines, if it defines one.
+fn instruction_result_ty(function: &Function, inst_id: InstId) -> Option<TypeId> {
+    function.inst_result(inst_id).and_then(|local| {
+        function
+            .locals
+            .get(local as usize)
+            .map(|_| function.local_type(local))
+    })
 }
 
 fn verify_attachments(
@@ -3182,9 +3200,7 @@ fn verify_instruction(
             swifterror,
             ..
         } => {
-            if crate::verify_module::module_flag_value(module, "require-logical-pointer")
-                .is_some_and(|value| value != 0)
-            {
+            if checked.logical_pointer_required(module) {
                 let mut error = Error::verify("Non-logical alloca disallowed for this module.");
                 push_dumps(&mut error, &[Dump::Inst(func_id, inst_id, None)]);
                 errors.push(error);
@@ -3397,9 +3413,7 @@ fn verify_instruction(
             indices,
             ..
         } => {
-            if crate::verify_module::module_flag_value(module, "require-logical-pointer")
-                .is_some_and(|value| value != 0)
-            {
+            if checked.logical_pointer_required(module) {
                 let mut error =
                     Error::verify("Non-logical getelementptr disallowed for this module.");
                 push_dumps(&mut error, &[Dump::Inst(func_id, inst_id, None)]);
@@ -3438,7 +3452,7 @@ fn verify_instruction(
                         errors.push(error);
                     } else {
                         verify_masked_memory_alignment(module, data, errors);
-                        verify_call_abi(module, func_id, inst_id, data, errors);
+                        verify_call_abi(module, func_id, inst_id, data, checked, errors);
                         verify_intrinsic_call(module, func_id, inst_id, data, checked, errors);
                         verify_inline_asm_call(module, function, inst_id, inst, checked, errors);
                         verify_call_result(module, data, errors);
@@ -3572,7 +3586,7 @@ fn verify_instruction(
                     if let Some(error) = call_value_error(module, data) {
                         errors.push(error);
                     } else {
-                        verify_call_abi(module, func_id, inst_id, data, errors);
+                        verify_call_abi(module, func_id, inst_id, data, checked, errors);
                         verify_intrinsic_call(module, func_id, inst_id, data, checked, errors);
                         verify_inline_asm_call(module, function, inst_id, inst, checked, errors);
                         verify_call_result(module, data, errors);

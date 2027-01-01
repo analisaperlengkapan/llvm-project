@@ -339,6 +339,15 @@ fn parse_unsigned(value: &str) -> Option<u32> {
     value.parse().ok()
 }
 
+/// `StringRef::getAsInteger(10, uint64_t)`: digits only, for an alignment
+/// that may exceed `u32` (`Value::MaximumAlignment` is `1 << 32`).
+fn parse_alignment(value: &str) -> Option<u64> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
 fn bool_ok(value: &str) -> bool {
     matches!(value, "" | "true" | "false")
 }
@@ -351,7 +360,9 @@ fn string_value_ok(name: &str, value: &str) -> bool {
             "all" | "non-leaf" | "none" | "reserved" | "non-leaf-no-reserve"
         ),
         "patchable-function-entry-section" => !value.is_empty(),
-        "align-loops" => parse_unsigned(value).is_some_and(|n| n.is_power_of_two() && n <= 1 << 29),
+        "align-loops" => {
+            parse_alignment(value).is_some_and(|n| n.is_power_of_two() && n <= 1 << 32)
+        }
         "sign-return-address" => matches!(value, "none" | "all" | "non-leaf"),
         "branch-target-enforcement" | "branch-protection-pauth-lr" | "guarded-control-stack" => {
             bool_ok(value)
@@ -696,9 +707,38 @@ pub(crate) struct AttrCheckCache {
     callee_params: FastHashMap<FuncId, Kinds>,
     /// `elementtype` type spellings, resolved by scanning the type table once.
     elementtype_types: FastHashMap<String, Option<TypeId>>,
+    /// Whether a function type has a return or parameter type that a call
+    /// cannot pass (`Verifier::verifyCallABI`).
+    call_abi: FastHashMap<TypeId, bool>,
+    /// `module_flag_value(module, "require-logical-pointer")`, looked up once.
+    logical_pointer_flag: Option<Option<u128>>,
 }
 
 impl AttrCheckCache {
+    /// The cached `verifyCallABI` verdict of one function type.
+    pub(crate) fn call_abi(&self, ty: TypeId) -> Option<bool> {
+        self.call_abi.get(&ty).copied()
+    }
+
+    pub(crate) fn record_call_abi(&mut self, ty: TypeId, over_aligned: bool) {
+        self.call_abi.insert(ty, over_aligned);
+    }
+
+    /// Whether the module requires logical pointers: every alloca and
+    /// `getelementptr` is then rejected.
+    pub(crate) fn logical_pointer_required(&mut self, module: &Module) -> bool {
+        let value = match self.logical_pointer_flag {
+            Some(value) => value,
+            None => {
+                let value =
+                    crate::verify_module::module_flag_value(module, "require-logical-pointer");
+                self.logical_pointer_flag = Some(value);
+                value
+            }
+        };
+        value.is_some_and(|value| value != 0)
+    }
+
     pub(crate) fn elementtype_type(&mut self, text: &str) -> Option<Option<TypeId>> {
         self.elementtype_types.get(text).copied()
     }
@@ -1507,9 +1547,9 @@ fn verify_fn_attrs<'a, P>(
         ));
     }
     if let Some(value) = list.string("align-loops") {
-        match value.parse::<u64>() {
-            Ok(n) if n.is_power_of_two() && n <= 1 << 29 => {}
-            Ok(n) if n.is_power_of_two() => report.fail(format!(
+        match parse_alignment(value) {
+            Some(n) if n.is_power_of_two() && n <= 1 << 32 => {}
+            Some(n) if n.is_power_of_two() => report.fail(format!(
                 "\"align-loops\" is larger than the implementation defined limit: {value}"
             )),
             _ => report.fail(format!("\"align-loops\" must be a power of two: {value}")),
