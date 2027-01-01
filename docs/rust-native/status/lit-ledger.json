@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 182,
-   "PASS": 1142,
+   "FAIL": 155,
+   "PASS": 1169,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 178,
-   "PASS": 962,
+   "FAIL": 151,
+   "PASS": 989,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -4979,15 +4979,15 @@
    "rust": true
   },
   "Verifier/module-flags-target-abi.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/module-flags-thread-model.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/module-flags-wchar-size.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/mrecord-mcount.ll": {
@@ -4995,7 +4995,7 @@
    "rust": true
   },
   "Verifier/musttail-invalid.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/musttail-valid.ll": {
@@ -5007,7 +5007,7 @@
    "rust": true
   },
   "Verifier/noalias-addrspace.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/noalias_scope_decl.ll": {
@@ -5015,7 +5015,7 @@
    "rust": true
   },
   "Verifier/nofpclass-metadata.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/nofpclass.ll": {
@@ -5027,7 +5027,7 @@
    "rust": false
   },
   "Verifier/nofree_metadata.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/non-integer-gep-index.ll": {
@@ -5039,7 +5039,7 @@
    "rust": false
   },
   "Verifier/nonnull-metadata.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/nonnull.ll": {
@@ -5047,7 +5047,7 @@
    "rust": true
   },
   "Verifier/noundef-metadata.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/noundef.ll": {
@@ -5079,7 +5079,7 @@
    "rust": true
   },
   "Verifier/param-align.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/param-attr-align.ll": {
@@ -5087,11 +5087,11 @@
    "rust": true
   },
   "Verifier/param-ret-align.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/partial_reduce_intrinsics.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/pisa-kernel-calling-conv.ll": {
@@ -5123,7 +5123,7 @@
    "rust": false
   },
   "Verifier/ptrmask.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/range-2.ll": {
@@ -5135,19 +5135,19 @@
    "rust": true
   },
   "Verifier/range-metadata.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/raw-sections-align.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/raw-sections-flags.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/raw-sections.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/recursive-type-3.ll": {
@@ -5159,15 +5159,15 @@
    "rust": true
   },
   "Verifier/ref.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/reloc-none.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/resume.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/rtsan-attrs.ll": {
@@ -5235,7 +5235,7 @@
    "rust": false
   },
   "Verifier/structured-alloca-bad.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/structured-gep-indices-bad.ll": {
@@ -5291,15 +5291,15 @@
    "rust": false
   },
   "Verifier/tbaa-cyclic-access-type.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/tbaa-cyclic.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/tbaa-struct.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/tbaa.ll": {
@@ -5311,11 +5311,11 @@
    "rust": false
   },
   "Verifier/threadlocal.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/token1.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/token2.ll": {
@@ -5343,7 +5343,7 @@
    "rust": true
   },
   "Verifier/tokenlike1.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/tokenlike5.ll": {
