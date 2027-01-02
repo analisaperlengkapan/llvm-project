@@ -347,7 +347,7 @@ fn verify_function_absolute_symbol(
 /// a declaration must have in them. It ends at the first error, unless that
 /// is one of `verifyUnknownProfileMetadata`.
 fn verify_function_metadata(module: &Module, function: &Function, errors: &mut Vec<VerifyError>) {
-    for attachment in by_kind(function.metadata()) {
+    for attachment in by_kind(function.metadata()).iter() {
         let Some((count, operands)) = metadata_operand_prefix(module, attachment.node) else {
             continue;
         };
@@ -499,7 +499,8 @@ pub(crate) fn metadata_constant(
 /// The attachments that a function may not have, or only one of. `!dbg` is
 /// checked with the debug info.
 fn function_attachment_error(id: FuncId, function: &Function) -> Option<VerifyError> {
-    let mut attachments = by_kind(function.metadata());
+    let attachments = by_kind(function.metadata());
+    let mut attachments = attachments.iter();
     if function.is_declaration {
         return attachments
             .any(|attachment| attachment.kind == "prof")
