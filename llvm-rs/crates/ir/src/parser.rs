@@ -168,7 +168,7 @@ pub fn parse_prefix(
     parser.record_uses = source.contains("uselistorder");
     parser.intern_exprs = parser.record_uses;
     parser.reserve_for(split);
-    parser.ensure(2);
+    parser.fill_window();
     parser.parse_top_level()?;
     if let Some(error) = parser.lex_error {
         return Err(error);
@@ -246,7 +246,7 @@ pub fn parse_metadata_block(source: &str) -> core::result::Result<MetadataBlock<
     parser.record_uses = false;
     parser.metadata_only = true;
     parser.redirected_numbers = Some(Vec::new());
-    parser.ensure(2);
+    parser.fill_window();
     parser.parse_top_level()?;
     Ok(MetadataBlock {
         redirected_numbers: parser.redirected_numbers.take().unwrap_or_default(),
@@ -282,7 +282,7 @@ fn parse_module_with_options<'a>(
     parser.intern_exprs = parser.record_uses;
     parser.release = Some(Box::new(release));
     parser.reserve_for(estimate_metadata_start(source));
-    parser.ensure(2);
+    parser.fill_window();
     parser.parse_top_level()?;
     if let Some(error) = parser.lex_error {
         return Err(error);
@@ -1620,6 +1620,19 @@ struct Token<'a> {
     negative: bool,
 }
 
+impl Token<'_> {
+    /// The end of the input, at this place.
+    fn end(span: Span) -> Self {
+        Token {
+            kind: TokenKind::Eof,
+            span,
+            quoted: false,
+            numeric: false,
+            negative: false,
+        }
+    }
+}
+
 struct Lexer<'a> {
     /// The source, for the words in it. If that is not UTF-8, each byte that
     /// is not ASCII is another one here: `bytes` has what a string holds.
@@ -1650,7 +1663,7 @@ impl<'a> Lexer<'a> {
         Ok(tokens)
     }
 
-    // A hint for `Parser::ensure`, which is inlined in every hot caller.
+    // A hint for `Parser::read_token`, which is inlined in every hot caller.
     #[inline]
     fn next_token(&mut self) -> Result<Option<Token<'a>>> {
         while self.pos < self.bytes.len() {
@@ -1817,13 +1830,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn eof_token(&self) -> Token<'a> {
-        Token {
-            kind: TokenKind::Eof,
-            span: Span::point(self.bytes.len()),
-            quoted: false,
-            numeric: false,
-            negative: false,
-        }
+        Token::end(Span::point(self.bytes.len()))
     }
 
     #[inline(always)]
@@ -7948,74 +7955,39 @@ fn slot_index(name: &str) -> Option<usize> {
 ///
 /// The parser only ever needs the current token and one token after it, so a
 /// fixed window avoids the per-token `VecDeque` bookkeeping on the hot path.
+/// Both are always there: after the last token comes the end of the input
+/// again and again.
 struct TokenWindow<'a> {
-    slots: [Option<Token<'a>>; 2],
-    head: usize,
-    len: usize,
+    slots: [Token<'a>; 2],
+    /// Whether the first token is in the second slot.
+    swapped: bool,
 }
 
 impl<'a> TokenWindow<'a> {
     fn new() -> Self {
         Self {
-            slots: [None, None],
-            head: 0,
-            len: 0,
+            slots: [Token::end(Span::point(0)), Token::end(Span::point(0))],
+            swapped: false,
         }
     }
 
     #[inline(always)]
-    fn len(&self) -> usize {
-        self.len
+    fn first(&self) -> &Token<'a> {
+        &self.slots[usize::from(self.swapped)]
     }
 
     #[inline(always)]
-    fn clear(&mut self) {
-        self.slots[0] = None;
-        self.slots[1] = None;
-        self.head = 0;
-        self.len = 0;
+    fn second(&self) -> &Token<'a> {
+        &self.slots[usize::from(!self.swapped)]
     }
 
-    #[inline(always)]
-    fn push(&mut self, token: Token<'a>) {
-        debug_assert!(self.len < 2);
-        let index = (self.head + self.len) & 1;
-        self.slots[index] = Some(token);
-        self.len += 1;
-    }
-
-    #[inline(always)]
-    fn front(&self) -> &Token<'a> {
-        self.slots[self.head]
-            .as_ref()
-            .expect("parser always keeps a token")
-    }
-
-    #[inline(always)]
-    fn get(&self, offset: usize) -> &Token<'a> {
-        let offset = offset.min(self.len.saturating_sub(1));
-        self.slots[(self.head + offset) & 1]
-            .as_ref()
-            .expect("parser always keeps a token")
-    }
-
-    #[inline(always)]
-    fn pop_front(&mut self) -> Token<'a> {
-        let token = self.slots[self.head]
-            .take()
-            .expect("parser always keeps a token");
-        self.head = (self.head + 1) & 1;
-        self.len -= 1;
-        token
-    }
-
-    /// Takes the first of two tokens, whose place `next` gets as the second.
+    /// Takes the first token. The second one gets its place, and `next` that of
+    /// the second.
     #[inline(always)]
     fn advance(&mut self, next: Token<'a>) -> Token<'a> {
-        debug_assert_eq!(self.len, 2);
-        let slot = &mut self.slots[self.head];
-        self.head = (self.head + 1) & 1;
-        slot.replace(next).expect("parser always keeps a token")
+        let first = core::mem::replace(&mut self.slots[usize::from(self.swapped)], next);
+        self.swapped = !self.swapped;
+        first
     }
 }
 
@@ -8879,20 +8851,21 @@ impl<'a> Parser<'a> {
         }
     }
 
-    // Keep the lexer call in the caller's frame; a second call per token
-    // costs more than the inlined copy.
-    #[inline(always)]
-    fn ensure(&mut self, lookahead: usize) {
-        while self.tokens.len() < lookahead && !self.finished {
-            let token = self.read_token();
-            self.tokens.push(token);
-        }
+    /// Reads the first two tokens from where the lexer is.
+    fn fill_window(&mut self) {
+        self.advance();
+        self.advance();
     }
 
     /// The next token of the input. The last one is the end of the file, or
-    /// stands for an error of the lexer.
+    /// stands for an error of the lexer, and comes again from then on.
+    // Keep the lexer call in the caller's frame; a second call per token
+    // costs more than the inlined copy.
     #[inline(always)]
     fn read_token(&mut self) -> Token<'a> {
+        if self.finished {
+            return Token::end(self.tokens.second().span);
+        }
         match self.lexer.next_token() {
             Ok(Some(token)) => token,
             Ok(None) => self.last_token(None),
@@ -9613,11 +9586,10 @@ impl<'a> Parser<'a> {
     fn reset_to_line_end(&mut self, line_end: usize) {
         // The cached line parsed successfully once; rewind the lexer and drop
         // lookahead tokens from the skipped body.
-        self.tokens.clear();
         self.lexer.pos = line_end;
         self.finished = false;
         self.lex_error = None;
-        self.ensure(2);
+        self.fill_window();
     }
 
     fn redirect_metadata_line_run(
@@ -10151,8 +10123,8 @@ impl<'a> Parser<'a> {
     fn parse_debug_field_label(&mut self) -> Result<(Cow<'a, str>, Span)> {
         let span = self.peek().span;
         let is_label = matches!(self.peek_kind(), TokenKind::Ident(_))
-            && matches!(self.peek_kind_at(1), TokenKind::Punct(':'))
-            && self.tokens.get(1).span.start == span.end;
+            && matches!(self.peek_second(), TokenKind::Punct(':'))
+            && self.tokens.second().span.start == span.end;
         if !is_label {
             return Err(self.error("expected field label here"));
         }
@@ -10243,7 +10215,7 @@ impl<'a> Parser<'a> {
                                 || debug::parse_emission_kind(text).is_some()
                                 || debug::parse_name_table_kind(text).is_some()
                                 || debug::parse_fixed_point_kind(text).is_some()
-                                || matches!(self.peek_kind_at(1), TokenKind::Punct(':')) =>
+                                || matches!(self.peek_second(), TokenKind::Punct(':')) =>
                         {
                             text.to_string()
                         }
@@ -11173,8 +11145,8 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Meta(_) => ("expected metadata type", span),
             TokenKind::MetaStr(_) => ("expected integer", after_bang),
-            TokenKind::Punct('!') => match self.peek_kind_at(1) {
-                TokenKind::Str(_) => ("expected integer", self.tokens.get(1).span),
+            TokenKind::Punct('!') => match self.peek_second() {
+                TokenKind::Str(_) => ("expected integer", self.tokens.second().span),
                 _ => return self.parse_metadata(None),
             },
             _ => ("expected '!' here", span),
@@ -11212,7 +11184,7 @@ impl<'a> Parser<'a> {
         mut function: Option<&mut Function>,
     ) -> Result<OperandStart<'a>> {
         // C++ reads `!` apart from its string: `! "a"` is one, too.
-        let is_apart = self.at_punct('!') && matches!(self.peek_kind_at(1), TokenKind::Str(_));
+        let is_apart = self.at_punct('!') && matches!(self.peek_second(), TokenKind::Str(_));
         if is_apart || matches!(self.peek_kind(), TokenKind::MetaStr(_)) {
             if is_apart {
                 self.advance();
@@ -11285,7 +11257,7 @@ impl<'a> Parser<'a> {
                     }
                     if &*name == "DIExpression"
                         && self.at_punct('(')
-                        && matches!(self.peek_kind_at(1), TokenKind::Punct(')'))
+                        && matches!(self.peek_second(), TokenKind::Punct(')'))
                     {
                         self.advance();
                         self.advance();
@@ -12063,7 +12035,7 @@ impl<'a> Parser<'a> {
         }
         let is_bracket = self.at_punct('<') || self.at_punct('{');
         let is_struct = self.at_punct('{')
-            || self.at_punct('<') && matches!(self.peek_kind_at(1), TokenKind::Punct('{'));
+            || self.at_punct('<') && matches!(self.peek_second(), TokenKind::Punct('{'));
         if !is_struct && entry.is_some() {
             return Err(Error::parse_at(
                 "forward references to non-struct type",
@@ -13055,7 +13027,7 @@ impl<'a> Parser<'a> {
                 }
                 // What ends a declaration is for the top-level loop.
                 _ if function.is_declaration => return Ok(builtin),
-                TokenKind::Punct(',') if matches!(self.peek_kind_at(1), TokenKind::Meta(_)) => {
+                TokenKind::Punct(',') if matches!(self.peek_second(), TokenKind::Meta(_)) => {
                     self.advance();
                     let attachment = self.parse_metadata_attachment()?;
                     // Copying the list for each attachment was quadratic:
@@ -13888,7 +13860,7 @@ impl<'a> Parser<'a> {
                 }
             };
             let result_name = if let TokenKind::Local(name) = self.peek_kind() {
-                if matches!(self.peek_kind_at(1), TokenKind::Punct('=')) {
+                if matches!(self.peek_second(), TokenKind::Punct('=')) {
                     let name = name.clone();
                     let numeric = self.peek().numeric;
                     self.advance();
@@ -13904,7 +13876,7 @@ impl<'a> Parser<'a> {
             };
             // LLParser's CallLoc: the token after the instruction keyword
             // (`call`, or the `call` of `tail call`).
-            let call_loc = self.tokens.get(1).span;
+            let call_loc = self.tokens.second().span;
             let (kind, result_ty) = self.parse_instruction(function)?;
             self.resolve_own_block_addresses(function)?;
             let mut parsed = Vec::new();
@@ -14167,8 +14139,8 @@ impl<'a> Parser<'a> {
     fn is_label_start(&self) -> bool {
         match self.peek_kind() {
             TokenKind::Ident(_) | TokenKind::Int(_) | TokenKind::Str(_) | TokenKind::Comdat(_) => {
-                matches!(self.peek_kind_at(1), TokenKind::Punct(':'))
-                    && self.tokens.get(1).span.start == self.peek().span.end
+                matches!(self.peek_second(), TokenKind::Punct(':'))
+                    && self.tokens.second().span.start == self.peek().span.end
             }
             _ => false,
         }
@@ -17946,8 +17918,8 @@ impl<'a> Parser<'a> {
         }
         // `!name` is one token to LLLexer, and `!0` is a `!`.
         if self.at_punct(',')
-            && matches!(self.peek_kind_at(1), TokenKind::Meta(_))
-            && self.tokens.get(1).numeric
+            && matches!(self.peek_second(), TokenKind::Meta(_))
+            && self.tokens.second().numeric
         {
             self.advance();
             return Err(self.error("expected integer"));
@@ -18688,7 +18660,7 @@ impl<'a> Parser<'a> {
 
     #[inline(always)]
     fn peek(&self) -> &Token<'a> {
-        self.tokens.front()
+        self.tokens.first()
     }
 
     #[inline(always)]
@@ -18697,40 +18669,19 @@ impl<'a> Parser<'a> {
     }
 
     #[inline(always)]
-    fn peek_kind_at(&self, offset: usize) -> &TokenKind<'a> {
-        &self.tokens.get(offset).kind
+    fn peek_second(&self) -> &TokenKind<'a> {
+        &self.tokens.second().kind
     }
 
     #[inline(always)]
     fn advance(&mut self) {
-        if self.tokens.len() < 2 {
-            self.fill_window();
-        } else if self.finished {
-            self.tokens.pop_front();
-        } else {
-            let token = self.read_token();
-            self.tokens.advance(token);
-        }
-    }
-
-    /// Fills the window when it does not hold two tokens: the input has
-    /// ended, or its first tokens are being read.
-    #[cold]
-    #[inline(never)]
-    fn fill_window(&mut self) {
-        self.ensure(2);
+        self.take();
     }
 
     #[inline(always)]
     fn take(&mut self) -> Token<'a> {
-        if self.tokens.len() < 2 {
-            self.peek().clone()
-        } else if self.finished {
-            self.tokens.pop_front()
-        } else {
-            let token = self.read_token();
-            self.tokens.advance(token)
-        }
+        let next = self.read_token();
+        self.tokens.advance(next)
     }
 
     #[inline(always)]
@@ -18755,7 +18706,7 @@ impl<'a> Parser<'a> {
     #[inline(always)]
     fn eat_punct(&mut self, ch: char) -> bool {
         if self.at_punct(ch) {
-            if ch == ',' && matches!(self.peek_kind_at(1), TokenKind::Meta(_)) {
+            if ch == ',' && matches!(self.peek_second(), TokenKind::Meta(_)) {
                 return false;
             }
             self.advance();
