@@ -104,7 +104,6 @@ enum BitOutput {
 #[derive(Debug)]
 pub struct BitWriter {
     output: BitOutput,
-    len: usize,
     error: Option<io::Error>,
     cur: u32,
     bit: u32,
@@ -122,7 +121,6 @@ impl BitWriter {
     pub fn new() -> Self {
         Self {
             output: BitOutput::Memory(MAGIC.to_le_bytes().to_vec()),
-            len: 4,
             error: None,
             cur: 0,
             bit: 0,
@@ -145,7 +143,6 @@ impl BitWriter {
                 buffer: Vec::with_capacity(FILE_FLUSH_BYTES),
                 flushed: 0,
             },
-            len: 0,
             error: None,
             cur: 0,
             bit: 0,
@@ -169,7 +166,6 @@ impl BitWriter {
 
     #[inline]
     fn push_bytes(&mut self, bytes: &[u8]) {
-        self.len += bytes.len();
         let result = match &mut self.output {
             BitOutput::Memory(buffer) => {
                 buffer.extend_from_slice(bytes);
@@ -195,6 +191,21 @@ impl BitWriter {
         }
     }
 
+    /// The number of whole words that were written. Only blocks ask for it, so
+    /// that no word has to be counted.
+    fn words(&self) -> usize {
+        let bytes = match &self.output {
+            BitOutput::Memory(buffer) => buffer.len(),
+            BitOutput::File {
+                buffer, flushed, ..
+            } => usize::try_from(*flushed)
+                .unwrap_or(usize::MAX)
+                .saturating_add(buffer.len()),
+        };
+        bytes / 4
+    }
+
+    /// requires: word < self.words()
     fn patch_word(&mut self, word: usize, value: u32) {
         let offset = word * 4;
         let bytes = value.to_le_bytes();
@@ -341,7 +352,7 @@ impl BitWriter {
         self.write_vbr(block_id as u64, BLOCK_ID_WIDTH);
         self.write_vbr(code_len as u64, CODE_LEN_WIDTH);
         self.align32();
-        let size_word = self.len / 4;
+        let size_word = self.words();
         self.push_word(0);
         let prev_code_len = self.code_len;
         let prev_abbrevs = core::mem::take(&mut self.abbrevs);
@@ -357,7 +368,7 @@ impl BitWriter {
         self.write_code(END_BLOCK);
         self.align32();
         let frame = self.blocks.pop().expect("unbalanced bitstream blocks");
-        let size = (self.len / 4 - frame.size_word - 1) as u32;
+        let size = (self.words() - frame.size_word - 1) as u32;
         self.patch_word(frame.size_word, size);
         self.code_len = frame.prev_code_len;
         self.abbrevs = frame.prev_abbrevs;
@@ -638,7 +649,7 @@ impl BitWriter {
 fn flush_file(file: &mut File, buffer: &mut Vec<u8>, flushed: &mut u64) -> io::Result<()> {
     if !buffer.is_empty() {
         file.write_all(buffer)?;
-        *flushed += buffer.len() as u64;
+        *flushed = flushed.saturating_add(buffer.len() as u64);
         buffer.clear();
     }
     Ok(())
