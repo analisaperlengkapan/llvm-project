@@ -2,7 +2,7 @@
 
 use core::fmt;
 use core::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::{ClearForReuse, FastHashMap};
 
@@ -316,7 +316,9 @@ impl Interner {
     ///
     /// The allocation is created on the first lookup and reused afterwards.
     pub fn resolve_shared(&self, symbol: Symbol) -> Arc<str> {
-        let mut shared = self.shared.lock().expect("interner shared lock");
+        // A foreign symbol panics below before anything is added, so the table
+        // is whole even where the lock is poisoned.
+        let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(existing) = shared.get(&symbol) {
             return Arc::clone(existing);
         }
@@ -342,7 +344,7 @@ impl Interner {
         self.buckets.clear();
         self.shared
             .get_mut()
-            .expect("interner shared lock")
+            .unwrap_or_else(PoisonError::into_inner)
             .clear_for_reuse();
         self.short_cache = [None; SHORT_CACHE_LEN];
         self.slot_symbols.clear();
@@ -438,6 +440,21 @@ mod tests {
         assert_eq!(interner.len(), 2);
         assert_eq!(interner.resolve(a), "add");
         assert_eq!(interner.resolve(b), "sub");
+    }
+
+    #[test]
+    fn a_foreign_symbol_does_not_spoil_the_shared_names() {
+        let mut interner = Interner::new();
+        let symbol = interner.intern("add");
+        let shared = interner.resolve_shared(symbol);
+        std::thread::scope(|scope| {
+            let foreign = scope.spawn(|| interner.resolve_shared(Symbol::from_raw(7)));
+            assert!(foreign.join().is_err());
+        });
+        assert!(interner.shared.is_poisoned());
+        assert!(Arc::ptr_eq(&shared, &interner.resolve_shared(symbol)));
+        interner.clear();
+        assert!(interner.is_empty());
     }
 
     #[test]
