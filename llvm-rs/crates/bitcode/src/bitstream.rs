@@ -650,6 +650,10 @@ impl Default for BitWriter {
     }
 }
 
+/// So many bytes have a number of bits that a position in them, and one that a
+/// block of any size ends at, is a `usize`.
+const MAX_BYTES: usize = usize::MAX / 16;
+
 /// Bit-level reader over a raw bitcode stream.
 #[derive(Debug)]
 pub struct BitReader<'a> {
@@ -662,6 +666,9 @@ impl<'a> BitReader<'a> {
     pub fn new(bytes: &'a [u8]) -> Result<Self> {
         if bytes.len() < 4 || &bytes[..4] != b"BC\xc0\xde" {
             return Err(Error::bitcode("missing bitcode magic"));
+        }
+        if bytes.len() > MAX_BYTES {
+            return Err(Error::bitcode("bitcode file is too large"));
         }
         Ok(Self {
             bytes,
@@ -1432,7 +1439,9 @@ fn read_unabbreviated(reader: &mut BitReader<'_>) -> Result<Record> {
         ));
     }
     let operands = if count > INLINE_OPERANDS {
-        let mut heap = Vec::with_capacity(count);
+        // A count that the input has no room for, as an operand takes six bits at
+        // least, does not get the memory it asks for.
+        let mut heap = Vec::with_capacity(count.min(reader.remaining_bits() / 8));
         for _ in 0..count {
             heap.push(reader.read_vbr(6)?);
         }
@@ -1461,7 +1470,7 @@ fn read_abbrev(reader: &mut BitReader<'_>) -> Result<Abbrev> {
             "abbreviation field count exceeds the input size",
         ));
     }
-    let mut flat = Vec::with_capacity(count);
+    let mut flat = Vec::with_capacity(count.min(reader.remaining_bits() / 8));
     for _ in 0..count {
         let literal = reader.read_bits(1)? != 0;
         if literal {
