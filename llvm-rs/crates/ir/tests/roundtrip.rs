@@ -10853,3 +10853,35 @@ fn equal_nodes_above_merged_nodes_are_one() {
         assert!(printed.contains(roots), "{source}{printed}");
     }
 }
+
+/// Attachments are printed by kind, those of the fixed kinds first, and the
+/// nodes have the numbers of the order in which they are printed.
+#[test]
+fn nodes_are_numbered_as_the_attachments_are_printed() {
+    let printed = roundtrip(
+        r#"
+@g = global i32 0, !mine !0, !type !1
+define void @f(ptr %p) !other !2 !prof !3 {
+  %v = load i32, ptr %p, !mine !4, !range !5, !nonsense !6, !noundef !7
+  ret void
+}
+!0 = !{!"mine of g"}
+!1 = !{i64 0, !"type of g"}
+!2 = !{!"other of f"}
+!3 = !{!"function_entry_count", i64 1}
+!4 = !{!"mine of v"}
+!5 = !{i32 0, i32 2}
+!6 = !{!"nonsense of v"}
+!7 = !{}
+"#,
+    );
+    for line in [
+        "@g = global i32 0, !type !0, !mine !1",
+        "define void @f(ptr %p) !prof !2 !other !3 {",
+        "%v = load i32, ptr %p, align 4, !range !4, !noundef !5, !mine !6, !nonsense !7",
+        "!0 = !{i64 0, !\"type of g\"}",
+        "!4 = !{i32 0, i32 2}",
+    ] {
+        assert!(printed.contains(line), "no `{line}` in\n{printed}");
+    }
+}

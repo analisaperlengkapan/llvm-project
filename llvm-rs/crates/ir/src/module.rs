@@ -25,6 +25,7 @@ use crate::ty::{
 };
 use crate::unique_nodes::merge_equal_nodes;
 use crate::value::{Operand, OperandKind};
+use crate::verify_debug::by_kind;
 
 /// Handle to a global variable.
 pub type GlobalId = Idx<Global>;
@@ -2678,7 +2679,7 @@ impl Module {
             .into_iter()
             .chain(self.ordered_ifuncs())
         {
-            for attachment in self.globals[id].metadata() {
+            for attachment in by_kind(self.globals[id].metadata()).iter() {
                 live_stack.push(attachment.node);
                 if self.is_printable_metadata(attachment.node) {
                     global_roots.push(attachment.node);
@@ -2714,7 +2715,7 @@ impl Module {
         let mut refs = Vec::new();
         for id in self.ordered_functions() {
             let function = &self.functions[id];
-            for attachment in function.metadata() {
+            for attachment in by_kind(function.metadata()).iter() {
                 live_stack.push(attachment.node);
                 if self.is_printable_metadata(attachment.node) {
                     function_roots.push(attachment.node);
@@ -2776,8 +2777,10 @@ impl Module {
                         }
                     }
                 }
-                // `!dbg` first, as the printer orders attachments.
-                for node in inst_metadata.nodes() {
+                // `!dbg` first and then by kind, as the printer orders attachments.
+                let others = by_kind(inst_metadata.metadata);
+                let others = others.iter().map(|attachment| attachment.node);
+                for node in inst_metadata.debug_loc.into_iter().chain(others) {
                     live_stack.push(node);
                     if self.is_printable_metadata(node) {
                         function_roots.push(node);
