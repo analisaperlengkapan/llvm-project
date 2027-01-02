@@ -95,6 +95,7 @@ pub use verify::{
     verify_module_tables, verify_module_tail,
 };
 pub use verify_attrs::AttributeFilter;
+pub use verify_tbaa::upgrade_bitcode_tbaa;
 
 // Parallel parsing, verification, and codegen rely on immutable module reads
 // being shareable across threads.

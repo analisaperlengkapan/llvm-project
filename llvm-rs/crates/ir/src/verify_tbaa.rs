@@ -1,5 +1,6 @@
 //! `TBAAVerifier` (`llvm/lib/IR/Verifier.cpp`): the checks of `!tbaa`,
-//! `!tbaa.struct` and `llvm.errno.tbaa`.
+//! `!tbaa.struct` and `llvm.errno.tbaa`, and the removal of invalid `!tbaa`
+//! when bitcode is read.
 //!
 //! C++ keeps one `TBAAVerifier` for a module. So the errors of a type node
 //! are reported for the first access tag that reaches it, and a tag that
@@ -8,7 +9,7 @@
 use llvm_rust_support::{FastHashMap, FastHashSet};
 
 use crate::inst::InstKind;
-use crate::module::{MetadataId, Module};
+use crate::module::{Metadata, MetadataId, MetadataOperand, Module};
 use crate::node_operands::{NodeOperands, as_integer, as_node, as_string, sign_extend};
 use crate::verify::Dump;
 use crate::verify_metadata_checks::Failure;
@@ -625,6 +626,181 @@ fn report(result: Result<(), Invalid>, failures: &mut Vec<Failure>) -> bool {
         Err(errors) => {
             failures.extend(errors);
             false
+        }
+    }
+}
+
+/// The `!tbaa` and `!tbaa.struct` of older bitcode, as `MetadataLoader` and
+/// `BitcodeReader::materialize` leave them: tags that name only a scalar type
+/// get a struct path, a `!tbaa.struct` with decreasing offsets is dropped,
+/// and if a `!tbaa` is not valid then, the module loses all of them.
+pub fn upgrade_bitcode_tbaa(module: &mut Module) {
+    let mut uses = Vec::new();
+    for (function_id, function) in module.functions.iter() {
+        for inst in function.inst_metadata.ids() {
+            for entry in function.inst_metadata.metadata_other_than_dbg(inst) {
+                let is_struct = entry.kind == "tbaa.struct";
+                if is_struct || entry.kind == "tbaa" {
+                    uses.push((function_id, inst, is_struct, entry.node));
+                }
+            }
+        }
+    }
+    if uses.is_empty() {
+        return;
+    }
+    let mut upgrade = TagUpgrade::default();
+    let mut is_changed = false;
+    let mut structs: FastHashMap<MetadataId, Option<MetadataId>> = FastHashMap::default();
+    for (function, inst, is_struct, old) in uses {
+        let new = if !is_struct {
+            Some(upgrade.tag(module, old))
+        } else if let Some(known) = structs.get(&old) {
+            *known
+        } else {
+            let new = upgrade.tbaa_struct(module, old);
+            structs.insert(old, new);
+            new
+        };
+        if new == Some(old) {
+            continue;
+        }
+        is_changed = true;
+        let kind = if is_struct { "tbaa.struct" } else { "tbaa" };
+        let metadata = &mut module.functions[function].inst_metadata;
+        let mut entries = metadata.metadata_other_than_dbg(inst).to_vec();
+        entries.retain_mut(|entry| {
+            if entry.kind != kind {
+                return true;
+            }
+            entry.node = new.unwrap_or(entry.node);
+            new.is_some()
+        });
+        metadata.set_metadata_other_than_dbg(inst, entries);
+    }
+    if is_changed {
+        module.uniquify_metadata();
+    }
+    if !tags_are_valid(module) {
+        strip_tags(module);
+    }
+}
+
+/// `UpgradeTBAANode` and `UpgradeTBAAStructNode`, with the tags that have
+/// been upgraded.
+#[derive(Default)]
+struct TagUpgrade(FastHashMap<MetadataId, MetadataId>);
+
+impl TagUpgrade {
+    fn tag(&mut self, module: &mut Module, old: MetadataId) -> MetadataId {
+        if let Some(new) = self.0.get(&old) {
+            return *new;
+        }
+        let new = upgraded_tag(module, old).unwrap_or(old);
+        self.0.insert(old, new);
+        new
+    }
+
+    /// The upgraded node, or `None` if its offsets decrease.
+    fn tbaa_struct(&mut self, module: &mut Module, old: MetadataId) -> Option<MetadataId> {
+        let Metadata::Node { operands, .. } = module.metadata(old) else {
+            return Some(old);
+        };
+        if operands.len() % 3 != 0 {
+            return Some(old);
+        }
+        let mut operands = operands.clone();
+        let mut previous = None;
+        let mut changed = false;
+        for field in operands.as_chunks_mut::<3>().0 {
+            if let Some((_, offset)) = as_integer(module, field[0].child()) {
+                if previous.is_some_and(|previous| previous > offset) {
+                    return None;
+                }
+                previous = Some(offset);
+            }
+            if let Some(tag) = as_node(module, field[2].child()) {
+                let new = self.tag(module, tag);
+                if new != tag {
+                    field[2] = MetadataOperand::Node(new);
+                    changed = true;
+                }
+            }
+        }
+        Some(if changed {
+            tuple(module, operands)
+        } else {
+            old
+        })
+    }
+}
+
+/// The struct path of a tag that is only a scalar type, or a scalar type and
+/// whether the memory is constant.
+fn upgraded_tag(module: &mut Module, old: MetadataId) -> Option<MetadataId> {
+    let operands = NodeOperands::of(module, old)?;
+    let count = operands.len();
+    if count == 0 || count >= 3 && as_node(module, operands.get(0)).is_some() {
+        return None;
+    }
+    // Three operands are a tuple's: no specialized node starts with a string
+    // here and is a tag.
+    let constant = match module.metadata(old) {
+        Metadata::Node { operands, .. } if count == 3 => Some(operands.clone()),
+        _ => None,
+    };
+    let offset_ty = module.types.int(64);
+    let zero = module.const_int(offset_ty, 0);
+    let zero = module.add_metadata_value(offset_ty, zero);
+    let zero = MetadataOperand::Inline(zero);
+    let (scalar, constant) = match constant {
+        Some(mut operands) => {
+            let constant = operands.pop();
+            (tuple(module, operands), constant)
+        }
+        None => (old, None),
+    };
+    let scalar = MetadataOperand::Node(scalar);
+    let mut operands = vec![scalar.clone(), scalar, zero];
+    operands.extend(constant);
+    Some(tuple(module, operands))
+}
+
+fn tuple(module: &mut Module, operands: Vec<MetadataOperand>) -> MetadataId {
+    module.add_metadata(Metadata::Node {
+        distinct: false,
+        operands,
+    })
+}
+
+fn tags_are_valid(module: &Module) -> bool {
+    let mut checks = TbaaChecks::default();
+    let mut failures = Vec::new();
+    for (_, function) in module.functions.iter() {
+        for inst in function.inst_metadata.ids() {
+            for entry in function.inst_metadata.metadata_other_than_dbg(inst) {
+                let user = Some(&function.insts[inst].kind);
+                if entry.kind == "tbaa"
+                    && !checks.visit_tag(module, user, entry.node, &mut failures)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn strip_tags(module: &mut Module) {
+    for function in module.functions.values_mut() {
+        let metadata = &mut function.inst_metadata;
+        for inst in metadata.ids() {
+            let entries = metadata.metadata_other_than_dbg(inst);
+            if entries.iter().any(|entry| entry.kind == "tbaa") {
+                let mut entries = entries.to_vec();
+                entries.retain(|entry| entry.kind != "tbaa");
+                metadata.set_metadata_other_than_dbg(inst, entries);
+            }
         }
     }
 }
