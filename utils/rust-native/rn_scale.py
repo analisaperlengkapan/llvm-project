@@ -903,6 +903,172 @@ def tbaa_shared_wide_node(n):
     return s + f"!0 = !{{{triples}}}\n"
 
 
+@shape(4000, rust_only=True)
+def tbaa_scalar_type_chain(n):
+    # Each type is the parent of the next one, and each load accesses another
+    # type. Its tag has to reach the root, and the access type from the base
+    # type: walking there for every tag made that n * n, as it is in C++.
+    s = "define void @f(ptr %p) {\n"
+    s += "".join(f"  %v{k} = load i8, ptr %p, !tbaa !{n + k + 2}\n" for k in range(n))
+    s += '  ret void\n}\n!0 = !{!"root"}\n!1 = !{!"t", !0, i64 0}\n'
+    s += "".join(f'!{k + 2} = !{{!"t{k}", !{k + 1}, i64 0}}\n' for k in range(n))
+    access = [1 if k % 2 else k + 2 for k in range(n)]
+    return s + "".join(f"!{n + k + 2} = !{{!{k + 2}, !{access[k]}, i64 0}}\n" for k in range(n))
+
+
+@shape(4000, rust_only=True)
+def tbaa_scalar_type_chain_new_format(n):
+    # The same with the types in the new format: (parent, size, name).
+    s = "define void @f(ptr %p) {\n"
+    s += "".join(f"  %v{k} = load i8, ptr %p, !tbaa !{n + k + 2}\n" for k in range(n))
+    s += '  ret void\n}\n!0 = !{!"root"}\n!1 = !{!0, i64 1, !"t"}\n'
+    s += "".join(f'!{k + 2} = !{{!{k + 1}, i64 1, !"t{k}"}}\n' for k in range(n))
+    return s + "".join(f"!{n + k + 2} = !{{!{k + 2}, !{k + 2}, i64 0, i64 1}}\n" for k in range(n))
+
+
+@shape(2000)
+def tbaa_nested_structs(n):
+    # Each struct is the first field of the next one, and each load is through
+    # another struct. Their paths have the same end. C++ is quadratic here.
+    s = "define void @f(ptr %p) {\n"
+    s += "".join(f"  %v{k} = load i8, ptr %p, !tbaa !{n + k + 2}\n" for k in range(n))
+    s += '  ret void\n}\n!0 = !{!"root"}\n!1 = !{!"t", !0, i64 0}\n'
+    s += "".join(f'!{k + 2} = !{{!"s{k}", !{k + 1}, i64 0, !1, i64 {k + 1}}}\n' for k in range(n))
+    return s + "".join(f"!{n + k + 2} = !{{!{k + 2}, !1, i64 0}}\n" for k in range(n))
+
+
+@shape(4000)
+def tbaa_fields_of_one_struct(n):
+    # A tag for each field of one struct with n fields, which is found by a
+    # search. C++ looks at the fields one after another.
+    s = "define void @f(ptr %p) {\n"
+    s += "".join(f"  %v{k} = load i8, ptr %p, !tbaa !{k + 3}\n" for k in range(n))
+    s += '  ret void\n}\n!0 = !{!"root"}\n!1 = !{!"t", !0, i64 0}\n'
+    s += '!2 = !{!"s"' + "".join(f", !1, i64 {k}" for k in range(n)) + "}\n"
+    return s + "".join(f"!{k + 3} = !{{!2, !1, i64 {k}}}\n" for k in range(n))
+
+
+@shape(2000)
+def tbaa_wide_node_of_many_functions(n):
+    # As tbaa_shared_wide_node, but with each use in another function: what is
+    # known about a node belongs to the module.
+    triples = ", ".join("i64 0, i64 8, null" for _ in range(max(n // 3, 1)))
+    store = "store i32 0, ptr null, !tbaa.struct !0"
+    s = "".join(f"define void @f{k}() {{\n  {store}\n  ret void\n}}\n" for k in range(n))
+    return s + f"!0 = !{{{triples}}}\n"
+
+
+@shape(4000, rust_only=True)
+def range_shared_wide_node(n):
+    # n loads have one `!range` of n ranges. C++ is quadratic here.
+    s = "define void @f(ptr %p) {\n"
+    s += "".join(f"  %v{k} = load i64, ptr %p, !range !0\n" for k in range(n))
+    pairs = ", ".join(f"i64 {4 * k}, i64 {4 * k + 2}" for k in range(n))
+    return s + f"  ret void\n}}\n!0 = !{{{pairs}}}\n"
+
+
+@shape(4000, rust_only=True)
+def memprof_shared_wide_nodes(n):
+    # n calls share one call stack of n frames and one list of n allocation
+    # contexts, which share the call stack. C++ checks all of it for each call.
+    s = "declare ptr @malloc(i64)\ndefine void @f() {\n"
+    call = "call ptr @malloc(i64 1), !memprof !0, !callsite !1"
+    s += "".join(f"  %v{k} = {call}\n" for k in range(n)) + "  ret void\n}\n"
+    s += "!0 = !{" + ", ".join("!2" for _ in range(n)) + "}\n"
+    s += "!1 = !{" + ", ".join(f"i64 {k}" for k in range(n)) + "}\n"
+    return s + '!2 = !{!1, !"cold"}\n'
+
+
+@shape(4000)
+def annotation_shared_wide_node(n):
+    # n instructions share one `!annotation` of n strings. C++ is quadratic
+    # here.
+    s = "define void @f(ptr %p) {\n"
+    s += "".join(f"  store i32 {k}, ptr %p, !annotation !0\n" for k in range(n))
+    strings = ", ".join(f'!"a{k}"' for k in range(n))
+    return s + f"  ret void\n}}\n!0 = !{{{strings}}}\n"
+
+
+@shape(4000, rust_only=True)
+def associated_with_an_alias_chain(n):
+    # Each variable is associated with another alias of one chain, and the
+    # object of the last one is behind all of them.
+    s = "@a0 = alias i8, ptr @g\n@g = global i8 0\n"
+    s += "".join(f"@a{k + 1} = alias i8, ptr @a{k}\n" for k in range(n))
+    s += "".join(f"@v{k} = global i8 0, !associated !{k}\n" for k in range(n))
+    return s + "".join(f"!{k} = !{{ptr @a{k}}}\n" for k in range(n))
+
+
+@shape(4000)
+def structured_gep_distinct_types(n):
+    # Each call names another type in `elementtype`, half of them written out.
+    types = [f"%t{k}" if k % 2 else f"{{ i32, [{k + 1} x i8] }}" for k in range(n)]
+    s = "".join(f"%t{k} = type {{ i32, [{k + 1} x i8] }}\n" for k in range(1, n, 2))
+    s += "declare ptr @llvm.structured.gep.p0(ptr, ...)\ndefine void @f(ptr %p) {\n"
+    call = "call ptr (ptr, ...) @llvm.structured.gep.p0"
+    s += "".join(f"  %v{k} = {call}(ptr elementtype({types[k]}) %p, i32 1, i32 0)\n" for k in range(n))
+    return s + "  ret void\n}\n"
+
+
+@shape(4000, rust_only=True)
+@rejected
+def musttail_calls_in_one_block(n):
+    # Only the last one comes before the `ret`. What follows a call must not
+    # be searched for.
+    call = "  musttail call void @g()\n"
+    return "declare void @g()\ndefine void @f() {\n" + call * n + "  ret void\n}\n"
+
+
+@shape(2000)
+def musttail_calls_of_one_wide_caller(n):
+    # n `tailcc` calls in a function with n parameters. The attributes of the
+    # parameters are looked at once. C++ is quadratic here.
+    params = ", ".join(f"ptr nonnull %a{k}" for k in range(n))
+    s = f"declare tailcc void @g()\ndefine tailcc void @f(i32 %c, {params}) {{\n"
+    s += "  switch i32 %c, label %b0 ["
+    s += " ".join(f"i32 {k}, label %b{k}" for k in range(1, n)) + "]\n"
+    block = "  musttail call tailcc void @g()\n  ret void\n"
+    return s + "".join(f"b{k}:\n{block}" for k in range(n)) + "}\n"
+
+
+@shape(2000)
+def gcroots_behind_one_chain(n):
+    # Each root is another link of one chain of geps with no offset.
+    s = 'declare void @llvm.gcroot(ptr, ptr)\ndefine void @f() gc "shadow-stack" {\n'
+    s += "  %g0 = alloca ptr\n"
+    s += "".join(f"  %g{k + 1} = getelementptr i8, ptr %g{k}, i32 0\n" for k in range(n))
+    s += "".join(f"  call void @llvm.gcroot(ptr %g{k}, ptr null)\n" for k in range(n))
+    return s + "  ret void\n}\n"
+
+
+@shape(1000)
+def gc_relocates_of_one_statepoint(n):
+    # n live pointers of one statepoint, each with its relocation.
+    statepoint = "@llvm.experimental.gc.statepoint.p0"
+    kind = "token (i64, i32, ptr, i32, i32, ...)"
+    s = f"declare void @g()\ndeclare token {statepoint}(i64, i32, ptr, i32, i32, ...)\n"
+    s += "declare ptr addrspace(1) @llvm.experimental.gc.relocate.p1(token, i32, i32)\n"
+    s += "define void @f(" + ", ".join(f"ptr addrspace(1) %a{k}" for k in range(n))
+    s += f') gc "statepoint-example" {{\n  %t = call {kind} {statepoint}(i64 0, i32 0, '
+    s += "ptr elementtype(void ()) @g, i32 0, i32 0, i32 0, i32 0) "
+    s += '[ "gc-live"(' + ", ".join(f"ptr addrspace(1) %a{k}" for k in range(n)) + ") ]\n"
+    relocate = "call ptr addrspace(1) @llvm.experimental.gc.relocate.p1(token %t"
+    s += "".join(f"  %r{k} = {relocate}, i32 {k}, i32 {k})\n" for k in range(n))
+    return s + "  ret void\n}\n"
+
+
+@shape(4000)
+def musttail_calls_with_a_long_string_attribute(n):
+    # The value of a string attribute of the one parameter looks like n
+    # attributes of the ABI, which every `musttail` call compares.
+    value = '"k"="' + "align " * n + '"'
+    s = f"define void @f(ptr {value} %p, i32 %c) {{\n"
+    s += "  switch i32 %c, label %b0 ["
+    s += " ".join(f"i32 {k}, label %b{k}" for k in range(1, n)) + "]\n"
+    block = "  musttail call void @f(ptr %p, i32 %c)\n  ret void\n"
+    return s + "".join(f"b{k}:\n{block}" for k in range(n)) + "}\n"
+
+
 @shape(4000)
 def debug_shared_wide_attachment(n):
     # n instructions share one wide non-debug attachment while the module has
@@ -1064,6 +1230,26 @@ def module_flags_shared_wide_node(n):
     s = "!llvm.module.flags = !{" + ", ".join(f"!{k + 1}" for k in range(n)) + "}\n"
     s += f"!0 = !{{{operands}}}\n"
     return s + "".join(f'!{k + 1} = !{{i32 5, !"f{k}", !0}}\n' for k in range(n))
+
+
+@shape(4000, rust_only=True)
+def module_flags_require_one_long_name(n):
+    # n requirements of one flag whose name is long. Finding the flag must not
+    # copy or compare the name each time. C++ hashes it each time.
+    name = "b" * n
+    s = "!llvm.module.flags = !{!1" + ", !0" * n + "}\n"
+    s += f'!0 = !{{i32 3, !"r", !{{!"{name}", i32 1}}}}\n'
+    return s + f'!1 = !{{i32 1, !"{name}", i32 1}}\n'
+
+
+@shape(4000, rust_only=True)
+def linker_options_among_named_metadata(n):
+    # n "Linker Options" flags, each of which asks whether the module has the
+    # named metadata for them, in a module with n other names.
+    s = "!llvm.module.flags = !{!1" + ", !0" * n + "}\n"
+    s += "".join(f"!n{k} = !{{}}\n" for k in range(n))
+    s += '!llvm.linker.options = !{}\n!0 = !{i32 3, !"Linker Options", !{!"b", i32 1}}\n'
+    return s + '!1 = !{i32 1, !"b", i32 1}\n'
 
 
 @shape(2000)
@@ -2325,6 +2511,7 @@ IN_PARTS = f"; {'x' * (8 << 20)}\ndeclare void @a.function.before.it()\n"
 # Shapes with metadata that a merge of the parts cannot take. The parts are
 # then dropped, and one parser reads the whole source.
 NOT_MERGED = {
+    "associated_with_an_alias_chain": "constants that name an alias",
     "debug_invalid_record_per_block": "a node written in a debug record",
     "debug_subprograms_with_many_flags": "nodes defined between the functions",
     "metadata_nested_constant": "a constant with a type that the module names",

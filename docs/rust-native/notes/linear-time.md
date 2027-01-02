@@ -96,6 +96,13 @@ repeated construct.
     sentinel for empty slots. A type can also live in two maps (`map` and
     `named`): one entry per named type doubled the table and cost
     `named_types_wide` 11.9x until `named` became the only key.
+13. **Walking one chain for each of its users.** n tags that name the types of
+    one chain, or n roots behind one chain of casts, each walk to the same
+    end: n². Keep the end for every link that was passed
+    (`gcroots_behind_one_chain`, `tbaa_nested_structs`), or a jump further up
+    where the answer depends on the user (`tbaa_scalar_type_chain`). One case
+    is left, as in C++: tags with n different offsets into structs that are
+    nested n deep cost the depth each, since no two of their paths are equal.
 
 ## Before writing a loop over input
 
