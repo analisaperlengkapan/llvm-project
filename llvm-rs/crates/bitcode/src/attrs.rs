@@ -707,6 +707,8 @@ fn high_word_mask(bitwidth: u32) -> u64 {
 
 /// The words of `value` as a number of `bitwidth` bits, without the high
 /// ones that are zero (`APInt::getActiveWords`; there is always one).
+///
+/// requires: bitwidth > 0
 fn wide_range_words(value: i128, bitwidth: u32) -> Vec<u64> {
     let total = bitwidth.div_ceil(64) as usize;
     let mut words = vec![value as u64, (value >> 64) as u64];
@@ -1104,16 +1106,19 @@ impl MemoryEffects {
         effects
     }
 
+    /// requires: location < 8
     fn only(location: u8) -> Self {
         let mut effects = Self::none();
         effects.set(location, 3);
         effects
     }
 
+    /// requires: location < 8
     fn get(self, location: u8) -> u8 {
         (self.mask >> location) & 3
     }
 
+    /// requires: location < 8
     fn set(&mut self, location: u8, modref: u8) {
         self.mask = (self.mask & !(3 << location)) | ((modref & 3) << location);
     }
