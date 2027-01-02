@@ -1,0 +1,679 @@
+>>> call types must have a representable alignment
+declare void @bar(<2147483648 x float>)
+declare <2147483648 x float> @baz()
+
+define void @f(<2147483648 x float> %vec) {
+entry:
+  call void @bar(<2147483648 x float> %vec)
+  %r = call <2147483648 x float> @baz()
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+Incorrect alignment of argument passed to called function!
+  call void @bar(<2147483648 x float> %vec)
+Incorrect alignment of return type to called function!
+  %r = call <2147483648 x float> @baz()
+>>> musttail calls match their caller and successor
+declare x86_stdcallcc void @cc()
+declare void @params(i32)
+declare void @intty(i8)
+declare void @varargs(ptr, ...)
+declare { i32, i32 } @retty(i32)
+declare void @byval(ptr)
+declare i32 @value()
+declare void @abi(ptr byval(i32) align 8)
+
+define void @bad_cc() {
+  musttail call x86_stdcallcc void @cc()
+  ret void
+}
+
+define void @bad_params() {
+  musttail call void @params(i32 0)
+  ret void
+}
+
+define void @bad_types(i32 %a) {
+  musttail call void @intty(i8 0)
+  ret void
+}
+
+define void @bad_varargs(ptr %a) {
+  musttail call void (ptr, ...) @varargs(ptr %a)
+  ret void
+}
+
+define void @bad_retty(i32 %a) {
+  %r = musttail call { i32, i32 } @retty(i32 %a)
+  ret void
+}
+
+define void @bad_abi(ptr byval(i32) align 4 %a) {
+  musttail call void @abi(ptr byval(i32) align 8 %a)
+  ret void
+}
+
+define i32 @bad_ret() {
+  %v = musttail call i32 @value()
+  %w = add i32 %v, 1
+  ret i32 %w
+}
+
+define void @inline_asm() {
+  musttail call void asm "ret", ""()
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+cannot guarantee tail call due to mismatched calling conv
+  musttail call x86_stdcallcc void @cc()
+cannot guarantee tail call due to mismatched parameter counts
+  musttail call void @params(i32 0)
+cannot guarantee tail call due to mismatched parameter types
+  musttail call void @intty(i8 0)
+cannot guarantee tail call due to mismatched varargs
+  musttail call void (ptr, ...) @varargs(ptr %a)
+cannot guarantee tail call due to mismatched return types
+  %r = musttail call { i32, i32 } @retty(i32 %a)
+cannot guarantee tail call due to mismatched ABI impacting function attributes
+  musttail call void @abi(ptr byval(i32) align 8 %a)
+ptr %a
+musttail call must precede a ret
+  %v = musttail call i32 @value()
+cannot use musttail call with inline asm
+  musttail call void asm "ret", ""()
+>>> musttail ignores an alignment without byval
+declare void @callee(ptr)
+
+define void @caller(ptr %0) {
+  musttail call void @callee(ptr noundef nonnull align 8 dereferenceable(28) undef)
+  ret void
+}
+<<<
+ok
+>>> non callable conventions reject calls
+declare amdgpu_cs_chain void @callee()
+
+define amdgpu_cs_chain void @f(ptr %p) {
+entry:
+  call amdgpu_cs_chain void @callee()
+  call amdgpu_cs_chain void %p()
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+calling convention does not permit calls
+  call amdgpu_cs_chain void @callee()
+calling convention does not permit calls
+  call amdgpu_cs_chain void %p()
+>>> phi nodes cannot have token type
+define void @f() {
+entry:
+  %a = call target("amdgpu.stridemark") @llvm.ssa.copy(target("amdgpu.stridemark") poison)
+  br label %bb
+
+bb:
+  %phi = phi target("amdgpu.stridemark") [ %a, %bb ], [ %a, %entry ]
+  br label %bb
+}
+<<<
+assembly parsed, but does not verify as correct!
+PHI nodes cannot have token type!
+>>> resume needs a personality
+define void @f() {
+entry:
+  resume { ptr, i32 } undef
+}
+<<<
+assembly parsed, but does not verify as correct!
+ResumeInst needs to be in a function with a personality.
+  resume { ptr, i32 } undef
+>>> swifttailcc musttail accepts other prototypes
+define swifttailcc void @valid_attrs(ptr sret(i64) %ret, ptr byval(i8) %byval, ptr swiftself %self, ptr swiftasync %ctx) {
+  musttail call swifttailcc void @valid_attrs(ptr sret(i64) %ret, ptr byval(i8) %byval, ptr swiftself %self, ptr swiftasync %ctx)
+  ret void
+}
+
+define swifttailcc void @mismatch_parms() {
+  musttail call swifttailcc void @valid_attrs(ptr sret(i64) undef, ptr byval(i8) undef, ptr swiftself undef, ptr swiftasync undef)
+  ret void
+}
+<<<
+ok
+>>> swifttailcc musttail refuses an inreg parameter
+declare swifttailcc void @simple()
+
+define swifttailcc void @inreg(ptr inreg) {
+  musttail call swifttailcc void @simple()
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+inreg attribute not allowed in swifttailcc musttail caller
+>>> tailcc musttail refuses varargs
+declare tailcc void @varargs(...)
+
+define tailcc void @call_varargs(...) {
+  musttail call tailcc void(...) @varargs(...)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+cannot guarantee tailcc tail call for varargs function
+>>> callbr of functions and intrinsics
+declare void @g()
+declare void @llvm.donothing()
+declare void @llvm.amdgcn.kill(i1)
+define void @f(ptr %p) {
+  callbr void %p() to label %a [label %b]
+a:
+  ret void
+b:
+  ret void
+}
+define void @h() {
+  callbr void @llvm.donothing() to label %a [label %b]
+a:
+  ret void
+b:
+  ret void
+}
+define void @i() {
+  callbr void @llvm.amdgcn.kill(i1 true) [ "x"() ] to label %a [label %b]
+a:
+  ret void
+b:
+  unreachable
+}
+<<<
+assembly parsed, but does not verify as correct!
+callbr: indirect function / invalid signature
+callbr currently only supports asm-goto and selected intrinsics
+callbr for intrinsics currently doesn't support operand bundles
+>>> orders of call checks
+declare void @g(ptr)
+define void @f(ptr %p) {
+  musttail call void @g(ptr byval(i32) sret(i32) %p)
+  call void @g(ptr %p)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+Attributes 'byval', 'inalloca', 'preallocated', 'inreg', 'nest', 'byref', and 'sret' are incompatible!
+  musttail call void @g(ptr byval(i32) sret(i32) %p)
+musttail call must precede a ret
+  musttail call void @g(ptr byval(i32) sret(i32) %p)
+>>> tailcc attributes of both sides
+declare tailcc void @g(ptr, i32)
+define tailcc void @f(ptr inalloca(i32) %a, i32 inreg %b, ptr byref(i32) %c) {
+  musttail call tailcc void @g(ptr swifterror undef, i32 inreg %b)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+inalloca isn't on the last parameter!
+ptr @f
+swifterror argument should come from an alloca or parameter
+ptr undef
+  musttail call tailcc void @g(ptr swifterror undef, i32 inreg %b)
+inalloca attribute not allowed in tailcc musttail caller
+inreg attribute not allowed in tailcc musttail caller
+byref attribute not allowed in tailcc musttail caller
+swifterror attribute not allowed in tailcc musttail callee
+inreg attribute not allowed in tailcc musttail callee
+>>> catchret from a cleanuppad
+declare i32 @p(...)
+declare void @x()
+define void @f() personality ptr @p {
+  invoke void @x() to label %ok unwind label %c
+c:
+  %k = cleanuppad within none []
+  catchret from %k to label %ok
+ok:
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+CatchReturnInst needs to be provided a CatchPad
+  catchret from %k to label %ok
+  %k = cleanuppad within none []
+>>> catchret from none
+declare i32 @p(...)
+define void @f() personality ptr @p {
+  catchret from none to label %ok
+ok:
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+CatchReturnInst needs to be provided a CatchPad
+  catchret from none to label %ok
+token none
+>>> cleanupret from a catchpad
+declare i32 @p(...)
+define void @f() personality ptr @p {
+  cleanupret from none unwind to caller
+}
+<<<
+assembly parsed, but does not verify as correct!
+CleanupReturnInst needs to be provided a CleanupPad
+  cleanupret from none unwind to caller
+token none
+>>> cleanupret from none
+declare i32 @p(...)
+declare void @x()
+define void @f() personality ptr @p {
+  invoke void @x() to label %ok unwind label %cs
+cs:
+  %c = catchswitch within none [label %h] unwind to caller
+h:
+  %k = catchpad within %c []
+  cleanupret from %k unwind to caller
+ok:
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+CleanupReturnInst needs to be provided a CleanupPad
+  cleanupret from %k unwind to caller
+  %k = catchpad within %c []
+>>> logical pointers and an alloca
+define void @f() {
+  %a = alloca i32
+  %b = getelementptr i8, ptr %a, i32 1
+  ret void
+}
+!llvm.module.flags = !{!0}
+!0 = !{i32 1, !"require-logical-pointer", i32 1}
+<<<
+assembly parsed, but does not verify as correct!
+Non-logical alloca disallowed for this module.
+Non-logical getelementptr disallowed for this module.
+>>> logical pointers and an unsized alloca
+%o = type opaque
+define void @f(ptr %p) {
+  %b = getelementptr i8, ptr %p, i32 1
+  %c = getelementptr inbounds i8, ptr %p, i32 1
+  ret void
+}
+!llvm.module.flags = !{!0}
+!0 = !{i32 1, !"require-logical-pointer", i1 true}
+<<<
+assembly parsed, but does not verify as correct!
+Non-logical getelementptr disallowed for this module.
+Non-logical getelementptr disallowed for this module.
+>>> musttail with other byval
+declare void @g(ptr)
+define void @f(ptr byval(i32) %x) {
+  musttail call void @g(ptr %x)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+cannot guarantee tail call due to mismatched ABI impacting function attributes
+  musttail call void @g(ptr %x)
+ptr %x
+>>> musttail with other byval of an instruction
+declare void @g(ptr, ptr)
+define void @f(ptr byval(i32) %x, ptr inreg %y) {
+  musttail call void @g(ptr %x, ptr %y)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+cannot guarantee tail call due to mismatched ABI impacting function attributes
+  musttail call void @g(ptr %x, ptr %y)
+ptr %x
+>>> musttail with other alignment of a byval
+declare void @g(ptr byval(i32) align 8)
+define void @f(ptr byval(i32) align 8 %x) {
+  musttail call void @g(ptr byval(i32) align 4 %x)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+cannot guarantee tail call due to mismatched ABI impacting function attributes
+  musttail call void @g(ptr byval(i32) align 4 %x)
+ptr %x
+>>> musttail with other alignstack
+declare void @g(ptr)
+define void @f(ptr alignstack(8) %x) {
+  musttail call void @g(ptr %x)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+cannot guarantee tail call due to mismatched ABI impacting function attributes
+  musttail call void @g(ptr %x)
+ptr %x
+>>> musttail after a failed check of the call
+declare void @g(i32)
+define void @f(i32 %x) {
+  musttail call void @g(i32 nonnull %x)
+  unreachable
+}
+<<<
+assembly parsed, but does not verify as correct!
+Attribute 'nonnull' applied to incompatible type!
+  musttail call void @g(i32 nonnull %x)
+musttail call must precede a ret
+  musttail call void @g(i32 nonnull %x)
+>>> musttail result not returned
+declare i32 @g()
+define i32 @f() {
+  %r = musttail call i32 @g()
+  ret i32 0
+}
+<<<
+assembly parsed, but does not verify as correct!
+musttail call result must be returned
+  ret i32 0
+>>> musttail with another byval struct
+declare void @g(ptr byval({ i32, ptr }))
+define void @f(ptr byval({ i32, ptr }) %x) {
+  musttail call void @g(ptr byval({ i32, i64 }) %x)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+cannot guarantee tail call due to mismatched ABI impacting function attributes
+  musttail call void @g(ptr byval({ i32, i64 }) %x)
+ptr %x
+>>> musttail with a convention that permits no calls
+declare amdgpu_kernel void @g()
+define void @f() {
+  musttail call amdgpu_kernel void @g()
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+calling convention does not permit calls
+  musttail call amdgpu_kernel void @g()
+cannot guarantee tail call due to mismatched calling conv
+  musttail call amdgpu_kernel void @g()
+>>> musttail with other parameters
+declare void @g(i32, i32)
+define void @f(i64 %x) {
+  musttail call void @g(i32 0, i32 0)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+cannot guarantee tail call due to mismatched parameter counts
+  musttail call void @g(i32 0, i32 0)
+>>> musttail intrinsic with other attributes
+declare ptr @llvm.ptrmask.p0.i64(ptr, i64)
+define ptr @f(ptr inreg %x, i64 %y) {
+  %r = musttail call ptr @llvm.ptrmask.p0.i64(ptr %x, i64 %y)
+  ret ptr %r
+}
+<<<
+assembly parsed, but does not verify as correct!
+cannot guarantee tail call due to mismatched ABI impacting function attributes
+  %r = musttail call ptr @llvm.ptrmask.p0.i64(ptr %x, i64 %y)
+ptr %x
+>>> musttail with many failures
+declare fastcc i32 @g(i32, ...)
+define void @f() {
+  %x = musttail call fastcc i32 (i32, ...) @g(i32 0)
+  unreachable
+}
+<<<
+assembly parsed, but does not verify as correct!
+Calling convention does not support varargs or perfect forwarding!
+ptr @g
+cannot guarantee tail call due to mismatched varargs
+  %x = musttail call fastcc i32 (i32, ...) @g(i32 0)
+>>> musttail and ret poison
+declare i32 @g()
+define i32 @f() {
+  %r = musttail call i32 @g()
+  ret i32 poison
+}
+<<<
+ok
+>>> tailcc musttail with many attributes
+declare tailcc void @g(ptr inreg, ptr byref(i32))
+define tailcc void @f(ptr inreg %x, ptr byref(i32) %y) {
+  musttail call tailcc void @g(ptr inreg %x, ptr byref(i32) %y)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+inreg attribute not allowed in tailcc musttail caller
+byref attribute not allowed in tailcc musttail caller
+inreg attribute not allowed in tailcc musttail callee
+byref attribute not allowed in tailcc musttail callee
+>>> tailcc musttail with one attribute
+declare tailcc void @g(ptr)
+define tailcc void @f(ptr inreg %x) {
+  musttail call tailcc void @g(ptr %x)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+inreg attribute not allowed in tailcc musttail caller
+>>> tailcc musttail with two attributes of one parameter
+declare tailcc void @g(ptr)
+define tailcc void @f(ptr inreg byref(i32) %x) {
+  musttail call tailcc void @g(ptr %x)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+Attributes 'byval', 'inalloca', 'preallocated', 'inreg', 'nest', 'byref', and 'sret' are incompatible!
+ptr @f
+inreg attribute not allowed in tailcc musttail caller
+>>> musttail byval of a quoted type
+%"a inreg b" = type { i32 }
+declare tailcc void @g(ptr)
+define tailcc void @f(ptr dereferenceable(4) elementtype(%"a inreg b") %x) {
+  musttail call tailcc void @g(ptr %x)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+Attribute 'elementtype' can only be applied to intrinsics and inline asm.
+ptr @f
+Attribute 'elementtype' can only be applied to a callsite.
+ptr @f
+>>> musttail inreg of an intrinsic
+declare void @g(ptr byval([4 x i8]))
+define void @f(ptr byval([4 x i8]) %x) {
+  musttail call void @g(ptr byval([4 x i16]) %x)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+cannot guarantee tail call due to mismatched ABI impacting function attributes
+  musttail call void @g(ptr byval([4 x i16]) %x)
+ptr %x
+>>> musttail with another sret struct
+declare void @g(ptr sret({ i32, i32 }))
+define void @f(ptr sret({ i32, i32 }) %x) {
+  musttail call void @g(ptr sret({ i32, i64 }) %x)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+cannot guarantee tail call due to mismatched ABI impacting function attributes
+  musttail call void @g(ptr sret({ i32, i64 }) %x)
+ptr %x
+>>> musttail string attribute with keywords
+declare void @g(ptr)
+define void @f(ptr "a b inreg c" %x) {
+  musttail call void @g(ptr %x)
+  ret void
+}
+<<<
+ok
+>>> musttail string attribute with a type
+declare void @g(ptr)
+define void @f(ptr "a"="x inreg y" %x) {
+  musttail call void @g(ptr %x)
+  ret void
+}
+<<<
+ok
+>>> tailcc musttail string attribute with keywords
+declare tailcc void @g(ptr)
+define tailcc void @f(ptr "k"="x inreg y" %x) {
+  musttail call tailcc void @g(ptr %x)
+  ret void
+}
+<<<
+ok
+>>> call with the maximum alignment
+declare void @g(<536870912 x i64>)
+define void @f(<536870912 x i64> %x) {
+  call void @g(<536870912 x i64> %x)
+  ret void
+}
+<<<
+ok
+>>> landingpad without a clause
+declare i32 @p(...)
+declare void @x()
+define void @f() personality ptr @p {
+  invoke void @x() to label %a unwind label %b
+a:
+  ret void
+b:
+  %l = landingpad {ptr, i32}
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+LandingPadInst needs at least one clause or to be a cleanup.
+  %l = landingpad { ptr, i32 }
+>>> landingpads of two types
+declare i32 @p(...)
+declare void @x()
+define void @f() personality ptr @p {
+  invoke void @x() to label %a unwind label %b
+a:
+  invoke void @x() to label %d unwind label %c
+b:
+  %l = landingpad {ptr, i32} cleanup
+  ret void
+c:
+  %m = landingpad {ptr, i64} cleanup
+  ret void
+d:
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+The landingpad instruction should have a consistent result type inside a function.
+  %m = landingpad { ptr, i64 }
+          cleanup
+>>> logical pointers and a call before an alloca
+target triple = "amdgcn-amd-amdhsa"
+define void @f(i1 %c) {
+  %a = alloca i32
+  %b = alloca i32, addrspace(13)
+  %x = alloca inalloca i32, addrspace(13)
+  br i1 %c, label %n, label %n
+n:
+  %d = alloca i32, addrspace(13)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+alloca on amdgpu must be in addrspace(5) or addrspace(13)
+  %a = alloca i32, align 4
+dynamic alloca on amdgpu must be in addrspace(5)
+  %x = alloca inalloca i32, align 4, addrspace(13)
+dynamic alloca on amdgpu must be in addrspace(5)
+  %d = alloca i32, align 4, addrspace(13)
+>>> call with an alignment of 30 bits
+declare void @g(<1073741824 x i8>)
+define void @f(<1073741824 x i8> %x) {
+  call void @g(<1073741824 x i8> %x)
+  ret void
+}
+<<<
+ok
+>>> call with two arguments over the maximum alignment
+declare <4294967295 x i64> @g(<4294967295 x i64>, <4294967295 x i64>)
+define void @f(<4294967295 x i64> %x) {
+  %r = call <4294967295 x i64> @g(<4294967295 x i64> %x, <4294967295 x i64> %x)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+Incorrect alignment of return type to called function!
+  %r = call <4294967295 x i64> @g(<4294967295 x i64> %x, <4294967295 x i64> %x)
+Incorrect alignment of argument passed to called function!
+  %r = call <4294967295 x i64> @g(<4294967295 x i64> %x, <4294967295 x i64> %x)
+Incorrect alignment of argument passed to called function!
+  %r = call <4294967295 x i64> @g(<4294967295 x i64> %x, <4294967295 x i64> %x)
+>>> convention before attributes
+declare amdgpu_kernel void @g(i32)
+define void @f() {
+  call amdgpu_kernel void @g(i32 nonnull 0)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+calling convention does not permit calls
+  call amdgpu_kernel void @g(i32 nonnull 0)
+>>> convention before token arguments
+define void @f(ptr %p) {
+  call amdgpu_kernel void %p(token none)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+calling convention does not permit calls
+  call amdgpu_kernel void %p(token none)
+>>> phi of a token like type
+define void @f(i1 %c) {
+entry:
+  br i1 %c, label %a, label %b
+a:
+  br label %b
+b:
+  %p = phi target("amdgpu.stridemark", 0) [ poison, %entry ], [ poison, %a ]
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+PHI nodes cannot have token type!
+>>> phi of a token
+define void @f(i1 %c) {
+entry:
+  br i1 %c, label %a, label %b
+a:
+  br label %b
+b:
+  %p = phi token [ none, %entry ], [ none, %a ]
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+PHI nodes cannot have token type!
+>>> resume of two types
+declare i32 @p(...)
+define void @f(i1 %c, {ptr, i32} %x, i32 %y) personality ptr @p {
+  br i1 %c, label %a, label %b
+a:
+  resume {ptr, i32} %x
+b:
+  resume i32 %y
+}
+<<<
+assembly parsed, but does not verify as correct!
+The resume instruction should have a consistent result type inside a function.
+  resume i32 %y
+>>> call over the maximum alignment
+declare void @g(<1073741824 x i64>)
+define void @f(<1073741824 x i64> %x) {
+  call void @g(<1073741824 x i64> %x)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+Incorrect alignment of argument passed to called function!
+  call void @g(<1073741824 x i64> %x)

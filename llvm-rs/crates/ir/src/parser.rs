@@ -421,7 +421,6 @@ fn finish_module(
     // Both passes return at once when the module has nothing to upgrade; a
     // search of the source for that would cost more than the passes.
     upgrade_module_flags(&mut parser.module);
-    upgrade_tbaa_metadata(&mut parser.module);
     parser.module.upgrade_alias_scope_domains();
     if parser.module.metadata.len() > parsed_metadata {
         // An upgrade adds nodes the module may have already.
@@ -6814,79 +6813,6 @@ fn module_flag_node(
             MetadataOperand::Inline(value),
         ],
     })
-}
-
-fn upgrade_tbaa_metadata(module: &mut Module) {
-    let mut candidates = Vec::new();
-    for (function_id, function) in module.functions.iter() {
-        for inst_id in function.inst_metadata.ids() {
-            for attachment in function.inst_metadata.metadata_other_than_dbg(inst_id) {
-                if attachment.kind == "tbaa" {
-                    candidates.push((function_id, inst_id, attachment.clone()));
-                }
-            }
-        }
-    }
-    if candidates.is_empty() {
-        return;
-    }
-    let i64_ty = module.types.int(64);
-    let mut updates = Vec::new();
-    let mut upgraded: FastHashMap<MetadataId, MetadataId> = FastHashMap::default();
-    for (function_id, inst_id, attachment) in candidates {
-        let old = attachment.node;
-        if let Some(&new) = upgraded.get(&old) {
-            updates.push((function_id, inst_id, attachment, new));
-            continue;
-        }
-        let Metadata::Node { operands, .. } = module.metadata(old).clone() else {
-            continue;
-        };
-        if operands.is_empty() {
-            continue;
-        }
-        if matches!(operands[0], MetadataOperand::Node(_)) && operands.len() >= 3 {
-            continue;
-        }
-        let new = if operands.len() == 3 {
-            let scalar = module.add_metadata(Metadata::Node {
-                distinct: false,
-                operands: vec![operands[0].clone(), operands[1].clone()],
-            });
-            let zero = metadata_int(module, i64_ty, 0);
-            module.add_metadata(Metadata::Node {
-                distinct: false,
-                operands: vec![
-                    MetadataOperand::Node(scalar),
-                    MetadataOperand::Node(scalar),
-                    MetadataOperand::Inline(zero),
-                    operands[2].clone(),
-                ],
-            })
-        } else {
-            let zero = metadata_int(module, i64_ty, 0);
-            module.add_metadata(Metadata::Node {
-                distinct: false,
-                operands: vec![
-                    MetadataOperand::Node(old),
-                    MetadataOperand::Node(old),
-                    MetadataOperand::Inline(zero),
-                ],
-            })
-        };
-        upgraded.insert(old, new);
-        updates.push((function_id, inst_id, attachment, new));
-    }
-    for (function_id, inst_id, attachment, new) in updates {
-        let inst_metadata = &mut module.functions[function_id].inst_metadata;
-        let mut metadata = inst_metadata.metadata_other_than_dbg(inst_id).to_vec();
-        for existing in &mut metadata {
-            if existing.kind == attachment.kind && existing.node == attachment.node {
-                existing.node = new;
-            }
-        }
-        inst_metadata.set_metadata_other_than_dbg(inst_id, metadata);
-    }
 }
 
 fn upgrade_lifetime_intrinsics(module: &mut Module) {

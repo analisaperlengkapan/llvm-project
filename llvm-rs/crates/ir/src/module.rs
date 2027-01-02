@@ -16,6 +16,7 @@ use crate::inst::{
 };
 use crate::layout::{LayoutSpecs, TypeLayouts};
 use crate::linkage::{Linkage, Visibility};
+use crate::node_operands::{NodeOperands, as_integer, as_string};
 use crate::parser::MetadataBlock;
 use crate::summary::ModuleSummary;
 use crate::ty::{
@@ -2874,41 +2875,16 @@ impl Module {
         self.named_metadata.insert(name, nodes)
     }
 
-    /// Returns the integer value of a `llvm.module.flags` entry.
+    /// The value of the module flag `key`, if it is an integer: that of the
+    /// first flag with the name, as `Module::getModuleFlag` returns it.
     pub(crate) fn module_flag_value(&self, key: &[u8]) -> Option<u128> {
-        for (name, roots) in &self.named_metadata {
-            if self.name(*name) != "llvm.module.flags" {
-                continue;
-            }
-            for root in roots {
-                let Metadata::Node { operands, .. } = self.metadata(*root) else {
-                    continue;
-                };
-                if operands.len() < 3 {
-                    continue;
-                }
-                let key_id = match operands[1] {
-                    MetadataOperand::Inline(key) | MetadataOperand::Node(key) => key,
-                    MetadataOperand::Null => continue,
-                };
-                let Metadata::String(flag_key) = self.metadata(key_id) else {
-                    continue;
-                };
-                if flag_key.as_ref() != key {
-                    continue;
-                }
-                let value = match operands[2] {
-                    MetadataOperand::Inline(value) | MetadataOperand::Node(value) => value,
-                    MetadataOperand::Null => continue,
-                };
-                if let Metadata::Value { value, .. } = self.metadata(value)
-                    && let ConstKind::Int(bits) = self.constant(*value).kind
-                {
-                    return Some(bits);
-                }
-            }
-        }
-        None
+        let mut named = self.named_metadata.iter();
+        let (_, roots) = named.find(|(name, _)| self.name(*name) == "llvm.module.flags")?;
+        let flag = roots.iter().find_map(|&root| {
+            NodeOperands::of(self, root)
+                .filter(|operands| as_string(self, operands.get(1)) == Some(key))
+        });
+        as_integer(self, flag?.get(2)).map(|(_, value)| value)
     }
 
     /// Returns the `"Debug Info Version"` module flag, if present.

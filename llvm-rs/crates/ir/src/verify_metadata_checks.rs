@@ -1,1441 +1,751 @@
-//! The per-kind metadata checks of `Verifier::visitInstruction`, ported from
-//! `llvm/lib/IR/Verifier.cpp`. The messages are those of C++ llvm-as.
+//! The checks of `Verifier::visitInstruction` for the metadata attached to an
+//! instruction, ported from `llvm/lib/IR/Verifier.cpp`, and those of them
+//! that functions and global variables share.
+//!
+//! Like C++, a failed check ends the function that made it. For the kinds
+//! that `visitInstruction` checks itself, such as `!align`, that is the whole
+//! instruction; the others have a `visitXxxMetadata` of their own, and the
+//! next attachment is still checked.
 
-use llvm_rust_support::{Error, FastHashSet};
+use std::rc::Rc;
+
+use llvm_rust_support::{Error, FastHashMap, FastHashSet};
 
 use crate::constant::ConstKind;
-use crate::function::FuncId;
-use crate::inst::InstId;
-use crate::inst::{CastOp, InstKind, Instruction, MetadataAttachment};
+use crate::function::{FuncId, Function};
+use crate::inst::{CallData, CastOp, InstId, InstKind, MetadataAttachment};
 use crate::intrinsic_types::Intrinsic;
-use crate::module::{Metadata, MetadataId, MetadataOperand, Module};
+use crate::module::{Metadata, MetadataId, Module};
+use crate::node_operands::{
+    NodeOperands, as_constant, as_integer, as_node, as_string, sign_extend,
+};
 use crate::ty::{FloatKind, Type, TypeId};
-use crate::value::OperandKind;
-use crate::verify::{Dump, VerifyError, metadata_constant, metadata_string, push_dumps};
+use crate::value::Operand;
+use crate::verify::{Dump, VerifyError, push_dumps};
+use crate::verify_attrs::{AttrCheckCache, called_function};
+use crate::verify_debug::by_kind;
+use crate::verify_tbaa::TbaaChecks;
 
-/// Nodes that a shared attachment points at reach the per-instruction checks
-/// once: a wide node is walked once, not once per instruction that uses it.
-#[derive(Default)]
-pub(crate) struct MetadataCheckCache {
-    tbaa_struct_ok: FastHashSet<MetadataId>,
+/// A value that C++ prints after a message.
+#[derive(Clone, Copy)]
+enum Printed {
+    /// What has the metadata: an instruction, a function or a variable.
+    Subject,
+    Value(Dump),
 }
 
-impl MetadataCheckCache {
-    fn tbaa_struct_ok(&self, node: MetadataId) -> bool {
-        self.tbaa_struct_ok.contains(&node)
+/// A failed check: its message and the values after it. It can be kept and
+/// reported again for the next user of the same metadata.
+#[derive(Clone)]
+pub(crate) struct Failure {
+    message: &'static str,
+    values: Vec<Printed>,
+}
+
+impl Failure {
+    /// A message with no value after it.
+    fn bare(message: &'static str) -> Self {
+        Self {
+            message,
+            values: Vec::new(),
+        }
     }
 
-    fn record_tbaa_struct_ok(&mut self, node: MetadataId) {
-        self.tbaa_struct_ok.insert(node);
+    /// A message about what has the metadata.
+    pub(crate) fn subject(message: &'static str) -> Self {
+        Self {
+            message,
+            values: vec![Printed::Subject],
+        }
     }
+
+    /// A message about a metadata node.
+    pub(crate) fn node(message: &'static str, node: MetadataId) -> Self {
+        Self::bare(message).and(Dump::Metadata(node))
+    }
+
+    pub(crate) fn subject_and_node(message: &'static str, node: MetadataId) -> Self {
+        Self::subject(message).and(Dump::Metadata(node))
+    }
+
+    pub(crate) fn and(mut self, value: Dump) -> Self {
+        self.values.push(Printed::Value(value));
+        self
+    }
+
+    /// The error, for what has the metadata; the module has none to print.
+    pub(crate) fn error(&self, subject: Option<Dump>) -> VerifyError {
+        let values = self.values.iter().filter_map(|value| match value {
+            Printed::Subject => subject,
+            Printed::Value(value) => Some(*value),
+        });
+        let mut error = Error::verify(self.message);
+        push_dumps(&mut error, &values.collect::<Vec<_>>());
+        error
+    }
+}
+
+pub(crate) type Checked = Result<(), Failure>;
+
+fn ensure(holds: bool, failure: impl FnOnce() -> Failure) -> Checked {
+    if holds { Ok(()) } else { Err(failure()) }
+}
+
+pub(crate) fn ensure_subject(holds: bool, message: &'static str) -> Checked {
+    ensure(holds, || Failure::subject(message))
+}
+
+/// A message about what has the metadata, and about the node.
+pub(crate) fn ensure_both(holds: bool, message: &'static str, node: MetadataId) -> Checked {
+    ensure(holds, || Failure::subject_and_node(message, node))
+}
+
+fn ensure_node(holds: bool, message: &'static str, node: MetadataId) -> Checked {
+    ensure(holds, || Failure::node(message, node))
 }
 
 /// `Value::MaximumAlignment`.
-const MAXIMUM_ALIGNMENT: u128 = 1 << 32;
+pub(crate) const MAXIMUM_ALIGNMENT: u64 = 1 << 32;
 
 /// `fcAllFlags`.
 const FP_CLASS_ALL: u128 = 0x3ff;
 
-pub(crate) fn verify_instruction_metadata(
-    module: &Module,
-    func_id: FuncId,
-    inst_id: InstId,
-    instruction: &Instruction,
-    result_ty: Option<TypeId>,
-    attachments: &[MetadataAttachment],
-    checked: &mut MetadataCheckCache,
-    errors: &mut Vec<VerifyError>,
-) {
-    for attachment in attachments {
-        let node = attachment.node;
-        match attachment.kind.as_str() {
-            "fpmath" => fpmath(module, func_id, inst_id, result_ty, node, errors),
-            "range" => range_metadata(
-                module,
-                func_id,
-                inst_id,
-                instruction,
-                result_ty,
-                node,
-                errors,
-            ),
-            "noalias.addrspace" => {
-                noalias_addrspace(module, func_id, inst_id, instruction, node, errors)
+/// An instruction whose metadata is checked.
+pub(crate) struct Site<'a> {
+    pub function_id: FuncId,
+    pub function: &'a Function,
+    pub inst: InstId,
+    /// The type of its value, if it has one.
+    pub result_ty: Option<TypeId>,
+}
+
+impl<'a> Site<'a> {
+    fn kind(&self) -> &'a InstKind {
+        &self.function.insts[self.inst].kind
+    }
+
+    /// The call of a call, an invoke or a callbr: a `CallBase`.
+    fn call(&self) -> Option<&'a CallData> {
+        match self.kind() {
+            InstKind::Call { data, .. }
+            | InstKind::Invoke { data, .. }
+            | InstKind::CallBr { data, .. } => Some(data),
+            _ => None,
+        }
+    }
+
+    fn is_load_or_phi(&self) -> bool {
+        matches!(self.kind(), InstKind::Load { .. } | InstKind::Phi { .. })
+    }
+
+    fn is_inttoptr(&self) -> bool {
+        let op = CastOp::IntToPtr;
+        matches!(self.kind(), InstKind::Cast { op: cast, .. } if *cast == op)
+    }
+
+    fn has_pointer_result(&self, module: &Module) -> bool {
+        self.result_ty
+            .is_some_and(|ty| matches!(module.types.get(ty), Type::Pointer(_)))
+    }
+}
+
+/// A check whose result depends only on the node.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum NodeCheck {
+    AccessGroup,
+    Annotation,
+    CacheHint,
+    CalleeType,
+    CallStack,
+    MemProf,
+    ScopeList,
+}
+
+/// The checks of metadata attachments, and what they have found out. Many
+/// instructions can share a node with many operands, so the checks that read
+/// all of them keep their result.
+#[derive(Default)]
+pub(crate) struct MetadataChecks {
+    pub(crate) tbaa: TbaaChecks,
+    pub(crate) ranges: RangeChecks,
+    nodes: FastHashMap<(NodeCheck, MetadataId), Rc<[Failure]>>,
+    attributes: AttrCheckCache,
+}
+
+impl MetadataChecks {
+    /// The attachments of an instruction, other than `!dbg`.
+    pub(crate) fn visit_instruction(
+        &mut self,
+        module: &Module,
+        site: &Site<'_>,
+        attachments: &[MetadataAttachment],
+        errors: &mut Vec<VerifyError>,
+    ) {
+        let mut failures = Vec::new();
+        // visitInvokeInst visits it as a call and as a terminator.
+        let visits = match site.kind() {
+            InstKind::Invoke { .. } => 2,
+            _ => 1,
+        };
+        for _ in 0..visits {
+            for attachment in by_kind(attachments).iter() {
+                let kind = attachment.kind.as_str();
+                let result = self.visit(module, site, kind, attachment.node, &mut failures);
+                if let Err(failure) = result {
+                    failures.push(failure);
+                    break;
+                }
             }
-            "nonnull" => nonnull(
-                module,
-                func_id,
-                inst_id,
-                instruction,
-                result_ty,
-                node,
-                errors,
-            ),
-            "noundef" => noundef(module, func_id, inst_id, instruction, node, errors),
-            "align" => align(
-                module,
-                func_id,
-                inst_id,
-                instruction,
-                result_ty,
-                node,
-                errors,
-            ),
-            "dereferenceable" | "dereferenceable_or_null" => dereferenceable(
-                module,
-                func_id,
-                inst_id,
-                instruction,
-                result_ty,
-                node,
-                errors,
-            ),
-            "nofreeobj" => nofreeobj(
-                module,
-                func_id,
-                inst_id,
-                instruction,
-                result_ty,
-                node,
-                errors,
-            ),
-            "nofpclass" => nofpclass(
-                module,
-                func_id,
-                inst_id,
-                instruction,
-                result_ty,
-                node,
-                errors,
-            ),
-            "llvm.access.group" => access_group(module, node, errors),
-            "callee_type" => callee_type(module, func_id, inst_id, instruction, node, errors),
-            "annotation" => annotation(module, node, errors),
-            "tbaa" => tbaa(module, func_id, inst_id, instruction, node, errors),
-            "tbaa.struct" => tbaa_struct(module, func_id, inst_id, node, checked, errors),
-            "memprof" => memprof(module, func_id, inst_id, instruction, node, errors),
-            "callsite" => callsite(module, func_id, inst_id, instruction, node, errors),
-            "mem.cache_hint" => mem_cache_hint(module, func_id, inst_id, instruction, node, errors),
-            "amdgpu.cfs" => amdgpu_cfs(module, func_id, inst_id, node, errors),
+        }
+        let subject = Some(Dump::Inst(site.function_id, site.inst, None));
+        errors.extend(failures.iter().map(|failure| failure.error(subject)));
+    }
+
+    /// One attachment: an error that ends the instruction, and in `failures`
+    /// the others.
+    fn visit(
+        &mut self,
+        module: &Module,
+        site: &Site<'_>,
+        kind: &str,
+        node: MetadataId,
+        failures: &mut Vec<Failure>,
+    ) -> Checked {
+        let Some(operands) = NodeOperands::of(module, node) else {
+            return Ok(());
+        };
+        let inst = site.kind();
+        match kind {
+            "fpmath" => return fpmath(module, site, &operands),
+            "range" => {
+                let is_allowed = matches!(
+                    inst,
+                    InstKind::Load { .. }
+                        | InstKind::Call { .. }
+                        | InstKind::Invoke { .. }
+                        | InstKind::Phi { .. }
+                );
+                ensure_subject(
+                    is_allowed,
+                    "Ranges are only for loads, calls, invokes and phi nodes!",
+                )?;
+                let bits = site.result_ty.and_then(|ty| scalar_int_bits(module, ty));
+                failures.extend(self.ranges.failure(module, node, RangeLike::Range(bits)));
+            }
+            "nofpclass" => {
+                ensure_subject(
+                    site.is_load_or_phi(),
+                    "nofpclass is only for loads and phi nodes",
+                )?;
+                failures.extend(nofpclass(module, site, node, &operands).err());
+            }
+            "noalias.addrspace" => {
+                let is_allowed = matches!(
+                    inst,
+                    InstKind::Load { .. }
+                        | InstKind::Store { .. }
+                        | InstKind::AtomicRmw { .. }
+                        | InstKind::CmpXchg { .. }
+                        | InstKind::Call { .. }
+                );
+                ensure_subject(
+                    is_allowed,
+                    "noalias.addrspace are only for memory operations!",
+                )?;
+                failures.extend(
+                    self.ranges
+                        .failure(module, node, RangeLike::NoaliasAddrspace),
+                );
+            }
+            "nonnull" => {
+                ensure_subject(
+                    site.has_pointer_result(module),
+                    "nonnull applies only to pointer types",
+                )?;
+                ensure_subject(
+                    site.is_load_or_phi(),
+                    "nonnull applies only to load instructions or phi nodes, use attributes for \
+                     calls or invokes",
+                )?;
+                return ensure_subject(operands.is_empty(), "nonnull metadata must be empty");
+            }
+            "noundef" => {
+                ensure_subject(
+                    site.is_load_or_phi(),
+                    "noundef applies only to load instructions or phi nodes",
+                )?;
+                return ensure_subject(operands.is_empty(), "noundef metadata must be empty");
+            }
+            "dereferenceable" | "dereferenceable_or_null" => {
+                failures.extend(dereferenceable(module, site, &operands).err());
+            }
+            "nofreeobj" => failures.extend(nofreeobj(module, site, &operands).err()),
+            "tbaa" => {
+                self.tbaa.visit_tag(module, Some(inst), node, failures);
+            }
+            "tbaa.struct" => {
+                self.tbaa.visit_struct(module, inst, node, failures);
+            }
+            "alias.scope" | "noalias" => {
+                failures.extend_from_slice(&self.node(module, NodeCheck::ScopeList, node));
+            }
+            "llvm.access.group" => {
+                failures.extend_from_slice(&self.node(module, NodeCheck::AccessGroup, node));
+            }
+            "align" => return align(module, site, &operands),
+            "memprof" => self.memprof(module, site, node, failures),
+            "callsite" => {
+                if site.call().is_some() {
+                    failures.extend_from_slice(&self.node(module, NodeCheck::CallStack, node));
+                } else {
+                    failures.push(Failure::subject(
+                        "!callsite metadata should only exist on calls",
+                    ));
+                }
+            }
+            "callee_type" => {
+                if site.call().is_some() {
+                    failures.extend_from_slice(&self.node(module, NodeCheck::CalleeType, node));
+                } else {
+                    failures.push(Failure::subject(
+                        "!callee_type metadata should only exist on calls",
+                    ));
+                }
+            }
+            "annotation" => {
+                failures.extend_from_slice(&self.node(module, NodeCheck::Annotation, node));
+            }
+            "mem.cache_hint" => {
+                failures.extend(self.mem_cache_hint(module, site, node, &operands).err());
+            }
             "amdgpu.expected.active.lanes" => {
-                amdgpu_expected_active_lanes(module, func_id, inst_id, node, errors)
+                return amdgpu_operand(
+                    module,
+                    node,
+                    &operands,
+                    "!amdgpu.expected.active.lanes must have exactly one operand",
+                    "!amdgpu.expected.active.lanes operand must be an i32 constant",
+                )
+                .map(|_| ());
+            }
+            "amdgpu.cfs" => {
+                let value = amdgpu_operand(
+                    module,
+                    node,
+                    &operands,
+                    "!amdgpu.cfs must have exactly one operand",
+                    "!amdgpu.cfs operand must be an i32 constant",
+                )?;
+                return ensure(value <= 3, || {
+                    let message = "!amdgpu.cfs operand must be in the range [0, 3]";
+                    Failure::subject_and_node(message, node)
+                });
             }
             _ => {}
         }
+        Ok(())
     }
-}
 
-/// `Verifier::visitAnnotationMetadata`, also called for function attachments.
-pub(crate) fn verify_function_annotation(
-    module: &Module,
-    attachments: &[MetadataAttachment],
-    errors: &mut Vec<VerifyError>,
-) {
-    for attachment in attachments {
-        if attachment.kind == "annotation" {
-            annotation(module, attachment.node, errors);
+    /// `visitAnnotationMetadata` for a function.
+    pub(crate) fn visit_function_annotations(
+        &mut self,
+        module: &Module,
+        function: &Function,
+        errors: &mut Vec<VerifyError>,
+    ) {
+        for attachment in function.metadata() {
+            if attachment.kind == "annotation" {
+                let failures = self.node(module, NodeCheck::Annotation, attachment.node);
+                errors.extend(failures.iter().map(|failure| failure.error(None)));
+            }
+        }
+    }
+
+    /// `visitAliasScopeListMetadata` for the list of a scope declaration.
+    pub(crate) fn visit_scope_list(
+        &mut self,
+        module: &Module,
+        list: MetadataId,
+        errors: &mut Vec<VerifyError>,
+    ) {
+        let failures = self.node(module, NodeCheck::ScopeList, list);
+        errors.extend(failures.iter().map(|failure| failure.error(None)));
+    }
+
+    /// The failures of a check that only reads the node.
+    fn node(&mut self, module: &Module, check: NodeCheck, node: MetadataId) -> Rc<[Failure]> {
+        if let Some(known) = self.nodes.get(&(check, node)) {
+            return Rc::clone(known);
+        }
+        let mut failures = Vec::new();
+        if let Some(operands) = NodeOperands::of(module, node) {
+            let result = match check {
+                NodeCheck::AccessGroup => access_group(module, node, &operands),
+                NodeCheck::Annotation => annotation(module, node, &operands),
+                NodeCheck::CacheHint => cache_hint(module, node, &operands),
+                NodeCheck::CalleeType => callee_type(module, &operands),
+                NodeCheck::CallStack => call_stack(module, node, &operands),
+                NodeCheck::MemProf => self.memprof_blocks(module, node, &operands, &mut failures),
+                NodeCheck::ScopeList => scope_list(module, node, &operands, &mut failures),
+            };
+            failures.extend(result.err());
+        }
+        let failures: Rc<[Failure]> = failures.into();
+        self.nodes.insert((check, node), Rc::clone(&failures));
+        failures
+    }
+
+    /// `visitMemProfMetadata`.
+    fn memprof(
+        &mut self,
+        module: &Module,
+        site: &Site<'_>,
+        node: MetadataId,
+        failures: &mut Vec<Failure>,
+    ) {
+        if site.call().is_none() {
+            failures.push(Failure::subject(
+                "!memprof metadata should only exist on calls",
+            ));
+            return;
+        }
+        let attachments = site
+            .function
+            .inst_metadata
+            .metadata_other_than_dbg(site.inst);
+        if !attachments.iter().any(|entry| entry.kind == "callsite") {
+            let message = "!memprof metadata requires !callsite metadata";
+            failures.push(Failure::subject_and_node(message, node));
+            return;
+        }
+        failures.extend_from_slice(&self.node(module, NodeCheck::MemProf, node));
+    }
+
+    /// The `MemInfoBlock`s of a `!memprof`. An invalid call stack does not
+    /// end the check.
+    fn memprof_blocks(
+        &mut self,
+        module: &Module,
+        node: MetadataId,
+        operands: &NodeOperands<'_>,
+        failures: &mut Vec<Failure>,
+    ) -> Checked {
+        ensure_node(
+            !operands.is_empty(),
+            "!memprof annotations should have at least 1 metadata operand (MemInfoBlock)",
+            node,
+        )?;
+        for block in operands.iter() {
+            // C++ takes an operand that is no node for one, and crashes
+            // (divergence D-0059).
+            let too_few = "Each !memprof MemInfoBlock should have at least 2 operands";
+            let Some(block) = as_node(module, block) else {
+                return Err(Failure::node(too_few, node));
+            };
+            let Some(parts) = NodeOperands::of(module, block) else {
+                continue;
+            };
+            ensure_node(parts.len() >= 2, too_few, block)?;
+            ensure_node(
+                parts.get(0).is_some(),
+                "!memprof MemInfoBlock first operand should not be null",
+                block,
+            )?;
+            let Some(stack) = as_node(module, parts.get(0)) else {
+                let message = "!memprof MemInfoBlock first operand should be an MDNode";
+                return Err(Failure::node(message, block));
+            };
+            failures.extend_from_slice(&self.node(module, NodeCheck::CallStack, stack));
+            ensure_node(
+                as_string(module, parts.get(1)).is_some(),
+                "!memprof MemInfoBlock second operand should be an MDString",
+                block,
+            )?;
+            for pair in parts.iter().skip(2) {
+                let pair = as_node(module, pair).and_then(|id| NodeOperands::of(module, id));
+                let Some(pair) = pair else {
+                    let message = "Not all !memprof MemInfoBlock operands 2 to N are MDNode";
+                    return Err(Failure::node(message, block));
+                };
+                ensure_node(
+                    pair.len() == 2,
+                    "Not all !memprof MemInfoBlock operands 2 to N are MDNode with 2 operands",
+                    block,
+                )?;
+                ensure_node(
+                    pair.iter().all(|part| as_integer(module, part).is_some()),
+                    "Not all !memprof MemInfoBlock operands 2 to N are MDNode with ConstantInt \
+                     operands",
+                    block,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `visitMemCacheHintMetadata`.
+    fn mem_cache_hint(
+        &mut self,
+        module: &Module,
+        site: &Site<'_>,
+        node: MetadataId,
+        operands: &NodeOperands<'_>,
+    ) -> Checked {
+        ensure_subject(
+            self.accesses_memory(module, site),
+            "!mem.cache_hint is only valid on memory operations",
+        )?;
+        ensure_node(
+            operands.len().is_multiple_of(2),
+            "!mem.cache_hint must have even number of operands (operand_no, hint_node pairs)",
+            node,
+        )?;
+        if let Some(data) = site.call() {
+            let is_intrinsic = called_function(module, data)
+                .is_some_and(|callee| Intrinsic::lookup(module.name(callee.name)).is_some());
+            ensure_subject(
+                is_intrinsic,
+                "!mem.cache_hint is not supported on non-intrinsic calls",
+            )?;
+        }
+        let types = operand_types(site);
+        // They increase, so there are no more than the instruction has.
+        let mut seen: Vec<usize> = Vec::new();
+        for index in (0..operands.len()).step_by(2) {
+            const ALTERNATE: &str = "!mem.cache_hint must alternate between i32 operand numbers \
+                                     and metadata hint nodes";
+            let Some((bits, value)) = as_integer(module, operands.get(index)) else {
+                return Err(Failure::node(ALTERNATE, node));
+            };
+            ensure_node(
+                sign_extend(bits, value) >= 0,
+                "!mem.cache_hint operand number must be non-negative",
+                node,
+            )?;
+            let number = usize::try_from(value).unwrap_or(usize::MAX);
+            let Some(ty) = types.get(number) else {
+                let message = "!mem.cache_hint operand number is out of range";
+                return Err(Failure::subject(message));
+            };
+            ensure_subject(
+                ty.is_some_and(|ty| is_pointer_or_pointer_vector(module, ty)),
+                "!mem.cache_hint operand number must refer to a pointer operand",
+            )?;
+            ensure_node(
+                seen.binary_search(&number).is_err(),
+                "!mem.cache_hint contains duplicate operand number",
+                node,
+            )?;
+            ensure_node(
+                seen.last().is_none_or(|last| number > *last),
+                "!mem.cache_hint operand numbers must be in increasing order",
+                node,
+            )?;
+            seen.push(number);
+            let Some(hint) = as_node(module, operands.get(index + 1)) else {
+                return Err(Failure::node(ALTERNATE, node));
+            };
+            if let Some(failure) = self.node(module, NodeCheck::CacheHint, hint).first() {
+                return Err(failure.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// `Instruction::mayReadOrWriteMemory`.
+    fn accesses_memory(&mut self, module: &Module, site: &Site<'_>) -> bool {
+        match site.kind() {
+            InstKind::VaArg { .. }
+            | InstKind::Load { .. }
+            | InstKind::Store { .. }
+            | InstKind::Fence { .. }
+            | InstKind::CmpXchg { .. }
+            | InstKind::AtomicRmw { .. }
+            | InstKind::CatchPad { .. }
+            | InstKind::CatchRet { .. } => true,
+            _ => site
+                .call()
+                .is_some_and(|data| self.attributes.call_memory(module, data).accesses_any()),
         }
     }
 }
 
-fn fail_inst(
-    errors: &mut Vec<VerifyError>,
-    func_id: FuncId,
-    inst_id: InstId,
-    message: &'static str,
-) {
-    let mut error = Error::verify(message);
-    push_dumps(&mut error, &[Dump::Inst(func_id, inst_id, None)]);
-    errors.push(error);
+/// The types of the operands that `!mem.cache_hint` counts: the arguments of
+/// a call, or else the operands in C++'s order. A block has no type here.
+fn operand_types(site: &Site<'_>) -> Vec<Option<TypeId>> {
+    let types = |operands: &[Operand]| operands.iter().map(|operand| Some(operand.ty)).collect();
+    if let Some(data) = site.call() {
+        return types(&data.args);
+    }
+    match site.kind() {
+        // The pad is the last operand.
+        InstKind::CatchPad { args, .. } => {
+            let mut types: Vec<_> = types(args);
+            types.push(None);
+            types
+        }
+        InstKind::CatchRet { .. } => vec![None, None],
+        kind => {
+            let mut types = Vec::new();
+            crate::module::for_each_operand(kind, |operand| types.push(Some(operand.ty)));
+            types
+        }
+    }
 }
 
-fn fail_metadata(errors: &mut Vec<VerifyError>, node: MetadataId, message: &'static str) {
-    let mut error = Error::verify(message);
-    push_dumps(&mut error, &[Dump::Metadata(node)]);
-    errors.push(error);
-}
-
-fn fail(errors: &mut Vec<VerifyError>, message: &'static str) {
-    errors.push(Error::verify(message));
-}
-
-/// Which value `verifyRangeLikeMetadata` is checking.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// What a range-like metadata is for, with the width that its bounds need:
+/// `verifyRangeLikeMetadata`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum RangeLike {
-    Range,
+    /// `!range` on a value with an integer type of this width, or with
+    /// another type.
+    Range(Option<u32>),
     NoaliasAddrspace,
-    AbsoluteSymbol,
+    AbsoluteSymbol(u32),
 }
 
-/// What a range-like metadata error points at.
+/// The results of `verifyRangeLikeMetadata`.
+#[derive(Default)]
+pub(crate) struct RangeChecks(FastHashMap<(MetadataId, RangeLike), Option<Failure>>);
+
+impl RangeChecks {
+    pub(crate) fn failure(
+        &mut self,
+        module: &Module,
+        node: MetadataId,
+        kind: RangeLike,
+    ) -> Option<Failure> {
+        let known = self.0.entry((node, kind));
+        known
+            .or_insert_with(|| {
+                let operands = NodeOperands::of(module, node)?;
+                range_like(module, node, &operands, kind).err()
+            })
+            .clone()
+    }
+}
+
+/// A `ConstantRange`: equal bounds are the full set at the maximum value and
+/// the empty one at zero.
 #[derive(Clone, Copy)]
-pub(crate) enum RangeDump {
-    Metadata,
-    Value,
+struct Range {
+    low: u128,
+    high: u128,
 }
 
-pub(crate) struct RangeError {
-    pub dump: RangeDump,
-    pub message: &'static str,
-}
+impl Range {
+    fn is_empty(self) -> bool {
+        self.low == self.high && self.low == 0
+    }
 
-fn apint_max(bits: u32) -> u128 {
-    if bits >= 128 {
-        u128::MAX
-    } else {
-        (1u128 << bits) - 1
+    fn is_full(self) -> bool {
+        self.low == self.high && self.low != 0
+    }
+
+    fn contains(self, value: u128) -> bool {
+        if self.low < self.high {
+            self.low <= value && value < self.high
+        } else {
+            self.is_full() || self.low != self.high && (value >= self.low || value < self.high)
+        }
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        !self.is_empty()
+            && !other.is_empty()
+            && (self.contains(other.low) || other.contains(self.low))
+    }
+
+    fn is_contiguous(self, other: Self) -> bool {
+        self.high == other.low || self.low == other.high
     }
 }
 
-fn signed_gt(left: u128, right: u128, bits: u32) -> bool {
-    if bits == 0 || bits >= 128 {
-        return (left as i128) > (right as i128);
-    }
-    let sign = 1u128 << (bits - 1);
-    let left_negative = left & sign != 0;
-    if left_negative != (right & sign != 0) {
-        return !left_negative;
-    }
-    left > right
-}
+const OVERLAPPING: &str = "Intervals are overlapping";
+const CONTIGUOUS: &str = "Intervals are contiguous";
 
-/// `ConstantRange::contains`: equal ends mean the empty set at zero and the
-/// full set at the maximum value.
-fn range_contains(low: u128, high: u128, value: u128, _bits: u32) -> bool {
-    if low == high {
-        return low != 0;
-    }
-    if low < high {
-        low <= value && value < high
-    } else {
-        value >= low || value < high
-    }
-}
-
-fn range_full(low: u128, high: u128) -> bool {
-    low == high && low != 0
-}
-
-fn range_empty(low: u128, high: u128) -> bool {
-    low == high && low == 0
-}
-
-fn ranges_overlap(a: (u128, u128), b: (u128, u128), bits: u32) -> bool {
-    let (a_low, a_high) = a;
-    let (b_low, b_high) = b;
-    if range_empty(a_low, a_high) || range_empty(b_low, b_high) {
-        return false;
-    }
-    if range_full(a_low, a_high) || range_full(b_low, b_high) {
-        return true;
-    }
-    range_contains(a_low, a_high, b_low, bits) || range_contains(b_low, b_high, a_low, bits)
-}
-
-/// `Verifier::verifyRangeLikeMetadata`: the first error it would report.
-pub(crate) fn range_like_error(
+fn range_like(
     module: &Module,
     node: MetadataId,
-    ty_bits: u32,
+    operands: &NodeOperands<'_>,
     kind: RangeLike,
-) -> Option<RangeError> {
-    let operands = node_operands(module, node)?;
-    if operands.len() % 2 != 0 {
-        return Some(RangeError {
-            dump: RangeDump::Metadata,
-            message: "Unfinished range!",
-        });
-    }
+) -> Checked {
+    ensure_node(operands.len().is_multiple_of(2), "Unfinished range!", node)?;
+    ensure_node(
+        !operands.is_empty(),
+        "It should have at least one range!",
+        node,
+    )?;
     let count = operands.len() / 2;
-    if count == 0 {
-        return Some(RangeError {
-            dump: RangeDump::Metadata,
-            message: "It should have at least one range!",
-        });
-    }
-    let mut last = None;
     let mut first = None;
+    let mut last = None;
     for index in 0..count {
-        let Some((low_bits, low)) = integer_constant(module, &operands[2 * index]) else {
-            return Some(RangeError {
-                dump: RangeDump::Value,
-                message: "The lower limit must be an integer!",
-            });
+        // C++ prints the constant that is not there.
+        let Some((bits, low)) = as_integer(module, operands.get(2 * index)) else {
+            return Err(Failure::bare("The lower limit must be an integer!"));
         };
-        let Some((high_bits, high)) = integer_constant(module, &operands[2 * index + 1]) else {
-            return Some(RangeError {
-                dump: RangeDump::Value,
-                message: "The upper limit must be an integer!",
-            });
+        let Some((high_bits, high)) = as_integer(module, operands.get(2 * index + 1)) else {
+            return Err(Failure::bare("The upper limit must be an integer!"));
         };
-        if low_bits != high_bits {
-            return Some(RangeError {
-                dump: RangeDump::Value,
-                message: "Range pair types must match!",
-            });
-        }
-        let type_matches = match kind {
-            RangeLike::NoaliasAddrspace => high_bits == 32,
-            _ => high_bits == ty_bits,
-        };
-        if !type_matches {
-            return Some(RangeError {
-                dump: RangeDump::Value,
-                message: if kind == RangeLike::NoaliasAddrspace {
-                    "noalias.addrspace type must be i32!"
-                } else {
-                    "Range types must match instruction type!"
-                },
-            });
-        }
-        if low == high && low != 0 && low != apint_max(low_bits) {
-            return Some(RangeError {
-                dump: RangeDump::Value,
-                message: "The upper and lower limits cannot be the same value",
-            });
-        }
-        if range_empty(low, high) || (kind != RangeLike::AbsoluteSymbol && range_full(low, high)) {
-            return Some(RangeError {
-                dump: RangeDump::Metadata,
-                message: "Range must not be empty!",
-            });
-        }
-        if let Some((last_low, last_high)) = last {
-            if ranges_overlap((low, high), (last_low, last_high), low_bits) {
-                return Some(RangeError {
-                    dump: RangeDump::Metadata,
-                    message: "Intervals are overlapping",
-                });
+        ensure_subject(bits == high_bits, "Range pair types must match!")?;
+        match kind {
+            RangeLike::NoaliasAddrspace => {
+                ensure_subject(bits == 32, "noalias.addrspace type must be i32!")?;
             }
-            if !signed_gt(low, last_low, low_bits) {
-                return Some(RangeError {
-                    dump: RangeDump::Metadata,
-                    message: "Intervals are not in order",
-                });
-            }
-            if high == last_low || low == last_high {
-                return Some(RangeError {
-                    dump: RangeDump::Metadata,
-                    message: "Intervals are contiguous",
-                });
+            RangeLike::Range(wanted) => ensure_subject(
+                wanted == Some(bits),
+                "Range types must match instruction type!",
+            )?,
+            RangeLike::AbsoluteSymbol(wanted) => {
+                ensure_subject(wanted == bits, "Range types must match instruction type!")?;
             }
         }
-        last = Some((low, high));
-        first.get_or_insert((low, high));
+        let max = if bits < 128 {
+            (1 << bits) - 1
+        } else {
+            u128::MAX
+        };
+        ensure_subject(
+            low != high || low == 0 || low == max,
+            "The upper and lower limits cannot be the same value",
+        )?;
+        let range = Range { low, high };
+        let may_be_full = matches!(kind, RangeLike::AbsoluteSymbol(_));
+        ensure_node(
+            !range.is_empty() && (may_be_full || !range.is_full()),
+            "Range must not be empty!",
+            node,
+        )?;
+        if let Some(last) = last {
+            ensure_node(!range.overlaps(last), OVERLAPPING, node)?;
+            ensure_node(
+                sign_extend(bits, low) > sign_extend(bits, last.low),
+                "Intervals are not in order",
+                node,
+            )?;
+            ensure_node(!range.is_contiguous(last), CONTIGUOUS, node)?;
+        }
+        last = Some(range);
+        first.get_or_insert(range);
     }
     if count > 2
         && let (Some(first), Some(last)) = (first, last)
     {
-        if ranges_overlap(first, last, ty_bits) {
-            return Some(RangeError {
-                dump: RangeDump::Metadata,
-                message: "Intervals are overlapping",
-            });
-        }
-        if first.1 == last.0 || first.0 == last.1 {
-            return Some(RangeError {
-                dump: RangeDump::Metadata,
-                message: "Intervals are contiguous",
-            });
-        }
+        ensure_node(!first.overlaps(last), OVERLAPPING, node)?;
+        ensure_node(!first.is_contiguous(last), CONTIGUOUS, node)?;
     }
-    None
+    Ok(())
 }
 
-pub(crate) fn scalar_int_bits(module: &Module, ty: TypeId) -> Option<u32> {
-    match module.types.get(ty) {
-        Type::Vector { elem, .. } => module.types.get(*elem).int_bits(),
-        other => other.int_bits(),
-    }
-}
-
-fn push_range_error(
-    func_id: FuncId,
-    inst_id: InstId,
-    node: MetadataId,
-    dump: RangeDump,
-    message: &'static str,
-    errors: &mut Vec<VerifyError>,
-) {
-    let mut error = Error::verify(message);
-    match dump {
-        RangeDump::Metadata => push_dumps(&mut error, &[Dump::Metadata(node)]),
-        RangeDump::Value => push_dumps(&mut error, &[Dump::Inst(func_id, inst_id, None)]),
-    }
-    errors.push(error);
-}
-
-fn range_metadata(
-    module: &Module,
-    func_id: FuncId,
-    inst_id: InstId,
-    instruction: &Instruction,
-    result_ty: Option<TypeId>,
-    node: MetadataId,
-    errors: &mut Vec<VerifyError>,
-) {
-    let allowed = matches!(
-        instruction.kind,
-        InstKind::Load { .. }
-            | InstKind::Call { .. }
-            | InstKind::Invoke { .. }
-            | InstKind::Phi { .. }
-    );
-    if !allowed {
-        push_range_error(
-            func_id,
-            inst_id,
-            node,
-            RangeDump::Value,
-            "Ranges are only for loads, calls, invokes and phi nodes!",
-            errors,
-        );
-        return;
-    }
-    let Some(bits) = result_ty.and_then(|ty| scalar_int_bits(module, ty)) else {
-        return;
+/// The width of an integer type, or of the elements of a vector.
+fn scalar_int_bits(module: &Module, ty: TypeId) -> Option<u32> {
+    let scalar = match module.types.get(ty) {
+        Type::Vector { elem, .. } => module.types.get(*elem),
+        other => other,
     };
-    if let Some(error) = range_like_error(module, node, bits, RangeLike::Range) {
-        push_range_error(func_id, inst_id, node, error.dump, error.message, errors);
-    }
-}
-
-fn noalias_addrspace(
-    module: &Module,
-    func_id: FuncId,
-    inst_id: InstId,
-    instruction: &Instruction,
-    node: MetadataId,
-    errors: &mut Vec<VerifyError>,
-) {
-    let allowed = matches!(
-        instruction.kind,
-        InstKind::Load { .. }
-            | InstKind::Store { .. }
-            | InstKind::AtomicRmw { .. }
-            | InstKind::CmpXchg { .. }
-            | InstKind::Call { .. }
-    );
-    if !allowed {
-        push_range_error(
-            func_id,
-            inst_id,
-            node,
-            RangeDump::Value,
-            "noalias.addrspace are only for memory operations!",
-            errors,
-        );
-        return;
-    }
-    if let Some(error) = range_like_error(module, node, 0, RangeLike::NoaliasAddrspace) {
-        push_range_error(func_id, inst_id, node, error.dump, error.message, errors);
-    }
-}
-
-pub(crate) fn node_operands(module: &Module, id: MetadataId) -> Option<&[MetadataOperand]> {
-    match module.metadata(id) {
-        Metadata::Node { operands, .. } => Some(operands),
+    match scalar {
+        Type::Int(bits) => Some(*bits),
         _ => None,
-    }
-}
-
-fn is_distinct(module: &Module, id: MetadataId) -> bool {
-    matches!(module.metadata(id), Metadata::Node { distinct: true, .. })
-}
-
-fn is_node(module: &Module, operand: &MetadataOperand) -> Option<MetadataId> {
-    let id = operand.child()?;
-    matches!(
-        module.metadata(id),
-        Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. }
-    )
-    .then_some(id)
-}
-
-fn integer_constant(module: &Module, operand: &MetadataOperand) -> Option<(u32, u128)> {
-    let (ty, value) = metadata_constant(module, operand)?;
-    let bits = module.types.get(ty).int_bits()?;
-    let ConstKind::Int(value) = module.constant(value).kind else {
-        return None;
-    };
-    Some((bits, value))
-}
-
-fn is_load(instruction: &Instruction) -> bool {
-    matches!(instruction.kind, InstKind::Load { .. })
-}
-
-fn is_phi(instruction: &Instruction) -> bool {
-    matches!(instruction.kind, InstKind::Phi { .. })
-}
-
-fn is_inttoptr(instruction: &Instruction) -> bool {
-    matches!(
-        instruction.kind,
-        InstKind::Cast {
-            op: CastOp::IntToPtr,
-            ..
-        }
-    )
-}
-
-fn is_call_base(instruction: &Instruction) -> bool {
-    matches!(
-        instruction.kind,
-        InstKind::Call { .. } | InstKind::Invoke { .. } | InstKind::CallBr { .. }
-    )
-}
-
-fn is_pointer(module: &Module, ty: TypeId) -> bool {
-    matches!(module.types.get(ty), Type::Pointer(_))
-}
-
-/// `FPMathOperator::isSupportedFloatingPointType`.
-fn is_supported_floating_point(module: &Module, ty: TypeId) -> bool {
-    match module.types.get(ty) {
-        Type::Float(_) => true,
-        Type::Vector { elem, .. } => matches!(module.types.get(*elem), Type::Float(_)),
-        Type::Array { elem, .. } => is_supported_floating_point(module, *elem),
-        Type::Struct { fields, .. } if !fields.is_empty() => {
-            let first = fields[0];
-            is_supported_floating_point(module, first) && fields.iter().all(|field| *field == first)
-        }
-        _ => false,
-    }
-}
-
-fn fpmath(
-    module: &Module,
-    func_id: FuncId,
-    inst_id: InstId,
-    result_ty: Option<TypeId>,
-    node: MetadataId,
-    errors: &mut Vec<VerifyError>,
-) {
-    let Some(ty) = result_ty else {
-        return;
-    };
-    if !is_supported_floating_point(module, ty) {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "fpmath requires a floating point result!",
-        );
-        return;
-    }
-    let Some(operands) = node_operands(module, node) else {
-        return;
-    };
-    if operands.len() != 1 {
-        fail_inst(errors, func_id, inst_id, "fpmath takes one operand!");
-        return;
-    }
-    let Some((ty, value)) = metadata_constant(module, &operands[0]) else {
-        fail_inst(errors, func_id, inst_id, "invalid fpmath accuracy!");
-        return;
-    };
-    let ConstKind::Float(bits) = module.constant(value).kind else {
-        fail_inst(errors, func_id, inst_id, "invalid fpmath accuracy!");
-        return;
-    };
-    if !matches!(module.types.get(ty), Type::Float(FloatKind::Float)) {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "fpmath accuracy must have float type",
-        );
-        return;
-    }
-    let accuracy = f32::from_bits(bits as u32);
-    if !(accuracy.is_finite() && accuracy != 0.0 && !accuracy.is_sign_negative()) {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "fpmath accuracy not a positive number!",
-        );
-    }
-}
-
-fn nonnull(
-    module: &Module,
-    func_id: FuncId,
-    inst_id: InstId,
-    instruction: &Instruction,
-    result_ty: Option<TypeId>,
-    node: MetadataId,
-    errors: &mut Vec<VerifyError>,
-) {
-    let Some(ty) = result_ty else {
-        return;
-    };
-    if !is_pointer(module, ty) {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "nonnull applies only to pointer types",
-        );
-        return;
-    }
-    if !(is_load(instruction) || is_phi(instruction)) {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "nonnull applies only to load instructions or phi nodes, use attributes for \
-             calls or invokes",
-        );
-        return;
-    }
-    if node_operands(module, node).is_none_or(|operands| !operands.is_empty()) {
-        fail_inst(errors, func_id, inst_id, "nonnull metadata must be empty");
-    }
-}
-
-fn noundef(
-    module: &Module,
-    func_id: FuncId,
-    inst_id: InstId,
-    instruction: &Instruction,
-    node: MetadataId,
-    errors: &mut Vec<VerifyError>,
-) {
-    if !(is_load(instruction) || is_phi(instruction)) {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "noundef applies only to load instructions or phi nodes",
-        );
-        return;
-    }
-    if node_operands(module, node).is_none_or(|operands| !operands.is_empty()) {
-        fail_inst(errors, func_id, inst_id, "noundef metadata must be empty");
-    }
-}
-
-fn align(
-    module: &Module,
-    func_id: FuncId,
-    inst_id: InstId,
-    instruction: &Instruction,
-    result_ty: Option<TypeId>,
-    node: MetadataId,
-    errors: &mut Vec<VerifyError>,
-) {
-    let Some(ty) = result_ty else {
-        return;
-    };
-    if !is_pointer(module, ty) {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "align applies only to pointer types",
-        );
-        return;
-    }
-    if !(is_load(instruction) || is_phi(instruction)) {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "align applies only to load instructions or phi nodes, use attributes for calls \
-             or invokes",
-        );
-        return;
-    }
-    let Some(operands) = node_operands(module, node) else {
-        return;
-    };
-    if operands.len() != 1 {
-        fail_inst(errors, func_id, inst_id, "align takes one operand!");
-        return;
-    }
-    let Some((bits, value)) = integer_constant(module, &operands[0]) else {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "align metadata value must be an i64!",
-        );
-        return;
-    };
-    if bits != 64 {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "align metadata value must be an i64!",
-        );
-        return;
-    }
-    if value == 0 || !value.is_power_of_two() {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "align metadata value must be a power of 2!",
-        );
-        return;
-    }
-    if value > MAXIMUM_ALIGNMENT {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "alignment is larger that implementation defined limit",
-        );
-    }
-}
-
-fn dereferenceable(
-    module: &Module,
-    func_id: FuncId,
-    inst_id: InstId,
-    instruction: &Instruction,
-    result_ty: Option<TypeId>,
-    node: MetadataId,
-    errors: &mut Vec<VerifyError>,
-) {
-    let Some(ty) = result_ty else {
-        return;
-    };
-    if !is_pointer(module, ty) {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "dereferenceable, dereferenceable_or_null apply only to pointer types",
-        );
-        return;
-    }
-    if !(is_load(instruction) || is_inttoptr(instruction) || is_phi(instruction)) {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "dereferenceable, dereferenceable_or_null apply only to load and inttoptr \
-             instructions, use attributes for calls or invokes",
-        );
-        return;
-    }
-    let Some(operands) = node_operands(module, node) else {
-        return;
-    };
-    if operands.len() != 1 {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "dereferenceable, dereferenceable_or_null take one operand!",
-        );
-        return;
-    }
-    if integer_constant(module, &operands[0]).is_none_or(|(bits, _)| bits != 64) {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "dereferenceable, dereferenceable_or_null metadata value must be an i64!",
-        );
-    }
-}
-
-fn nofreeobj(
-    module: &Module,
-    func_id: FuncId,
-    inst_id: InstId,
-    instruction: &Instruction,
-    result_ty: Option<TypeId>,
-    node: MetadataId,
-    errors: &mut Vec<VerifyError>,
-) {
-    let Some(ty) = result_ty else {
-        return;
-    };
-    if !is_pointer(module, ty) {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "nofreeobj applies only to pointer types",
-        );
-        return;
-    }
-    if !is_inttoptr(instruction) {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "nofreeobj applies only to inttoptr instruction",
-        );
-        return;
-    }
-    if node_operands(module, node).is_none_or(|operands| !operands.is_empty()) {
-        fail_inst(errors, func_id, inst_id, "nofreeobj metadata must be empty");
-    }
-}
-
-fn nofpclass(
-    module: &Module,
-    func_id: FuncId,
-    inst_id: InstId,
-    instruction: &Instruction,
-    result_ty: Option<TypeId>,
-    node: MetadataId,
-    errors: &mut Vec<VerifyError>,
-) {
-    if !(is_load(instruction) || is_phi(instruction)) {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "nofpclass is only for loads and phi nodes",
-        );
-        return;
-    }
-    let Some(ty) = result_ty else {
-        return;
-    };
-    if !is_supported_floating_point(module, ty) {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "nofpclass only applies to floating-point typed loads",
-        );
-        return;
-    }
-    let Some(operands) = node_operands(module, node) else {
-        return;
-    };
-    if operands.len() != 1 {
-        fail_metadata(errors, node, "nofpclass must have exactly one entry");
-        return;
-    }
-    let Some((bits, value)) = integer_constant(module, &operands[0]) else {
-        fail_metadata(errors, node, "nofpclass entry must be a constant i32");
-        return;
-    };
-    if bits != 32 {
-        fail_metadata(errors, node, "nofpclass entry must be a constant i32");
-        return;
-    }
-    if value == 0 {
-        fail_metadata(
-            errors,
-            node,
-            "'nofpclass' must have at least one test bit set",
-        );
-        return;
-    }
-    if value & !FP_CLASS_ALL != 0 {
-        fail_metadata(errors, node, "Invalid value for 'nofpclass' test mask");
-    }
-}
-
-fn access_group(module: &Module, node: MetadataId, errors: &mut Vec<VerifyError>) {
-    let Some(operands) = node_operands(module, node) else {
-        return;
-    };
-    if operands.is_empty() {
-        if !is_distinct(module, node) {
-            fail_metadata(errors, node, "Access scope must be 'distinct'");
-        }
-        return;
-    }
-    for operand in operands {
-        let Some(scope) = is_node(module, operand) else {
-            fail_metadata(errors, node, "Access scope list must consist of MDNodes");
-            return;
-        };
-        let valid = node_operands(module, scope)
-            .is_some_and(|inner| inner.is_empty() && is_distinct(module, scope));
-        if !valid {
-            fail_metadata(
-                errors,
-                node,
-                "Access scope list contains invalid access scope",
-            );
-            return;
-        }
-    }
-}
-
-fn call_stack(module: &Module, node: MetadataId, errors: &mut Vec<VerifyError>) {
-    let Some(operands) = node_operands(module, node) else {
-        return;
-    };
-    if operands.is_empty() {
-        fail_metadata(
-            errors,
-            node,
-            "call stack metadata should have at least 1 operand",
-        );
-    }
-    for operand in operands {
-        if integer_constant(module, operand).is_none() {
-            fail_metadata(
-                errors,
-                node,
-                "call stack metadata operand should be constant integer",
-            );
-        }
-    }
-}
-
-fn memprof(
-    module: &Module,
-    func_id: FuncId,
-    inst_id: InstId,
-    instruction: &Instruction,
-    node: MetadataId,
-    errors: &mut Vec<VerifyError>,
-) {
-    let is_call = is_call_base(instruction);
-    if !is_call {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "!memprof metadata should only exist on calls",
-        );
-    } else if !module
-        .functions
-        .get(func_id)
-        .inst_metadata
-        .get(inst_id)
-        .metadata
-        .iter()
-        .any(|attachment| attachment.kind == "callsite")
-    {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "!memprof metadata requires !callsite metadata",
-        );
-    }
-    let Some(operands) = node_operands(module, node) else {
-        return;
-    };
-    if operands.is_empty() {
-        fail_metadata(
-            errors,
-            node,
-            "!memprof annotations should have at least 1 metadata operand (MemInfoBlock)",
-        );
-    }
-    for operand in operands {
-        let Some(info) = is_node(module, operand) else {
-            continue;
-        };
-        let Some(block) = node_operands(module, info) else {
-            continue;
-        };
-        if block.len() < 2 {
-            fail_metadata(
-                errors,
-                info,
-                "Each !memprof MemInfoBlock should have at least 2 operands",
-            );
-        }
-        let Some(first) = block.first() else {
-            continue;
-        };
-        if matches!(first, MetadataOperand::Null) {
-            fail_metadata(
-                errors,
-                info,
-                "!memprof MemInfoBlock first operand should not be null",
-            );
-        } else if let Some(stack) = is_node(module, first) {
-            call_stack(module, stack, errors);
-        } else {
-            fail_metadata(
-                errors,
-                info,
-                "!memprof MemInfoBlock first operand should be an MDNode",
-            );
-        }
-        if block
-            .get(1)
-            .is_some_and(|operand| metadata_string(module, operand).is_none())
-        {
-            fail_metadata(
-                errors,
-                info,
-                "!memprof MemInfoBlock second operand should be an MDString",
-            );
-        }
-        for operand in block.iter().skip(2) {
-            let Some(pair) = is_node(module, operand) else {
-                fail_metadata(
-                    errors,
-                    info,
-                    "Not all !memprof MemInfoBlock operands 2 to N are MDNode",
-                );
-                continue;
-            };
-            let Some(pair) = node_operands(module, pair) else {
-                continue;
-            };
-            if pair.len() != 2 {
-                fail_metadata(
-                    errors,
-                    info,
-                    "Not all !memprof MemInfoBlock operands 2 to N are MDNode with 2 operands",
-                );
-            } else if pair
-                .iter()
-                .any(|operand| integer_constant(module, operand).is_none())
-            {
-                fail_metadata(
-                    errors,
-                    info,
-                    "Not all !memprof MemInfoBlock operands 2 to N are MDNode with ConstantInt operands",
-                );
-            }
-        }
-    }
-}
-
-fn callsite(
-    module: &Module,
-    func_id: FuncId,
-    inst_id: InstId,
-    instruction: &Instruction,
-    node: MetadataId,
-    errors: &mut Vec<VerifyError>,
-) {
-    if !is_call_base(instruction) {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "!callsite metadata should only exist on calls",
-        );
-    }
-    call_stack(module, node, errors);
-}
-
-fn tbaa(
-    module: &Module,
-    func_id: FuncId,
-    inst_id: InstId,
-    instruction: &Instruction,
-    node: MetadataId,
-    errors: &mut Vec<VerifyError>,
-) {
-    let Some(operands) = node_operands(module, node) else {
-        return;
-    };
-    if operands.is_empty() {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "TBAA metadata cannot have 0 operands",
-        );
-        return;
-    }
-    if !matches!(
-        instruction.kind,
-        InstKind::Load { .. }
-            | InstKind::Store { .. }
-            | InstKind::Call { .. }
-            | InstKind::Invoke { .. }
-            | InstKind::CallBr { .. }
-            | InstKind::VaArg { .. }
-            | InstKind::AtomicRmw { .. }
-            | InstKind::CmpXchg { .. }
-    ) {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "This instruction shall not have a TBAA access tag!",
-        );
-    }
-    let base = is_node(module, &operands[0]);
-    if base.is_none() || operands.len() < 3 {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "Old-style TBAA is no longer allowed, use struct-path TBAA instead",
-        );
-        return;
-    }
-    let access = operands.get(1).and_then(|operand| is_node(module, operand));
-    let new_format = access.is_some_and(|access| new_format_tbaa(module, access));
-    let expected = if new_format {
-        "Access tag metadata must have either 4 or 5 operands"
-    } else {
-        "Struct tag metadata must have either 3 or 4 operands"
-    };
-    let count_ok = if new_format {
-        matches!(operands.len(), 4 | 5)
-    } else {
-        operands.len() < 5
-    };
-    if !count_ok {
-        fail_inst(errors, func_id, inst_id, expected);
-    }
-    if new_format
-        && operands
-            .get(3)
-            .is_some_and(|operand| integer_constant(module, operand).is_none())
-    {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "Access size field must be a constant",
-        );
-    }
-    let immutable = if new_format { 4 } else { 3 };
-    if operands.len() == immutable + 1 {
-        match integer_constant(module, &operands[immutable]) {
-            None => fail_inst(
-                errors,
-                func_id,
-                inst_id,
-                "Immutability tag on struct tag metadata must be a constant",
-            ),
-            Some((_, value)) if value > 1 => fail_inst(
-                errors,
-                func_id,
-                inst_id,
-                "Immutability part of the struct tag metadata must be either 0 or 1",
-            ),
-            Some(_) => {}
-        }
-    }
-    let (Some(_), Some(access)) = (base, access) else {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "Malformed struct tag metadata: base and access-type should be non-null and point to Metadata nodes",
-        );
-        return;
-    };
-    if new_format {
-        if !acyclic_tbaa_parents(module, access) {
-            fail_inst(
-                errors,
-                func_id,
-                inst_id,
-                "Cycle detected in access type parent chain",
-            );
-        }
-    } else if !valid_scalar_tbaa(module, access, &mut FastHashSet::default()) {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "Access type node must be a valid scalar type",
-        );
-    }
-    if integer_constant(module, &operands[2]).is_none() {
-        fail_inst(errors, func_id, inst_id, "Offset must be constant integer");
-    }
-}
-
-fn new_format_tbaa(module: &Module, node: MetadataId) -> bool {
-    node_operands(module, node)
-        .is_some_and(|operands| operands.len() >= 3 && is_node(module, &operands[0]).is_some())
-}
-
-fn acyclic_tbaa_parents(module: &Module, node: MetadataId) -> bool {
-    let mut visited = FastHashSet::default();
-    let mut current = Some(node);
-    while let Some(node) = current {
-        if !visited.insert(node) {
-            return false;
-        }
-        let Some(operands) = node_operands(module, node) else {
-            return true;
-        };
-        current = if new_format_tbaa(module, node) {
-            is_node(module, &operands[0])
-        } else if operands.len() < 2 {
-            None
-        } else {
-            is_node(module, &operands[1])
-        };
-    }
-    true
-}
-
-fn valid_scalar_tbaa(
-    module: &Module,
-    node: MetadataId,
-    visited: &mut FastHashSet<MetadataId>,
-) -> bool {
-    let Some(operands) = node_operands(module, node) else {
-        return false;
-    };
-    if !matches!(operands.len(), 2 | 3) || metadata_string(module, &operands[0]).is_none() {
-        return false;
-    }
-    if operands.len() == 3
-        && integer_constant(module, &operands[2]).is_none_or(|(_, value)| value != 0)
-    {
-        return false;
-    }
-    let Some(parent) = is_node(module, &operands[1]) else {
-        return false;
-    };
-    if !visited.insert(parent) {
-        return false;
-    }
-    node_operands(module, parent).is_some_and(|operands| operands.len() < 2)
-        || valid_scalar_tbaa(module, parent, visited)
-}
-
-fn tbaa_struct(
-    module: &Module,
-    func_id: FuncId,
-    inst_id: InstId,
-    node: MetadataId,
-    checked: &mut MetadataCheckCache,
-    errors: &mut Vec<VerifyError>,
-) {
-    if checked.tbaa_struct_ok(node) {
-        return;
-    }
-    let Some(operands) = node_operands(module, node) else {
-        return;
-    };
-    let before = errors.len();
-    if operands.len() % 3 != 0 {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "!tbaa.struct operands must come in groups of three",
-        );
-    }
-    let mut previous: Option<u128> = None;
-    for at in (0..operands.len() - operands.len() % 3).step_by(3) {
-        let triple = &operands[at..at + 3];
-        let offset = integer_constant(module, &triple[0]);
-        if offset.is_none() {
-            fail_inst(
-                errors,
-                func_id,
-                inst_id,
-                "!tbaa.struct field offset must be a constant integer",
-            );
-        }
-        if integer_constant(module, &triple[1]).is_none() {
-            fail_inst(
-                errors,
-                func_id,
-                inst_id,
-                "!tbaa.struct field size must be a constant integer",
-            );
-        }
-        if !matches!(triple[2], MetadataOperand::Null) && is_node(module, &triple[2]).is_none() {
-            fail_inst(
-                errors,
-                func_id,
-                inst_id,
-                "!tbaa.struct field tag must be null or an MDNode",
-            );
-        }
-        if let Some((_, offset)) = offset {
-            if previous.is_some_and(|previous| previous > offset) {
-                fail_inst(
-                    errors,
-                    func_id,
-                    inst_id,
-                    "!tbaa.struct field offsets must be non-decreasing",
-                );
-            }
-            previous = Some(offset);
-        }
-    }
-    if errors.len() == before {
-        checked.record_tbaa_struct_ok(node);
-    }
-}
-
-fn mem_cache_hint(
-    module: &Module,
-    func_id: FuncId,
-    inst_id: InstId,
-    instruction: &Instruction,
-    node: MetadataId,
-    errors: &mut Vec<VerifyError>,
-) {
-    let memory = matches!(
-        instruction.kind,
-        InstKind::Load { .. }
-            | InstKind::Store { .. }
-            | InstKind::AtomicRmw { .. }
-            | InstKind::CmpXchg { .. }
-            | InstKind::Call { .. }
-            | InstKind::Invoke { .. }
-            | InstKind::CallBr { .. }
-    );
-    if !memory {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "!mem.cache_hint is only valid on memory operations",
-        );
-        return;
-    }
-    let Some(operands) = node_operands(module, node) else {
-        return;
-    };
-    if operands.len() % 2 != 0 {
-        fail_metadata(
-            errors,
-            node,
-            "!mem.cache_hint must have even number of operands (operand_no, hint_node pairs)",
-        );
-    }
-    let call_args = match &instruction.kind {
-        InstKind::Call { data, .. }
-        | InstKind::Invoke { data, .. }
-        | InstKind::CallBr { data, .. } => Some(data.as_ref()),
-        _ => None,
-    };
-    if let Some(data) = call_args {
-        let intrinsic = match data.callee.kind() {
-            OperandKind::Function(id) => module
-                .functions
-                .try_get(id)
-                .and_then(|function| Intrinsic::lookup(module.name(function.name))),
-            _ => None,
-        };
-        if intrinsic.is_none() {
-            fail_inst(
-                errors,
-                func_id,
-                inst_id,
-                "!mem.cache_hint is not supported on non-intrinsic calls",
-            );
-        }
-    }
-    let mut operands_of_instruction: Vec<crate::value::Operand> = Vec::new();
-    match call_args {
-        Some(data) => operands_of_instruction.extend(data.args.iter().copied()),
-        None => crate::module::for_each_operand(&instruction.kind, |operand| {
-            operands_of_instruction.push(*operand);
-        }),
-    }
-    let mut seen = FastHashSet::default();
-    let mut last: Option<u64> = None;
-    let mut index = 0;
-    while index + 1 < operands.len() {
-        let Some((bits, value)) = integer_constant(module, &operands[index]) else {
-            fail_metadata(
-                errors,
-                node,
-                "!mem.cache_hint must alternate between i32 operand numbers and metadata hint nodes",
-            );
-            index += 2;
-            continue;
-        };
-        if bits != 32 || value >= 1u128 << 31 {
-            fail_metadata(
-                errors,
-                node,
-                "!mem.cache_hint operand number must be non-negative",
-            );
-            index += 2;
-            continue;
-        }
-        let operand_no = value as u64;
-        if operand_no >= operands_of_instruction.len() as u64 {
-            fail_inst(
-                errors,
-                func_id,
-                inst_id,
-                "!mem.cache_hint operand number is out of range",
-            );
-            index += 2;
-            continue;
-        }
-        if !is_pointer_or_pointer_vector(module, operands_of_instruction[operand_no as usize].ty) {
-            fail_inst(
-                errors,
-                func_id,
-                inst_id,
-                "!mem.cache_hint operand number must refer to a pointer operand",
-            );
-        }
-        if !seen.insert(operand_no) {
-            fail_metadata(
-                errors,
-                node,
-                "!mem.cache_hint contains duplicate operand number",
-            );
-        } else if last.is_some_and(|last| operand_no <= last) {
-            fail_metadata(
-                errors,
-                node,
-                "!mem.cache_hint operand numbers must be in increasing order",
-            );
-        }
-        last = Some(operand_no);
-        let Some(hint) = is_node(module, &operands[index + 1]) else {
-            fail_metadata(
-                errors,
-                node,
-                "!mem.cache_hint must alternate between i32 operand numbers and metadata hint nodes",
-            );
-            index += 2;
-            continue;
-        };
-        let Some(pairs) = node_operands(module, hint) else {
-            index += 2;
-            continue;
-        };
-        if pairs.len() % 2 != 0 {
-            fail_metadata(
-                errors,
-                hint,
-                "!mem.cache_hint hint node must have even number of operands (key-value pairs)",
-            );
-        }
-        let mut keys = FastHashSet::default();
-        let mut pair = 0;
-        while pair + 1 < pairs.len() {
-            let Some(key) = metadata_string(module, &pairs[pair]) else {
-                fail_metadata(errors, hint, "!mem.cache_hint key must be a string");
-                pair += 2;
-                continue;
-            };
-            if !keys.insert(key) {
-                fail_metadata(
-                    errors,
-                    hint,
-                    "!mem.cache_hint hint node contains duplicate key",
-                );
-            }
-            let value = &pairs[pair + 1];
-            if metadata_string(module, value).is_none() && integer_constant(module, value).is_none()
-            {
-                fail_metadata(
-                    errors,
-                    hint,
-                    "!mem.cache_hint value must be a string or integer",
-                );
-            }
-            pair += 2;
-        }
-        index += 2;
     }
 }
 
@@ -1447,154 +757,374 @@ fn is_pointer_or_pointer_vector(module: &Module, ty: TypeId) -> bool {
     }
 }
 
-fn callee_type(
-    module: &Module,
-    func_id: FuncId,
-    inst_id: InstId,
-    instruction: &Instruction,
-    node: MetadataId,
-    errors: &mut Vec<VerifyError>,
-) {
-    if !is_call_base(instruction) {
-        fail_inst(
-            errors,
-            func_id,
-            inst_id,
-            "!callee_type metadata should only exist on calls",
-        );
-        return;
+/// `FPMathOperator::isSupportedFloatingPointType`: a floating-point type, a
+/// vector of one, arrays of these, or a literal struct with elements of one
+/// of these types.
+fn is_supported_floating_point(module: &Module, ty: TypeId) -> bool {
+    let mut ty = ty;
+    if let Type::Struct { fields, name, .. } = module.types.get(ty) {
+        match fields.as_slice() {
+            [first, rest @ ..] if name.is_none() && rest.iter().all(|field| field == first) => {
+                ty = *first;
+            }
+            _ => return false,
+        }
+    } else {
+        while let Type::Array { elem, .. } = module.types.get(ty) {
+            ty = *elem;
+        }
     }
-    let Some(operands) = node_operands(module, node) else {
-        return;
-    };
-    for operand in operands {
-        let Some(callgraph) = is_node(module, operand) else {
-            fail_metadata(
-                errors,
-                operand.child().unwrap_or(node),
-                "The callee_type metadata must be a list of callgraph metadata nodes",
-            );
-            return;
-        };
-        let Some(inner) = node_operands(module, callgraph) else {
-            fail_metadata(
-                errors,
-                callgraph,
-                "The callee_type metadata must be a list of callgraph metadata nodes",
-            );
-            return;
-        };
-        if inner.len() != 1 {
-            fail_metadata(
-                errors,
-                callgraph,
-                "Well-formed callgraph metadata must contain exactly one operand",
-            );
-            return;
-        }
-        if metadata_string(module, &inner[0]).is_none() {
-            fail_metadata(
-                errors,
-                callgraph,
-                "The operand of callgraph metadata for functions must be an MDString",
-            );
-            return;
-        }
+    match module.types.get(ty) {
+        Type::Float(_) => true,
+        Type::Vector { elem, .. } => matches!(module.types.get(*elem), Type::Float(_)),
+        _ => false,
     }
 }
 
+fn fpmath(module: &Module, site: &Site<'_>, operands: &NodeOperands<'_>) -> Checked {
+    ensure_subject(
+        site.result_ty
+            .is_some_and(|ty| is_supported_floating_point(module, ty)),
+        "fpmath requires a floating point result!",
+    )?;
+    ensure_subject(operands.len() == 1, "fpmath takes one operand!")?;
+    let constant = as_constant(module, operands.get(0)).and_then(|(ty, value)| {
+        let Type::Float(kind) = module.types.get(ty) else {
+            return None;
+        };
+        match module.constant(value).kind {
+            ConstKind::Float(bits) => Some((*kind, bits)),
+            ConstKind::Float128(_) | ConstKind::ZeroInitializer => Some((*kind, 0)),
+            _ => None,
+        }
+    });
+    let Some((kind, bits)) = constant else {
+        return Err(Failure::subject("invalid fpmath accuracy!"));
+    };
+    ensure_subject(
+        kind == FloatKind::Float,
+        "fpmath accuracy must have float type",
+    )?;
+    let accuracy = f32::from_bits(bits as u32);
+    ensure_subject(
+        accuracy.is_finite() && accuracy > 0.0,
+        "fpmath accuracy not a positive number!",
+    )
+}
+
+/// The value of an operand that must be an `i64`.
+fn i64_operand(module: &Module, operands: &NodeOperands<'_>) -> Option<u128> {
+    match as_integer(module, operands.get(0)) {
+        Some((64, value)) => Some(value),
+        _ => None,
+    }
+}
+
+fn align(module: &Module, site: &Site<'_>, operands: &NodeOperands<'_>) -> Checked {
+    ensure_subject(
+        site.has_pointer_result(module),
+        "align applies only to pointer types",
+    )?;
+    ensure_subject(
+        site.is_load_or_phi(),
+        "align applies only to load instructions or phi nodes, use attributes for calls or \
+         invokes",
+    )?;
+    ensure_subject(operands.len() == 1, "align takes one operand!")?;
+    let Some(value) = i64_operand(module, operands) else {
+        return Err(Failure::subject("align metadata value must be an i64!"));
+    };
+    ensure_subject(
+        value.is_power_of_two(),
+        "align metadata value must be a power of 2!",
+    )?;
+    ensure_subject(
+        value <= u128::from(MAXIMUM_ALIGNMENT),
+        "alignment is larger that implementation defined limit",
+    )
+}
+
+/// `visitDereferenceableMetadata`.
+fn dereferenceable(module: &Module, site: &Site<'_>, operands: &NodeOperands<'_>) -> Checked {
+    ensure_subject(
+        site.has_pointer_result(module),
+        "dereferenceable, dereferenceable_or_null apply only to pointer types",
+    )?;
+    ensure_subject(
+        site.is_load_or_phi() || site.is_inttoptr(),
+        "dereferenceable, dereferenceable_or_null apply only to load and inttoptr instructions, \
+         use attributes for calls or invokes",
+    )?;
+    ensure_subject(
+        operands.len() == 1,
+        "dereferenceable, dereferenceable_or_null take one operand!",
+    )?;
+    ensure_subject(
+        i64_operand(module, operands).is_some(),
+        "dereferenceable, dereferenceable_or_null metadata value must be an i64!",
+    )
+}
+
+/// `visitNoFreeObjMetadata`.
+fn nofreeobj(module: &Module, site: &Site<'_>, operands: &NodeOperands<'_>) -> Checked {
+    ensure_subject(
+        site.has_pointer_result(module),
+        "nofreeobj applies only to pointer types",
+    )?;
+    ensure_subject(
+        site.is_inttoptr(),
+        "nofreeobj applies only to inttoptr instruction",
+    )?;
+    ensure_subject(operands.is_empty(), "nofreeobj metadata must be empty")
+}
+
+/// `visitNoFPClassMetadata`.
+fn nofpclass(
+    module: &Module,
+    site: &Site<'_>,
+    node: MetadataId,
+    operands: &NodeOperands<'_>,
+) -> Checked {
+    ensure_subject(
+        site.result_ty
+            .is_some_and(|ty| is_supported_floating_point(module, ty)),
+        "nofpclass only applies to floating-point typed loads",
+    )?;
+    ensure_node(
+        operands.len() == 1,
+        "nofpclass must have exactly one entry",
+        node,
+    )?;
+    let Some((32, mask)) = as_integer(module, operands.get(0)) else {
+        let message = "nofpclass entry must be a constant i32";
+        return Err(Failure::node(message, node));
+    };
+    let node_and_subject = |message| {
+        let mut failure = Failure::node(message, node);
+        failure.values.push(Printed::Subject);
+        failure
+    };
+    ensure(mask != 0, || {
+        node_and_subject("'nofpclass' must have at least one test bit set")
+    })?;
+    ensure(mask & !FP_CLASS_ALL == 0, || {
+        node_and_subject("Invalid value for 'nofpclass' test mask")
+    })
+}
+
+fn is_distinct(module: &Module, node: MetadataId) -> bool {
+    match module.metadata(node) {
+        Metadata::Node { distinct, .. } | Metadata::Location { distinct, .. } => *distinct,
+        Metadata::Debug(node) => node.distinct,
+        _ => false,
+    }
+}
+
+/// `visitAccessGroupMetadata`.
+fn access_group(module: &Module, node: MetadataId, operands: &NodeOperands<'_>) -> Checked {
+    if operands.is_empty() {
+        return ensure_node(
+            is_distinct(module, node),
+            "Access scope must be 'distinct'",
+            node,
+        );
+    }
+    for scope in operands.iter() {
+        let Some(scope) = as_node(module, scope) else {
+            let message = "Access scope list must consist of MDNodes";
+            return Err(Failure::node(message, node));
+        };
+        let is_empty = NodeOperands::of(module, scope).is_some_and(|inner| inner.is_empty());
+        ensure_node(
+            is_empty && is_distinct(module, scope),
+            "Access scope list contains invalid access scope",
+            node,
+        )?;
+    }
+    Ok(())
+}
+
+/// `visitAliasScopeListMetadata`. An invalid scope does not end it.
+fn scope_list(
+    module: &Module,
+    node: MetadataId,
+    operands: &NodeOperands<'_>,
+    failures: &mut Vec<Failure>,
+) -> Checked {
+    for scope in operands.iter() {
+        let Some(scope) = as_node(module, scope) else {
+            return Err(Failure::node("scope list must consist of MDNodes", node));
+        };
+        failures.extend(alias_scope(module, scope).err());
+    }
+    Ok(())
+}
+
+/// `visitAliasScopeMetadata`.
+fn alias_scope(module: &Module, scope: MetadataId) -> Checked {
+    let Some(operands) = NodeOperands::of(module, scope) else {
+        return Ok(());
+    };
+    let is_name = |operand: Option<MetadataId>, node: MetadataId| {
+        operand == Some(node) || as_string(module, operand).is_some()
+    };
+    ensure_node(
+        matches!(operands.len(), 2 | 3),
+        "scope must have two or three operands",
+        scope,
+    )?;
+    ensure_node(
+        is_name(operands.get(0), scope),
+        "first scope operand must be self-referential or string",
+        scope,
+    )?;
+    ensure_node(
+        operands.len() == 2 || as_string(module, operands.get(2)).is_some(),
+        "third scope operand must be string (if used)",
+        scope,
+    )?;
+    let domain = as_node(module, operands.get(1));
+    let Some((domain, operands)) =
+        domain.and_then(|domain| Some((domain, NodeOperands::of(module, domain)?)))
+    else {
+        return Err(Failure::node("second scope operand must be MDNode", scope));
+    };
+    ensure_node(
+        matches!(operands.len(), 2 | 3),
+        "domain must have two or three operands",
+        domain,
+    )?;
+    ensure_node(
+        is_name(operands.get(0), domain),
+        "first domain operand must be self-referential or string",
+        domain,
+    )?;
+    ensure_node(
+        matches!(as_integer(module, operands.get(1)), Some((1, _))),
+        "second domain operand must be an i1 constant",
+        domain,
+    )?;
+    ensure_node(
+        operands.len() == 2 || as_string(module, operands.get(2)).is_some(),
+        "third domain operand must be string (if used)",
+        domain,
+    )
+}
+
+/// `visitCallStackMetadata`.
+fn call_stack(module: &Module, node: MetadataId, operands: &NodeOperands<'_>) -> Checked {
+    ensure_node(
+        !operands.is_empty(),
+        "call stack metadata should have at least 1 operand",
+        node,
+    )?;
+    for operand in operands.iter() {
+        ensure(as_integer(module, operand).is_some(), || {
+            about_operand(
+                "call stack metadata operand should be constant integer",
+                operand,
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// A message about an operand, which is not printed when it is null.
+fn about_operand(message: &'static str, operand: Option<MetadataId>) -> Failure {
+    match operand {
+        Some(operand) => Failure::node(message, operand),
+        None => Failure::bare(message),
+    }
+}
+
+/// `visitCalleeTypeMetadata`.
+fn callee_type(module: &Module, operands: &NodeOperands<'_>) -> Checked {
+    for operand in operands.iter() {
+        let callgraph = as_node(module, operand).and_then(|id| NodeOperands::of(module, id));
+        let Some(callgraph) = callgraph else {
+            return Err(about_operand(
+                "The callee_type metadata must be a list of callgraph metadata nodes",
+                operand,
+            ));
+        };
+        ensure(callgraph.len() == 1, || {
+            about_operand(
+                "Well-formed callgraph metadata must contain exactly one operand",
+                operand,
+            )
+        })?;
+        ensure(as_string(module, callgraph.get(0)).is_some(), || {
+            about_operand(
+                "The operand of callgraph metadata for functions must be an MDString",
+                operand,
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// `visitAnnotationMetadata`.
+fn annotation(module: &Module, node: MetadataId, operands: &NodeOperands<'_>) -> Checked {
+    let is_tuple = |node: MetadataId| matches!(module.metadata(node), Metadata::Node { .. });
+    ensure(is_tuple(node), || {
+        Failure::bare("annotation must be a tuple")
+    })?;
+    ensure(!operands.is_empty(), || {
+        Failure::bare("annotation must have at least one operand")
+    })?;
+    for operand in operands.iter() {
+        let strings = operand
+            .filter(|&operand| is_tuple(operand))
+            .and_then(|operand| NodeOperands::of(module, operand))
+            .is_some_and(|inner| inner.iter().all(|entry| as_string(module, entry).is_some()));
+        ensure(strings || as_string(module, operand).is_some(), || {
+            Failure::bare("operands must be a string or a tuple of strings")
+        })?;
+    }
+    Ok(())
+}
+
+/// A hint node of a `!mem.cache_hint`: pairs of a key and a value.
+fn cache_hint(module: &Module, node: MetadataId, operands: &NodeOperands<'_>) -> Checked {
+    ensure_node(
+        operands.len().is_multiple_of(2),
+        "!mem.cache_hint hint node must have even number of operands (key-value pairs)",
+        node,
+    )?;
+    let mut keys = FastHashSet::default();
+    for index in (0..operands.len()).step_by(2) {
+        let Some(key) = as_string(module, operands.get(index)) else {
+            let message = "!mem.cache_hint key must be a string";
+            return Err(Failure::node(message, node));
+        };
+        ensure_node(
+            keys.insert(key),
+            "!mem.cache_hint hint node contains duplicate key",
+            node,
+        )?;
+        let value = operands.get(index + 1);
+        ensure_node(
+            as_string(module, value).is_some() || as_integer(module, value).is_some(),
+            "!mem.cache_hint value must be a string or integer",
+            node,
+        )?;
+    }
+    Ok(())
+}
+
+/// The `i32` that the metadata of an AMDGPU instruction holds.
 fn amdgpu_operand(
     module: &Module,
-    func_id: FuncId,
-    inst_id: InstId,
     node: MetadataId,
-    message: &'static str,
-    errors: &mut Vec<VerifyError>,
-) -> Option<u128> {
-    let operands = node_operands(module, node)?;
-    if operands.len() != 1 {
-        let mut error = Error::verify(format!("{message} must have exactly one operand"));
-        push_dumps(
-            &mut error,
-            &[Dump::Inst(func_id, inst_id, None), Dump::Metadata(node)],
-        );
-        errors.push(error);
-        return None;
-    }
-    match integer_constant(module, &operands[0]) {
-        Some((32, value)) => Some(value),
-        _ => {
-            let mut error = Error::verify(format!("{message} operand must be an i32 constant"));
-            push_dumps(
-                &mut error,
-                &[Dump::Inst(func_id, inst_id, None), Dump::Metadata(node)],
-            );
-            errors.push(error);
-            None
-        }
-    }
-}
-
-fn amdgpu_cfs(
-    module: &Module,
-    func_id: FuncId,
-    inst_id: InstId,
-    node: MetadataId,
-    errors: &mut Vec<VerifyError>,
-) {
-    let Some(value) = amdgpu_operand(module, func_id, inst_id, node, "!amdgpu.cfs", errors) else {
-        return;
-    };
-    if value > 3 {
-        let mut error = Error::verify("!amdgpu.cfs operand must be in the range [0, 3]");
-        push_dumps(
-            &mut error,
-            &[Dump::Inst(func_id, inst_id, None), Dump::Metadata(node)],
-        );
-        errors.push(error);
-    }
-}
-
-fn amdgpu_expected_active_lanes(
-    module: &Module,
-    func_id: FuncId,
-    inst_id: InstId,
-    node: MetadataId,
-    errors: &mut Vec<VerifyError>,
-) {
-    amdgpu_operand(
-        module,
-        func_id,
-        inst_id,
-        node,
-        "!amdgpu.expected.active.lanes",
-        errors,
-    );
-}
-
-fn annotation(module: &Module, node: MetadataId, errors: &mut Vec<VerifyError>) {
-    let Some(operands) = node_operands(module, node) else {
-        fail(errors, "annotation must be a tuple");
-        return;
-    };
-    if operands.is_empty() {
-        fail(errors, "annotation must have at least one operand");
-        return;
-    }
-    for operand in operands {
-        if metadata_string(module, operand).is_some() {
-            continue;
-        }
-        let tuple_of_strings = is_node(module, operand).is_some_and(|child| {
-            node_operands(module, child).is_some_and(|inner| {
-                inner
-                    .iter()
-                    .all(|entry| metadata_string(module, entry).is_some())
-            })
-        });
-        if !tuple_of_strings {
-            fail(errors, "operands must be a string or a tuple of strings");
-            return;
-        }
+    operands: &NodeOperands<'_>,
+    count: &'static str,
+    constant: &'static str,
+) -> Result<u128, Failure> {
+    ensure(operands.len() == 1, || {
+        Failure::subject_and_node(count, node)
+    })?;
+    match as_integer(module, operands.get(0)) {
+        Some((32, value)) => Ok(value),
+        _ => Err(Failure::subject_and_node(constant, node)),
     }
 }

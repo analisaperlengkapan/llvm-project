@@ -1,18 +1,22 @@
 //! What the verifier checks about a call of one particular intrinsic:
-//! the ported cases of `Verifier::visitIntrinsicCall` and
-//! `AMDGPUVerifier::visitIntrinsicCall`.
+//! the ported cases of `Verifier::visitIntrinsicCall`. Those for garbage
+//! collection are in `verify_gc.rs`, and the AMDGPU ones in
+//! `verify_amdgpu.rs`.
 
 use llvm_rust_support::Error;
 
 use crate::constant::ConstKind;
-use crate::function::{BlockId, FuncId};
-use crate::inst::{CallData, CastOp, FcmpPred, InstId, InstKind, Instruction};
+use crate::function::{FuncId, Function};
+use crate::inst::{CallData, FcmpPred, InstId};
 use crate::intrinsic_types::Intrinsic;
 use crate::module::{Metadata, Module};
 use crate::ty::{Type, TypeId};
 use crate::value::{Operand, OperandKind};
-use crate::verify::{Dump, VerifyError, push_dumps, with_arg_dump, without_dump};
-use crate::verify_attrs::AttrCheckCache;
+use crate::verify::{
+    Dump, VerifyError, gep_struct_index, push_dumps, value_dump, with_arg_dump, without_dump,
+};
+use crate::verify_amdgpu::PREFIX as AMDGPU;
+use crate::verify_attrs::{AttrCheckCache, ELEMENTTYPE, called_function};
 
 /// How the names of the intrinsics below start.
 const CHECKED: &[&str] = &[
@@ -24,29 +28,12 @@ const CHECKED: &[&str] = &[
     "llvm.vector.shuffle",
     "llvm.vector.repeat",
     "llvm.experimental.memset.pattern",
-    "llvm.experimental.gc.relocate.",
+    "llvm.experimental.gc.",
     "llvm.aarch64.range.prefetch",
     "llvm.structured.alloca",
     "llvm.structured.gep",
     "llvm.nvvm.cp.async.bulk.global.to.shared.cta",
-    "llvm.amdgcn.init.exec.from.input",
-    "llvm.amdgcn.load.to.lds",
-    "llvm.amdgcn.load.async.to.lds",
-    "llvm.amdgcn.global.load.lds",
-    "llvm.amdgcn.global.load.async.lds",
-    "llvm.amdgcn.raw.buffer.load.lds",
-    "llvm.amdgcn.raw.buffer.load.async.lds",
-    "llvm.amdgcn.raw.ptr.buffer.load.lds",
-    "llvm.amdgcn.raw.ptr.buffer.load.async.lds",
-    "llvm.amdgcn.struct.buffer.load.lds",
-    "llvm.amdgcn.struct.buffer.load.async.lds",
-    "llvm.amdgcn.struct.ptr.buffer.load.lds",
-    "llvm.amdgcn.struct.ptr.buffer.load.async.lds",
-    "llvm.amdgcn.s.prefetch.data",
-    "llvm.amdgcn.global.prefetch",
-    "llvm.amdgcn.flat.prefetch",
-    "llvm.amdgcn.av.load.",
-    "llvm.amdgcn.av.store.",
+    AMDGPU,
     "llvm.gcroot",
     "llvm.gcwrite",
     "llvm.gcread",
@@ -62,317 +49,50 @@ const CHECKED: &[&str] = &[
     "llvm.threadlocal.address",
     "llvm.scmp.",
     "llvm.ucmp.",
-    "llvm.amdgcn.mfma.scale.",
-    "llvm.amdgcn.wmma.",
     CONSTRAINED,
     "llvm.fptrunc.round",
 ];
 
-fn elementtype_text(attr: &str) -> Option<&str> {
-    attr.strip_prefix("elementtype(")?.strip_suffix(')')
-}
-
-fn resolve_elementtype(
-    module: &Module,
-    checked: &mut AttrCheckCache,
-    text: &str,
-) -> Option<TypeId> {
-    if let Some(name) = text.strip_prefix('%') {
-        return module.types.lookup_named(name);
-    }
-    if let Some(ty) = checked.elementtype_type(text) {
-        return ty;
-    }
-    let mut found = None;
-    let mut spelling = String::new();
-    for (id, _) in module.types.iter() {
-        spelling.clear();
-        crate::ty::write_type(&mut spelling, &module.types, id);
-        if spelling == text {
-            found = Some(id);
-            break;
-        }
-    }
-    checked.record_elementtype_type(text, found);
-    found
-}
-
+/// `StructuredGEPInst::getTypeAtIndex`.
 fn indexed_type(module: &Module, ty: TypeId, index: Operand) -> Option<TypeId> {
-    let integer = module.types.get(index.ty).int_bits().is_some();
+    let (scalar, scalable) = match module.types.get(index.ty) {
+        Type::Vector { elem, scalable, .. } => (module.types.get(*elem), *scalable),
+        other => (other, false),
+    };
+    let Type::Int(bits) = scalar else {
+        return None;
+    };
     match module.types.get(ty) {
-        Type::Struct { fields, .. } => {
-            if !is_i32_or_i32_vector(module, index.ty) {
-                return None;
-            }
-            let constant = match index.kind() {
-                OperandKind::Const(id) => match module.constant(id).kind {
-                    ConstKind::Int(value) => value,
-                    _ => return None,
-                },
-                _ => return None,
-            };
-            fields.get(usize::try_from(constant).ok()?).copied()
+        // `StructType::indexValid`.
+        Type::Struct { fields, .. } if *bits == 32 && !scalable => {
+            let field = gep_struct_index(module, &index)?;
+            fields.get(usize::try_from(field).ok()?).copied()
         }
-        Type::Array { elem, .. } | Type::Vector { elem, .. } if integer => Some(*elem),
+        Type::Array { elem, .. } | Type::Vector { elem, .. } => Some(*elem),
         _ => None,
-    }
-}
-
-fn is_i32_or_i32_vector(module: &Module, ty: TypeId) -> bool {
-    match module.types.get(ty) {
-        Type::Int(bits) => *bits == 32,
-        Type::Vector { elem, .. } => matches!(module.types.get(*elem), Type::Int(32)),
-        _ => false,
     }
 }
 
 /// The operations with a rounding mode and an exception behaviour.
 const CONSTRAINED: &str = "llvm.experimental.constrained.";
 
-/// Checks a call whose arguments already match its function type.
+/// Checks a call whose arguments already match its function type. `next` is
+/// the instruction after the call.
 pub(crate) fn verify_intrinsic_call(
     module: &Module,
     caller: FuncId,
-    inst_id: InstId,
+    (inst_id, next): (InstId, Option<InstId>),
     data: &CallData,
     checked: &mut AttrCheckCache,
     errors: &mut Vec<VerifyError>,
 ) {
-    let OperandKind::Function(id) = data.callee.kind() else {
-        return;
-    };
-    let Some(function) = module.functions.try_get(id) else {
+    let Some(function) = called_function(module, data) else {
         return;
     };
     let name = module.name(function.name);
     // Most calls are of none of these: look the others up only, and the
     // prefixes only for names that can start with one.
     if !name.starts_with("llvm.") || !CHECKED.iter().any(|prefix| name.starts_with(prefix)) {
-        return;
-    }
-    if name.starts_with("llvm.amdgcn.init.exec.from.input") {
-        let inreg = data.args.first().is_some_and(|arg| match arg.kind() {
-            OperandKind::Local(id) => {
-                let function = module.functions.get(caller);
-                let local = function.local(id);
-                local.is_param()
-                    && function
-                        .param_attrs(id as usize)
-                        .iter()
-                        .any(|attr| attr.0.split_whitespace().any(|word| word == "inreg"))
-            }
-            _ => false,
-        });
-        if !inreg {
-            let call = Call {
-                module,
-                caller,
-                inst_id,
-                data,
-            };
-            errors.push(call.call_error(
-                "only inreg arguments to the parent function are valid as inputs to this intrinsic",
-            ));
-        }
-        return;
-    }
-    if name.starts_with("llvm.amdgcn.") && name.contains("load") && name.contains(".lds") {
-        let size = data.args.get(2).and_then(|arg| integer(module, *arg));
-        if !matches!(size, Some(1 | 2 | 4 | 12 | 16)) {
-            let call = Call {
-                module,
-                caller,
-                inst_id,
-                data,
-            };
-            errors.push(call.call_error(
-                "invalid data size for load-to-LDS intrinsic; must be 1, 2, 4, 12, or 16",
-            ));
-        }
-        return;
-    }
-    if name.starts_with("llvm.amdgcn.s.prefetch.data") {
-        let addrspace = data
-            .args
-            .first()
-            .and_then(|arg| match module.types.get(arg.ty) {
-                Type::Pointer(addrspace) => Some(*addrspace),
-                _ => None,
-            });
-        if !addrspace.is_some_and(|addrspace| {
-            addrspace == 0 || addrspace == 1 || addrspace == 4 || addrspace > 9
-        }) {
-            let call = Call {
-                module,
-                caller,
-                inst_id,
-                data,
-            };
-            errors.push(
-                call.call_error(
-                    "llvm.amdgcn.s.prefetch.data only supports global or constant memory",
-                ),
-            );
-        }
-        return;
-    }
-    if name.starts_with("llvm.amdgcn.global.prefetch")
-        || name.starts_with("llvm.amdgcn.flat.prefetch")
-    {
-        if let Some(value) = data.args.get(1).and_then(|arg| integer(module, *arg))
-            && value > 63
-        {
-            let call = Call {
-                module,
-                caller,
-                inst_id,
-                data,
-            };
-            errors
-                .push(call.call_error(format!("immarg value {value} for arg 1 out of range set")));
-        }
-        return;
-    }
-    if name.starts_with("llvm.amdgcn.av.load.") || name.starts_with("llvm.amdgcn.av.store.") {
-        let is_string = data.args.last().is_some_and(|arg| match arg.kind() {
-            OperandKind::Metadata(id) => match module.metadata(id) {
-                Metadata::Node { operands, .. } => {
-                    operands.len() == 1
-                        && operands.first().is_some_and(|operand| {
-                            operand.child().is_some_and(|child| {
-                                matches!(module.metadata(child), Metadata::String(_))
-                            })
-                        })
-                }
-                _ => false,
-            },
-            _ => false,
-        });
-        if !is_string {
-            let call = Call {
-                module,
-                caller,
-                inst_id,
-                data,
-            };
-            errors.push(call.call_error(
-                "the last argument to av load/store intrinsics must be a metadata string",
-            ));
-        }
-        return;
-    }
-    if name.starts_with("llvm.nvvm.cp.async.bulk.global.to.shared.cta") {
-        let ignore_oob = data
-            .args
-            .get(8)
-            .and_then(|arg| integer(module, *arg))
-            .is_some_and(|value| value != 0);
-        let flag = data.args.last().and_then(|arg| integer(module, *arg));
-        if ignore_oob && flag.is_some_and(|value| value != 0) {
-            let call = Call {
-                module,
-                caller,
-                inst_id,
-                data,
-            };
-            errors.push(
-                call.call_error(
-                    "flag_valid_pattern must be 0 (disabled) when ignore_oob is enabled",
-                ),
-            );
-        }
-        return;
-    }
-    if name.starts_with("llvm.structured.alloca") {
-        let has_element_type = data
-            .ret_attrs
-            .iter()
-            .any(|attr| attr.0.starts_with("elementtype"));
-        if !has_element_type {
-            let call = Call {
-                module,
-                caller,
-                inst_id,
-                data,
-            };
-            errors.push(
-                call.call_error("@llvm.structured.alloca calls require elementtype attribute."),
-            );
-        }
-        return;
-    }
-    if name.starts_with("llvm.structured.gep") {
-        let call = Call {
-            module,
-            caller,
-            inst_id,
-            data,
-        };
-        let Some(element_type) = data
-            .arg_attrs
-            .first()
-            .and_then(|attrs| attrs.iter().find_map(|attr| elementtype_text(&attr.0)))
-            .and_then(|text| resolve_elementtype(module, checked, text))
-        else {
-            errors.push(
-                call.call_error("Intrinsic first parameter is missing an ElementType attribute"),
-            );
-            return;
-        };
-        let mut ty = element_type;
-        for value in data.args.iter().skip(1) {
-            let Some(next) = indexed_type(module, ty, *value) else {
-                let mut error = call.call_error("Invalid index for structured gep");
-                push_dumps(
-                    &mut error,
-                    &[match value.kind() {
-                        OperandKind::Local(local) => Dump::Param(caller, local),
-                        OperandKind::Const(constant) => Dump::Constant(constant),
-                        OperandKind::Global(global) => Dump::Global(global),
-                        OperandKind::Function(id) => Dump::Function(id),
-                        OperandKind::Metadata(id) => Dump::Metadata(id),
-                    }],
-                );
-                errors.push(error);
-                return;
-            };
-            ty = next;
-        }
-        return;
-    }
-    if name.starts_with("llvm.aarch64.range.prefetch") {
-        let call = Call {
-            module,
-            caller,
-            inst_id,
-            data,
-        };
-        for (index, message) in [
-            (
-                1,
-                "write argument to llvm.aarch64.range.prefetch must be 0 or 1",
-            ),
-            (
-                2,
-                "stream argument to llvm.aarch64.range.prefetch must be 0 or 1",
-            ),
-        ] {
-            if data.args.get(index).and_then(|arg| integer(module, *arg)) >= Some(2) {
-                errors.push(call.call_error(message));
-            }
-        }
-        return;
-    }
-    if name.starts_with("llvm.experimental.gc.relocate.") {
-        check_gc_relocate(
-            &Call {
-                module,
-                caller,
-                inst_id,
-                data,
-            },
-            errors,
-        );
         return;
     }
     // C++ replaces this one by llvm.is.fpclass, which has an immediate mask.
@@ -402,11 +122,20 @@ pub(crate) fn verify_intrinsic_call(
         module,
         caller,
         inst_id,
+        next,
         data,
     };
     let error = match intrinsic.base_name() {
         "llvm.is.fpclass" => call.fpclass(),
-        "llvm.gcroot" => call.gcroot(),
+        "llvm.experimental.gc.statepoint" => call.gc_statepoint(checked),
+        "llvm.experimental.gc.result" => call.gc_result(checked),
+        "llvm.experimental.gc.relocate" => call.gc_relocate(checked),
+        "llvm.aarch64.range.prefetch" => call.range_prefetch(),
+        "llvm.structured.alloca" => call.structured_alloca(checked),
+        "llvm.structured.gep" => call.structured_gep(checked),
+        "llvm.nvvm.cp.async.bulk.global.to.shared.cta"
+        | "llvm.nvvm.cp.async.bulk.global.to.shared.cta.relaxed" => call.async_bulk_copy(),
+        "llvm.gcroot" => call.gcroot(checked),
         "llvm.gcwrite" | "llvm.gcread" => call.gc_access(),
         "llvm.get.active.lane.mask" => {
             call.lane_mask("get_active_lane_mask: element type is not i1")
@@ -430,12 +159,11 @@ pub(crate) fn verify_intrinsic_call(
         "llvm.vector.repeat" => call.vector_repeat(),
         "llvm.experimental.memset.pattern" => call.memset_pattern(),
         "llvm.scmp" | "llvm.ucmp" => call.three_way_compare(),
-        "llvm.amdgcn.mfma.scale.f32.16x16x128.f8f6f4"
-        | "llvm.amdgcn.mfma.scale.f32.32x32x64.f8f6f4" => call.scaled_matrices(&MFMA_SCALE),
-        "llvm.amdgcn.wmma.f32.16x16x128.f8f6f4"
-        | "llvm.amdgcn.wmma.scale.f32.16x16x128.f8f6f4"
-        | "llvm.amdgcn.wmma.scale16.f32.16x16x128.f8f6f4" => call.scaled_matrices(&WMMA_SCALE),
         "llvm.fptrunc.round" => call.fptrunc_round(),
+        name if name.starts_with(AMDGPU) => {
+            call.amdgpu(name, checked, errors);
+            None
+        }
         name => name
             .strip_prefix(CONSTRAINED)
             .and_then(|operation| call.constrained(operation)),
@@ -457,7 +185,7 @@ fn is_rounding_mode(text: &str) -> bool {
 }
 
 /// The integer that an operand is, if it is a constant one.
-fn integer(module: &Module, operand: Operand) -> Option<u128> {
+pub(crate) fn integer(module: &Module, operand: Operand) -> Option<u128> {
     let OperandKind::Const(id) = operand.kind() else {
         return None;
     };
@@ -467,55 +195,7 @@ fn integer(module: &Module, operand: Operand) -> Option<u128> {
     }
 }
 
-/// The test mask has only the ten FPClassTest bits. C++ reports it with no
-/// value after it.
-/// `Triple::isAMDGPU`: the arch is `amdgpu` or the legacy `amdgcn`.
-pub(crate) fn target_is_amdgpu(module: &Module) -> bool {
-    module.target_triple.as_deref().is_some_and(|triple| {
-        triple
-            .split('-')
-            .next()
-            .is_some_and(|arch| arch == "amdgcn" || arch.starts_with("amdgpu"))
-    })
-}
-
-/// `verifyAMDGPUAlloca`: the address spaces an alloca may use.
-pub(crate) fn verify_amdgpu_alloca(
-    module: &Module,
-    caller: FuncId,
-    inst_id: InstId,
-    instruction: &Instruction,
-    block: Option<BlockId>,
-    errors: &mut Vec<VerifyError>,
-) {
-    if !target_is_amdgpu(module) {
-        return;
-    }
-    let InstKind::Alloca {
-        addrspace, count, ..
-    } = instruction.kind
-    else {
-        return;
-    };
-    if addrspace != 5 && addrspace != 13 {
-        let mut error = Error::verify("alloca on amdgpu must be in addrspace(5) or addrspace(13)");
-        push_dumps(&mut error, &[Dump::Inst(caller, inst_id, None)]);
-        errors.push(error);
-        return;
-    }
-    if addrspace == 13 {
-        let entry = module.functions.get(caller).entry();
-        let static_alloca =
-            entry == block && count.is_none_or(|count| integer(module, count).is_some());
-        if !static_alloca {
-            let mut error = Error::verify("dynamic alloca on amdgpu must be in addrspace(5)");
-            push_dumps(&mut error, &[Dump::Inst(caller, inst_id, None)]);
-            errors.push(error);
-        }
-    }
-}
-
-fn is_pointer_or_pointer_vector(module: &Module, ty: TypeId) -> bool {
+pub(crate) fn is_pointer_or_pointer_vector(module: &Module, ty: TypeId) -> bool {
     match module.types.get(ty) {
         Type::Pointer(_) => true,
         Type::Vector { elem, .. } => matches!(module.types.get(*elem), Type::Pointer(_)),
@@ -523,102 +203,8 @@ fn is_pointer_or_pointer_vector(module: &Module, ty: TypeId) -> bool {
     }
 }
 
-/// `Verifier::visitIntrinsicCall` for `llvm.experimental.gc.relocate`.
-fn check_gc_relocate(call: &Call<'_>, errors: &mut Vec<VerifyError>) {
-    if !is_pointer_or_pointer_vector(call.module, call.data.ret_ty) {
-        errors.push(call.call_error("gc.relocate must return a pointer or a vector of pointers"));
-        return;
-    }
-    let function = call.module.functions.get(call.caller);
-    let token = call.data.args.first().copied();
-    let statepoint = match token.map(Operand::kind) {
-        Some(OperandKind::Local(id)) => {
-            let def = function.local(id).def();
-            match def.map(|def| &function.insts[def].kind) {
-                Some(InstKind::Call { data, .. })
-                | Some(InstKind::Invoke { data, .. })
-                | Some(InstKind::CallBr { data, .. }) => match data.callee.kind() {
-                    OperandKind::Function(id)
-                        if call
-                            .module
-                            .name(call.module.functions.get(id).name)
-                            .starts_with("llvm.experimental.gc.statepoint") =>
-                    {
-                        Some(data.as_ref())
-                    }
-                    _ => None,
-                },
-                // An invoke statepoint reaches its landingpad on an edge; the
-                // token and bounds are checked through that predecessor.
-                Some(InstKind::LandingPad { .. }) => return,
-                _ => None,
-            }
-        }
-        Some(OperandKind::Const(id)) => match call.module.constants.get(id).kind {
-            ConstKind::Undef => return,
-            _ => return,
-        },
-        _ => None,
-    };
-    let Some(statepoint) = statepoint else {
-        errors.push(call.call_error("gc relocate is incorrectly tied to the statepoint"));
-        return;
-    };
-    let Some(base) = call
-        .data
-        .args
-        .get(1)
-        .and_then(|arg| integer(call.module, *arg))
-    else {
-        errors.push(call.call_error("gc.relocate operand #2 must be integer offset"));
-        return;
-    };
-    let Some(derived) = call
-        .data
-        .args
-        .get(2)
-        .and_then(|arg| integer(call.module, *arg))
-    else {
-        errors.push(call.call_error("gc.relocate operand #3 must be integer offset"));
-        return;
-    };
-    let bundle = statepoint
-        .operand_bundles
-        .iter()
-        .find(|bundle| bundle.tag == "gc-live");
-    if let Some(bundle) = bundle {
-        if base >= bundle.inputs.len() as u128 {
-            errors.push(call.call_error("gc.relocate: statepoint base index out of bounds"));
-            return;
-        }
-        if derived >= bundle.inputs.len() as u128 {
-            errors.push(call.call_error("gc.relocate: statepoint derived index out of bounds"));
-            return;
-        }
-    }
-    let input = |index: u128| {
-        let index = usize::try_from(index).ok()?;
-        bundle
-            .and_then(|bundle| bundle.inputs.get(index).copied())
-            .or_else(|| statepoint.args.get(index).copied())
-    };
-    let Some(base_value) = input(base) else {
-        return;
-    };
-    let Some(derived_value) = input(derived) else {
-        return;
-    };
-    if !is_pointer_or_pointer_vector(call.module, base_value.ty)
-        || !is_pointer_or_pointer_vector(call.module, derived_value.ty)
-    {
-        errors.push(call.call_error("gc.relocate: relocated value must be a pointer"));
-        return;
-    }
-    if call.data.ret_ty != derived_value.ty {
-        errors.push(call.call_error("gc.relocate: must return the type of the relocated value"));
-    }
-}
-
+/// The test mask has only the ten FPClassTest bits. C++ reports it with no
+/// value after it.
 fn fpclass_mask_error(mask: u128) -> Option<VerifyError> {
     (mask & !0x3ff != 0).then(|| {
         without_dump(Error::verify(
@@ -627,134 +213,98 @@ fn fpclass_mask_error(mask: u128) -> Option<VerifyError> {
     })
 }
 
-/// The operands of an AMDGPU matrix instruction whose elements are small
-/// floating-point numbers packed in i32 vectors.
-struct PackedMatrices {
-    /// The two matrices, by argument number.
-    sources: [usize; 2],
-    /// The number of each one's element format.
-    formats: [usize; 2],
-    format_errors: [&'static str; 2],
-    /// The sizes a matrix may have, and the size that the 8-bit, the 6-bit and
-    /// the 4-bit formats need.
-    sizes: [u32; 3],
+/// A call of an intrinsic.
+pub(crate) struct Call<'a> {
+    pub module: &'a Module,
+    /// The function with the call in it.
+    pub caller: FuncId,
+    pub inst_id: InstId,
+    /// The instruction after the call in its block.
+    pub next: Option<InstId>,
+    pub data: &'a CallData,
 }
 
-const MFMA_SCALE: PackedMatrices = PackedMatrices {
-    sources: [0, 1],
-    formats: [3, 4],
-    format_errors: [
-        "invalid value for cbsz format",
-        "invalid value for blgp format",
-    ],
-    sizes: [8, 6, 4],
-};
+impl<'a> Call<'a> {
+    pub(crate) fn function(&self) -> &'a Function {
+        &self.module.functions[self.caller]
+    }
 
-const WMMA_SCALE: PackedMatrices = PackedMatrices {
-    sources: [1, 3],
-    formats: [0, 2],
-    format_errors: ["invalid value for matrix format"; 2],
-    sizes: [16, 12, 8],
-};
-
-struct Call<'a> {
-    module: &'a Module,
-    caller: FuncId,
-    inst_id: InstId,
-    data: &'a CallData,
-}
-
-impl Call<'_> {
-    fn arg_type(&self, index: usize) -> Option<&Type> {
+    pub(crate) fn arg_type(&self, index: usize) -> Option<&Type> {
         Some(self.module.types.get(self.data.args.get(index)?.ty))
     }
 
     /// The error that C++ reports with the call itself as the value.
-    fn call_error(&self, message: impl Into<String>) -> VerifyError {
+    pub(crate) fn call_error(&self, message: impl Into<String>) -> VerifyError {
         let mut error = Error::verify(message);
         push_dumps(&mut error, &[Dump::Inst(self.caller, self.inst_id, None)]);
         error
     }
 
-    fn caller_has_gc(&self) -> bool {
-        self.module
-            .functions
-            .try_get(self.caller)
-            .and_then(|function| function.gc())
-            .is_some_and(|gc| !gc.is_empty())
+    /// An argument as C++ prints it.
+    pub(crate) fn argument_dump(&self, index: usize) -> Dump {
+        let value = self.data.args.get(index);
+        let value = value.and_then(|value| value_dump(self.caller, self.function(), *value).pop());
+        value.unwrap_or(Dump::Argument(self.caller, self.inst_id, index as u32))
     }
 
-    /// The alloca that an argument reaches through `stripPointerCasts`.
-    fn alloca_argument(&self, index: usize) -> Option<InstId> {
-        let function = self.module.functions.try_get(self.caller)?;
-        let mut operand = *self.data.args.get(index)?;
-        let mut steps = 0;
-        loop {
-            match operand.kind() {
-                OperandKind::Local(id) => {
-                    steps += 1;
-                    if steps > function.insts.len() {
-                        return None;
-                    }
-                    let inst_id = function.local(id).def()?;
-                    match &function.insts[inst_id].kind {
-                        InstKind::Cast {
-                            op: CastOp::BitCast | CastOp::AddrSpaceCast,
-                            value,
-                            ..
-                        } => operand = *value,
-                        InstKind::Gep { ptr, indices, .. }
-                            if indices
-                                .iter()
-                                .all(|index| integer(self.module, index.value) == Some(0)) =>
-                        {
-                            operand = *ptr;
-                        }
-                        InstKind::Alloca { .. } => return Some(inst_id),
-                        _ => return None,
-                    }
-                }
-                _ => return None,
+    fn range_prefetch(&self) -> Option<VerifyError> {
+        [
+            (
+                1,
+                "write argument to llvm.aarch64.range.prefetch must be 0 or 1",
+            ),
+            (
+                2,
+                "stream argument to llvm.aarch64.range.prefetch must be 0 or 1",
+            ),
+        ]
+        .into_iter()
+        .find(|(index, _)| {
+            let value = self.data.args.get(*index);
+            value.and_then(|value| integer(self.module, *value)) >= Some(2)
+        })
+        .map(|(_, message)| self.call_error(message))
+    }
+
+    fn structured_alloca(&self, checked: &mut AttrCheckCache) -> Option<VerifyError> {
+        let on_call = checked.facts(self.module, &self.data.ret_attrs);
+        let on_callee = called_function(self.module, self.data)
+            .map(|function| checked.facts(self.module, &function.ret_attrs));
+        let has_type =
+            on_call.has(ELEMENTTYPE) || on_callee.is_some_and(|facts| facts.has(ELEMENTTYPE));
+        (!has_type).then(|| {
+            self.call_error("@llvm.structured.alloca calls require elementtype attribute.")
+        })
+    }
+
+    fn structured_gep(&self, checked: &mut AttrCheckCache) -> Option<VerifyError> {
+        let on_argument = |message, index| {
+            let mut error = self.call_error(message);
+            push_dumps(&mut error, &[self.argument_dump(index)]);
+            Some(error)
+        };
+        let Some(mut ty) = checked.argument_type(self.module, self.data, 0, ELEMENTTYPE) else {
+            return on_argument(
+                "Intrinsic first parameter is missing an ElementType attribute",
+                0,
+            );
+        };
+        for (at, index) in self.data.args.iter().enumerate().skip(1) {
+            match indexed_type(self.module, ty, *index) {
+                Some(next) => ty = next,
+                None => return on_argument("Invalid index for structured gep", at),
             }
         }
+        None
     }
 
-    /// `Intrinsic::gcroot`.
-    fn gcroot(&self) -> Option<VerifyError> {
-        let alloca = match self.alloca_argument(0) {
-            Some(alloca) => alloca,
-            None => {
-                return Some(self.call_error("llvm.gcroot parameter #1 must be an alloca."));
-            }
-        };
-        let root = *self.data.args.get(1)?;
-        if !matches!(
-            root.kind(),
-            OperandKind::Const(_) | OperandKind::Global(_) | OperandKind::Function(_)
-        ) {
-            return Some(self.call_error("llvm.gcroot parameter #2 must be a constant."));
-        }
-        let function = self.module.functions.try_get(self.caller)?;
-        let InstKind::Alloca { elem_ty, .. } = &function.insts[alloca].kind else {
-            return None;
-        };
-        if !matches!(self.module.types.get(*elem_ty), Type::Pointer(_))
-            && matches!(
-                root.kind(),
-                OperandKind::Const(id) if self.module.constant(id).kind == ConstKind::Null
-            )
-        {
-            return Some(self.call_error(
-                "llvm.gcroot parameter #1 must either be a pointer alloca, or argument #2 \
-                 must be a non-null constant.",
-            ));
-        }
-        (!self.caller_has_gc()).then(|| self.call_error("Enclosing function does not use GC."))
-    }
-
-    /// `Intrinsic::gcwrite` and `Intrinsic::gcread` only require a GC function.
-    fn gc_access(&self) -> Option<VerifyError> {
-        (!self.caller_has_gc()).then(|| self.call_error("Enclosing function does not use GC."))
+    fn async_bulk_copy(&self) -> Option<VerifyError> {
+        let args = &self.data.args;
+        let ignores_out_of_bounds = integer(self.module, *args.get(8)?)? == 1;
+        let valid_pattern = integer(self.module, *args.last()?)?;
+        (ignores_out_of_bounds && valid_pattern != 0).then(|| {
+            self.call_error("flag_valid_pattern must be 0 (disabled) when ignore_oob is enabled")
+        })
     }
 
     /// The value of an integer constant argument, sign extended.
@@ -800,7 +350,7 @@ impl Call<'_> {
             },
             _ => return None,
         };
-        Some(self.module.layout_specs().index_size_in_bits(addrspace))
+        Some(self.module.address_bits(addrspace))
     }
 
     fn ptrmask(&self) -> Option<VerifyError> {
@@ -871,30 +421,23 @@ impl Call<'_> {
     }
 
     fn threadlocal_address(&self) -> Option<VerifyError> {
-        let operand = *self.data.args.first()?;
-        match operand.kind() {
-            OperandKind::Global(id) => {
-                (!self.module.globals[id].tls_model.is_thread_local()).then(|| {
-                    self.call_error("llvm.threadlocal.address operand isThreadLocal() must be true")
-                })
+        let message = match self.data.args.first()?.kind() {
+            OperandKind::Global(id) if self.module.globals[id].tls_model.is_thread_local() => {
+                return None;
             }
-            OperandKind::Function(_) => Some(
-                self.call_error("llvm.threadlocal.address operand isThreadLocal() must be true"),
-            ),
-            _ => Some(
-                self.call_error("llvm.threadlocal.address first argument must be a GlobalValue"),
-            ),
-        }
+            OperandKind::Global(_) | OperandKind::Function(_) => {
+                "llvm.threadlocal.address operand isThreadLocal() must be true"
+            }
+            _ => "llvm.threadlocal.address first argument must be a GlobalValue",
+        };
+        Some(without_dump(Error::verify(message)))
     }
 
     fn dynamic_area_offset(&self) -> Option<VerifyError> {
         let Type::Int(bits) = self.result() else {
             return None;
         };
-        let pointer_bits = self
-            .module
-            .layout_specs()
-            .pointer_size_in_bits(self.module.layout_specs().alloca_addrspace);
+        let pointer_bits = self.module.pointer_bits(self.module.alloca_address_space());
         (pointer_bits != u64::from(*bits)).then(|| {
             self.call_error(
                 "get_dynamic_area_offset result type must match alloca address space width",
@@ -1075,42 +618,5 @@ impl Call<'_> {
         (size != self.module.type_alloc_size(pattern)).then(|| {
             Error::verify("memset pattern type must have equal store and allocation sizes")
         })
-    }
-
-    fn scaled_matrices(&self, matrices: &PackedMatrices) -> Option<VerifyError> {
-        let mut needed = [0; 2];
-        for (at, &index) in matrices.formats.iter().enumerate() {
-            needed[at] = match integer(self.module, *self.data.args.get(index)?)? {
-                0 | 1 => matrices.sizes[0],
-                2 | 3 => matrices.sizes[1],
-                4 => matrices.sizes[2],
-                _ => return Some(Error::verify(matrices.format_errors[at])),
-            };
-        }
-        let mut lengths = [0; 2];
-        for (at, &index) in matrices.sources.iter().enumerate() {
-            lengths[at] = match self.arg_type(index)? {
-                Type::Vector {
-                    elem,
-                    len,
-                    scalable: false,
-                } if matches!(self.module.types.get(*elem), Type::Int(32))
-                    && matrices.sizes.contains(len) =>
-                {
-                    *len
-                }
-                _ => {
-                    let [large, middle, small] = matrices.sizes;
-                    return Some(Error::verify(format!(
-                        "operand {index} must be {small}, {middle} or {large} element i32 vector"
-                    )));
-                }
-            };
-        }
-        lengths
-            .iter()
-            .zip(needed)
-            .any(|(&length, needed)| length < needed)
-            .then(|| Error::verify("invalid vector type for format"))
     }
 }

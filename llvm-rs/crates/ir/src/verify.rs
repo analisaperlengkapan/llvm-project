@@ -5,7 +5,6 @@ use std::collections::HashSet;
 use llvm_rust_support::{Error, FastHashMap, FastHashSet};
 
 use crate::constant::{ConstExpr, ConstId, ConstKind};
-use crate::debug::DebugKind;
 use crate::function::{BlockId, FuncId, Function, LocalId};
 use crate::inline_asm::{ConstraintKind, parse_constraints};
 use crate::inst::{
@@ -14,14 +13,20 @@ use crate::inst::{
 };
 use crate::intrinsic_types::Intrinsic;
 use crate::module::{GlobalId, Metadata, MetadataId, MetadataOperand, Module};
+use crate::node_operands::{NodeOperands, as_constant, as_integer, as_string};
 use crate::ty::{Type, TypeId, TypeTable};
 use crate::value::{Operand, OperandKind};
+use crate::verify_amdgpu::{alloca_errors, target_is_amdgpu};
 use crate::verify_attrs::{
-    AttrCheckCache, Call, ELEMENTTYPE, verify_call_attributes, verify_function_attributes,
+    AttrCheckCache, Call, ELEMENTTYPE, called_function, is_over_aligned, verify_call_attributes,
+    verify_function_attributes,
 };
 use crate::verify_debug::by_kind;
+use crate::verify_global_metadata::{GlobalObject, ObjectSite};
 use crate::verify_globals::GlobalValue;
 use crate::verify_intrinsics::verify_intrinsic_call;
+use crate::verify_metadata_checks::{MetadataChecks, Site};
+use crate::verify_musttail::verify_musttail_call;
 
 /// Verification error type.
 pub type VerifyError = Error;
@@ -144,7 +149,19 @@ fn verify_function_entry(
         is_declaration: function.is_declaration,
         has_comdat: function.comdat().is_some(),
     };
-    if let Some(message) = value.error() {
+    let mut message = value.declaration_error();
+    if message.is_none() {
+        let site = ObjectSite {
+            object: GlobalObject::Function(id),
+            address_space: function.addrspace,
+            is_declaration: function.is_declaration,
+            metadata: function.metadata(),
+        };
+        if checked.global_metadata.visit(module, &site, errors) {
+            message = value.error().map(str::to_string);
+        }
+    }
+    if let Some(message) = message {
         let mut error = Error::verify(message);
         push_dumps(&mut error, &[Dump::Function(id)]);
         errors.push(error);
@@ -311,54 +328,23 @@ fn call_value_error(module: &Module, data: &CallData) -> Option<VerifyError> {
         })
 }
 
-fn verify_function_absolute_symbol(
-    module: &Module,
-    id: FuncId,
-    function: &Function,
-    errors: &mut Vec<VerifyError>,
-) {
-    let bits = module.layout_specs().index_size_in_bits(function.addrspace) as u32;
-    for attachment in function.metadata() {
-        if attachment.kind != "absolute_symbol" {
-            continue;
-        }
-        let Some(error) = crate::verify_metadata_checks::range_like_error(
-            module,
-            attachment.node,
-            bits,
-            crate::verify_metadata_checks::RangeLike::AbsoluteSymbol,
-        ) else {
-            continue;
-        };
-        let mut verify_error = Error::verify(error.message);
-        match error.dump {
-            crate::verify_metadata_checks::RangeDump::Metadata => {
-                push_dumps(&mut verify_error, &[Dump::Metadata(attachment.node)]);
-            }
-            crate::verify_metadata_checks::RangeDump::Value => {
-                push_dumps(&mut verify_error, &[Dump::Function(id)]);
-            }
-        }
-        errors.push(verify_error);
-    }
-}
-
 /// `Verifier::verifyFunctionMetadata`: what the attachments of a function or
 /// a declaration must have in them. It ends at the first error, unless that
 /// is one of `verifyUnknownProfileMetadata`.
 fn verify_function_metadata(module: &Module, function: &Function, errors: &mut Vec<VerifyError>) {
     for attachment in by_kind(function.metadata()).iter() {
-        let Some((count, operands)) = metadata_operand_prefix(module, attachment.node) else {
+        let Some(operands) = NodeOperands::of(module, attachment.node) else {
             continue;
         };
+        let count = operands.len();
         let is_unknown_profile = attachment.kind == "prof"
             && count >= 2
-            && metadata_string(module, &operands[0]) == Some(b"unknown");
+            && as_string(module, operands.get(0)) == Some(b"unknown");
         let message = match attachment.kind.as_str() {
-            "prof" if is_unknown_profile => unknown_profile_error(module, count, &operands),
-            "prof" => profile_error(module, count, &operands),
-            "kcfi_type" => kcfi_type_error(module, count, &operands),
-            "reqd_work_group_size" => work_group_error(module, count, &operands),
+            "prof" if is_unknown_profile => unknown_profile_error(module, &operands),
+            "prof" => profile_error(module, &operands),
+            "kcfi_type" => kcfi_type_error(module, &operands),
+            "reqd_work_group_size" => work_group_error(module, &operands),
             _ => None,
         };
         let Some(message) = message else {
@@ -377,84 +363,62 @@ fn verify_function_metadata(module: &Module, function: &Function, errors: &mut V
 }
 
 /// `Verifier::verifyUnknownProfileMetadata`.
-fn unknown_profile_error(
-    module: &Module,
-    count: usize,
-    operands: &[MetadataOperand; 3],
-) -> Option<&'static str> {
-    if count != 2 {
+fn unknown_profile_error(module: &Module, operands: &NodeOperands<'_>) -> Option<&'static str> {
+    if operands.len() != 2 {
         return Some("'unknown' !prof should have a single additional operand");
     }
-    match metadata_string(module, &operands[1]) {
+    match as_string(module, operands.get(1)) {
         None => Some("'unknown' !prof should have an additional operand of type string"),
         Some(b"") => Some("the 'unknown' !prof operand should not be an empty string"),
         Some(_) => None,
     }
 }
 
-fn profile_error(
-    module: &Module,
-    count: usize,
-    operands: &[MetadataOperand; 3],
-) -> Option<&'static str> {
-    if count < 2 {
+fn profile_error(module: &Module, operands: &NodeOperands<'_>) -> Option<&'static str> {
+    if operands.len() < 2 {
         return Some("!prof annotations should have no less than 2 operands");
     }
-    if matches!(operands[0], MetadataOperand::Null) {
+    if operands.get(0).is_none() {
         return Some("first operand should not be null");
     }
-    match metadata_string(module, &operands[0]) {
+    match as_string(module, operands.get(0)) {
         None => return Some("expected string with name of the !prof annotation"),
         Some(b"function_entry_count") => {}
         Some(_) => return Some("first operand should be 'function_entry_count'"),
     }
-    if matches!(operands[1], MetadataOperand::Null) {
+    if operands.get(1).is_none() {
         return Some("second operand should not be null");
     }
-    metadata_constant(module, &operands[1])
+    as_constant(module, operands.get(1))
         .is_none()
         .then_some("expected integer argument to function_entry_count")
 }
 
-fn kcfi_type_error(
-    module: &Module,
-    count: usize,
-    operands: &[MetadataOperand; 3],
-) -> Option<&'static str> {
-    if count != 1 {
+fn kcfi_type_error(module: &Module, operands: &NodeOperands<'_>) -> Option<&'static str> {
+    if operands.len() != 1 {
         return Some("!kcfi_type must have exactly one operand");
     }
-    if matches!(operands[0], MetadataOperand::Null) {
+    let operand = operands.get(0);
+    if operand.is_none() {
         return Some("!kcfi_type operand must not be null");
     }
-    let Some((ty, value)) = metadata_constant(module, &operands[0]) else {
+    if as_constant(module, operand).is_none() {
         return Some("expected a constant operand for !kcfi_type");
-    };
-    match module.types.get(ty) {
-        Type::Int(bits) if matches!(module.constant(value).kind, ConstKind::Int(_)) => {
-            (*bits != 32).then_some("expected a 32-bit integer constant operand for !kcfi_type")
-        }
-        _ => Some("expected a constant integer operand for !kcfi_type"),
+    }
+    match as_integer(module, operand) {
+        None => Some("expected a constant integer operand for !kcfi_type"),
+        Some((32, _)) => None,
+        Some(_) => Some("expected a 32-bit integer constant operand for !kcfi_type"),
     }
 }
 
-fn work_group_error(
-    module: &Module,
-    count: usize,
-    operands: &[MetadataOperand; 3],
-) -> Option<&'static str> {
-    if count != 3 {
+fn work_group_error(module: &Module, operands: &NodeOperands<'_>) -> Option<&'static str> {
+    if operands.len() != 3 {
         return Some("reqd_work_group_size must have exactly three operands");
     }
     let mut product = 1u64;
-    for operand in operands {
-        let value = match metadata_constant(module, operand) {
-            Some((ty, value)) if matches!(module.types.get(ty), Type::Int(_)) => {
-                module.constant(value).kind.clone()
-            }
-            _ => ConstKind::Undef,
-        };
-        let ConstKind::Int(value) = value else {
+    for operand in operands.iter() {
+        let Some((_, value)) = as_integer(module, operand) else {
             return Some("reqd_work_group_size operands must be integer constants");
         };
         let Ok(size) = u64::try_from(value) else {
@@ -466,34 +430,6 @@ fn work_group_error(
         }
     }
     None
-}
-
-/// The text of an `MDString`.
-pub(crate) fn metadata_string<'a>(
-    module: &'a Module,
-    operand: &MetadataOperand,
-) -> Option<&'a [u8]> {
-    match operand {
-        MetadataOperand::Inline(id) | MetadataOperand::Node(id) => match module.metadata(*id) {
-            Metadata::String(text) => Some(text.as_ref()),
-            _ => None,
-        },
-        MetadataOperand::Null => None,
-    }
-}
-
-/// The type and the value of a `ConstantAsMetadata`.
-pub(crate) fn metadata_constant(
-    module: &Module,
-    operand: &MetadataOperand,
-) -> Option<(TypeId, ConstId)> {
-    match operand {
-        MetadataOperand::Inline(id) | MetadataOperand::Node(id) => match module.metadata(*id) {
-            Metadata::Value { ty, value } => Some((*ty, *value)),
-            _ => None,
-        },
-        MetadataOperand::Null => None,
-    }
 }
 
 /// The attachments that a function may not have, or only one of. `!dbg` is
@@ -543,11 +479,15 @@ pub fn verify_module_tail(
             verify_function_entry(module, id, function, &taken, &mut checked, &mut errors);
         }
     }
-    crate::verify_globals::verify_global_variables(module, &mut errors);
-    crate::verify_globals::verify_aliases(module, &mut errors);
-    verify_metadata(module, &mut errors);
-    crate::verify_debug::verify_debug_info(module, &mut errors);
-    crate::verify_module::verify_module_metadata(module, &mut errors);
+    // The functions are checked on several threads, and what is known about
+    // metadata belongs to the module. So the errors of their metadata come
+    // here, and not among those of their instructions as in C++.
+    let mut checks = MetadataChecks::default();
+    verify_metadata(module, &mut checks, &mut errors);
+    crate::verify_globals::verify_globals(module, &mut errors);
+    let units = crate::verify_debug::verify_debug_info(module, &mut errors);
+    crate::verify_module::verify_module_metadata(module, &mut checks.tbaa, &mut errors);
+    crate::verify_debug::verify_compile_units(module, &units, &mut errors);
     render_dumps(module, &mut errors);
 
     if errors.is_empty() {
@@ -565,6 +505,8 @@ pub fn verify_module_tail(
 pub(crate) enum Dump {
     /// An instruction, and a call argument printed before it (an index).
     Inst(FuncId, InstId, Option<u32>),
+    /// A call argument as an operand: `i32 7`.
+    Argument(FuncId, InstId, u32),
     /// A metadata node, string or value: `!N = ...`, `!"..."`, `i32 0`.
     Metadata(MetadataId),
     /// One of an instruction's debug records: `#dbg_value(...)`.
@@ -585,6 +527,8 @@ pub(crate) enum Dump {
     NamedMetadata(u32),
     /// An unsigned number, such as a line.
     Number(u64),
+    /// An `APInt`, which C++ prints as a signed number.
+    Signed(i128),
 }
 
 /// The first character of a note that `render_dumps` replaces.
@@ -612,6 +556,9 @@ impl Dump {
                 format!("{DUMP_MARK}I {} {} {arg}", func.raw(), inst.raw())
             }
             Dump::Inst(func, inst, None) => format!("{DUMP_MARK}I {} {}", func.raw(), inst.raw()),
+            Dump::Argument(func, inst, index) => {
+                format!("{DUMP_MARK}A {} {} {index}", func.raw(), inst.raw())
+            }
             Dump::Metadata(id) => format!("{DUMP_MARK}M {}", id.raw()),
             Dump::Record(func, inst, index) => {
                 format!("{DUMP_MARK}R {} {} {index}", func.raw(), inst.raw())
@@ -624,6 +571,7 @@ impl Dump {
             Dump::Constant(id) => format!("{DUMP_MARK}C {}", id.raw()),
             Dump::NamedMetadata(index) => format!("{DUMP_MARK}N {index}"),
             Dump::Number(value) => format!("{DUMP_MARK}U {value}"),
+            Dump::Signed(value) => format!("{DUMP_MARK}S {value}"),
         }
     }
 
@@ -647,11 +595,17 @@ impl Dump {
             "B" => Dump::Block(FuncId::from_raw(number()?), BlockId::from_raw(number()?)),
             "P" => Dump::Param(FuncId::from_raw(number()?), number()?),
             "F" => Dump::Function(FuncId::from_raw(number()?)),
+            "A" => Dump::Argument(
+                FuncId::from_raw(number()?),
+                InstId::from_raw(number()?),
+                number()?,
+            ),
             "D" => Dump::Declaration(FuncId::from_raw(number()?)),
             "G" => Dump::Global(GlobalId::from_raw(number()?)),
             "C" => Dump::Constant(ConstId::from_raw(number()?)),
             "N" => Dump::NamedMetadata(number()?),
             "U" => Dump::Number(fields.next()?.parse().ok()?),
+            "S" => Dump::Signed(fields.next()?.parse().ok()?),
             _ => return None,
         })
     }
@@ -662,6 +616,21 @@ pub(crate) fn push_dumps(error: &mut VerifyError, dumps: &[Dump]) {
     error.notes.extend(dumps.iter().map(|dump| dump.note()));
 }
 
+/// A value as C++ prints it after a message: an instruction in full, and
+/// another value as an operand. Empty for metadata.
+pub(crate) fn value_dump(id: FuncId, function: &Function, value: Operand) -> Vec<Dump> {
+    vec![match value.kind() {
+        OperandKind::Local(local) => match function.local(local).def() {
+            Some(definition) => Dump::Inst(id, definition, None),
+            None => Dump::Param(id, local),
+        },
+        OperandKind::Const(constant) => Dump::Constant(constant),
+        OperandKind::Global(global) => Dump::Global(global),
+        OperandKind::Function(function) => Dump::Function(function),
+        OperandKind::Metadata(_) => return Vec::new(),
+    }]
+}
+
 /// A note on an error about the module's own structure, such as an index out
 /// of range: printing the module is not safe.
 const MALFORMED: &str = "\u{4}";
@@ -669,37 +638,20 @@ const MALFORMED: &str = "\u{4}";
 /// The most errors one call reports. C++ stops at the first failed `Check`
 /// of a visitor, but the checks of a call's attributes are functions of
 /// their own, and several can fail.
-const MAX_CALL_ERRORS: usize = 8;
+pub(crate) const MAX_CALL_ERRORS: usize = 8;
 
 /// Keeps the errors of one instruction, `errors[before..]`, that C++ would
-/// report: the first, and for a call the first with each message. The text
-/// of the instruction follows each of them, so without a bound an
-/// instruction with n failures would print n times its own size.
+/// report: the first, or the first ones of a call. The text of the
+/// instruction follows each of them, so without a bound an instruction with n
+/// failures would print n times its own size.
 fn limit_instruction_errors(errors: &mut Vec<VerifyError>, before: usize, kind: &InstKind) {
-    if errors.len() - before < 2 {
-        return;
-    }
-    if !matches!(
-        kind,
-        InstKind::Call { .. } | InstKind::Invoke { .. } | InstKind::CallBr { .. }
-    ) {
-        errors.truncate(before + 1);
-        return;
-    }
-    let mut kept = before;
-    for at in before..errors.len() {
-        if errors[before..kept]
-            .iter()
-            .all(|error| error.message != errors[at].message)
-        {
-            errors.swap(kept, at);
-            kept += 1;
-            if kept - before == MAX_CALL_ERRORS {
-                break;
-            }
+    let limit = match kind {
+        InstKind::Call { .. } | InstKind::Invoke { .. } | InstKind::CallBr { .. } => {
+            MAX_CALL_ERRORS
         }
-    }
-    errors.truncate(kept);
+        _ => 1,
+    };
+    errors.truncate(before + limit);
 }
 
 fn malformed(message: impl Into<String>) -> VerifyError {
@@ -1023,7 +975,7 @@ fn intrinsic_declaration_error(module: &Module, function: &Function) -> Option<S
     })
 }
 
-fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
+fn verify_metadata(module: &Module, checks: &mut MetadataChecks, errors: &mut Vec<VerifyError>) {
     for (id, metadata) in module.metadata.iter() {
         match metadata {
             Metadata::Placeholder => {
@@ -1113,656 +1065,113 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
             }
         }
     }
-    // Instructions share scope lists, and C++ verifies a list again for each
-    // of them. Verify each once and repeat its errors for every user, so the
-    // cost does not grow with the product of the two.
-    let mut scope_lists = ScopeListErrors::default();
     for (function_id, function) in module.functions.iter() {
         verify_attachments(module, function.metadata().iter().map(|a| a.node), errors);
-        verify_function_absolute_symbol(module, function_id, function, errors);
-        crate::verify_metadata_checks::verify_function_annotation(
-            module,
-            function.metadata(),
-            errors,
-        );
-        // Verifier::verifyNoAliasScopeDecl checks the declarations' lists
-        // after the function's instructions.
-        let mut scope_declarations = Vec::new();
-        let amdgpu = crate::verify_intrinsics::target_is_amdgpu(module);
-        let mut metadata_checked = crate::verify_metadata_checks::MetadataCheckCache::default();
-        let mut inst_blocks = vec![None; function.insts.len()];
-        if amdgpu {
-            for (block_id, block) in function.blocks.iter() {
-                for &inst in &block.insts {
-                    if inst.index() < inst_blocks.len() {
-                        inst_blocks[inst.index()] = Some(block_id);
-                    }
+        verify_function_body_metadata(module, function_id, function, checks, errors);
+    }
+    for (_, global) in module.globals.iter() {
+        verify_attachments(module, global.metadata().iter().map(|a| a.node), errors);
+    }
+}
+
+/// The metadata of a function with a body and of its instructions.
+fn verify_function_body_metadata(
+    module: &Module,
+    function_id: FuncId,
+    function: &Function,
+    checks: &mut MetadataChecks,
+    errors: &mut Vec<VerifyError>,
+) {
+    // visitFunction looks at the annotations of a definition only.
+    if !function.is_declaration {
+        checks.visit_function_annotations(module, function, errors);
+    }
+    let insts = function
+        .blocks_in_order()
+        .flat_map(|(block, _)| &function.blocks[block].insts);
+    let mut scope_declarations = Vec::new();
+    for &inst_id in insts {
+        let inst_metadata = function.inst_metadata.get(inst_id);
+        for record in inst_metadata.debug_records {
+            let mut refs = Vec::new();
+            record.push_metadata_refs(&mut refs);
+            for id in refs {
+                match module.metadata.try_get(id) {
+                    Some(Metadata::Placeholder) => errors.push(malformed(
+                        "debug record references an unresolved definition",
+                    )),
+                    Some(_) => {}
+                    None => errors.push(malformed(
+                        "debug record references an unknown metadata entry",
+                    )),
                 }
             }
         }
-        for (inst_id, instruction) in function.insts.iter() {
-            let inst_metadata = function.inst_metadata.get(inst_id);
-            // visitCallBase returns before visitInstruction and
-            // visitIntrinsicCall when the call's signature check fails: its
-            // attachments are not checked, and an intrinsic call is not
-            // collected. Debug records are, as C++ visits them first.
-            let call_failed = match &instruction.kind {
-                InstKind::Call { data, .. }
-                | InstKind::Invoke { data, .. }
-                | InstKind::CallBr { data, .. } => {
-                    let result_ty = instruction_result_ty(function, inst_id);
-                    call_signature_error(module, data, result_ty).is_some()
+        let declares_scope = match &function.insts[inst_id].kind {
+            InstKind::Call { data, .. } => match data.callee.kind() {
+                OperandKind::Function(callee) => {
+                    module.name(module.functions[callee].name)
+                        == "llvm.experimental.noalias.scope.decl"
                 }
                 _ => false,
+            },
+            _ => false,
+        };
+        if inst_metadata.metadata.is_empty() && !declares_scope {
+            continue;
+        }
+        let result_ty = instruction_result_ty(function, inst_id);
+        // visitCallBase returns before visitInstruction and
+        // visitIntrinsicCall when the call's signature check fails: its
+        // attachments are not checked, and an intrinsic call is not
+        // collected.
+        if let InstKind::Call { data, .. }
+        | InstKind::Invoke { data, .. }
+        | InstKind::CallBr { data, .. } = &function.insts[inst_id].kind
+            && call_signature_error(module, data, result_ty).is_some()
+        {
+            continue;
+        }
+        if declares_scope {
+            scope_declarations.push(inst_id);
+        }
+        if verify_attachments(module, inst_metadata.nodes(), errors) {
+            let site = Site {
+                function_id,
+                function,
+                inst: inst_id,
+                result_ty,
             };
-            if !call_failed {
-                if !inst_metadata.metadata.is_empty() {
-                    let result_ty = instruction_result_ty(function, inst_id);
-                    crate::verify_metadata_checks::verify_instruction_metadata(
-                        module,
-                        function_id,
-                        inst_id,
-                        instruction,
-                        result_ty,
-                        inst_metadata.metadata,
-                        &mut metadata_checked,
-                        errors,
-                    );
-                }
-                if amdgpu {
-                    crate::verify_intrinsics::verify_amdgpu_alloca(
-                        module,
-                        function_id,
-                        inst_id,
-                        instruction,
-                        inst_blocks[inst_id.index()],
-                        errors,
-                    );
-                }
-                if !inst_metadata.metadata.is_empty() {
-                    verify_attachments(module, inst_metadata.nodes(), errors);
-                }
-                for attachment in inst_metadata.metadata {
-                    if matches!(attachment.kind.as_str(), "alias.scope" | "noalias") {
-                        scope_lists.verify(module, attachment.node, false, errors);
-                    }
-                }
-                if let InstKind::Call { data, .. } = &instruction.kind
-                    && let OperandKind::Function(callee) = data.callee.kind()
-                    && module.name(module.functions[callee].name)
-                        == "llvm.experimental.noalias.scope.decl"
-                {
-                    scope_declarations.push(data.args.first().map(|arg| arg.kind()));
-                }
-            }
-            for record in inst_metadata.debug_records {
-                let mut refs = Vec::new();
-                record.push_metadata_refs(&mut refs);
-                for id in refs {
-                    match module.metadata.try_get(id) {
-                        Some(Metadata::Placeholder) => errors.push(malformed(
-                            "debug record references an unresolved definition",
-                        )),
-                        Some(_) => {}
-                        None => errors.push(malformed(
-                            "debug record references an unknown metadata entry",
-                        )),
-                    }
-                }
-            }
-        }
-        // verifyNoAliasScopeDecl: a declaration's own checks end the whole
-        // walk; errors in a list's scopes are reported and the walk goes on.
-        for argument in scope_declarations {
-            let Some(OperandKind::Metadata(id)) = argument else {
-                errors.push(Error::verify(
-                    "llvm.experimental.noalias.scope.decl must have a MetadataAsValue argument",
-                ));
-                break;
-            };
-            if !matches!(
-                module.metadata(id),
-                Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. }
-            ) {
-                errors.push(Error::verify("!id.scope.list must point to an MDNode"));
-                break;
-            }
-            if metadata_operand_prefix(module, id).map(|(count, _)| count) != Some(1) {
-                errors.push(Error::verify(
-                    "!id.scope.list must point to a list with a single scope",
-                ));
-                break;
-            }
-            scope_lists.verify(module, id, true, errors);
+            checks.visit_instruction(module, &site, inst_metadata.metadata, errors);
         }
     }
-    let amdgpu = crate::verify_intrinsics::target_is_amdgpu(module);
-    for (id, global) in module.globals.iter() {
-        verify_attachments(module, global.metadata().iter().map(|a| a.node), errors);
-        verify_global_metadata(module, id, global, errors);
-        if amdgpu && global.addrspace == 13 {
-            let mut error = Error::verify("global variable on amdgpu must not be in addrspace(13)");
-            push_dumps(&mut error, &[Dump::Global(id)]);
-            errors.push(error);
-        }
-    }
-}
-
-fn push_global_metadata_error(
-    errors: &mut Vec<VerifyError>,
-    id: GlobalId,
-    message: &str,
-    node: Option<MetadataId>,
-) {
-    let mut error = Error::verify(message);
-    match node {
-        Some(node) => push_dumps(&mut error, &[Dump::Global(id), Dump::Metadata(node)]),
-        None => push_dumps(&mut error, &[Dump::Global(id)]),
-    }
-    errors.push(error);
-}
-
-fn push_global_range_error(
-    errors: &mut Vec<VerifyError>,
-    id: GlobalId,
-    node: MetadataId,
-    error: crate::verify_metadata_checks::RangeError,
-) {
-    let mut verify_error = Error::verify(error.message);
-    match error.dump {
-        crate::verify_metadata_checks::RangeDump::Metadata => {
-            push_dumps(&mut verify_error, &[Dump::Metadata(node)]);
-        }
-        crate::verify_metadata_checks::RangeDump::Value => {
-            push_dumps(&mut verify_error, &[Dump::Global(id)]);
-        }
-    }
-    errors.push(verify_error);
-}
-
-/// `Verifier::visitGlobalValue` for the metadata kinds of a global object.
-fn verify_global_metadata(
-    module: &Module,
-    id: GlobalId,
-    global: &crate::module::Global,
-    errors: &mut Vec<VerifyError>,
-) {
-    for attachment in global.metadata() {
-        let node = attachment.node;
-        let Some(operands) = crate::verify_metadata_checks::node_operands(module, node) else {
+    // verifyNoAliasScopeDecl: a declaration's own checks end the whole walk;
+    // errors in a list's scopes are reported and the walk goes on.
+    for inst_id in scope_declarations {
+        let InstKind::Call { data, .. } = &function.insts[inst_id].kind else {
             continue;
         };
-        let kind = attachment.kind.as_str();
-        match kind {
-            "associated" => {
-                if operands.len() != 1 {
-                    push_global_metadata_error(
-                        errors,
-                        id,
-                        "associated metadata must have one operand",
-                        Some(node),
-                    );
-                    continue;
-                }
-                if matches!(operands[0], MetadataOperand::Null) {
-                    push_global_metadata_error(
-                        errors,
-                        id,
-                        "associated metadata must have a global value",
-                        Some(node),
-                    );
-                    continue;
-                }
-                let Some((ty, value)) = metadata_constant(module, &operands[0]) else {
-                    push_global_metadata_error(
-                        errors,
-                        id,
-                        "associated metadata must be ValueAsMetadata",
-                        Some(node),
-                    );
-                    continue;
-                };
-                if !matches!(module.types.get(ty), Type::Pointer(_)) {
-                    push_global_metadata_error(
-                        errors,
-                        id,
-                        "associated value must be pointer typed",
-                        Some(node),
-                    );
-                }
-                if matches!(module.constant(value).kind, ConstKind::Global(global) if global == id)
-                {
-                    push_global_metadata_error(
-                        errors,
-                        id,
-                        "global values should not associate to themselves",
-                        Some(node),
-                    );
-                }
-            }
-            "implicit.ref" => {
-                if global.init.is_none() {
-                    push_global_metadata_error(
-                        errors,
-                        id,
-                        "ref metadata must not be placed on a declaration",
-                        None,
-                    );
-                }
-                if operands.len() != 1 {
-                    push_global_metadata_error(
-                        errors,
-                        id,
-                        "ref metadata must have one operand",
-                        Some(node),
-                    );
-                    continue;
-                }
-                if matches!(operands[0], MetadataOperand::Null) {
-                    push_global_metadata_error(
-                        errors,
-                        id,
-                        "ref metadata must be ValueAsMetadata",
-                        Some(node),
-                    );
-                    continue;
-                }
-                let Some((ty, value)) = metadata_constant(module, &operands[0]) else {
-                    push_global_metadata_error(
-                        errors,
-                        id,
-                        "ref metadata must be ValueAsMetadata",
-                        Some(node),
-                    );
-                    continue;
-                };
-                if !matches!(module.types.get(ty), Type::Pointer(_)) {
-                    push_global_metadata_error(
-                        errors,
-                        id,
-                        "ref value must be pointer typed",
-                        Some(node),
-                    );
-                }
-                if matches!(module.constant(value).kind, ConstKind::Global(global) if global == id)
-                {
-                    push_global_metadata_error(
-                        errors,
-                        id,
-                        "values should not reference themselves",
-                        Some(node),
-                    );
-                }
-            }
-            "absolute_symbol" => {
-                let bits = module.layout_specs().index_size_in_bits(global.addrspace) as u32;
-                if let Some(error) = crate::verify_metadata_checks::range_like_error(
-                    module,
-                    node,
-                    bits,
-                    crate::verify_metadata_checks::RangeLike::AbsoluteSymbol,
-                ) {
-                    push_global_range_error(errors, id, node, error);
-                }
-            }
-            "elf_section_properties" => {
-                if operands.len() != 2 {
-                    push_global_metadata_error(
-                        errors,
-                        id,
-                        "elf_section_properties metadata must have two operands",
-                        Some(node),
-                    );
-                    continue;
-                }
-                for (index, field) in ["type", "entsize"].into_iter().enumerate() {
-                    match metadata_constant(module, &operands[index]) {
-                        None => push_global_metadata_error(
-                            errors,
-                            id,
-                            &format!("{field} field must be ConstantAsMetadata"),
-                            Some(node),
-                        ),
-                        Some((ty, _)) if !matches!(module.types.get(ty), Type::Int(_)) => {
-                            push_global_metadata_error(
-                                errors,
-                                id,
-                                &format!("{field} field must be ConstantInt"),
-                                Some(node),
-                            );
-                        }
-                        Some(_) => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn metadata_operand_node(module: &Module, operand: &MetadataOperand) -> Option<MetadataId> {
-    match operand {
-        MetadataOperand::Node(id) => Some(*id),
-        MetadataOperand::Inline(id)
-            if matches!(
-                module.metadata(*id),
-                Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. }
-            ) =>
-        {
-            Some(*id)
-        }
-        _ => None,
-    }
-}
-
-/// `mdconst::dyn_extract_or_null<ConstantInt>` with a bit width of 1.
-fn metadata_operand_is_bool(module: &Module, operand: &MetadataOperand) -> bool {
-    let (MetadataOperand::Inline(id) | MetadataOperand::Node(id)) = operand else {
-        return false;
-    };
-    let Metadata::Value { ty, value } = module.metadata(*id) else {
-        return false;
-    };
-    matches!(module.types.get(*ty), Type::Int(1))
-        && matches!(module.constant(*value).kind, ConstKind::Int(_))
-}
-
-fn metadata_operand_string(module: &Module, operand: &MetadataOperand) -> bool {
-    match operand {
-        MetadataOperand::Inline(id) | MetadataOperand::Node(id) => {
-            matches!(module.metadata(*id), Metadata::String(_))
-        }
-        MetadataOperand::Null => false,
-    }
-}
-
-/// Returns metadata operands in LLVM order for tuple and specialized nodes.
-fn metadata_operands(module: &Module, id: MetadataId) -> Option<Vec<MetadataOperand>> {
-    match module.metadata(id) {
-        Metadata::Node { operands, .. } => Some(operands.clone()),
-        Metadata::Debug(node) => match &node.kind {
-            DebugKind::Expression { .. } => Some(Vec::new()),
-            DebugKind::Generic {
-                header, operands, ..
-            } => {
-                let mut view = Vec::with_capacity(1 + operands.len());
-                view.push(match *header {
-                    Some(id) if matches!(module.metadata(id), Metadata::String(_)) => {
-                        MetadataOperand::Inline(id)
-                    }
-                    Some(_) => return None,
-                    None => MetadataOperand::Null,
-                });
-                view.extend(
-                    operands
-                        .iter()
-                        .map(|&operand| generic_node_operand(module, operand)),
-                );
-                Some(view)
-            }
+        let list = match data.args.first().map(|arg| arg.kind()) {
+            Some(OperandKind::Metadata(list)) => Some(list),
             _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// A `GenericDINode` operand as `metadata_operands` lists it.
-fn generic_node_operand(module: &Module, operand: Option<MetadataId>) -> MetadataOperand {
-    let Some(id) = operand else {
-        return MetadataOperand::Null;
-    };
-    if matches!(
-        module.metadata(id),
-        Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. }
-    ) {
-        MetadataOperand::Node(id)
-    } else {
-        MetadataOperand::Inline(id)
-    }
-}
-
-/// How many operands `metadata_operands` would list for `id`, and the first
-/// three of them (`Null` past the end). A scope or domain check reads no
-/// more, so a wide node costs it nothing.
-fn metadata_operand_prefix(
-    module: &Module,
-    id: MetadataId,
-) -> Option<(usize, [MetadataOperand; 3])> {
-    let mut prefix = [
-        MetadataOperand::Null,
-        MetadataOperand::Null,
-        MetadataOperand::Null,
-    ];
-    match module.metadata(id) {
-        Metadata::Node { operands, .. } => {
-            for (slot, operand) in prefix.iter_mut().zip(operands) {
-                *slot = operand.clone();
-            }
-            Some((operands.len(), prefix))
-        }
-        Metadata::Debug(node) => match &node.kind {
-            DebugKind::Expression { .. } => Some((0, prefix)),
-            DebugKind::Generic {
-                header, operands, ..
-            } => {
-                prefix[0] = match *header {
-                    Some(id) if matches!(module.metadata(id), Metadata::String(_)) => {
-                        MetadataOperand::Inline(id)
-                    }
-                    Some(_) => return None,
-                    None => MetadataOperand::Null,
-                };
-                for (slot, &operand) in prefix[1..].iter_mut().zip(operands) {
-                    *slot = generic_node_operand(module, operand);
-                }
-                Some((1 + operands.len(), prefix))
-            }
-            kind => {
-                let (count, operands) = specialized_operand_prefix(kind);
-                Some((
-                    count,
-                    operands.map(|operand| generic_node_operand(module, operand)),
-                ))
-            }
-        },
-        Metadata::Location { location, .. } => {
-            prefix[0] = generic_node_operand(module, location.scope);
-            prefix[1] = generic_node_operand(module, location.inlined_at);
-            Some((1 + usize::from(location.inlined_at.is_some()), prefix))
-        }
-        _ => None,
-    }
-}
-
-/// The operands of a specialized node as its `getImpl` lists them
-/// (llvm/lib/IR/DebugInfoMetadata.cpp): the first three, and how many there
-/// are, or 4 if there are more.
-fn specialized_operand_prefix(kind: &DebugKind) -> (usize, [Option<MetadataId>; 3]) {
-    match *kind {
-        // These have no operands, or none that are asked for here.
-        DebugKind::AssignId
-        | DebugKind::Expression { .. }
-        | DebugKind::ArgList { .. }
-        | DebugKind::Generic { .. } => (0, [None; 3]),
-        DebugKind::Enumerator { name, .. } => (1, [name, None, None]),
-        DebugKind::LexicalBlock { scope, file, .. }
-        | DebugKind::LexicalBlockFile { scope, file, .. } => (2, [file, scope, None]),
-        DebugKind::TemplateTypeParameter { name, ty, .. } => (2, [name, ty, None]),
-        DebugKind::GlobalVariableExpression {
-            variable,
-            expression,
-        } => (2, [variable, expression, None]),
-        DebugKind::Macro { name, value, .. } => (2, [name, value, None]),
-        DebugKind::MacroFile { file, nodes, .. } => (2, [file, nodes, None]),
-        DebugKind::Label {
-            scope, name, file, ..
-        } => (3, [scope, name, file]),
-        DebugKind::Namespace { scope, name, .. } => (3, [None, scope, name]),
-        DebugKind::TemplateValueParameter {
-            name, ty, value, ..
-        } => (3, [name, ty, value]),
-        DebugKind::File {
-            filename,
-            directory,
-            checksum,
-            ..
-        } => (4, [filename, directory, checksum]),
-        DebugKind::BasicType {
-            name, scope, file, ..
-        }
-        | DebugKind::DerivedType {
-            name, scope, file, ..
-        }
-        | DebugKind::FixedPointType {
-            name, scope, file, ..
-        }
-        | DebugKind::SubrangeType {
-            name, scope, file, ..
-        }
-        | DebugKind::CompositeType {
-            name, scope, file, ..
-        }
-        | DebugKind::Module {
-            name, scope, file, ..
-        }
-        | DebugKind::Subprogram {
-            name, scope, file, ..
-        } => (4, [file, scope, name]),
-        DebugKind::StringType { name, .. } => (4, [None, None, name]),
-        DebugKind::SubroutineType { .. } => (4, [None; 3]),
-        DebugKind::CompileUnit {
-            file,
-            producer,
-            flags,
-            ..
-        } => (4, [file, producer, flags]),
-        DebugKind::GlobalVariable {
-            scope, name, file, ..
-        }
-        | DebugKind::LocalVariable {
-            scope, name, file, ..
-        } => (4, [scope, name, file]),
-        DebugKind::ImportedEntity {
-            scope,
-            entity,
-            name,
-            ..
-        } => (4, [scope, entity, name]),
-        DebugKind::Subrange {
-            count,
-            lower_bound,
-            upper_bound,
-            ..
-        }
-        | DebugKind::GenericSubrange {
-            count,
-            lower_bound,
-            upper_bound,
-            ..
-        } => (4, [count, lower_bound, upper_bound]),
-        DebugKind::CommonBlock {
-            scope,
-            declaration,
-            name,
-            ..
-        } => (4, [scope, declaration, name]),
-        DebugKind::ObjCProperty {
-            name, file, getter, ..
-        } => (4, [name, file, getter]),
-    }
-}
-
-/// The errors of each scope list verified so far, by list and by whether it
-/// must hold a single scope.
-#[derive(Default)]
-struct ScopeListErrors(FastHashMap<(MetadataId, bool), Vec<VerifyError>>);
-
-impl ScopeListErrors {
-    fn verify(
-        &mut self,
-        module: &Module,
-        id: MetadataId,
-        single_scope: bool,
-        errors: &mut Vec<VerifyError>,
-    ) {
-        let found = self.0.entry((id, single_scope)).or_insert_with(|| {
-            let mut found = Vec::new();
-            verify_alias_scope_list(module, id, single_scope, &mut found);
-            found
-        });
-        errors.extend(found.iter().cloned());
-    }
-}
-
-fn verify_alias_scope_list(
-    module: &Module,
-    id: MetadataId,
-    single_scope: bool,
-    errors: &mut Vec<VerifyError>,
-) {
-    let Some(operands) = metadata_operands(module, id) else {
-        errors.push(Error::verify("scope list must be a metadata node"));
-        return;
-    };
-    if single_scope && operands.len() != 1 {
-        errors.push(Error::verify(
-            "!id.scope.list must point to a list with a single scope",
-        ));
-        return;
-    }
-    for operand in &operands {
-        let Some(scope) = metadata_operand_node(module, operand) else {
-            errors.push(Error::verify("scope list must consist of MDNodes"));
-            return;
         };
-        if let Some(message) = alias_scope_error(module, scope) {
-            errors.push(Error::verify(message));
-        }
+        let count = list.map(|list| NodeOperands::of(module, list).map(|scopes| scopes.len()));
+        let message = match (list, count) {
+            (Some(list), Some(Some(1))) => {
+                checks.visit_scope_list(module, list, errors);
+                continue;
+            }
+            (Some(_), Some(Some(_))) => "!id.scope.list must point to a list with a single scope",
+            (Some(_), _) => "!id.scope.list must point to an MDNode",
+            (None, _) => {
+                "llvm.experimental.noalias.scope.decl must have a MetadataAsValue argument"
+            }
+        };
+        let mut error = Error::verify(message);
+        push_dumps(&mut error, &[Dump::Inst(function_id, inst_id, None)]);
+        errors.push(error);
+        break;
     }
-}
-
-/// Verifier::visitAliasScopeMetadata: each check ends the scope's
-/// verification, so a scope reports at most its first error.
-fn alias_scope_error(module: &Module, id: MetadataId) -> Option<&'static str> {
-    let Some((count, operands)) = metadata_operand_prefix(module, id) else {
-        return Some("scope must have two or three operands");
-    };
-    if !(2..=3).contains(&count) {
-        return Some("scope must have two or three operands");
-    }
-    let first_ok = matches!(
-        &operands[0],
-        MetadataOperand::Node(operand) | MetadataOperand::Inline(operand) if *operand == id
-    ) || metadata_operand_string(module, &operands[0]);
-    if !first_ok {
-        return Some("first scope operand must be self-referential or string");
-    }
-    if count == 3 && !metadata_operand_string(module, &operands[2]) {
-        return Some("third scope operand must be string (if used)");
-    }
-    let Some(domain) = metadata_operand_node(module, &operands[1]) else {
-        return Some("second scope operand must be MDNode");
-    };
-    let Some((domain_count, domain_operands)) = metadata_operand_prefix(module, domain) else {
-        return Some("domain must have two or three operands");
-    };
-    if !(2..=3).contains(&domain_count) {
-        return Some("domain must have two or three operands");
-    }
-    let first_ok = matches!(
-        &domain_operands[0],
-        MetadataOperand::Node(operand) | MetadataOperand::Inline(operand) if *operand == domain
-    ) || metadata_operand_string(module, &domain_operands[0]);
-    if !first_ok {
-        return Some("first domain operand must be self-referential or string");
-    }
-    if !metadata_operand_is_bool(module, &domain_operands[1]) {
-        return Some("second domain operand must be an i1 constant");
-    }
-    if domain_count == 3 && !metadata_operand_string(module, &domain_operands[2]) {
-        return Some("third domain operand must be string (if used)");
-    }
-    None
 }
 
 pub(crate) fn di_expression_op_size(op: u64) -> usize {
@@ -1915,63 +1324,39 @@ fn is_token_like(module: &Module, ty: TypeId) -> bool {
     }
 }
 
-/// `Value::MaximumAlignment`, in bytes.
-const MAXIMUM_ALIGNMENT: u64 = 1 << 29;
-
-/// The calling-convention and ABI-alignment checks of `visitCallBase`.
+/// The calling convention and the alignment of the types of a call. Returns
+/// false when `visitCallBase` ends here.
 fn verify_call_abi(
     module: &Module,
-    func_id: FuncId,
-    inst_id: InstId,
     data: &CallData,
     checked: &mut AttrCheckCache,
     errors: &mut Vec<VerifyError>,
-) {
+) -> bool {
     if !is_callable_cc(data.calling_conv) {
-        let mut error = Error::verify("calling convention does not permit calls");
-        push_dumps(&mut error, &[Dump::Inst(func_id, inst_id, None)]);
-        errors.push(error);
+        errors.push(Error::verify("calling convention does not permit calls"));
+        return false;
     }
-    let is_intrinsic = match data.callee.kind() {
-        OperandKind::Function(id) => module
-            .functions
-            .try_get(id)
-            .is_some_and(|function| module.name(function.name).starts_with("llvm.")),
-        _ => false,
+    let is_intrinsic = || {
+        called_function(module, data)
+            .is_some_and(|function| module.name(function.name).starts_with("llvm."))
     };
-    if is_intrinsic {
-        return;
-    }
-    let Type::Function { ret, params, .. } = module.types.get(data.fn_ty) else {
-        return;
-    };
-    // Every call of one function type gets the same verdict.
-    let over_aligned = match checked.call_abi(data.fn_ty) {
-        Some(cached) => cached,
-        None => {
-            let verdict = std::iter::once(*ret)
-                .chain(params.iter().copied())
-                .any(|ty| module.is_sized_type(ty) && module.abi_alignment(ty) > MAXIMUM_ALIGNMENT);
-            checked.record_call_abi(data.fn_ty, verdict);
-            verdict
+    if checked.is_over_aligned(module, data.fn_ty)
+        && !is_intrinsic()
+        && let Type::Function { ret, params, .. } = module.types.get(data.fn_ty)
+    {
+        // Each type has an error of its own, which ends nothing.
+        let whats = std::iter::once((ret, "return type"))
+            .chain(params.iter().map(|param| (param, "argument passed")));
+        for (_, what) in whats
+            .filter(|(ty, _)| is_over_aligned(module, **ty))
+            .take(MAX_CALL_ERRORS)
+        {
+            errors.push(Error::verify(format!(
+                "Incorrect alignment of {what} to called function!"
+            )));
         }
-    };
-    if !over_aligned {
-        return;
     }
-    let mut check = |ty: TypeId, message: &str| {
-        if module.is_sized_type(ty) && module.abi_alignment(ty) > MAXIMUM_ALIGNMENT {
-            let mut error = Error::verify(format!(
-                "Incorrect alignment of {message} to called function!"
-            ));
-            push_dumps(&mut error, &[Dump::Inst(func_id, inst_id, None)]);
-            errors.push(error);
-        }
-    };
-    check(*ret, "return type");
-    for param in params {
-        check(*param, "argument passed");
-    }
+    true
 }
 
 /// `isCallableCC`.
@@ -2296,21 +1681,21 @@ fn instruction_result_ty(function: &Function, inst_id: InstId) -> Option<TypeId>
     })
 }
 
+/// Whether every attachment is a node, which the parser sees to.
 fn verify_attachments(
     module: &Module,
     nodes: impl IntoIterator<Item = MetadataId>,
     errors: &mut Vec<VerifyError>,
-) {
+) -> bool {
+    let before = errors.len();
     for node in nodes {
-        if !matches!(
-            module.metadata(node),
-            Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. }
-        ) {
+        if !module.metadata(node).is_node() {
             errors.push(Error::verify(
                 "metadata attachment references a non-node entry",
             ));
         }
     }
+    errors.len() == before
 }
 
 fn verify_masked_memory_alignment(module: &Module, data: &CallData, errors: &mut Vec<VerifyError>) {
@@ -2518,7 +1903,9 @@ fn verify_function(
     }
     let mut equivalent_constants = FastHashMap::default();
     let mut zero_constants = FastHashMap::default();
-    for (block_id, block) in function.blocks.iter() {
+    let is_amdgpu = target_is_amdgpu(module);
+    let mut unwind_ty = None;
+    for (block_id, block) in function.blocks_in_order() {
         if block.insts.is_empty() {
             let label = block.name().map(|name| module.name(name)).unwrap_or("0");
             errors.push(Error::verify(format!(
@@ -2588,19 +1975,26 @@ fn verify_function(
                 }
             }
             let before = errors.len();
+            errors.extend(unwind_type_error(function, &inst.kind, &mut unwind_ty));
             verify_instruction(
                 module,
                 func_id,
                 function,
-                block_id,
-                inst_id,
+                (inst_id, block.insts.get(index + 1).copied()),
                 inst,
                 function.inst_result(inst_id),
                 ret,
                 checked,
                 errors,
             );
-            if errors.len() > before {
+            if is_amdgpu && errors.len() == before && matches!(inst.kind, InstKind::Alloca { .. }) {
+                let in_entry_block = function.entry() == Some(block_id);
+                for message in alloca_errors(module, &inst.kind, in_entry_block) {
+                    let mut error = Error::verify(message);
+                    push_dumps(&mut error, &[Dump::Inst(func_id, inst_id, None)]);
+                    errors.push(error);
+                }
+            } else if errors.len() > before {
                 limit_instruction_errors(errors, before, &inst.kind);
                 for error in &mut errors[before..] {
                     mark_instruction_dump(error, func_id, function, inst_id);
@@ -2619,6 +2013,40 @@ fn verify_function(
             }
         }
     }
+}
+
+/// The first checks of `visitLandingPadInst`, and that all landing pads and
+/// resumes of a function have one type. `unwind_ty` is that of the ones
+/// before.
+fn unwind_type_error(
+    function: &Function,
+    kind: &InstKind,
+    unwind_ty: &mut Option<TypeId>,
+) -> Option<VerifyError> {
+    let (ty, message) = match kind {
+        InstKind::LandingPad {
+            ty,
+            cleanup,
+            clauses,
+        } => {
+            if !cleanup && clauses.is_empty() {
+                return Some(Error::verify(
+                    "LandingPadInst needs at least one clause or to be a cleanup.",
+                ));
+            }
+            (
+                *ty,
+                "The landingpad instruction should have a consistent result type inside a \
+                 function.",
+            )
+        }
+        InstKind::Resume { value } if function.personality().is_some() => (
+            value.ty,
+            "The resume instruction should have a consistent result type inside a function.",
+        ),
+        _ => return None,
+    };
+    (*unwind_ty.get_or_insert(ty) != ty).then(|| Error::verify(message))
 }
 
 /// The blocks that each block of a function can be reached from: one entry for
@@ -2662,7 +2090,7 @@ impl Predecessors {
 
 /// Calls `visit` with the destination and the source of every edge between
 /// blocks.
-fn for_each_edge(function: &Function, mut visit: impl FnMut(BlockId, BlockId)) {
+pub(crate) fn for_each_edge(function: &Function, mut visit: impl FnMut(BlockId, BlockId)) {
     for (source, block) in function.blocks.iter() {
         let Some(inst_id) = block.insts.last().copied() else {
             continue;
@@ -2895,223 +2323,6 @@ pub(crate) fn switch_case_key(module: &Module, case: crate::constant::ConstId) -
 /// `Verifier::verifyInlineAsmCall`, for calls, invokes and callbrs whose
 /// callee is inline asm, with the `unwind` check of `visitCallBrInst`. Like
 /// C++'s `Check`, it reports the first failure of a call and stops.
-fn verify_musttail_call(
-    module: &Module,
-    func_id: FuncId,
-    function: &Function,
-    block_id: BlockId,
-    inst_id: InstId,
-    data: &CallData,
-    errors: &mut Vec<VerifyError>,
-) {
-    let fail = |message: &str, errors: &mut Vec<VerifyError>| {
-        let mut error = Error::verify(message);
-        push_dumps(&mut error, &[Dump::Inst(func_id, inst_id, None)]);
-        errors.push(error);
-    };
-    if let OperandKind::Const(callee) = data.callee.kind()
-        && matches!(
-            module
-                .constants
-                .try_get(callee)
-                .map(|constant| &constant.kind),
-            Some(ConstKind::InlineAsm(_))
-        )
-    {
-        fail("cannot use musttail call with inline asm", errors);
-    }
-    let Type::Function {
-        ret: caller_ret,
-        params: caller_params,
-        varargs: caller_varargs,
-    } = module.types.get(function.ty)
-    else {
-        return;
-    };
-    let Type::Function {
-        ret: callee_ret,
-        params: callee_params,
-        varargs: callee_varargs,
-    } = module.types.get(data.fn_ty)
-    else {
-        return;
-    };
-    let fail = |message: &str, errors: &mut Vec<VerifyError>| {
-        let mut error = Error::verify(message);
-        push_dumps(&mut error, &[Dump::Inst(func_id, inst_id, None)]);
-        errors.push(error);
-    };
-    if caller_varargs != callee_varargs {
-        fail(
-            "cannot guarantee tail call due to mismatched varargs",
-            errors,
-        );
-    }
-    if caller_ret != callee_ret {
-        fail(
-            "cannot guarantee tail call due to mismatched return types",
-            errors,
-        );
-    }
-    if function.calling_conv != data.calling_conv {
-        fail(
-            "cannot guarantee tail call due to mismatched calling conv",
-            errors,
-        );
-    }
-    let next = function.blocks[block_id]
-        .insts
-        .iter()
-        .position(|&id| id == inst_id)
-        .and_then(|index| function.blocks[block_id].insts.get(index + 1).copied());
-    let ret = next.and_then(|next| match function.insts[next].kind {
-        InstKind::Ret { value } => Some(value),
-        _ => None,
-    });
-    let Some(ret) = ret else {
-        fail("musttail call must precede a ret", errors);
-        return;
-    };
-    let result = function.inst_result(inst_id);
-    let returns_call = match ret {
-        None => true,
-        Some(value) => match (value.kind(), result) {
-            (OperandKind::Local(local), Some(result)) => local == result,
-            (OperandKind::Const(id), _) => matches!(
-                module.constants.try_get(id).map(|constant| &constant.kind),
-                Some(ConstKind::Undef)
-            ),
-            _ => false,
-        },
-    };
-    if !returns_call {
-        fail("musttail call result must be returned", errors);
-    }
-    // tailcc and swifttailcc have their own rules: only the ABI attributes are
-    // checked, the callee may add parameters (swiftasync), and varargs are
-    // refused.
-    if matches!(data.calling_conv, 18 | 20) {
-        let cc = if data.calling_conv == 18 {
-            "tailcc"
-        } else {
-            "swifttailcc"
-        };
-        for index in 0..caller_params.len() {
-            fail_tail_cc_attributes(function.param_attrs(index), cc, "caller", errors);
-        }
-        for index in 0..callee_params.len() {
-            let attrs = data
-                .arg_attrs
-                .get(index)
-                .map(|attrs| attrs.as_slice())
-                .unwrap_or_default();
-            fail_tail_cc_attributes(attrs, cc, "callee", errors);
-        }
-        if *caller_varargs {
-            errors.push(Error::verify(format!(
-                "cannot guarantee {cc} tail call for varargs function"
-            )));
-        }
-        return;
-    }
-    let intrinsic = match data.callee.kind() {
-        OperandKind::Function(id) => module
-            .functions
-            .try_get(id)
-            .and_then(|function| Intrinsic::lookup(module.name(function.name))),
-        _ => None,
-    };
-    if intrinsic.is_none() {
-        if caller_params.len() != callee_params.len() {
-            fail(
-                "cannot guarantee tail call due to mismatched parameter counts",
-                errors,
-            );
-        }
-        for (index, (caller, callee)) in caller_params.iter().zip(callee_params).enumerate() {
-            if caller != callee {
-                fail(
-                    "cannot guarantee tail call due to mismatched parameter types",
-                    errors,
-                );
-                break;
-            }
-            let caller_abi = abi_attributes(function.param_attrs(index));
-            let callee_abi = abi_attributes(
-                data.arg_attrs
-                    .get(index)
-                    .map(|attrs| attrs.as_slice())
-                    .unwrap_or_default(),
-            );
-            if caller_abi != callee_abi {
-                let mut error = Error::verify(
-                    "cannot guarantee tail call due to mismatched ABI impacting function attributes",
-                );
-                push_dumps(
-                    &mut error,
-                    &[Dump::Inst(func_id, inst_id, Some(index as u32))],
-                );
-                errors.push(error);
-            }
-        }
-    }
-}
-
-/// `Verifier::verifyTailCCMustTailAttrs`: these ABI attributes have no place in
-/// a `tailcc` or `swifttailcc` musttail call.
-fn fail_tail_cc_attributes(
-    attrs: &[crate::inst::Attribute],
-    cc: &str,
-    role: &str,
-    errors: &mut Vec<VerifyError>,
-) {
-    const FORBIDDEN: [&str; 5] = ["inalloca", "inreg", "swifterror", "preallocated", "byref"];
-    let abi = abi_attributes(attrs);
-    for name in FORBIDDEN {
-        if abi.iter().any(|attr| attr.split('(').next() == Some(name)) {
-            errors.push(Error::verify(format!(
-                "{name} attribute not allowed in {cc} musttail {role}"
-            )));
-        }
-    }
-}
-
-fn abi_attributes(attrs: &[crate::inst::Attribute]) -> Vec<String> {
-    const NAMES: [&str; 9] = [
-        "sret",
-        "byval",
-        "inalloca",
-        "inreg",
-        "swiftself",
-        "swiftasync",
-        "swifterror",
-        "preallocated",
-        "byref",
-    ];
-    let mut out = Vec::new();
-    let mut alignments = Vec::new();
-    for attr in attrs {
-        let words: Vec<&str> = attr.0.split_whitespace().collect();
-        for (index, word) in words.iter().enumerate() {
-            let name = word.split('(').next().unwrap_or(word);
-            if NAMES.contains(&name) {
-                out.push((*word).to_string());
-            } else if name == "align" {
-                alignments.push(words[index..].join(" "));
-            }
-        }
-    }
-    // `align` is ABI-affecting only together with `byval` or `byref`.
-    let by_address = out
-        .iter()
-        .any(|word| matches!(word.split('(').next(), Some("byval" | "byref")));
-    if by_address {
-        out.extend(alignments);
-    }
-    out.sort();
-    out
-}
-
 fn verify_inline_asm_call(
     module: &Module,
     function: &Function,
@@ -3198,8 +2409,7 @@ fn verify_instruction(
     module: &Module,
     func_id: FuncId,
     function: &Function,
-    block_id: BlockId,
-    inst_id: InstId,
+    (inst_id, next): (InstId, Option<InstId>),
     inst: &Instruction,
     result: Option<LocalId>,
     ret: crate::ty::TypeId,
@@ -3249,9 +2459,9 @@ fn verify_instruction(
             ..
         } => {
             if checked.logical_pointer_required(module) {
-                let mut error = Error::verify("Non-logical alloca disallowed for this module.");
-                push_dumps(&mut error, &[Dump::Inst(func_id, inst_id, None)]);
-                errors.push(error);
+                errors.push(without_dump(Error::verify(
+                    "Non-logical alloca disallowed for this module.",
+                )));
             }
             if *elem_ty as usize >= module.types.len() {
                 errors.push(malformed("alloca element type is out of range"));
@@ -3462,10 +2672,9 @@ fn verify_instruction(
             ..
         } => {
             if checked.logical_pointer_required(module) {
-                let mut error =
-                    Error::verify("Non-logical getelementptr disallowed for this module.");
-                push_dumps(&mut error, &[Dump::Inst(func_id, inst_id, None)]);
-                errors.push(error);
+                errors.push(without_dump(Error::verify(
+                    "Non-logical getelementptr disallowed for this module.",
+                )));
             }
             check_operand(module, function, *ptr, errors, "getelementptr pointer");
             for index in indices {
@@ -3474,9 +2683,6 @@ fn verify_instruction(
             verify_gep(module, result_ty, *source_ty, ptr.ty, indices, errors);
         }
         InstKind::Call { tail, data } => {
-            if *tail == TailKind::MustTail {
-                verify_musttail_call(module, func_id, function, block_id, inst_id, data, errors);
-            }
             let CallData {
                 callee,
                 args,
@@ -3488,7 +2694,9 @@ fn verify_instruction(
             for arg in args {
                 check_operand(module, function, *arg, errors, "call argument");
             }
-            if verify_call_signature(module, data, result_ty, errors) {
+            if verify_call_signature(module, data, result_ty, errors)
+                && verify_call_abi(module, data, checked, errors)
+            {
                 let call = Call {
                     caller: function,
                     data,
@@ -3500,8 +2708,14 @@ fn verify_instruction(
                         errors.push(error);
                     } else {
                         verify_masked_memory_alignment(module, data, errors);
-                        verify_call_abi(module, func_id, inst_id, data, checked, errors);
-                        verify_intrinsic_call(module, func_id, inst_id, data, checked, errors);
+                        verify_intrinsic_call(
+                            module,
+                            func_id,
+                            (inst_id, next),
+                            data,
+                            checked,
+                            errors,
+                        );
                         verify_inline_asm_call(module, function, inst_id, inst, checked, errors);
                         verify_call_result(module, data, errors);
                     }
@@ -3517,6 +2731,9 @@ fn verify_instruction(
                         "call operand bundle input",
                     );
                 }
+            }
+            if *tail == TailKind::MustTail {
+                verify_musttail_call(module, func_id, (inst_id, next), data, checked, errors);
             }
         }
         InstKind::CallBr {
@@ -3564,20 +2781,28 @@ fn verify_instruction(
                     "callbr indirect destination",
                 );
             }
-            let supported_intrinsic = match callee.kind() {
-                OperandKind::Function(id) => module
-                    .functions
-                    .try_get(id)
-                    .is_some_and(|function| module.name(function.name) == "llvm.amdgcn.kill"),
-                _ => false,
-            };
-            match callee.kind() {
-                OperandKind::Const(id)
-                    if module.constants.try_get(id).is_some_and(|constant| {
-                        matches!(constant.kind, ConstKind::InlineAsm { .. })
-                    }) => {}
-                _ if supported_intrinsic => {}
-                _ => errors.push(Error::verify("callbr callee is not inline asm")),
+            let is_inline_asm = matches!(callee.kind(), OperandKind::Const(id)
+            if module.constants.try_get(id).is_some_and(|constant| {
+                matches!(constant.kind, ConstKind::InlineAsm { .. })
+            }));
+            if !is_inline_asm {
+                let called = called_function(module, data)
+                    .filter(|called| called.ty == data.fn_ty)
+                    .map(|called| module.name(called.name));
+                let message = match called {
+                    None => "callbr: indirect function / invalid signature",
+                    Some(_) if !operand_bundles.is_empty() => {
+                        "callbr for intrinsics currently doesn't support operand bundles"
+                    }
+                    Some("llvm.amdgcn.kill") => "",
+                    Some(_) => "callbr currently only supports asm-goto and selected intrinsics",
+                };
+                if !message.is_empty() {
+                    errors.push(without_dump(Error::verify(message)));
+                }
+                if called.is_some() && operand_bundles.is_empty() {
+                    verify_intrinsic_call(module, func_id, (inst_id, next), data, checked, errors);
+                }
             }
             for arg in args {
                 let OperandKind::Const(id) = arg.kind() else {
@@ -3623,7 +2848,9 @@ fn verify_instruction(
             for arg in args {
                 check_operand(module, function, *arg, errors, "invoke argument");
             }
-            if verify_call_signature(module, data, result_ty, errors) {
+            if verify_call_signature(module, data, result_ty, errors)
+                && verify_call_abi(module, data, checked, errors)
+            {
                 let call = Call {
                     caller: function,
                     data,
@@ -3634,8 +2861,14 @@ fn verify_instruction(
                     if let Some(error) = call_value_error(module, data) {
                         errors.push(error);
                     } else {
-                        verify_call_abi(module, func_id, inst_id, data, checked, errors);
-                        verify_intrinsic_call(module, func_id, inst_id, data, checked, errors);
+                        verify_intrinsic_call(
+                            module,
+                            func_id,
+                            (inst_id, next),
+                            data,
+                            checked,
+                            errors,
+                        );
                         verify_inline_asm_call(module, function, inst_id, inst, checked, errors);
                         verify_call_result(module, data, errors);
                     }
@@ -3644,11 +2877,13 @@ fn verify_instruction(
                     && let Some(target) = module.functions.try_get(id)
                     && !invokable_intrinsic(module.name(target.name))
                 {
-                    errors.push(Error::verify(
+                    // visitInvokeInst gets to visitInstruction twice.
+                    let error = Error::verify(
                         "Cannot invoke an intrinsic other than donothing, patchpoint, \
                          statepoint, coro_resume, coro_destroy, clang.arc.attachedcall, \
                          wasm.(re)throw or bpf.unwind.exit",
-                    ));
+                    );
+                    errors.extend([error.clone(), error]);
                 }
             }
             for bundle in operand_bundles {
@@ -3764,6 +2999,7 @@ fn verify_instruction(
             if !token_is_pad(function, *catch_pad, true) {
                 let mut error = Error::verify("CatchReturnInst needs to be provided a CatchPad");
                 push_dumps(&mut error, &[Dump::Inst(func_id, inst_id, None)]);
+                push_dumps(&mut error, &value_dump(func_id, function, *catch_pad));
                 errors.push(error);
             }
             check_block(function, *successor, errors, "catchret successor");
@@ -3777,6 +3013,7 @@ fn verify_instruction(
                 let mut error =
                     Error::verify("CleanupReturnInst needs to be provided a CleanupPad");
                 push_dumps(&mut error, &[Dump::Inst(func_id, inst_id, None)]);
+                push_dumps(&mut error, &value_dump(func_id, function, *cleanup_pad));
                 errors.push(error);
             }
             if let Some(unwind_dest) = unwind_dest {
@@ -3791,7 +3028,9 @@ fn verify_instruction(
         InstKind::Phi { incoming, .. } => {
             if let Some(ty) = result_ty {
                 if is_token_like(module, ty) {
-                    errors.push(Error::verify("PHI nodes cannot have token type!"));
+                    errors.push(without_dump(Error::verify(
+                        "PHI nodes cannot have token type!",
+                    )));
                 } else if !is_first_class_type(module, ty) {
                     errors.push(Error::verify("phi node must have first class type"));
                 }

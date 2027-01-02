@@ -91,13 +91,40 @@ const OP_LLVM_ARG: u64 = 0x1005;
 const OP_LLVM_TAG_OFFSET: u64 = 0x1002;
 
 /// Runs every debug-info check and appends what fails to `errors`.
-pub(crate) fn verify_debug_info(module: &Module, errors: &mut Vec<VerifyError>) {
+/// Returns the compile units, for [`verify_compile_units`].
+pub(crate) fn verify_debug_info(module: &Module, errors: &mut Vec<VerifyError>) -> Vec<MetadataId> {
     if module.metadata.is_empty() && module.named_metadata.is_empty() {
-        return;
+        return Vec::new();
     }
     let mut verifier = DebugVerifier::new(module);
     verifier.run();
     errors.append(&mut verifier.errors);
+    verifier.compile_units
+}
+
+/// `Verifier::verifyCompileUnits`, which comes after all other metadata.
+pub(crate) fn verify_compile_units(
+    module: &Module,
+    units: &[MetadataId],
+    errors: &mut Vec<VerifyError>,
+) {
+    if units.is_empty() {
+        return;
+    }
+    let listed: FastHashSet<MetadataId> = module
+        .named_metadata
+        .iter()
+        .filter(|(name, _)| module.name(*name) == "llvm.dbg.cu")
+        .flat_map(|(_, nodes)| nodes.iter().copied())
+        .collect();
+    for &unit in units {
+        if !listed.contains(&unit) {
+            let message = "DICompileUnit not listed in llvm.dbg.cu";
+            let mut error = Error::verify_debug_info(message);
+            push_dumps(&mut error, &[Dump::Metadata(unit)]);
+            errors.push(error);
+        }
+    }
 }
 
 /// What a check prints after its message, and in what order: C++'s
@@ -714,20 +741,6 @@ impl<'m> DebugVerifier<'m> {
                 if self.is_md_node(id) {
                     self.visit_md_node(id, true);
                 }
-            }
-        }
-        if self.compile_units.is_empty() {
-            return;
-        }
-        let listed: FastHashSet<MetadataId> = module
-            .named_metadata
-            .iter()
-            .filter(|(name, _)| module.name(*name) == "llvm.dbg.cu")
-            .flat_map(|(_, nodes)| nodes.iter().copied())
-            .collect();
-        for unit in std::mem::take(&mut self.compile_units) {
-            if !listed.contains(&unit) {
-                self.fail("DICompileUnit not listed in llvm.dbg.cu", [node(unit)]);
             }
         }
     }

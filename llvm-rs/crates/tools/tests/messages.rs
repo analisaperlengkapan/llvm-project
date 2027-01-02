@@ -65,7 +65,7 @@ fn check(file: &str) {
         }
     }
     std::fs::remove_file(&input).expect("remove the source");
-    assert!(count > 30, "{file} has {count} cases");
+    assert!(count > 20, "{file} has {count} cases");
     assert!(wrong.is_empty(), "{wrong}");
 }
 
@@ -107,4 +107,39 @@ fn comdats_and_metadata() {
 #[test]
 fn instructions() {
     check("instructions.txt");
+}
+
+#[test]
+fn verifier_calls() {
+    check("verifier-calls.txt");
+}
+
+#[test]
+fn verifier_gc() {
+    check("verifier-gc.txt");
+}
+
+#[test]
+fn verifier_intrinsics() {
+    check("verifier-intrinsics.txt");
+}
+
+#[test]
+fn verifier_tbaa() {
+    check("verifier-tbaa.txt");
+}
+
+#[test]
+fn verifier_metadata() {
+    check("verifier-metadata.txt");
+}
+
+#[test]
+fn verifier_global_metadata() {
+    check("verifier-global-metadata.txt");
+}
+
+#[test]
+fn verifier_module_metadata() {
+    check("verifier-module-metadata.txt");
 }

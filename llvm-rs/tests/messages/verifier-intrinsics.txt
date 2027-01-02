@@ -1,0 +1,677 @@
+>>> amdgpu intrinsic operands are checked
+define void @inreg(i32 %b) {
+  call void @llvm.amdgcn.init.exec.from.input(i32 %b, i32 0)
+  ret void
+}
+
+define void @lds(ptr addrspace(1) %g, ptr addrspace(3) %l) {
+  call void @llvm.amdgcn.load.to.lds.p1(ptr addrspace(1) %g, ptr addrspace(3) %l, i32 3, i32 0, i32 0)
+  ret void
+}
+
+define void @prefetch(ptr addrspace(3) %p, ptr addrspace(1) %q) {
+  call void @llvm.amdgcn.s.prefetch.data.p3(ptr addrspace(3) %p, i32 31)
+  call void @llvm.amdgcn.global.prefetch(ptr addrspace(1) %q, i32 64)
+  ret void
+}
+
+define void @av(ptr addrspace(1) %p) {
+  %v = call i32 @llvm.amdgcn.av.load.b32.p1(ptr addrspace(1) %p, metadata i32 0)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+only inreg arguments to the parent function are valid as inputs to this intrinsic
+  call void @llvm.amdgcn.init.exec.from.input(i32 %b, i32 0)
+invalid data size for load-to-LDS intrinsic; must be 1, 2, 4, 12, or 16
+  call void @llvm.amdgcn.load.to.lds.p1(ptr addrspace(1) %g, ptr addrspace(3) %l, i32 3, i32 0, i32 0)
+llvm.amdgcn.s.prefetch.data only supports global or constant memory
+immarg value 64 for arg 1 out of range set
+  call void @llvm.amdgcn.global.prefetch(ptr addrspace(1) %q, i32 64)
+the last argument to av load/store intrinsics must be a metadata string
+  %v = call i32 @llvm.amdgcn.av.load.b32.p1(ptr addrspace(1) %p, metadata i32 0)
+metadata i32 0
+>>> bswap needs an even number of bytes
+declare i8 @llvm.bswap.i8(i8)
+declare <2 x i12> @llvm.bswap.v2i12(<2 x i12>)
+
+define void @f(i8 %a, <2 x i12> %b) {
+  %x = call i8 @llvm.bswap.i8(i8 %a)
+  %y = call <2 x i12> @llvm.bswap.v2i12(<2 x i12> %b)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+bswap must be an even number of bytes
+  %x = call i8 @llvm.bswap.i8(i8 %a)
+bswap must be an even number of bytes
+  %y = call <2 x i12> @llvm.bswap.v2i12(<2 x i12> %b)
+>>> dynamic area offset matches the alloca address space
+target datalayout = "p0:64:64-p5:32:32-A5"
+
+declare i64 @llvm.get.dynamic.area.offset.i64()
+
+define i64 @f() {
+  %r = call i64 @llvm.get.dynamic.area.offset.i64()
+  ret i64 %r
+}
+<<<
+assembly parsed, but does not verify as correct!
+get_dynamic_area_offset result type must match alloca address space width
+  %r = call i64 @llvm.get.dynamic.area.offset.i64()
+>>> get vector length needs a positive vf
+declare i32 @llvm.experimental.get.vector.length.i32(i32, i32, i1)
+
+define i32 @f(i32 %tc) {
+  %a = call i32 @llvm.experimental.get.vector.length.i32(i32 %tc, i32 -1, i1 true)
+  %b = call i32 @llvm.experimental.get.vector.length.i32(i32 %tc, i32 0, i1 true)
+  ret i32 %a
+}
+<<<
+assembly parsed, but does not verify as correct!
+get_vector_length: VF must be positive
+  %a = call i32 @llvm.experimental.get.vector.length.i32(i32 %tc, i32 -1, i1 true)
+get_vector_length: VF must be positive
+  %b = call i32 @llvm.experimental.get.vector.length.i32(i32 %tc, i32 0, i1 true)
+>>> lane masks need i1 elements
+declare <4 x i32> @llvm.get.active.lane.mask.v4i32.i32(i32, i32)
+declare <4 x i32> @llvm.loop.dependence.war.mask.v4i32.i64(i64, i64, i64)
+declare <4 x i32> @llvm.loop.dependence.raw.mask.v4i32.i64(i64, i64, i64)
+
+define <4 x i32> @f(i32 %iv, i32 %tc, i64 %a, i64 %b) {
+  %m = call <4 x i32> @llvm.get.active.lane.mask.v4i32.i32(i32 %iv, i32 %tc)
+  %w = call <4 x i32> @llvm.loop.dependence.war.mask.v4i32.i64(i64 %a, i64 %b, i64 4)
+  %r = call <4 x i32> @llvm.loop.dependence.raw.mask.v4i32.i64(i64 %a, i64 %b, i64 4)
+  ret <4 x i32> %m
+}
+<<<
+assembly parsed, but does not verify as correct!
+get_active_lane_mask: element type is not i1
+  %m = call <4 x i32> @llvm.get.active.lane.mask.v4i32.i32(i32 %iv, i32 %tc)
+loop_dependence_mask: element type is not i1
+  %w = call <4 x i32> @llvm.loop.dependence.war.mask.v4i32.i64(i64 %a, i64 %b, i64 4)
+loop_dependence_mask: element type is not i1
+  %r = call <4 x i32> @llvm.loop.dependence.raw.mask.v4i32.i64(i64 %a, i64 %b, i64 4)
+>>> partial reduce needs matching element types
+declare <4 x i32> @llvm.vector.partial.reduce.add.v4i32.v8i64(<4 x i32>, <8 x i64>)
+
+define <4 x i32> @f(<4 x i32> %a, <8 x i64> %b) {
+  %r = call <4 x i32> @llvm.vector.partial.reduce.add.v4i32.v8i64(<4 x i32> %a, <8 x i64> %b)
+  ret <4 x i32> %r
+}
+<<<
+assembly parsed, but does not verify as correct!
+The element type of the input vector must match the element type of the accumulator vector.
+  %r = call <4 x i32> @llvm.vector.partial.reduce.add.v4i32.v8i64(<4 x i32> %a, <8 x i64> %b)
+>>> ptrmask checks the pointer and index size
+target datalayout = "p1:64:64:64:32"
+
+declare float @llvm.ptrmask.f32.i64(float, i64)
+declare ptr @llvm.ptrmask.p0.i32(ptr, i32)
+declare ptr addrspace(1) @llvm.ptrmask.p1.i64(ptr addrspace(1), i64)
+
+define void @f() {
+  call float @llvm.ptrmask.f32.i64(float 0.0, i64 0)
+  call ptr @llvm.ptrmask.p0.i32(ptr null, i32 0)
+  call ptr addrspace(1) @llvm.ptrmask.p1.i64(ptr addrspace(1) null, i64 0)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+llvm.ptrmask intrinsic first argument must be pointer or vector of pointers
+  %1 = call float @llvm.ptrmask.f32.i64(float 0.000000e+00, i64 0)
+llvm.ptrmask intrinsic second argument bitwidth must match pointer index type size of first argument
+  %2 = call ptr @llvm.ptrmask.p0.i32(ptr null, i32 0)
+llvm.ptrmask intrinsic second argument bitwidth must match pointer index type size of first argument
+  %3 = call ptr addrspace(1) @llvm.ptrmask.p1.i64(ptr addrspace(1) null, i64 0)
+>>> reloc none needs a metadata string
+declare void @llvm.reloc.none(metadata)
+
+define void @f() {
+  call void @llvm.reloc.none(metadata !0)
+  ret void
+}
+
+!0 = !{}
+<<<
+assembly parsed, but does not verify as correct!
+llvm.reloc.none argument must be a metadata string
+  call void @llvm.reloc.none(metadata !0)
+>>> structured gep indices are checked
+%S = type { i32, i32 }
+
+
+define void @f(ptr %p, i32 %index) {
+  %a = call ptr (ptr, ...) @llvm.structured.gep.p0(ptr elementtype(%S) %p, i32 0, i32 0)
+  %b = call ptr (ptr, ...) @llvm.structured.gep.p0(ptr elementtype(%S) %p, i32 2)
+  %c = call ptr (ptr, ...) @llvm.structured.gep.p0(ptr elementtype(%S) %p, i32 %index)
+  %d = call ptr (ptr, ...) @llvm.structured.gep.p0(ptr elementtype({ i32, i32 }) %p, i64 0)
+  %e = call ptr (ptr, ...) @llvm.structured.gep.p0(ptr %p, i32 0)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+Invalid index for structured gep
+  %a = call ptr (ptr, ...) @llvm.structured.gep.p0(ptr elementtype(%S) %p, i32 0, i32 0)
+i32 0
+Invalid index for structured gep
+  %b = call ptr (ptr, ...) @llvm.structured.gep.p0(ptr elementtype(%S) %p, i32 2)
+i32 2
+Invalid index for structured gep
+  %c = call ptr (ptr, ...) @llvm.structured.gep.p0(ptr elementtype(%S) %p, i32 %index)
+i32 %index
+Invalid index for structured gep
+  %d = call ptr (ptr, ...) @llvm.structured.gep.p0(ptr elementtype({ i32, i32 }) %p, i64 0)
+i64 0
+Intrinsic first parameter is missing an ElementType attribute
+  %e = call ptr (ptr, ...) @llvm.structured.gep.p0(ptr %p, i32 0)
+ptr %p
+>>> threadlocal address needs a thread local global
+@var = global i32 0
+@tls = thread_local global i32 0
+
+declare ptr @llvm.threadlocal.address(ptr)
+
+define void @f(ptr %arg) {
+  %a = call ptr @llvm.threadlocal.address(ptr %arg)
+  %b = call ptr @llvm.threadlocal.address(ptr @var)
+  %c = call ptr @llvm.threadlocal.address(ptr @tls)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+llvm.threadlocal.address first argument must be a GlobalValue
+llvm.threadlocal.address operand isThreadLocal() must be true
+>>> amdgpu allocas and globals use its address spaces
+target triple = "amdgpu7.00-amd-amdhsa"
+
+@g = addrspace(13) global i32 0
+
+define void @f(i32 %n) {
+entry:
+  %bad = alloca i32
+  %static = alloca i32, addrspace(13)
+  %dynamic = alloca i32, i32 %n, addrspace(13)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+alloca on amdgpu must be in addrspace(5) or addrspace(13)
+  %bad = alloca i32, align 4
+dynamic alloca on amdgpu must be in addrspace(5)
+  %dynamic = alloca i32, i32 %n, align 4, addrspace(13)
+global variable on amdgpu must not be in addrspace(13)
+ptr addrspace(13) @g
+>>> amdgpu rules need an amdgpu triple
+target triple = "x86_64-unknown-linux-gnu"
+
+@g = addrspace(13) global i32 0
+
+define void @f(i32 %n) {
+entry:
+  %bad = alloca i32
+  %dynamic = alloca i32, i32 %n, addrspace(13)
+  ret void
+}
+<<<
+ok
+>>> amdgpu allocas
+target triple = "amdgcn-amd-amdhsa"
+define void @f(i32 %n) {
+  %a = alloca i32, i32 %n, align 4, addrspace(13)
+  %b = alloca i32, align 4, addrspace(13)
+  %c = alloca i32, align 4
+  %d = alloca inalloca i32, align 4, addrspace(13)
+  br label %next
+next:
+  %e = alloca i32, align 4, addrspace(13)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+dynamic alloca on amdgpu must be in addrspace(5)
+  %a = alloca i32, i32 %n, align 4, addrspace(13)
+alloca on amdgpu must be in addrspace(5) or addrspace(13)
+  %c = alloca i32, align 4
+dynamic alloca on amdgpu must be in addrspace(5)
+  %d = alloca inalloca i32, align 4, addrspace(13)
+dynamic alloca on amdgpu must be in addrspace(5)
+  %e = alloca i32, align 4, addrspace(13)
+>>> call whole wave
+declare amdgpu_gfx_whole_wave i32 @ok(i1, i32, i32 inreg)
+declare amdgpu_gfx i32 @cc(i1, i32)
+declare amdgpu_gfx_whole_wave i32 @va(i1, i32, ...)
+define amdgpu_gfx void @f(ptr %p, i32 %a) {
+  %b = call i32 (ptr, ...) @llvm.amdgcn.call.whole.wave.i32.p0(ptr @ok, i32 %a, i32 inreg %a)
+  %c = call i32 (ptr, ...) @llvm.amdgcn.call.whole.wave.i32.p0(ptr %p, i32 %a)
+  %d = call i32 (ptr, ...) @llvm.amdgcn.call.whole.wave.i32.p0(ptr @cc, i32 %a)
+  %e = call i32 (ptr, ...) @llvm.amdgcn.call.whole.wave.i32.p0(ptr @va, i32 %a)
+  %g = call i32 (ptr, ...) @llvm.amdgcn.call.whole.wave.i32.p0(ptr @ok, i32 %a)
+  %h = call i32 (ptr, ...) @llvm.amdgcn.call.whole.wave.i32.p0(ptr @ok, i64 0, i32 inreg %a)
+  %i = call i32 (ptr, ...) @llvm.amdgcn.call.whole.wave.i32.p0(ptr @ok, i32 %a, i32 %a)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+Calling convention does not support varargs or perfect forwarding!
+ptr @va
+Indirect whole wave calls are not allowed
+  %c = call i32 (ptr, ...) @llvm.amdgcn.call.whole.wave.i32.p0(ptr %p, i32 %a)
+Callee must have the amdgpu_gfx_whole_wave calling convention
+  %d = call i32 (ptr, ...) @llvm.amdgcn.call.whole.wave.i32.p0(ptr @cc, i32 %a)
+Variadic whole wave calls are not allowed
+  %e = call i32 (ptr, ...) @llvm.amdgcn.call.whole.wave.i32.p0(ptr @va, i32 %a)
+Call argument count must match callee argument count
+  %g = call i32 (ptr, ...) @llvm.amdgcn.call.whole.wave.i32.p0(ptr @ok, i32 %a)
+Argument types must match
+  %h = call i32 (ptr, ...) @llvm.amdgcn.call.whole.wave.i32.p0(ptr @ok, i64 0, i32 inreg %a)
+Argument inreg attributes must match
+  %i = call i32 (ptr, ...) @llvm.amdgcn.call.whole.wave.i32.p0(ptr @ok, i32 %a, i32 %a)
+>>> callbr kill destinations
+declare void @llvm.amdgcn.kill(i1)
+declare void @llvm.amdgcn.unreachable()
+define void @two(i1 %c) {
+  callbr void @llvm.amdgcn.kill(i1 %c) to label %a [label %b, label %d]
+a:
+  ret void
+b:
+  unreachable
+d:
+  unreachable
+}
+define void @returns(i1 %c) {
+  callbr void @llvm.amdgcn.kill(i1 %c) to label %a [label %b]
+a:
+  ret void
+b:
+  ret void
+}
+define void @intrinsic(i1 %c) {
+  callbr void @llvm.amdgcn.kill(i1 %c) to label %a [label %b]
+a:
+  ret void
+b:
+  call void @llvm.amdgcn.unreachable()
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+callbr amdgcn_kill only supports one indirect dest
+callbr amdgcn_kill indirect dest needs to be unreachable
+>>> cooperative atomics
+define void @f(ptr addrspace(3) %p, ptr addrspace(1) %q, i32 %v) {
+  call void @llvm.amdgcn.cooperative.atomic.store.32x4B.p3(ptr addrspace(3) %p, i32 0, metadata !"singlethread", i32 0)
+  ret void
+}
+<<<
+2:13: error: intrinsic argument 2 type expected i32, but got metadata
+  call void @llvm.amdgcn.cooperative.atomic.store.32x4B.p3(ptr addrspace(3) %p, i32 0, metadata !"singlethread", i32 0)
+            ^
+>>> cs chain before amdgcn unreachable
+declare void @llvm.amdgcn.cs.chain.p0.i32.i32.i32(ptr, i32, i32, i32, i32, ...)
+declare void @llvm.amdgcn.unreachable()
+define amdgpu_cs void @f(ptr %p, i32 %v) {
+  call void (ptr, i32, i32, i32, i32, ...) @llvm.amdgcn.cs.chain.p0.i32.i32.i32(ptr %p, i32 0, i32 inreg %v, i32 %v, i32 0)
+  call void @llvm.amdgcn.unreachable()
+  ret void
+}
+<<<
+ok
+>>> cs chain calling convention
+declare void @llvm.amdgcn.cs.chain.p0.i32.i32.i32(ptr, i32, i32, i32, i32, ...)
+declare void @t()
+define void @f(ptr %p, i32 %v) {
+  call void (ptr, i32, i32, i32, i32, ...) @llvm.amdgcn.cs.chain.p0.i32.i32.i32(ptr %p, i32 0, i32 inreg %v, i32 %v, i32 0)
+  unreachable
+}
+define amdgpu_cs void @g(ptr %p, i32 %v) {
+  call void (ptr, i32, i32, i32, i32, ...) @llvm.amdgcn.cs.chain.p0.i32.i32.i32(ptr %p, i32 0, i32 %v, i32 %v, i32 3)
+  ret void
+}
+define amdgpu_cs void @h(ptr %p, i32 %v) {
+  call void (ptr, i32, i32, i32, i32, ...) @llvm.amdgcn.cs.chain.p0.i32.i32.i32(ptr %p, i32 0, i32 inreg %v, i32 inreg %v, i32 0)
+  ret void
+}
+define amdgpu_cs void @i(ptr %p, i32 %v) {
+  call void (ptr, i32, i32, i32, i32, ...) @llvm.amdgcn.cs.chain.p0.i32.i32.i32(ptr %p, i32 0, i32 inreg %v, i32 %v, i32 2)
+  ret void
+}
+define amdgpu_cs void @j(ptr %p, i32 %v) {
+  call void (ptr, i32, i32, i32, i32, ...) @llvm.amdgcn.cs.chain.p0.i32.i32.i32(ptr %p, i32 0, i32 inreg %v, i32 %v, i32 0)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+Intrinsic cannot be called from functions with this calling convention
+  call void (ptr, i32, i32, i32, i32, ...) @llvm.amdgcn.cs.chain.p0.i32.i32.i32(ptr %p, i32 0, i32 inreg %v, i32 %v, i32 0)
+SGPR arguments must have the `inreg` attribute
+  call void (ptr, i32, i32, i32, i32, ...) @llvm.amdgcn.cs.chain.p0.i32.i32.i32(ptr %p, i32 0, i32 %v, i32 %v, i32 3)
+VGPR arguments must not have the `inreg` attribute
+  call void (ptr, i32, i32, i32, i32, ...) @llvm.amdgcn.cs.chain.p0.i32.i32.i32(ptr %p, i32 0, i32 inreg %v, i32 inreg %v, i32 0)
+flags must be 0 or 1 for llvm.amdgcn.cs.chain
+  call void (ptr, i32, i32, i32, i32, ...) @llvm.amdgcn.cs.chain.p0.i32.i32.i32(ptr %p, i32 0, i32 inreg %v, i32 %v, i32 2)
+llvm.amdgcn.cs.chain must be followed by unreachable
+  call void (ptr, i32, i32, i32, i32, ...) @llvm.amdgcn.cs.chain.p0.i32.i32.i32(ptr %p, i32 0, i32 inreg %v, i32 %v, i32 0)
+>>> flag valid pattern
+define void @f(ptr addrspace(3) %d, ptr addrspace(3) %b, ptr addrspace(1) %s, i32 %n, i64 %c) {
+  call void @llvm.nvvm.cp.async.bulk.global.to.shared.cta(ptr addrspace(3) %d, ptr addrspace(3) %b, ptr addrspace(1) %s, i32 %n, i32 0, i32 0, i64 %c, i1 false, i1 false, i32 2)
+  ret void
+}
+<<<
+ok
+>>> immarg values are signed
+declare void @llvm.amdgcn.flat.prefetch(ptr, i32 immarg)
+define void @f(ptr %p) {
+  call void @llvm.amdgcn.flat.prefetch(ptr %p, i32 -1)
+  call void @llvm.amdgcn.flat.prefetch(ptr %p, i32 63)
+  call void @llvm.amdgcn.flat.prefetch(ptr %p, i32 64)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+immarg value -1 for arg 1 out of range set
+  call void @llvm.amdgcn.flat.prefetch(ptr %p, i32 -1)
+immarg value 64 for arg 1 out of range set
+  call void @llvm.amdgcn.flat.prefetch(ptr %p, i32 64)
+>>> set inactive chain arg
+declare i32 @llvm.amdgcn.set.inactive.chain.arg.i32(i32, i32)
+define void @f(i32 %a, i32 inreg %b) {
+  %x = call i32 @llvm.amdgcn.set.inactive.chain.arg.i32(i32 %a, i32 %b)
+  ret void
+}
+define amdgpu_cs_chain void @g(i32 %a, i32 inreg %b) {
+  %x = call i32 @llvm.amdgcn.set.inactive.chain.arg.i32(i32 %a, i32 %b)
+  %y = call i32 @llvm.amdgcn.set.inactive.chain.arg.i32(i32 %a, i32 1)
+  %z = call i32 @llvm.amdgcn.set.inactive.chain.arg.i32(i32 %a, i32 inreg %a)
+  %w = call i32 @llvm.amdgcn.set.inactive.chain.arg.i32(i32 %b, i32 %a)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+Intrinsic can only be used from functions with the amdgpu_cs_chain or amdgpu_cs_chain_preserve calling conventions
+  %x = call i32 @llvm.amdgcn.set.inactive.chain.arg.i32(i32 %a, i32 %b)
+Value for inactive lanes must be a VGPR function argument
+  %x = call i32 @llvm.amdgcn.set.inactive.chain.arg.i32(i32 %a, i32 %b)
+Value for inactive lanes must be a VGPR function argument
+  %x = call i32 @llvm.amdgcn.set.inactive.chain.arg.i32(i32 %a, i32 %b)
+Value for inactive lanes must be a function argument
+  %y = call i32 @llvm.amdgcn.set.inactive.chain.arg.i32(i32 %a, i32 1)
+Value for inactive lanes must not have the `inreg` attribute
+  %z = call i32 @llvm.amdgcn.set.inactive.chain.arg.i32(i32 %a, i32 inreg %a)
+>>> av load without a string
+declare i32 @llvm.amdgcn.av.load.b32.p1(ptr addrspace(1), i32 immarg, i32 immarg, metadata)
+define void @f(ptr addrspace(1) %q) {
+  %r = call i32 @llvm.amdgcn.av.load.b32.p1(ptr addrspace(1) %q, i32 0, i32 0, metadata !"x")
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+intrinsic has incorrect number of args. Expected 2, but got 4
+declare i32 @llvm.amdgcn.av.load.b32.p1(ptr addrspace(1), i32 immarg, i32 immarg, metadata)
+>>> av load with two strings
+declare i32 @llvm.amdgcn.av.load.b32.p1(ptr addrspace(1), i32 immarg, i32 immarg, metadata)
+define void @f(ptr addrspace(1) %q) {
+  %r = call i32 @llvm.amdgcn.av.load.b32.p1(ptr addrspace(1) %q, i32 0, i32 0, metadata !{!"x", !"y"})
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+intrinsic has incorrect number of args. Expected 2, but got 4
+declare i32 @llvm.amdgcn.av.load.b32.p1(ptr addrspace(1), i32 immarg, i32 immarg, metadata)
+>>> prefetch in a large address space
+declare void @llvm.amdgcn.s.prefetch.data.p13(ptr addrspace(13), i32)
+define void @f(ptr addrspace(13) %p) {
+  call void @llvm.amdgcn.s.prefetch.data.p13(ptr addrspace(13) %p, i32 1)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+llvm.amdgcn.s.prefetch.data only supports global or constant memory
+>>> prefetch in address space 3
+declare void @llvm.amdgcn.s.prefetch.data.p3(ptr addrspace(3), i32)
+define void @f(ptr addrspace(3) %p) {
+  call void @llvm.amdgcn.s.prefetch.data.p3(ptr addrspace(3) %p, i32 1)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+llvm.amdgcn.s.prefetch.data only supports global or constant memory
+>>> threadlocal address of an alias
+@g = thread_local global i32 0
+@h = alias i32, ptr @g
+declare ptr @llvm.threadlocal.address.p0(ptr)
+define void @f() {
+  %r = call ptr @llvm.threadlocal.address.p0(ptr @h)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+llvm.threadlocal.address operand isThreadLocal() must be true
+>>> threadlocal address of an expression
+@g = thread_local global [2 x i32] zeroinitializer
+declare ptr @llvm.threadlocal.address.p0(ptr)
+define void @f() {
+  %r = call ptr @llvm.threadlocal.address.p0(ptr getelementptr (i32, ptr @g, i64 1))
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+llvm.threadlocal.address first argument must be a GlobalValue
+>>> threadlocal address of a function
+declare ptr @llvm.threadlocal.address.p0(ptr)
+define void @f() {
+  %r = call ptr @llvm.threadlocal.address.p0(ptr @f)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+llvm.threadlocal.address operand isThreadLocal() must be true
+>>> threadlocal address of a parameter
+declare ptr @llvm.threadlocal.address.p0(ptr)
+define void @f(ptr %p) {
+  %r = call ptr @llvm.threadlocal.address.p0(ptr %p)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+llvm.threadlocal.address first argument must be a GlobalValue
+>>> threadlocal address of a variable that is not
+@g = global i32 0
+declare ptr @llvm.threadlocal.address.p0(ptr)
+define void @f() {
+  %r = call ptr @llvm.threadlocal.address.p0(ptr @g)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+llvm.threadlocal.address operand isThreadLocal() must be true
+>>> amdgpu allocas of two functions
+target triple = "amdgcn-amd-amdhsa"
+define void @f() {
+  %a = alloca i32
+  ret void
+}
+define void @g(ptr %p) {
+  %x = musttail call i32 %p()
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+alloca on amdgpu must be in addrspace(5) or addrspace(13)
+  %a = alloca i32, align 4
+cannot guarantee tail call due to mismatched return types
+  %x = musttail call i32 %p()
+>>> amdgpu alloca after an error of its own
+target triple = "amdgcn-amd-amdhsa"
+define void @f() {
+  %a = alloca swifterror i32
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+swifterror alloca must have pointer type
+  %a = alloca swifterror i32, align 4
+>>> init exec of an argument with a string attribute
+declare void @llvm.amdgcn.init.exec.from.input(i32, i32 immarg)
+define amdgpu_ps void @f(i32 "k"="v inreg w" %c) {
+  call void @llvm.amdgcn.init.exec.from.input(i32 %c, i32 0)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+only inreg arguments to the parent function are valid as inputs to this intrinsic
+  call void @llvm.amdgcn.init.exec.from.input(i32 %c, i32 0)
+>>> load to lds with another signature
+declare void @llvm.amdgcn.load.to.lds.p0(ptr, ptr addrspace(3))
+define void @f(ptr %q, ptr addrspace(3) %l) {
+  call void @llvm.amdgcn.load.to.lds.p0(ptr %q, ptr addrspace(3) %l)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+intrinsic has incorrect number of args. Expected 5, but got 2
+declare void @llvm.amdgcn.load.to.lds.p0(ptr, ptr addrspace(3))
+>>> range prefetch with two failures
+declare void @llvm.aarch64.range.prefetch(ptr, i32 immarg, i32 immarg, i64)
+define void @f(ptr %p) {
+  call void @llvm.aarch64.range.prefetch(ptr %p, i32 2, i32 3, i64 0)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+write argument to llvm.aarch64.range.prefetch must be 0 or 1
+  call void @llvm.aarch64.range.prefetch(ptr %p, i32 2, i32 3, i64 0)
+>>> structured gep of a type with an escape in its name
+%"a\22b" = type { i32, [4 x i64] }
+declare ptr @llvm.structured.gep.p0(ptr, ...)
+define void @f(ptr %p, i32 %i) {
+  %r = call ptr (ptr, ...) @llvm.structured.gep.p0(ptr elementtype(%"a\22b") %p, i32 1, i32 %i)
+  ret void
+}
+<<<
+ok
+>>> structured gep without a type
+declare ptr @llvm.structured.gep.p0(ptr, ...)
+define void @f(ptr %p, i32 %i) {
+  %r = call ptr (ptr, ...) @llvm.structured.gep.p0(ptr %p, i32 1, i32 %i)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+Intrinsic first parameter is missing an ElementType attribute
+  %r = call ptr (ptr, ...) @llvm.structured.gep.p0(ptr %p, i32 1, i32 %i)
+ptr %p
+>>> structured gep without a type on an instruction
+declare ptr @llvm.structured.gep.p0(ptr, ...)
+define void @f(ptr %p, i32 %i) {
+  %a = alloca i32
+  %r = call ptr (ptr, ...) @llvm.structured.gep.p0(ptr %a, i32 1, i32 %i)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+Intrinsic first parameter is missing an ElementType attribute
+  %r = call ptr (ptr, ...) @llvm.structured.gep.p0(ptr %a, i32 1, i32 %i)
+  %a = alloca i32, align 4
+>>> structured gep of a type with a quoted name
+%"a b" = type { i32, [4 x i64] }
+declare ptr @llvm.structured.gep.p0(ptr, ...)
+define void @f(ptr %p, i32 %i) {
+  %r = call ptr (ptr, ...) @llvm.structured.gep.p0(ptr elementtype(%"a b") %p, i32 1, i32 %i)
+  ret void
+}
+<<<
+ok
+>>> structured gep with a variable struct index
+declare ptr @llvm.structured.gep.p0(ptr, ...)
+define void @f(ptr %p, i32 %i) {
+  %j = add i32 %i, 1
+  %r = call ptr (ptr, ...) @llvm.structured.gep.p0(ptr elementtype({ i32, [4 x i64] }) %p, i32 %j)
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+Invalid index for structured gep
+  %r = call ptr (ptr, ...) @llvm.structured.gep.p0(ptr elementtype({ i32, [4 x i64] }) %p, i32 %j)
+  %j = add i32 %i, 1
+>>> structured gep with a vector index
+declare ptr @llvm.structured.gep.p0(ptr, ...)
+define void @f(ptr %p, <2 x i32> %i) {
+  %r = call ptr (ptr, ...) @llvm.structured.gep.p0(ptr elementtype([2 x i32]) %p, <2 x i32> %i)
+  ret void
+}
+<<<
+ok
+>>> structured gep with a splat struct index
+declare ptr @llvm.structured.gep.p0(ptr, ...)
+define void @f(ptr %p) {
+  %r = call ptr (ptr, ...) @llvm.structured.gep.p0(ptr elementtype({i32, i64}) %p, <2 x i32> <i32 1, i32 1>)
+  ret void
+}
+<<<
+ok
+>>> structured gep with a zero vector struct index
+declare ptr @llvm.structured.gep.p0(ptr, ...)
+define void @f(ptr %p) {
+  %r = call ptr (ptr, ...) @llvm.structured.gep.p0(ptr elementtype({i32, i64}) %p, <2 x i32> zeroinitializer)
+  ret void
+}
+<<<
+ok
+>>> dynamic area offset with other pointer sizes
+target datalayout = "p:32:32-A5"
+declare i32 @llvm.get.dynamic.area.offset.i32()
+define i32 @f() {
+  %r = call i32 @llvm.get.dynamic.area.offset.i32()
+  ret i32 %r
+}
+<<<
+ok
+>>> ptrmask in address space 1
+target datalayout = "p:32:32"
+declare ptr addrspace(1) @llvm.ptrmask.p1.i32(ptr addrspace(1), i32)
+define ptr addrspace(1) @f(ptr addrspace(1) %p) {
+  %r = call ptr addrspace(1) @llvm.ptrmask.p1.i32(ptr addrspace(1) %p, i32 -4)
+  ret ptr addrspace(1) %r
+}
+<<<
+ok
+>>> ptrmask in address space 1 with a wide mask
+target datalayout = "p:32:32"
+declare ptr addrspace(1) @llvm.ptrmask.p1.i64(ptr addrspace(1), i64)
+define ptr addrspace(1) @f(ptr addrspace(1) %p) {
+  %r = call ptr addrspace(1) @llvm.ptrmask.p1.i64(ptr addrspace(1) %p, i64 -4)
+  ret ptr addrspace(1) %r
+}
+<<<
+assembly parsed, but does not verify as correct!
+llvm.ptrmask intrinsic second argument bitwidth must match pointer index type size of first argument
+  %r = call ptr addrspace(1) @llvm.ptrmask.p1.i64(ptr addrspace(1) %p, i64 -4)
+>>> ptrmask with an index width
+target datalayout = "p:64:64:64:32"
+declare ptr addrspace(1) @llvm.ptrmask.p1.i32(ptr addrspace(1), i32)
+define ptr addrspace(1) @f(ptr addrspace(1) %p) {
+  %r = call ptr addrspace(1) @llvm.ptrmask.p1.i32(ptr addrspace(1) %p, i32 -4)
+  ret ptr addrspace(1) %r
+}
+<<<
+ok
+>>> ptrmask with 32 bit pointers
+target datalayout = "e-p:32:32-p6:32:32-p7:32:32-i64:64-i128:128-v16:16-v32:32-n16:32:64"
+target triple = "nvptx-nvidia-cuda"
+declare ptr addrspace(1) @llvm.ptrmask.p1.i32(ptr addrspace(1), i32)
+define ptr addrspace(1) @f(ptr addrspace(1) %p) {
+  %r = call ptr addrspace(1) @llvm.ptrmask.p1.i32(ptr addrspace(1) %p, i32 -16)
+  ret ptr addrspace(1) %r
+}
+<<<
+ok
+>>> ptrmask of a vector
+target datalayout = "p:32:32"
+declare <2 x ptr addrspace(3)> @llvm.ptrmask.v2p3.v2i32(<2 x ptr addrspace(3)>, <2 x i32>)
+define <2 x ptr addrspace(3)> @f(<2 x ptr addrspace(3)> %p, <2 x i32> %m) {
+  %r = call <2 x ptr addrspace(3)> @llvm.ptrmask.v2p3.v2i32(<2 x ptr addrspace(3)> %p, <2 x i32> %m)
+  ret <2 x ptr addrspace(3)> %r
+}
+<<<
+ok

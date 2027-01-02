@@ -79,19 +79,6 @@ impl LayoutSpecs {
         specs
     }
 
-    /// `DataLayout::getPointerSizeInBits`.
-    pub(crate) fn pointer_size_in_bits(&self, addrspace: u32) -> u64 {
-        self.pointers.get(&addrspace).map_or(64, |(size, _)| *size)
-    }
-
-    /// `DataLayout::getIndexTypeSizeInBits`.
-    pub(crate) fn index_size_in_bits(&self, addrspace: u32) -> u64 {
-        self.address_bits
-            .get(&addrspace)
-            .copied()
-            .unwrap_or_else(|| self.pointer_size_in_bits(addrspace))
-    }
-
     /// `p[addrspace]:size:abi[:preferred[:index]]` in bits.
     fn read_pointer(&mut self, addrspace: u32, rest: &str) {
         let mut values = rest.split(':').map(|value| value.parse::<u64>().ok());

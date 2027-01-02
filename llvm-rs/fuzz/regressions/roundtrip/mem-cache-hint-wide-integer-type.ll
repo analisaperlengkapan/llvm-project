@@ -4,7 +4,7 @@
 
 declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
 
-; CHECK: !mem.cache_hint operand number must be non-negative
+; CHECK: !mem.cache_hint hint node contains duplicate key
 define void @duplicate_key(ptr %p) {
   %v = load i32, ptr %p, !mem.cache_hint !{i302 0, !{
       !"nvvm.l1_eviction", !"first",

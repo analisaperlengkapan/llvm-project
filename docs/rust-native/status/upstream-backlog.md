@@ -146,7 +146,7 @@ Synced to `334b050eeef1`. Paths: `llvm/lib/IR/AsmWriter.cpp`
 
 ## verifier (M1, 17 commits)
 
-Synced to `ef06fe5930a5`. Paths: `llvm/lib/IR/Verifier.cpp`
+Synced to `ef06fe5930a5`. Paths: `llvm/lib/IR/Verifier.cpp`, `llvm/lib/IR/VerifierAMDGPU.cpp`
 
 | Commit | Date | Subject |
 | --- | --- | --- |
