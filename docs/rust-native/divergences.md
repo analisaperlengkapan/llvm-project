@@ -1125,7 +1125,7 @@ needs no test.
   !llvm.module.flags = !{!0}
   !0 = !{i32 1, !"CG Profile", !""}
   ```
-- **C++** (oracle at upstream 2128de9fadc7): the `Error` merge behavior accepts
+- **C++** (oracle at upstream 5fcf0e1e3fd1): the `Error` merge behavior accepts
   any value in `visitModuleFlag`'s switch, and the `"CG Profile"` branch then
   does `cast<MDNode>(Op->getOperand(2))`, which fails an assertion for a string,
   an integer and `null`. Without assertions, it reads the value as a node: the
@@ -1149,11 +1149,11 @@ needs no test.
   The same holds for a null operand in `!align`, `!dereferenceable`,
   `!nofpclass`, `!llvm.access.group`, `!annotation`, `!tbaa`,
   `!mem.cache_hint`, `!callee_type` and `!memprof`, in `llvm.errno.tbaa`, in an
-  `append` or `require` module flag, and in the name of a flag; for a
-  `!memprof` whose MemInfoBlock is no node; and for a
+  `append` or `require` module flag, and in the name of the flag that a
+  `require` asks for; for a `!memprof` whose MemInfoBlock is no node; and for a
   `require-logical-pointer` flag that is no integer in a module with a
   `getelementptr` or an `alloca`.
-- **C++** (oracle at upstream 2128de9fadc7): uses `dyn_cast`, `isa`, `cast` or
+- **C++** (oracle at upstream 5fcf0e1e3fd1): uses `dyn_cast`, `isa`, `cast` or
   `mdconst::extract` on the operand, which fail an assertion for null or a
   value of another kind. Without assertions, `llvm-as` crashes, apart from the
   `require-logical-pointer` flag, where a string counts as no flag.
@@ -1173,7 +1173,7 @@ needs no test.
   The same holds for the alignment of a raw section, the module flags
   `ptrauth-init-fini` and `amdgpu.xnack`, and the operand numbers of
   `!mem.cache_hint`.
-- **C++** (oracle at upstream 2128de9fadc7): calls `getZExtValue`, which fails an
+- **C++** (oracle at upstream 5fcf0e1e3fd1): calls `getZExtValue`, which fails an
   assertion for a value with more than 64 bits. Without assertions, it takes
   the low 64 bits, which are 0 for 2^64: valid flags, and an alignment that is no
   power of two.
@@ -1195,7 +1195,7 @@ needs no test.
   The same holds for a `gc.statepoint` with fewer arguments than it says, for a
   `gc.relocate` of a statepoint with no `gc-live` bundle and an index past its
   arguments, and for a `gc.relocate` whose token is from a funclet pad.
-- **C++** (oracle at upstream 2128de9fadc7): reads the operand with the number of
+- **C++** (oracle at upstream 5fcf0e1e3fd1): reads the operand with the number of
   the parameter, past the operands of the call, or casts the token to a
   statepoint. Each fails an assertion. Without assertions, the `musttail` call
   and the relocation crash `llvm-as`; for the others it prints the errors
@@ -1213,7 +1213,7 @@ needs no test.
 
 - **Input:** `llvm-as` on a `gc.relocate` in a function with `gc "other"`, where
   no collector of that name is registered.
-- **C++** (oracle at upstream 2128de9fadc7): `getGCStrategy` looks the name up to
+- **C++** (oracle at upstream 5fcf0e1e3fd1): `getGCStrategy` looks the name up to
   ask whether the pointers are managed, and stops with `LLVM ERROR: unsupported
   GC: other`.
 - **Rust:** nothing is known about the pointers of that collector, so this check
