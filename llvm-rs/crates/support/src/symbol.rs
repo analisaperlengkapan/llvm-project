@@ -65,11 +65,12 @@ impl Symbol {
 /// a `Symbol` can rule out, so verif reports those two and nothing else can retire them.
 ///
 /// invariant: self.unquoted.len() == self.names.len()
-/// invariant: self.names.len() <= u32::MAX as usize + 1
+/// invariant: self.names.len() <= u32::MAX as usize
 /// invariant: self.storage.len() <= u32::MAX as usize * 2
 /// invariant: (0..self.names.len()).all(|i| self.names[i].0 as u64 + self.names[i].1 as u64 <= self.storage.len() as u64)
 /// invariant: (0..self.buckets.len()).all(|i| self.buckets[i] as usize <= self.names.len())
 /// invariant: self.buckets.is_empty() || self.names.len() < self.buckets.len()
+/// invariant: self.buckets.len() <= 1 << 34
 /// invariant: (0..self.names.len()).all(|i| self.storage.is_char_boundary(self.names[i].0 as usize) && self.storage.is_char_boundary(self.names[i].0 as usize + self.names[i].1 as usize))
 pub struct Interner {
     storage: String,
@@ -140,6 +141,10 @@ fn slot_from_name(name: &str) -> Option<u32> {
 const HASH_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const HASH_PRIME: u64 = 0x0000_0100_0000_01b3;
 
+/// The hash that a name is looked for with. Its loop needs nothing, which an
+/// invariant says for a name of any length.
+///
+/// invariant: true
 #[inline]
 fn hash_name(name: &str) -> u64 {
     let mut hash = HASH_OFFSET;
@@ -354,8 +359,12 @@ impl Interner {
 
     /// Grows the bucket array once for `additional` names, instead of
     /// rehashing at every doubling while they are interned one by one.
+    ///
+    /// There are no more names than handles, so there is no use in more room
+    /// than for that many.
     pub fn reserve(&mut self, additional: usize) {
         let needed = self.names.len().saturating_add(additional);
+        let needed = needed.min(u32::MAX as usize);
         let mut capacity = self.buckets.len().max(64);
         while (capacity * 3) / 4 < needed {
             capacity *= 2;
@@ -373,6 +382,12 @@ impl Interner {
         }
     }
 
+    /// More than `1 << 34` buckets are never asked for: that is what doubling
+    /// gives for as many names as there are handles.
+    ///
+    /// requires: self.names.len() < capacity && capacity <= 1 << 34
+    /// invariant: self.buckets.len() == capacity
+    /// invariant: (0..self.buckets.len()).all(|i| self.buckets[i] as usize <= self.names.len())
     fn rehash(&mut self, capacity: usize) {
         self.buckets.clear();
         self.buckets.resize(capacity, 0);
@@ -402,7 +417,8 @@ impl Interner {
     }
 
     /// requires: !self.buckets.is_empty()
-    /// requires: symbol.0 as usize < self.names.len()
+    /// requires: symbol.0 as usize < self.names.len() && symbol.0 < u32::MAX
+    /// invariant: index < self.buckets.len()
     #[inline]
     fn insert(&mut self, symbol: Symbol, hash: u64) {
         let mask = self.buckets.len() - 1;
