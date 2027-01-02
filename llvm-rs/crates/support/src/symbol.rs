@@ -69,7 +69,7 @@ impl Symbol {
 /// invariant: self.storage.len() <= u32::MAX as usize * 2
 /// invariant: (0..self.names.len()).all(|i| self.names[i].0 as u64 + self.names[i].1 as u64 <= self.storage.len() as u64)
 /// invariant: (0..self.buckets.len()).all(|i| self.buckets[i] as usize <= self.names.len())
-/// invariant: self.buckets.is_empty() || self.names.len() < self.buckets.len()
+/// invariant: self.names.is_empty() || self.names.len() < self.buckets.len()
 /// invariant: self.buckets.len() <= 1 << 34
 /// invariant: (0..self.names.len()).all(|i| self.storage.is_char_boundary(self.names[i].0 as usize) && self.storage.is_char_boundary(self.names[i].0 as usize + self.names[i].1 as usize))
 pub struct Interner {
@@ -164,6 +164,14 @@ impl Interner {
     }
 
     /// Interns `name` and returns its handle.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the names take more than 4 GiB together: a handle leads to
+    /// its text by a `u32`.
+    ///
+    /// requires: self.storage.len() <= u32::MAX as usize - name.len()
+    /// requires: name.len() <= u32::MAX as usize && self.names.len() < u32::MAX as usize
     #[inline]
     pub fn intern(&mut self, name: &str) -> Symbol {
         let short = short_name_key(name);
@@ -237,6 +245,8 @@ impl Interner {
         }
     }
 
+    /// requires: self.storage.len() <= u32::MAX as usize - 11
+    /// requires: self.names.len() < u32::MAX as usize
     fn push_slot(&mut self, slot: u32) -> Symbol {
         let mut buf = [0u8; 16];
         let mut pos = LOCAL_SLOT_PREFIX.encode_utf8(&mut buf).len();
@@ -270,6 +280,13 @@ impl Interner {
 
     /// Interns the synthetic name for local `slot`, which renumbering assigns
     /// in increasing order and never needs to look up by text.
+    ///
+    /// # Panics
+    ///
+    /// Panics where [`Interner::intern`] does.
+    ///
+    /// requires: self.storage.len() <= u32::MAX as usize - 11
+    /// requires: self.names.len() < u32::MAX as usize
     pub fn intern_slot(&mut self, slot: u32) -> Symbol {
         if let Some(Some(symbol)) = self.slot_symbols.get(slot as usize) {
             return *symbol;
@@ -362,6 +379,9 @@ impl Interner {
     ///
     /// There are no more names than handles, so there is no use in more room
     /// than for that many.
+    ///
+    /// invariant: 64 <= capacity && self.buckets.len() <= capacity && capacity <= 1 << 34
+    /// variant: (1 << 34) - capacity
     pub fn reserve(&mut self, additional: usize) {
         let needed = self.names.len().saturating_add(additional);
         let needed = needed.min(u32::MAX as usize);
@@ -399,6 +419,7 @@ impl Interner {
     }
 
     /// requires: !self.buckets.is_empty()
+    /// invariant: index < self.buckets.len()
     #[inline]
     fn find(&self, name: &str, hash: u64) -> Option<Symbol> {
         let mask = self.buckets.len() - 1;
