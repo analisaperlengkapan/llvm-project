@@ -556,12 +556,92 @@ declare <2 x i32> @llvm.vector.extract.v2i32.v4i32(<4 x i32>, i64 immarg) #2
 }
 
 #[test]
-fn a_masked_declaration_that_a_rename_follows_keeps_its_name() {
-    // `.renamed` follows the types of a name that had its upgrade: appending
-    // the address space again would grow the name on every parse.
-    let declaration =
-        "declare <4 x float> @llvm.masked.load.v4f32.p0.renamed(ptr, i16, <4 x i1>, <4 x float>)\n";
-    assert_prints(declaration, declaration.trim_end());
+fn a_masked_declaration_with_an_alignment_gets_the_name_of_its_types() {
+    // UpgradeIntrinsicFunction reads no more of the name than which intrinsic
+    // it is, and of the types only the value and the pointer.
+    for name in [
+        "v4f32",
+        "v4f32.p0",
+        "v4f32.p0.renamed",
+        "v4f32.renamed",
+        "v8i8.p3",
+    ] {
+        for (align, passthru) in [("i32", "<4 x float>"), ("i16", "<4 x i32>")] {
+            assert_prints(
+                &format!(
+                    "declare <4 x float> @llvm.masked.load.{name}(ptr, {align}, <4 x i1>, {passthru})\n"
+                ),
+                "declare <4 x float> @llvm.masked.load.v4f32.p0(ptr captures(none), <4 x i1>, <4 x float>) #0",
+            );
+        }
+    }
+    assert_prints(
+        "declare void @llvm.masked.scatter.v4f32.old(<4 x float>, <4 x ptr addrspace(1)>, i32, <4 x i1>)\n",
+        "declare void @llvm.masked.scatter.v4f32.v4p1(<4 x float>, <4 x ptr addrspace(1)>, <4 x i1>) #0",
+    );
+}
+
+#[test]
+fn masked_calls_with_and_without_an_alignment_get_one_declaration() {
+    // None is declared, both ways around.
+    let old =
+        "call <4 x i32> @llvm.masked.load.v4i32.p0(ptr %p, i32 8, <4 x i1> %m, <4 x i32> poison)";
+    let new = "call <4 x i32> @llvm.masked.load.v4i32.p0(ptr %p, <4 x i1> %m, <4 x i32> poison)";
+    let upgraded = new.replace("ptr %p", "ptr align 8 %p");
+    for (first, second, upgrades) in [(old, new, [&*upgraded, new]), (new, old, [new, &*upgraded])]
+    {
+        assert_prints(
+            &format!(
+                "define void @f(ptr %p, <4 x i1> %m) {{\n  %a = {first}\n  %b = {second}\n  ret void\n}}\n"
+            ),
+            &format!(
+                "define void @f(ptr %p, <4 x i1> %m) {{\n  %a = {}\n  %b = {}\n  ret void\n}}\n\
+                 declare <4 x i32> @llvm.masked.load.v4i32.p0(ptr captures(none), <4 x i1>, <4 x i32>) #0",
+                upgrades[0], upgrades[1]
+            ),
+        );
+    }
+    // One name is declared and the other is not.
+    assert_prints(
+        r"define void @f(<4 x i1> %m, <4 x ptr> %q) {
+  %a = call <4 x i32> @llvm.masked.gather.v4i32.v4p0(<4 x ptr> %q, i32 8, <4 x i1> %m, <4 x i32> poison)
+  %b = call <4 x i32> @llvm.masked.gather.v4i32(<4 x ptr> %q, i32 4, <4 x i1> %m, <4 x i32> poison)
+  ret void
+}
+declare <4 x i32> @llvm.masked.gather.v4i32(<4 x ptr>, i32, <4 x i1>, <4 x i32>)
+",
+        r"define void @f(<4 x i1> %m, <4 x ptr> %q) {
+  %a = call <4 x i32> @llvm.masked.gather.v4i32.v4p0(<4 x ptr> align 8 %q, <4 x i1> %m, <4 x i32> poison)
+  %b = call <4 x i32> @llvm.masked.gather.v4i32.v4p0(<4 x ptr> align 4 %q, <4 x i1> %m, <4 x i32> poison)
+  ret void
+}
+declare <4 x i32> @llvm.masked.gather.v4i32.v4p0(<4 x ptr>, <4 x i1>, <4 x i32>) #0
+",
+    );
+}
+
+#[test]
+fn a_masked_declaration_takes_its_name_from_one_of_another_type() {
+    let source = r"declare <4 x i32> @llvm.masked.load.v4i32(ptr, i32, <4 x i1>, <4 x i32>)
+declare <4 x i32> @llvm.masked.load.v4i32.p0(ptr, i32)
+";
+    let printed = print_module(&parse_module(source).expect("parses"));
+    for line in [
+        "declare <4 x i32> @llvm.masked.load.v4i32.p0.invalid(ptr, i32)",
+        "@llvm.masked.load.v4i32.p0(ptr captures(none), <4 x i1>, <4 x i32>)",
+    ] {
+        assert!(printed.contains(line), "{printed}");
+    }
+}
+
+#[test]
+fn a_masked_declaration_that_matches_nothing_keeps_its_name() {
+    let source = "declare <4 x float> @llvm.masked.load.v4f32(ptr, <4 x i1>, <8 x float>)\n";
+    let module = parse_module(source).expect("parses");
+    assert!(
+        llvm_rust_ir::verify_module(&module).is_err()
+            && print_module(&module).contains(source.trim())
+    );
 }
 
 #[test]

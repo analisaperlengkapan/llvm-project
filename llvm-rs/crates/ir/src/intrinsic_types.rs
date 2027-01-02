@@ -220,6 +220,13 @@ fn build_type(
             let elem = build_type(types, rest, overloads, next)?;
             types.vector(elem, len, scalable)
         }
+        Descriptor::SameVecWidth(index) => {
+            let elem = build_type(types, rest, overloads, next)?;
+            match types.vector_info(overload(index)?) {
+                Some((_, len, scalable)) => types.vector(elem, len, scalable),
+                None => elem,
+            }
+        }
         Descriptor::Struct(len) => {
             let fields: Option<Vec<TypeId>> = (0..len)
                 .map(|_| build_type(types, rest, overloads, next))

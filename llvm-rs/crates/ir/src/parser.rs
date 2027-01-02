@@ -4762,69 +4762,65 @@ pub fn upgrade_bf16_intrinsics(module: &mut Module) {
     module.renumber_unnamed_locals();
 }
 
-/// Upgrades the pre-pointer-overload masked intrinsics: the alignment operand
-/// becomes a parameter attribute and the pointer address space joins the name.
+/// Upgrades the masked intrinsics that take the alignment as an operand: it
+/// becomes an attribute of the pointer.
 fn upgrade_masked_intrinsics(module: &mut Module) -> core::result::Result<(), ParseError> {
-    fn base(name: &str) -> Option<(&'static str, usize, Option<usize>)> {
-        const KINDS: &[(&str, usize, Option<usize>)] = &[
-            ("llvm.masked.load", 0, Some(1)),
-            ("llvm.masked.store", 1, Some(2)),
-            ("llvm.masked.gather", 0, Some(1)),
-            ("llvm.masked.scatter", 1, Some(2)),
-            ("llvm.masked.expandload", 0, None),
-            ("llvm.masked.compressstore", 1, None),
+    /// The intrinsic, and which operands are the pointer and the alignment.
+    fn base(name: &str) -> Option<(&'static str, usize, usize)> {
+        const KINDS: [(&str, usize, usize); 4] = [
+            ("llvm.masked.load", 0, 1),
+            ("llvm.masked.store", 1, 2),
+            ("llvm.masked.gather", 0, 1),
+            ("llvm.masked.scatter", 1, 2),
         ];
-        KINDS.iter().find_map(|(kind, ptr, align)| {
-            let rest = name.strip_prefix(kind)?;
-            (rest.is_empty() || rest.starts_with('.')).then_some((*kind, *ptr, *align))
-        })
+        KINDS.into_iter().find(|(kind, ..)| name.starts_with(kind))
     }
 
-    fn pointer_addrspace(module: &Module, ty: TypeId) -> Option<u32> {
-        match module.types.get(ty) {
-            Type::Pointer(addrspace) => Some(*addrspace),
-            Type::Vector { elem, .. } => match module.types.get(*elem) {
-                Type::Pointer(addrspace) => Some(*addrspace),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    let declarations: Vec<(FuncId, String)> = module
+    // UpgradeIntrinsicFunction asks for four parameters and nothing else. The
+    // new declaration has the name and the type that the value and the pointer
+    // give it. All others are for remangle_intrinsic_declarations.
+    let mut declarations: Vec<(FuncId, Symbol, TypeId)> = Vec::new();
+    let old: Vec<(FuncId, &'static str, [TypeId; 2])> = module
         .functions
         .iter()
         .filter(|(_, function)| function.is_declaration)
         .filter_map(|(id, function)| {
-            let name = module.name(function.name).to_string();
-            let (kind, ptr_index, _) = base(&name)?;
-            // A malformed declaration may lack the pointer parameter. C++
-            // remangles only a declaration whose signature matches the
-            // intrinsic, so it leaves this one alone too.
-            if ptr_index >= function.param_count() {
-                return None;
+            let (kind, pointer, _) = base(module.name(function.name))?;
+            // One that is not written has its type and no parameters yet.
+            match module.types.get(function.ty) {
+                Type::Function { ret, params, .. } if params.len() == 4 => {
+                    let value = if pointer == 0 { *ret } else { params[0] };
+                    Some((id, kind, [value, params[pointer]]))
+                }
+                _ => None,
             }
-            let addrspace = pointer_addrspace(module, function.local_type(ptr_index as u32))?;
-            // A name that already says the address space keeps it: `.renamed`
-            // and `.old` follow the types of a name that had its upgrade, and
-            // appending it again would grow the name on every parse.
-            let suffix = format!("p{addrspace}");
-            let encoded = name[kind.len()..]
-                .split('.')
-                .skip(2)
-                .any(|part| part.ends_with(&suffix));
-            (!encoded).then(|| (id, format!("{name}.{suffix}")))
         })
         .collect();
+    for (id, kind, overloads) in old {
+        if let Some(intrinsic) = Intrinsic::lookup(kind)
+            && let Some(ty) = intrinsic.function_type(&mut module.types, &overloads)
+        {
+            let name = intrinsic.mangled_name(&module.types, &overloads).text;
+            declarations.push((id, module.intern(&name), ty));
+        }
+    }
+    // One that has the name already is there before the others ask for it.
+    declarations.sort_by_key(|&(id, name, _)| module.functions[id].name != name);
     let mut merges = Vec::new();
-    for (id, canonical) in declarations {
-        let canonical = module.intern(&canonical);
-        if let Some(existing) = module.function_named(canonical) {
-            if existing != id {
-                merges.push((id, existing));
+    for (id, name, ty) in declarations {
+        module.redeclare_function(id, ty);
+        match module.function_named(name) {
+            Some(existing) if existing == id => {}
+            Some(existing) if module.functions[existing].ty == ty => merges.push((id, existing)),
+            existing => {
+                // getOrInsertDeclaration takes the name from one of another type.
+                if let Some(existing) = existing {
+                    let invalid = format!("{}.invalid", module.name(name));
+                    let invalid = module.intern(&invalid);
+                    module.rename_function(existing, invalid);
+                }
+                module.rename_function(id, name);
             }
-        } else {
-            module.rename_function(id, canonical);
         }
     }
     module.merge_functions(&merges);
@@ -4854,17 +4850,12 @@ fn upgrade_masked_intrinsics(module: &mut Module) -> core::result::Result<(), Pa
                     continue;
                 };
                 let name = module.name(module.functions[callee].name);
-                let Some((kind, pointer, align_index)) = base(name) else {
+                let Some((kind, pointer, remove)) = base(name) else {
                     continue;
                 };
-                let Some(remove) = align_index.filter(|index| {
-                    matches!(
-                        data.args.get(*index).map(|arg| module.types.get(arg.ty)),
-                        Some(Type::Int(32))
-                    )
-                }) else {
+                if data.args.len() != 4 {
                     continue;
-                };
+                }
                 let align = match data.args[remove].kind() {
                     OperandKind::Const(id) => match module.constant(id).kind {
                         crate::constant::ConstKind::Int(value) => u64::try_from(value).ok(),
@@ -4947,41 +4938,6 @@ fn upgrade_masked_intrinsics(module: &mut Module) -> core::result::Result<(), Pa
         if let OperandKind::Function(id) = data.callee.kind() {
             data.callee = Operand::function(fn_ty, id);
         }
-        let params: Vec<(Option<Symbol>, TypeId)> =
-            upgrade.arg_tys.iter().map(|ty| (None, *ty)).collect();
-        let callee = match data.callee.kind() {
-            OperandKind::Function(id) => id,
-            _ => continue,
-        };
-        let declaration = &mut module.functions[callee];
-        if declaration.is_declaration
-            && (declaration.param_count() != params.len() || declaration.ty != fn_ty)
-        {
-            declaration.replace_signature(fn_ty, &params);
-        }
-    }
-
-    // C++ upgrades the declaration, so one that nothing calls changes too.
-    let unused: Vec<(FuncId, usize)> = module
-        .functions
-        .iter()
-        .filter(|(_, function)| function.is_declaration && function.param_count() == 4)
-        .filter_map(|(id, function)| {
-            let remove = base(module.name(function.name))?.2?;
-            let align = module.types.get(function.local_type(remove as u32));
-            matches!(align, Type::Int(32)).then_some((id, remove))
-        })
-        .collect();
-    for (id, remove) in unused {
-        let function = &module.functions[id];
-        let Type::Function { ret, varargs, .. } = *module.types.get(function.ty) else {
-            continue;
-        };
-        let mut params: Vec<TypeId> = (0..4).map(|index| function.local_type(index)).collect();
-        params.remove(remove);
-        let fn_ty = module.types.function(ret, params.clone(), varargs);
-        let params: Vec<(Option<Symbol>, TypeId)> = params.iter().map(|ty| (None, *ty)).collect();
-        module.functions[id].replace_signature(fn_ty, &params);
     }
     Ok(())
 }
