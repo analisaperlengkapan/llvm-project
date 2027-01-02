@@ -1633,6 +1633,26 @@ impl Token<'_> {
     }
 }
 
+/// The low 64 bits of a number, and `None` where C++ sees that it has more. It
+/// does not see that of every one that is too large.
+///
+/// requires: digits.iter().all(|d| d.is_ascii_digit())
+/// invariant: digits.iter().all(|d| d.is_ascii_digit())
+#[cold]
+fn low_64_bits(digits: &[u8]) -> Option<u64> {
+    let mut value = 0u64;
+    for digit in digits {
+        let next = value.wrapping_mul(10).wrapping_add(u64::from(digit - b'0'));
+        if next < value {
+            return None;
+        }
+        value = next;
+    }
+    Some(value)
+}
+
+/// invariant: self.source.len() == self.bytes.len()
+/// invariant: (0..self.bytes.len()).all(|i| self.bytes[i] >= 128 || self.source.as_bytes()[i] == self.bytes[i])
 struct Lexer<'a> {
     /// The source, for the words in it. If that is not UTF-8, each byte that
     /// is not ASCII is another one here: `bytes` has what a string holds.
@@ -1801,6 +1821,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// requires: start < self.bytes.len()
     #[inline(always)]
     fn sigil_token(&self, kind: TokenKind<'a>, start: usize) -> Token<'a> {
         // A name that starts with a digit has only digits.
@@ -1814,6 +1835,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// requires: start < self.bytes.len()
     fn meta_token(&self, name: Cow<'a, str>, start: usize) -> Token<'a> {
         let quoted = self.bytes.get(start + 1) == Some(&b'"');
         let numeric = self
@@ -1844,6 +1866,9 @@ impl<'a> Lexer<'a> {
     }
 
     /// Moves past the bytes that `predicate` holds for.
+    ///
+    /// invariant: self.pos <= pos && (pos <= bytes.len() || pos == self.pos)
+    /// invariant: (self.pos..pos).all(|k| predicate(bytes[k]))
     #[inline(always)]
     fn read_bytes_while(&mut self, predicate: impl Fn(u8) -> bool) {
         let bytes = self.bytes;
@@ -1854,6 +1879,11 @@ impl<'a> Lexer<'a> {
         self.pos = pos;
     }
 
+    /// The bytes that `predicate` holds for, which are whole characters where
+    /// it treats all that are not ASCII the same.
+    ///
+    /// requires: self.source.is_char_boundary(self.pos)
+    /// ensures: old(self.pos) <= self.pos && self.source.is_char_boundary(self.pos)
     #[inline(always)]
     fn read_while(&mut self, predicate: impl Fn(u8) -> bool) -> &'a str {
         let start = self.pos;
@@ -1862,6 +1892,9 @@ impl<'a> Lexer<'a> {
     }
 
     /// The name after a `%` or `@`: `LLLexer::LexVar`.
+    ///
+    /// requires: self.source.is_char_boundary(self.pos)
+    /// ensures: old(self.pos) <= self.pos && self.source.is_char_boundary(self.pos)
     #[inline(always)]
     fn read_sigil_name(&mut self, start: usize) -> Result<Option<Cow<'a, str>>> {
         let name = match self.peek_byte() {
@@ -1881,6 +1914,9 @@ impl<'a> Lexer<'a> {
     /// It takes the low 32 bits of a number that has more, or 0 for one of
     /// more than 64 bits. That is an error only if there is another one, which
     /// is then not reported: see [`Parser::lexer_error_first`].
+    ///
+    /// requires: self.source.is_char_boundary(self.pos)
+    /// ensures: old(self.pos) <= self.pos && self.source.is_char_boundary(self.pos)
     fn read_id(&mut self, start: usize) -> Cow<'a, str> {
         let digits = self.read_while(|byte| byte.is_ascii_digit());
         // `%007` is `%7`.
@@ -1889,11 +1925,7 @@ impl<'a> Lexer<'a> {
         if digits.len() < 10 || digits.parse::<u32>().is_ok() {
             return Cow::Borrowed(digits);
         }
-        // As in C++, this does not see every number that is too large.
-        let value = digits.bytes().try_fold(0u64, |value, byte| {
-            let next = value.wrapping_mul(10).wrapping_add(u64::from(byte - b'0'));
-            (next >= value).then_some(next)
-        });
+        let value = low_64_bits(digits.as_bytes());
         let message = match value {
             Some(value) if u32::try_from(value).is_ok() => None,
             Some(_) => Some("invalid value number (too large)"),
@@ -1905,6 +1937,7 @@ impl<'a> Lexer<'a> {
         Cow::Owned((value.unwrap_or(0) as u32).to_string())
     }
 
+    /// requires: self.pos < self.bytes.len() && self.bytes[self.pos] == 34
     fn read_quoted_name(&mut self, start: usize, what: &str) -> Result<Cow<'a, str>> {
         let bytes = self.read_quoted(start, what)?;
         let error = |message| Error::parse_at(message, Span::new(start, self.pos));
@@ -1924,6 +1957,8 @@ impl<'a> Lexer<'a> {
 
     /// The bytes of a string at the next `"`. `start` is where C++ reports
     /// that the input ends in it, and `what` it says that it is.
+    ///
+    /// requires: self.pos < self.bytes.len() && self.bytes[self.pos] == 34
     fn read_quoted(&mut self, start: usize, what: &str) -> Result<Cow<'a, [u8]>> {
         debug_assert_eq!(self.bytes[self.pos], b'"');
         let content_start = self.pos + 1;
@@ -1952,6 +1987,9 @@ impl<'a> Lexer<'a> {
 
     /// `LLLexer::LexIdentifier`: a label takes every [`is_ident_char`], but
     /// another word ends where it can: `i32-1` is `i32` and `-1`.
+    ///
+    /// requires: start == self.pos && self.source.is_char_boundary(start)
+    /// requires: start < self.bytes.len() && self.bytes[start] < 128
     #[inline(always)]
     fn read_word(&mut self, start: usize) -> Result<Option<Token<'a>>> {
         self.read_bytes_while(is_word_char);
@@ -1982,6 +2020,9 @@ impl<'a> Lexer<'a> {
     }
 
     /// The digits of `i32` or `b8`, which end the word.
+    ///
+    /// requires: start < self.pos && self.pos <= self.bytes.len()
+    /// invariant: start < self.pos && self.pos <= self.bytes.len()
     #[inline(always)]
     fn read_bit_width(&mut self, start: usize) -> Result<()> {
         if matches!(
@@ -2008,6 +2049,8 @@ impl<'a> Lexer<'a> {
     }
 
     /// `isLabelTail`: whether a colon follows the rest of a label.
+    ///
+    /// requires: self.pos <= self.bytes.len()
     fn at_label_tail(&self) -> bool {
         self.bytes[self.pos..]
             .iter()
@@ -2017,6 +2060,9 @@ impl<'a> Lexer<'a> {
 
     /// The number that `word` is: `[us]0x` and an integer, or `f0x` and the
     /// bits of a floating-point value.
+    ///
+    /// requires: start + 3 <= self.pos && self.source.is_char_boundary(self.pos)
+    /// requires: self.source.is_char_boundary(start) && self.source.is_char_boundary(start + 3)
     #[cold]
     fn read_hex_word(&mut self, start: usize) -> Option<TokenKind<'a>> {
         let word = &self.source[start..self.pos];
@@ -2045,6 +2091,10 @@ impl<'a> Lexer<'a> {
     }
 
     /// `LLLexer::LexDigitOrNegative`, at a digit or at a `-` before one.
+    ///
+    /// requires: start == self.pos && self.source.is_char_boundary(start)
+    /// requires: start < self.bytes.len() && self.bytes[start] < 128
+    /// invariant: first <= pos && pos <= self.bytes.len() && (first..pos).all(|k| self.bytes[k] < 128)
     #[inline(always)]
     fn read_number(&mut self, start: usize) -> Result<Option<Token<'a>>> {
         let negative = self.bytes[start] == b'-';
@@ -2082,6 +2132,9 @@ impl<'a> Lexer<'a> {
     }
 
     /// What digits before a character of a label start, if no integer.
+    ///
+    /// requires: start < self.pos && self.source.is_char_boundary(self.pos)
+    /// requires: self.source.is_char_boundary(start)
     #[cold]
     fn read_number_tail(&mut self, start: usize) -> Result<Option<Token<'a>>> {
         let digits = &self.source[start..self.pos];
@@ -2110,6 +2163,9 @@ impl<'a> Lexer<'a> {
     }
 
     /// A decimal floating-point literal, from its `.`.
+    ///
+    /// requires: start < self.pos && self.pos < self.bytes.len() && self.bytes[self.pos] == 46 && self.source.is_char_boundary(self.pos)
+    /// requires: self.source.is_char_boundary(start)
     fn read_fraction(&mut self, start: usize) -> Token<'a> {
         self.pos += 1;
         self.read_while(|byte| byte.is_ascii_digit());
@@ -2127,12 +2183,16 @@ impl<'a> Lexer<'a> {
         self.float_token(start)
     }
 
+    /// requires: start <= self.pos && self.source.is_char_boundary(self.pos)
+    /// requires: self.source.is_char_boundary(start)
     fn float_token(&self, start: usize) -> Token<'a> {
         let text = Cow::Borrowed(&self.source[start..self.pos]);
         self.token(TokenKind::Float(text), start)
     }
 
     /// The byte at `start`, which no token starts with.
+    ///
+    /// requires: start < self.bytes.len()
     fn invalid_token(&mut self, start: usize) -> Token<'a> {
         self.pos = start + 1;
         self.token(TokenKind::Invalid, start)
@@ -2140,6 +2200,9 @@ impl<'a> Lexer<'a> {
 
     /// What starts with a `.`, with a `+`, or with a `-` that has no digit
     /// after it: `LLLexer::LexPositive` and the rest of `LexDigitOrNegative`.
+    ///
+    /// requires: start == self.pos && self.source.is_char_boundary(start)
+    /// requires: start < self.bytes.len() && self.bytes[start] < 128
     #[cold]
     fn read_signed(&mut self, start: usize) -> Result<Token<'a>> {
         let sign = self.bytes[start];
@@ -2168,6 +2231,9 @@ impl<'a> Lexer<'a> {
 
     /// `LLLexer::LexFloatStr`: a special value, or a hexadecimal literal with
     /// a `.`, after a sign or none.
+    ///
+    /// requires: start < self.bytes.len() && self.bytes[start] < 128
+    /// requires: self.source.is_char_boundary(start)
     fn read_float_word(&mut self, start: usize) -> Result<Token<'a>> {
         self.pos = start + usize::from(matches!(self.bytes[start], b'+' | b'-'));
         if self.peek_byte() != Some(b'0') {
@@ -2219,6 +2285,9 @@ impl<'a> Lexer<'a> {
 
     /// `LLLexer::Lex0x`: the bits of a floating-point value after a `0x`, and
     /// after a letter for the types other than double.
+    ///
+    /// requires: self.source.is_char_boundary(start) && self.source.is_char_boundary(start + 2)
+    /// requires: start + 2 <= self.bytes.len()
     fn read_hex_float(&mut self, start: usize) -> Result<Token<'a>> {
         self.pos = start + 2;
         let letter = self
