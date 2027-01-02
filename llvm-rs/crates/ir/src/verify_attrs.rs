@@ -2103,6 +2103,7 @@ fn verify_calling_convention(
     // The numbers of `CallingConv.h`.
     const FAST: u32 = 8;
     const COLD: u32 = 9;
+    const TAIL: u32 = 18;
     const PTX_KERNEL: u32 = 71;
     const PTX_DEVICE: u32 = 72;
     const SPIR_KERNEL: u32 = 76;
@@ -2112,6 +2113,8 @@ fn verify_calling_convention(
     const AMDGPU_CS: u32 = 90;
     const AMDGPU_KERNEL: u32 = 91;
     const AMDGPU_HS: u32 = 93;
+    const AMDGPU_LS: u32 = 95;
+    const AMDGPU_ES: u32 = 96;
     const AMDGPU_CS_CHAIN: u32 = 104;
     const AMDGPU_CS_CHAIN_PRESERVE: u32 = 105;
     const AMDGPU_GFX_WHOLE_WAVE: u32 = 124;
@@ -2128,11 +2131,15 @@ fn verify_calling_convention(
         | SPIR_KERNEL
         | AMDGPU_CS_CHAIN
         | AMDGPU_CS_CHAIN_PRESERVE
+        | AMDGPU_VS..=AMDGPU_CS
         | AMDGPU_HS
-        | AMDGPU_VS..=AMDGPU_CS) => {
-            if !matches!(kernel, AMDGPU_HS | AMDGPU_VS..=AMDGPU_CS)
-                && !module.types.get(ret).is_void()
-            {
+        | AMDGPU_LS
+        | AMDGPU_ES) => {
+            let is_shader = matches!(
+                kernel,
+                AMDGPU_VS..=AMDGPU_CS | AMDGPU_HS | AMDGPU_LS | AMDGPU_ES
+            );
+            if !is_shader && !module.types.get(ret).is_void() {
                 return report.fail("Calling convention requires void return type");
             }
             // `hasStructRetAttr` looks at the first two parameters.
@@ -2176,7 +2183,7 @@ fn verify_calling_convention(
                 return report.fail("Calling convention requires first argument to not be inreg");
             }
         }
-        FAST | COLD | INTEL_OCL_BI | PTX_DEVICE => {}
+        FAST | COLD | TAIL | INTEL_OCL_BI | PTX_DEVICE => {}
         _ => return,
     }
     if varargs {

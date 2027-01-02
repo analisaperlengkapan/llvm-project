@@ -160,6 +160,10 @@ define tailcc void @call_varargs(...) {
 }
 <<<
 assembly parsed, but does not verify as correct!
+Calling convention does not support varargs or perfect forwarding!
+ptr @varargs
+Calling convention does not support varargs or perfect forwarding!
+ptr @call_varargs
 cannot guarantee tailcc tail call for varargs function
 >>> callbr of functions and intrinsics
 declare void @g()
@@ -677,3 +681,22 @@ define void @f(<1073741824 x i64> %x) {
 assembly parsed, but does not verify as correct!
 Incorrect alignment of argument passed to called function!
   call void @g(<1073741824 x i64> %x)
+>>> amdgpu_ls and amdgpu_es are shaders
+define amdgpu_ls i32 @fine() { ret i32 0 }
+define amdgpu_ls void @varargs_ls(...) { ret void }
+define amdgpu_es void @varargs_es(...) { ret void }
+define amdgpu_es void @sret(ptr sret(i32) %x) { ret void }
+define amdgpu_ls void @byval(ptr byval(i32) %x) { ret void }
+define amdgpu_es void @inalloca(ptr inalloca(i32) %x) { ret void }
+<<<
+assembly parsed, but does not verify as correct!
+Calling convention does not support varargs or perfect forwarding!
+ptr @varargs_ls
+Calling convention does not support varargs or perfect forwarding!
+ptr @varargs_es
+Calling convention does not allow sret
+ptr @sret
+Calling convention disallows byval
+ptr @byval
+Calling convention disallows inalloca
+ptr @inalloca
