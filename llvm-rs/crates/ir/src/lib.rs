@@ -25,6 +25,7 @@ mod layout;
 pub mod linkage;
 pub mod module;
 pub mod names;
+mod node_operands;
 mod nvvm;
 pub mod parser;
 pub mod print;
@@ -35,10 +36,17 @@ pub mod ty;
 mod unique_nodes;
 pub mod value;
 pub mod verify;
+mod verify_amdgpu;
 mod verify_attrs;
 mod verify_debug;
+mod verify_gc;
+mod verify_global_metadata;
 mod verify_globals;
 mod verify_intrinsics;
+mod verify_metadata_checks;
+mod verify_module;
+mod verify_musttail;
+mod verify_tbaa;
 
 pub use attrs::{
     ALLOCKIND_ALIGNED, ALLOCKIND_ALLOC, ALLOCKIND_FREE, ALLOCKIND_REALLOC, ALLOCKIND_UNINITIALIZED,
@@ -87,6 +95,7 @@ pub use verify::{
     verify_module_tables, verify_module_tail,
 };
 pub use verify_attrs::AttributeFilter;
+pub use verify_tbaa::upgrade_bitcode_tbaa;
 
 // Parallel parsing, verification, and codegen rely on immutable module reads
 // being shareable across threads.

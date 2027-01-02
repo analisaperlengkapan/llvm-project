@@ -5,6 +5,29 @@ use std::fmt::Write;
 use std::path::PathBuf;
 use std::process::Command;
 
+/// The text with the metadata nodes numbered in the order of their names, as
+/// `rn_messages.py` writes it.
+fn renumber(said: &str) -> String {
+    let mut parts = said.split('!');
+    let mut renumbered = parts.next().unwrap_or_default().to_owned();
+    let mut known = Vec::new();
+    for part in parts {
+        let rest = part.trim_start_matches(|digit: char| digit.is_ascii_digit());
+        let number = &part[..part.len() - rest.len()];
+        renumbered.push('!');
+        if !number.is_empty() {
+            let index = known.iter().position(|name| *name == number);
+            let index = index.unwrap_or_else(|| {
+                known.push(number);
+                known.len() - 1
+            });
+            let _ = write!(renumbered, "{index}");
+        }
+        renumbered.push_str(rest);
+    }
+    renumbered
+}
+
 fn check(file: &str) {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let path = manifest.join("../../tests/messages").join(file);
@@ -31,13 +54,18 @@ fn check(file: &str) {
                 .replace(&*input.to_string_lossy(), "case.ll"),
             _ => format!("{}", output.status),
         };
+        let said = if said.contains("does not verify") {
+            renumber(&said)
+        } else {
+            said
+        };
         count += 1;
         if said.trim_end() != expected.trim_end() {
             let _ = write!(wrong, "{name}\n  C++:\n{expected}\n  Rust:\n{said}\n");
         }
     }
     std::fs::remove_file(&input).expect("remove the source");
-    assert!(count > 30, "{file} has {count} cases");
+    assert!(count > 20, "{file} has {count} cases");
     assert!(wrong.is_empty(), "{wrong}");
 }
 
@@ -79,4 +107,39 @@ fn comdats_and_metadata() {
 #[test]
 fn instructions() {
     check("instructions.txt");
+}
+
+#[test]
+fn verifier_calls() {
+    check("verifier-calls.txt");
+}
+
+#[test]
+fn verifier_gc() {
+    check("verifier-gc.txt");
+}
+
+#[test]
+fn verifier_intrinsics() {
+    check("verifier-intrinsics.txt");
+}
+
+#[test]
+fn verifier_tbaa() {
+    check("verifier-tbaa.txt");
+}
+
+#[test]
+fn verifier_metadata() {
+    check("verifier-metadata.txt");
+}
+
+#[test]
+fn verifier_global_metadata() {
+    check("verifier-global-metadata.txt");
+}
+
+#[test]
+fn verifier_module_metadata() {
+    check("verifier-module-metadata.txt");
 }

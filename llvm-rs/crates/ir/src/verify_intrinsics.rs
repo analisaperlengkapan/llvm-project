@@ -1,16 +1,22 @@
 //! What the verifier checks about a call of one particular intrinsic:
-//! the ported cases of `Verifier::visitIntrinsicCall` and
-//! `AMDGPUVerifier::visitIntrinsicCall`.
+//! the ported cases of `Verifier::visitIntrinsicCall`. Those for garbage
+//! collection are in `verify_gc.rs`, and the AMDGPU ones in
+//! `verify_amdgpu.rs`.
 
 use llvm_rust_support::Error;
 
 use crate::constant::ConstKind;
-use crate::inst::{CallData, FcmpPred};
+use crate::function::{FuncId, Function};
+use crate::inst::{CallData, FcmpPred, InstId};
 use crate::intrinsic_types::Intrinsic;
 use crate::module::{Metadata, Module};
 use crate::ty::{Type, TypeId};
 use crate::value::{Operand, OperandKind};
-use crate::verify::{Dump, VerifyError, push_dumps, with_arg_dump, without_dump};
+use crate::verify::{
+    Dump, VerifyError, gep_struct_index, push_dumps, value_dump, with_arg_dump, without_dump,
+};
+use crate::verify_amdgpu::PREFIX as AMDGPU;
+use crate::verify_attrs::{AttrCheckCache, ELEMENTTYPE, called_function};
 
 /// How the names of the intrinsics below start.
 const CHECKED: &[&str] = &[
@@ -22,32 +28,71 @@ const CHECKED: &[&str] = &[
     "llvm.vector.shuffle",
     "llvm.vector.repeat",
     "llvm.experimental.memset.pattern",
+    "llvm.experimental.gc.",
+    "llvm.aarch64.range.prefetch",
+    "llvm.structured.alloca",
+    "llvm.structured.gep",
+    "llvm.nvvm.cp.async.bulk.global.to.shared.cta",
+    AMDGPU,
+    "llvm.gcroot",
+    "llvm.gcwrite",
+    "llvm.gcread",
+    "llvm.get.active.lane.mask",
+    "llvm.experimental.get.vector.length",
+    "llvm.loop.dependence.war.mask",
+    "llvm.loop.dependence.raw.mask",
+    "llvm.ptrmask",
+    "llvm.bswap",
+    "llvm.reloc.none",
+    "llvm.vector.partial.reduce.",
+    "llvm.get.dynamic.area.offset",
+    "llvm.threadlocal.address",
     "llvm.scmp.",
     "llvm.ucmp.",
-    "llvm.amdgcn.mfma.scale.",
-    "llvm.amdgcn.wmma.",
     CONSTRAINED,
     "llvm.fptrunc.round",
 ];
 
+/// `StructuredGEPInst::getTypeAtIndex`.
+fn indexed_type(module: &Module, ty: TypeId, index: Operand) -> Option<TypeId> {
+    let (scalar, scalable) = match module.types.get(index.ty) {
+        Type::Vector { elem, scalable, .. } => (module.types.get(*elem), *scalable),
+        other => (other, false),
+    };
+    let Type::Int(bits) = scalar else {
+        return None;
+    };
+    match module.types.get(ty) {
+        // `StructType::indexValid`.
+        Type::Struct { fields, .. } if *bits == 32 && !scalable => {
+            let field = gep_struct_index(module, &index)?;
+            fields.get(usize::try_from(field).ok()?).copied()
+        }
+        Type::Array { elem, .. } | Type::Vector { elem, .. } => Some(*elem),
+        _ => None,
+    }
+}
+
 /// The operations with a rounding mode and an exception behaviour.
 const CONSTRAINED: &str = "llvm.experimental.constrained.";
 
-/// Checks a call whose arguments already match its function type.
+/// Checks a call whose arguments already match its function type. `next` is
+/// the instruction after the call.
 pub(crate) fn verify_intrinsic_call(
     module: &Module,
+    caller: FuncId,
+    (inst_id, next): (InstId, Option<InstId>),
     data: &CallData,
+    checked: &mut AttrCheckCache,
     errors: &mut Vec<VerifyError>,
 ) {
-    let OperandKind::Function(id) = data.callee.kind() else {
-        return;
-    };
-    let Some(function) = module.functions.try_get(id) else {
+    let Some(function) = called_function(module, data) else {
         return;
     };
     let name = module.name(function.name);
-    // Most calls are of none of these: look the others up only.
-    if !CHECKED.iter().any(|prefix| name.starts_with(prefix)) {
+    // Most calls are of none of these: look the others up only, and the
+    // prefixes only for names that can start with one.
+    if !name.starts_with("llvm.") || !CHECKED.iter().any(|prefix| name.starts_with(prefix)) {
         return;
     }
     // C++ replaces this one by llvm.is.fpclass, which has an immediate mask.
@@ -73,9 +118,40 @@ pub(crate) fn verify_intrinsic_call(
     {
         return;
     }
-    let call = Call { module, data };
+    let call = Call {
+        module,
+        caller,
+        inst_id,
+        next,
+        data,
+    };
     let error = match intrinsic.base_name() {
         "llvm.is.fpclass" => call.fpclass(),
+        "llvm.experimental.gc.statepoint" => call.gc_statepoint(checked),
+        "llvm.experimental.gc.result" => call.gc_result(checked),
+        "llvm.experimental.gc.relocate" => call.gc_relocate(checked),
+        "llvm.aarch64.range.prefetch" => call.range_prefetch(),
+        "llvm.structured.alloca" => call.structured_alloca(checked),
+        "llvm.structured.gep" => call.structured_gep(checked),
+        "llvm.nvvm.cp.async.bulk.global.to.shared.cta"
+        | "llvm.nvvm.cp.async.bulk.global.to.shared.cta.relaxed" => call.async_bulk_copy(),
+        "llvm.gcroot" => call.gcroot(checked),
+        "llvm.gcwrite" | "llvm.gcread" => call.gc_access(),
+        "llvm.get.active.lane.mask" => {
+            call.lane_mask("get_active_lane_mask: element type is not i1")
+        }
+        "llvm.loop.dependence.war.mask" | "llvm.loop.dependence.raw.mask" => {
+            call.lane_mask("loop_dependence_mask: element type is not i1")
+        }
+        "llvm.experimental.get.vector.length" => call.get_vector_length(),
+        "llvm.ptrmask" => call.ptrmask(),
+        "llvm.bswap" => call.bswap(),
+        "llvm.reloc.none" => call.reloc_none(),
+        "llvm.vector.partial.reduce.add" | "llvm.vector.partial.reduce.fadd" => {
+            call.partial_reduce()
+        }
+        "llvm.get.dynamic.area.offset" => call.dynamic_area_offset(),
+        "llvm.threadlocal.address" => call.threadlocal_address(),
         "llvm.stepvector" => call.stepvector(),
         "llvm.sponentry" => call.sponentry(),
         "llvm.mask.beforefirst" => call.mask_beforefirst(),
@@ -83,12 +159,11 @@ pub(crate) fn verify_intrinsic_call(
         "llvm.vector.repeat" => call.vector_repeat(),
         "llvm.experimental.memset.pattern" => call.memset_pattern(),
         "llvm.scmp" | "llvm.ucmp" => call.three_way_compare(),
-        "llvm.amdgcn.mfma.scale.f32.16x16x128.f8f6f4"
-        | "llvm.amdgcn.mfma.scale.f32.32x32x64.f8f6f4" => call.scaled_matrices(&MFMA_SCALE),
-        "llvm.amdgcn.wmma.f32.16x16x128.f8f6f4"
-        | "llvm.amdgcn.wmma.scale.f32.16x16x128.f8f6f4"
-        | "llvm.amdgcn.wmma.scale16.f32.16x16x128.f8f6f4" => call.scaled_matrices(&WMMA_SCALE),
         "llvm.fptrunc.round" => call.fptrunc_round(),
+        name if name.starts_with(AMDGPU) => {
+            call.amdgpu(name, checked, errors);
+            None
+        }
         name => name
             .strip_prefix(CONSTRAINED)
             .and_then(|operation| call.constrained(operation)),
@@ -110,13 +185,21 @@ fn is_rounding_mode(text: &str) -> bool {
 }
 
 /// The integer that an operand is, if it is a constant one.
-fn integer(module: &Module, operand: Operand) -> Option<u128> {
+pub(crate) fn integer(module: &Module, operand: Operand) -> Option<u128> {
     let OperandKind::Const(id) = operand.kind() else {
         return None;
     };
     match module.constant(id).kind {
         ConstKind::Int(value) => Some(value),
         _ => None,
+    }
+}
+
+pub(crate) fn is_pointer_or_pointer_vector(module: &Module, ty: TypeId) -> bool {
+    match module.types.get(ty) {
+        Type::Pointer(_) => true,
+        Type::Vector { elem, .. } => matches!(module.types.get(*elem), Type::Pointer(_)),
+        _ => false,
     }
 }
 
@@ -130,44 +213,236 @@ fn fpclass_mask_error(mask: u128) -> Option<VerifyError> {
     })
 }
 
-/// The operands of an AMDGPU matrix instruction whose elements are small
-/// floating-point numbers packed in i32 vectors.
-struct PackedMatrices {
-    /// The two matrices, by argument number.
-    sources: [usize; 2],
-    /// The number of each one's element format.
-    formats: [usize; 2],
-    format_errors: [&'static str; 2],
-    /// The sizes a matrix may have, and the size that the 8-bit, the 6-bit and
-    /// the 4-bit formats need.
-    sizes: [u32; 3],
+/// A call of an intrinsic.
+pub(crate) struct Call<'a> {
+    pub module: &'a Module,
+    /// The function with the call in it.
+    pub caller: FuncId,
+    pub inst_id: InstId,
+    /// The instruction after the call in its block.
+    pub next: Option<InstId>,
+    pub data: &'a CallData,
 }
 
-const MFMA_SCALE: PackedMatrices = PackedMatrices {
-    sources: [0, 1],
-    formats: [3, 4],
-    format_errors: [
-        "invalid value for cbsz format",
-        "invalid value for blgp format",
-    ],
-    sizes: [8, 6, 4],
-};
+impl<'a> Call<'a> {
+    pub(crate) fn function(&self) -> &'a Function {
+        &self.module.functions[self.caller]
+    }
 
-const WMMA_SCALE: PackedMatrices = PackedMatrices {
-    sources: [1, 3],
-    formats: [0, 2],
-    format_errors: ["invalid value for matrix format"; 2],
-    sizes: [16, 12, 8],
-};
-
-struct Call<'a> {
-    module: &'a Module,
-    data: &'a CallData,
-}
-
-impl Call<'_> {
-    fn arg_type(&self, index: usize) -> Option<&Type> {
+    pub(crate) fn arg_type(&self, index: usize) -> Option<&Type> {
         Some(self.module.types.get(self.data.args.get(index)?.ty))
+    }
+
+    /// The error that C++ reports with the call itself as the value.
+    pub(crate) fn call_error(&self, message: impl Into<String>) -> VerifyError {
+        let mut error = Error::verify(message);
+        push_dumps(&mut error, &[Dump::Inst(self.caller, self.inst_id, None)]);
+        error
+    }
+
+    /// An argument as C++ prints it.
+    pub(crate) fn argument_dump(&self, index: usize) -> Dump {
+        let value = self.data.args.get(index);
+        let value = value.and_then(|value| value_dump(self.caller, self.function(), *value).pop());
+        value.unwrap_or(Dump::Argument(self.caller, self.inst_id, index as u32))
+    }
+
+    fn range_prefetch(&self) -> Option<VerifyError> {
+        [
+            (
+                1,
+                "write argument to llvm.aarch64.range.prefetch must be 0 or 1",
+            ),
+            (
+                2,
+                "stream argument to llvm.aarch64.range.prefetch must be 0 or 1",
+            ),
+        ]
+        .into_iter()
+        .find(|(index, _)| {
+            let value = self.data.args.get(*index);
+            value.and_then(|value| integer(self.module, *value)) >= Some(2)
+        })
+        .map(|(_, message)| self.call_error(message))
+    }
+
+    fn structured_alloca(&self, checked: &mut AttrCheckCache) -> Option<VerifyError> {
+        let on_call = checked.facts(self.module, &self.data.ret_attrs);
+        let on_callee = called_function(self.module, self.data)
+            .map(|function| checked.facts(self.module, &function.ret_attrs));
+        let has_type =
+            on_call.has(ELEMENTTYPE) || on_callee.is_some_and(|facts| facts.has(ELEMENTTYPE));
+        (!has_type).then(|| {
+            self.call_error("@llvm.structured.alloca calls require elementtype attribute.")
+        })
+    }
+
+    fn structured_gep(&self, checked: &mut AttrCheckCache) -> Option<VerifyError> {
+        let on_argument = |message, index| {
+            let mut error = self.call_error(message);
+            push_dumps(&mut error, &[self.argument_dump(index)]);
+            Some(error)
+        };
+        let Some(mut ty) = checked.argument_type(self.module, self.data, 0, ELEMENTTYPE) else {
+            return on_argument(
+                "Intrinsic first parameter is missing an ElementType attribute",
+                0,
+            );
+        };
+        for (at, index) in self.data.args.iter().enumerate().skip(1) {
+            match indexed_type(self.module, ty, *index) {
+                Some(next) => ty = next,
+                None => return on_argument("Invalid index for structured gep", at),
+            }
+        }
+        None
+    }
+
+    fn async_bulk_copy(&self) -> Option<VerifyError> {
+        let args = &self.data.args;
+        let ignores_out_of_bounds = integer(self.module, *args.get(8)?)? == 1;
+        let valid_pattern = integer(self.module, *args.last()?)?;
+        (ignores_out_of_bounds && valid_pattern != 0).then(|| {
+            self.call_error("flag_valid_pattern must be 0 (disabled) when ignore_oob is enabled")
+        })
+    }
+
+    /// The value of an integer constant argument, sign extended.
+    fn signed_integer(&self, index: usize) -> Option<i128> {
+        let operand = *self.data.args.get(index)?;
+        let OperandKind::Const(id) = operand.kind() else {
+            return None;
+        };
+        let constant = self.module.constant(id);
+        let bits = self.module.types.get(constant.ty).int_bits()?;
+        let ConstKind::Int(value) = constant.kind else {
+            return None;
+        };
+        if bits == 0 || bits > 128 {
+            return None;
+        }
+        let shift = 128 - bits;
+        Some(((value << shift) as i128) >> shift)
+    }
+
+    /// `Intrinsic::get_active_lane_mask` and the two loop dependence masks.
+    fn lane_mask(&self, message: &'static str) -> Option<VerifyError> {
+        let result = self.result();
+        let scalar = match result {
+            Type::Vector { elem, .. } => self.module.types.get(*elem),
+            other => other,
+        };
+        (!matches!(scalar, Type::Int(1))).then(|| self.call_error(message))
+    }
+
+    fn get_vector_length(&self) -> Option<VerifyError> {
+        (self.signed_integer(1)? <= 0)
+            .then(|| self.call_error("get_vector_length: VF must be positive"))
+    }
+
+    /// The index size in bits of a pointer or a vector of pointers.
+    fn pointer_index_bits(&self, ty: &Type) -> Option<u64> {
+        let addrspace = match ty {
+            Type::Pointer(addrspace) => *addrspace,
+            Type::Vector { elem, .. } => match self.module.types.get(*elem) {
+                Type::Pointer(addrspace) => *addrspace,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(self.module.address_bits(addrspace))
+    }
+
+    fn ptrmask(&self) -> Option<VerifyError> {
+        let ty0 = self.arg_type(0)?;
+        let ty1 = self.arg_type(1)?;
+        let is_pointer = match ty0 {
+            Type::Pointer(_) => true,
+            Type::Vector { elem, .. } => matches!(self.module.types.get(*elem), Type::Pointer(_)),
+            _ => false,
+        };
+        if !is_pointer {
+            return Some(self.call_error(
+                "llvm.ptrmask intrinsic first argument must be pointer or vector of pointers",
+            ));
+        }
+        let index_bits = self.pointer_index_bits(ty0)?;
+        let mask_bits = self.scalar_bits(ty1)?;
+        (index_bits != u64::from(mask_bits)).then(|| {
+            self.call_error(
+                "llvm.ptrmask intrinsic second argument bitwidth must match pointer index type \
+                 size of first argument",
+            )
+        })
+    }
+
+    fn bswap(&self) -> Option<VerifyError> {
+        (self.scalar_bits(self.result())? % 16 != 0)
+            .then(|| self.call_error("bswap must be an even number of bytes"))
+    }
+
+    fn reloc_none(&self) -> Option<VerifyError> {
+        let operand = self.data.args.first()?;
+        let is_string = matches!(
+            operand.kind(),
+            OperandKind::Metadata(id) if matches!(self.module.metadata(id), Metadata::String(_))
+        );
+        (!is_string).then(|| self.call_error("llvm.reloc.none argument must be a metadata string"))
+    }
+
+    fn partial_reduce(&self) -> Option<VerifyError> {
+        let (
+            Type::Vector {
+                elem: acc_elem,
+                len: acc_width,
+                ..
+            },
+            Type::Vector {
+                elem: vec_elem,
+                len: vec_width,
+                ..
+            },
+        ) = (self.arg_type(0)?, self.arg_type(1)?)
+        else {
+            return None;
+        };
+        if *acc_width == 0 || vec_width % acc_width != 0 {
+            return Some(without_dump(Error::verify(
+                "Invalid vector widths for partial reduction. The width of the input vector must \
+                 be a positive integer multiple of the width of the accumulator vector.",
+            )));
+        }
+        (acc_elem != vec_elem).then(|| {
+            self.call_error(
+                "The element type of the input vector must match the element type of the \
+                 accumulator vector.",
+            )
+        })
+    }
+
+    fn threadlocal_address(&self) -> Option<VerifyError> {
+        let message = match self.data.args.first()?.kind() {
+            OperandKind::Global(id) if self.module.globals[id].tls_model.is_thread_local() => {
+                return None;
+            }
+            OperandKind::Global(_) | OperandKind::Function(_) => {
+                "llvm.threadlocal.address operand isThreadLocal() must be true"
+            }
+            _ => "llvm.threadlocal.address first argument must be a GlobalValue",
+        };
+        Some(without_dump(Error::verify(message)))
+    }
+
+    fn dynamic_area_offset(&self) -> Option<VerifyError> {
+        let Type::Int(bits) = self.result() else {
+            return None;
+        };
+        let pointer_bits = self.module.pointer_bits(self.module.alloca_address_space());
+        (pointer_bits != u64::from(*bits)).then(|| {
+            self.call_error(
+                "get_dynamic_area_offset result type must match alloca address space width",
+            )
+        })
     }
 
     fn result(&self) -> &Type {
@@ -343,42 +618,5 @@ impl Call<'_> {
         (size != self.module.type_alloc_size(pattern)).then(|| {
             Error::verify("memset pattern type must have equal store and allocation sizes")
         })
-    }
-
-    fn scaled_matrices(&self, matrices: &PackedMatrices) -> Option<VerifyError> {
-        let mut needed = [0; 2];
-        for (at, &index) in matrices.formats.iter().enumerate() {
-            needed[at] = match integer(self.module, *self.data.args.get(index)?)? {
-                0 | 1 => matrices.sizes[0],
-                2 | 3 => matrices.sizes[1],
-                4 => matrices.sizes[2],
-                _ => return Some(Error::verify(matrices.format_errors[at])),
-            };
-        }
-        let mut lengths = [0; 2];
-        for (at, &index) in matrices.sources.iter().enumerate() {
-            lengths[at] = match self.arg_type(index)? {
-                Type::Vector {
-                    elem,
-                    len,
-                    scalable: false,
-                } if matches!(self.module.types.get(*elem), Type::Int(32))
-                    && matrices.sizes.contains(len) =>
-                {
-                    *len
-                }
-                _ => {
-                    let [large, middle, small] = matrices.sizes;
-                    return Some(Error::verify(format!(
-                        "operand {index} must be {small}, {middle} or {large} element i32 vector"
-                    )));
-                }
-            };
-        }
-        lengths
-            .iter()
-            .zip(needed)
-            .any(|(&length, needed)| length < needed)
-            .then(|| Error::verify("invalid vector type for format"))
     }
 }

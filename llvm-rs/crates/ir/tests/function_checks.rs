@@ -68,9 +68,11 @@ fn functions_that_crash_cxx() {
              %x = invoke float @llvm.experimental.constrained.ceil.f32(float 1.0, metadata !\"fpexcept.strict\") \
              to label %a unwind label %b\na:\n  ret void\nb:\n  \
              %l = landingpad { ptr, i32 } cleanup\n  ret void\n}\n",
-            "Cannot invoke an intrinsic other than donothing, patchpoint, statepoint, coro_resume, \
+            // visitInvokeInst checks the instruction twice.
+            &"Cannot invoke an intrinsic other than donothing, patchpoint, statepoint, coro_resume, \
              coro_destroy, clang.arc.attachedcall, wasm.(re)throw or bpf.unwind.exit\n  \
-             %x = invoke float @llvm.experimental.constrained.ceil.f32(float 1.000000e+00, metadata !\"fpexcept.strict\")\n          to label %a unwind label %b\n",
+             %x = invoke float @llvm.experimental.constrained.ceil.f32(float 1.000000e+00, metadata !\"fpexcept.strict\")\n          to label %a unwind label %b\n"
+                .repeat(2),
         ),
     ] {
         assert_eq!(verify(source), expected, "{source}");

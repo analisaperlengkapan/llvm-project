@@ -51,6 +51,7 @@ fn write_optional_calling_conv(out: &mut Text, calling_conv: u32) {
 }
 use crate::value::{Operand, OperandKind};
 use crate::verify::Dump;
+use crate::verify_debug::by_kind;
 
 /// How long the text of any module may get, whatever it was read from.
 pub(crate) const TEXT_LIMIT: usize = 1 << 28;
@@ -258,10 +259,14 @@ impl DumpRequest {
                     self.args.insert((func, inst, index));
                 }
             }
+            Dump::Argument(func, inst, index) => {
+                self.insts.insert((func, inst));
+                self.args.insert((func, inst, index));
+            }
             Dump::Declaration(func) => {
                 self.declarations.insert(func);
             }
-            Dump::Number(_) => {}
+            Dump::Number(_) | Dump::Signed(_) => {}
             other => {
                 self.others.insert(other);
             }
@@ -297,7 +302,12 @@ impl DumpTexts {
         };
         match dump {
             Dump::Number(value) => push(&value.to_string()),
+            Dump::Signed(value) => push(&value.to_string()),
             Dump::Declaration(func) => self.declarations.get(&func).into_iter().for_each(push),
+            Dump::Argument(func, inst, index) => {
+                let arg = self.args.get(&(func, inst, index));
+                arg.into_iter().for_each(push);
+            }
             Dump::Inst(func, inst, arg) => {
                 let arg = arg.and_then(|index| self.args.get(&(func, inst, index)));
                 let inst = self.insts.get(&(func, inst));
@@ -337,7 +347,11 @@ pub(crate) fn dump_texts(module: &Module, request: DumpRequest) -> DumpTexts {
             text.clear();
             let mut lines = Vec::with_capacity(1);
             match dump {
-                Dump::Inst(..) | Dump::Declaration(_) | Dump::Number(_) => continue,
+                Dump::Inst(..)
+                | Dump::Argument(..)
+                | Dump::Declaration(_)
+                | Dump::Number(_)
+                | Dump::Signed(_) => continue,
                 Dump::Metadata(id) => {
                     write_metadata_dump(module, id, &ids, &mut text);
                     lines.push(text.take_message(0));
@@ -4370,7 +4384,7 @@ fn write_global_attachments(
     cache: &mut PrintCache,
     out: &mut Text,
 ) {
-    for attachment in global.metadata() {
+    for attachment in by_kind(global.metadata()).iter() {
         if out.is_full() {
             break;
         }
@@ -4473,7 +4487,7 @@ fn print_function(
         "define "
     });
     if function.is_declaration {
-        for attachment in function.metadata() {
+        for attachment in by_kind(function.metadata()).iter() {
             out.push('!');
             write_metadata_identifier(out, &attachment.kind);
             out.push(' ');
@@ -4608,7 +4622,7 @@ fn print_function(
         out.push('\n');
         return Ok(());
     }
-    for attachment in function.metadata() {
+    for attachment in by_kind(function.metadata()).iter() {
         out.push_str(" !");
         write_metadata_identifier(out, &attachment.kind);
         out.push(' ');
@@ -5595,7 +5609,7 @@ fn write_instruction(
         out.push_str(", !dbg ");
         write_metadata_operand(module, node, cache, out);
     }
-    for attachment in inst_metadata.metadata {
+    for attachment in by_kind(inst_metadata.metadata).iter() {
         out.push_str(", !");
         write_metadata_identifier(out, &attachment.kind);
         out.push(' ');

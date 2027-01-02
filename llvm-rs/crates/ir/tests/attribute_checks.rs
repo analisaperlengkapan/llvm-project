@@ -845,3 +845,16 @@ const TEXT_CASES: &[(&str, &str)] = &[
         "declare void @f(float nofpclass(all))",
     ),
 ];
+
+#[test]
+fn align_loops_must_be_a_small_power_of_two() {
+    let source = r#"
+define void @f() "align-loops"="24" {
+  ret void
+}
+"#;
+    assert_eq!(
+        verifier_output(source),
+        "\"align-loops\" must be a power of two: 24\nptr @f\n"
+    );
+}

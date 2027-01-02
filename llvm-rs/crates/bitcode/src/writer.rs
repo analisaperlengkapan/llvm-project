@@ -1012,16 +1012,15 @@ impl<'a> Writer<'a> {
         self.write_operand_bundle_tags();
         self.write_sync_scope_names();
         self.write_bodies()?;
+        // A module that carries an index writes it, even one that says
+        // nothing: an index the reader makes from an empty block is what keeps
+        // a second cycle from dropping it. `llvm-as` is the one that leaves an
+        // index without an entry or a flag out (WriteOutputFile), as C++ does.
         if let Some(summary) = self.module.summary.clone() {
-            // As llvm-as passes it to the writer: without an entry or a flag
-            // there is none. The flag 4 is reserved, and the index drops it.
-            let has_content = !summary.entries.is_empty() || summary.flags & !4 != 0;
-            if has_content {
-                if summary.combined {
-                    self.write_module_strtab(&summary);
-                }
-                self.write_summary(&summary)?;
+            if summary.combined {
+                self.write_module_strtab(&summary);
             }
+            self.write_summary(&summary)?;
         }
         self.stream.exit_block();
         self.write_strtab();

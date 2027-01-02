@@ -18,9 +18,9 @@ use std::sync::Arc;
 use llvm_rust_support::{Error, FastHashMap};
 
 use crate::attrs::{
-    ATTRIBUTES, FN_ATTR, MEMORY_EFFECT_ARG, PARAM_ATTR, RET_ATTR, allockind_errors, attribute_kind,
-    attribute_name, is_absent_vscale_range, parse_allockind, parse_captures,
-    parse_memory_attribute_parts, parse_u32_pair,
+    ATTRIBUTES, FN_ATTR, MEMORY_EFFECT_ARG, MEMORY_EFFECT_INACCESSIBLE, MEMORY_EFFECT_OTHER,
+    PARAM_ATTR, RET_ATTR, allockind_errors, attribute_kind, attribute_name, is_absent_vscale_range,
+    parse_allockind, parse_captures, parse_memory_attribute_parts, parse_u32_pair,
 };
 use crate::constant::ConstKind;
 use crate::function::{FuncId, Function, LocalId};
@@ -32,9 +32,12 @@ use crate::print::printed_attribute;
 use crate::ty::{Type, TypeId};
 use crate::value::{Operand, OperandKind};
 use crate::verify::{
-    Dump, VerifyError, primitive_scalar_bits, push_dumps, signed_constant_value, with_arg_dump,
-    with_local_dump, without_dump,
+    Dump, MAX_CALL_ERRORS, VerifyError, primitive_scalar_bits, push_dumps, signed_constant_value,
+    with_arg_dump, with_local_dump, without_dump,
 };
+use crate::verify_gc::GcChecks;
+use crate::verify_global_metadata::GlobalMetadataChecks;
+use crate::verify_metadata_checks::MAXIMUM_ALIGNMENT;
 
 /// A set of attribute kinds: bit `n` is `ATTRIBUTES[n]`.
 type Kinds = u128;
@@ -89,6 +92,8 @@ const FN_KINDS: Kinds = kinds_at(FN_ATTR);
 const PARAM_KINDS: Kinds = kinds_at(PARAM_ATTR);
 const RET_KINDS: Kinds = kinds_at(RET_ATTR);
 
+const ALIGN: Kinds = kinds(&["align"]);
+const ALIGNSTACK: Kinds = kinds(&["alignstack"]);
 const ALLOCKIND: Kinds = kinds(&["allockind"]);
 const ALLOCSIZE: Kinds = kinds(&["allocsize"]);
 const ALWAYSINLINE: Kinds = kinds(&["alwaysinline"]);
@@ -102,7 +107,7 @@ pub(crate) const ELEMENTTYPE: Kinds = kinds(&["elementtype"]);
 const HOT: Kinds = kinds(&["hot"]);
 const IMMARG: Kinds = kinds(&["immarg"]);
 const INALLOCA: Kinds = kinds(&["inalloca"]);
-const INREG: Kinds = kinds(&["inreg"]);
+pub(crate) const INREG: Kinds = kinds(&["inreg"]);
 const JUMPTABLE: Kinds = kinds(&["jumptable"]);
 const MEMORY: Kinds = kinds(&["memory"]);
 const MINSIZE: Kinds = kinds(&["minsize"]);
@@ -119,14 +124,14 @@ const PREALLOCATED: Kinds = kinds(&["preallocated"]);
 const RANGE: Kinds = kinds(&["range"]);
 const READNONE: Kinds = kinds(&["readnone"]);
 const READONLY: Kinds = kinds(&["readonly"]);
-const RETURNED: Kinds = kinds(&["returned"]);
+pub(crate) const RETURNED: Kinds = kinds(&["returned"]);
 const SANITIZE_CONCURRENCY: Kinds = kinds(&["sanitize_concurrency"]);
 const SANITIZE_REALTIME: Kinds = kinds(&["sanitize_realtime"]);
 const SANITIZE_REALTIME_BLOCKING: Kinds = kinds(&["sanitize_realtime_blocking"]);
 const SANITIZE_THREAD: Kinds = kinds(&["sanitize_thread"]);
 const SIGNEXT: Kinds = kinds(&["signext"]);
 const SPECULATABLE: Kinds = kinds(&["speculatable"]);
-const SRET: Kinds = kinds(&["sret"]);
+pub(crate) const SRET: Kinds = kinds(&["sret"]);
 const SWIFTASYNC: Kinds = kinds(&["swiftasync"]);
 const SWIFTERROR: Kinds = kinds(&["swifterror"]);
 const SWIFTSELF: Kinds = kinds(&["swiftself"]);
@@ -288,6 +293,7 @@ const BOOL_STRINGS: [&str; 8] = [
 fn string_rule(name: &str) -> Option<StringRule> {
     Some(match name {
         "frame-pointer"
+        | "align-loops"
         | "tail-pad-to-size"
         | "tail-pad-value"
         | "patchable-function-prefix"
@@ -338,6 +344,15 @@ fn parse_unsigned(value: &str) -> Option<u32> {
     value.parse().ok()
 }
 
+/// `StringRef::getAsInteger(10, uint64_t)`: digits only, for an alignment
+/// that may exceed `u32` (`Value::MaximumAlignment` is `1 << 32`).
+fn parse_alignment(value: &str) -> Option<u64> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
 fn bool_ok(value: &str) -> bool {
     matches!(value, "" | "true" | "false")
 }
@@ -350,6 +365,9 @@ fn string_value_ok(name: &str, value: &str) -> bool {
             "all" | "non-leaf" | "none" | "reserved" | "non-leaf-no-reserve"
         ),
         "patchable-function-entry-section" => !value.is_empty(),
+        "align-loops" => {
+            parse_alignment(value).is_some_and(|n| n.is_power_of_two() && n <= 1 << 32)
+        }
         "sign-return-address" => matches!(value, "none" | "all" | "non-leaf"),
         "branch-target-enforcement" | "branch-protection-pauth-lr" | "guarded-control-stack" => {
             bool_ok(value)
@@ -471,10 +489,7 @@ impl AttrFacts {
                 }
                 // The type is registered under its own text.
                 _ => {
-                    self.sized_type = text
-                        .split_once('(')
-                        .and_then(|(_, rest)| rest.strip_suffix(')'))
-                        .and_then(|ty| module.attribute_type(ty));
+                    self.sized_type = attribute_type(module, text);
                 }
             }
         }
@@ -677,6 +692,87 @@ fn list_key(attrs: &[Attribute]) -> ListKey {
     (attrs.as_ptr() as usize, attrs.len())
 }
 
+/// An attribute that changes how an argument is passed.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct AbiAttribute {
+    kind: u8,
+    ty: Option<TypeId>,
+    /// The attribute itself, unless it has a type.
+    text: Option<Rc<str>>,
+}
+
+/// The parameters of a function with a `musttail` call.
+pub(crate) struct CallerAbi {
+    pub(crate) params: Vec<Vec<AbiAttribute>>,
+    /// The last parameter with such an attribute.
+    pub(crate) last: Option<usize>,
+    /// What `refused_by_tail_cc` says about each parameter with an error.
+    pub(crate) refused: Vec<&'static str>,
+}
+
+/// `Verifier::verifyTailCCMustTailAttrs`: the first attribute that has no
+/// place in a `musttail` call with `tailcc` or `swifttailcc`.
+pub(crate) fn refused_by_tail_cc(attrs: &[AbiAttribute]) -> Option<&'static str> {
+    const REFUSED: [(Kinds, &str); 5] = [
+        (INALLOCA, "inalloca"),
+        (INREG, "inreg"),
+        (SWIFTERROR, "swifterror"),
+        (PREALLOCATED, "preallocated"),
+        (BYREF, "byref"),
+    ];
+    let present = attrs.iter().fold(0, |set, attr| set | 1 << attr.kind);
+    REFUSED
+        .iter()
+        .find(|(kind, _)| kind & present != 0)
+        .map(|(_, name)| *name)
+}
+
+/// What a call may do to each kind of memory: the arguments, inaccessible
+/// memory, other memory, `errno` and the two kinds for targets.
+#[derive(Clone, Copy)]
+pub(crate) struct CallMemory([u8; 6]);
+
+impl CallMemory {
+    const READ: u8 = 1;
+    const WRITE: u8 = 2;
+    const ALL: Self = Self([Self::READ | Self::WRITE; 6]);
+
+    fn add(&mut self, effect: u8) {
+        for known in &mut self.0 {
+            *known |= effect;
+        }
+    }
+
+    pub(crate) fn accesses_any(self) -> bool {
+        self.0.iter().any(|effect| *effect != 0)
+    }
+
+    /// Whether it writes, and accesses more than the memory of its arguments.
+    pub(crate) fn reads_and_writes_all(self) -> bool {
+        self.0.iter().any(|effect| effect & Self::WRITE != 0)
+            && self.0[1..].iter().any(|effect| *effect != 0)
+    }
+}
+
+/// The function that a call names.
+pub(crate) fn called_function<'a>(module: &'a Module, data: &CallData) -> Option<&'a Function> {
+    match data.callee.kind() {
+        OperandKind::Function(id) => module.functions.try_get(id),
+        _ => None,
+    }
+}
+
+/// The type in an attribute such as `byval(T)`, registered under its text.
+fn attribute_type(module: &Module, text: &str) -> Option<TypeId> {
+    let (_, ty) = text.split_once('(')?;
+    module.attribute_type(ty.strip_suffix(')')?)
+}
+
+/// Whether a call cannot pass a value of this type.
+pub(crate) fn is_over_aligned(module: &Module, ty: TypeId) -> bool {
+    module.is_sized_type(ty) && module.abi_alignment(ty) > MAXIMUM_ALIGNMENT
+}
+
 /// What the checks have found out about the module's attribute lists.
 #[derive(Default)]
 pub(crate) struct AttrCheckCache {
@@ -692,9 +788,225 @@ pub(crate) struct AttrCheckCache {
     stripped: FastHashMap<(usize, LocalId), Operand>,
     /// The parameter attributes a function's callers have to look at.
     callee_params: FastHashMap<FuncId, Kinds>,
+    /// Whether a function type has a return or parameter type with more than
+    /// the maximum alignment, which a call cannot pass.
+    over_aligned: FastHashMap<TypeId, bool>,
+    /// The ABI attributes of the last function with a `musttail` call.
+    must_tail_caller: Option<(FuncId, Rc<CallerAbi>)>,
+    pub(crate) gc: GcChecks,
+    /// What `visitGlobalValue` has found out about the metadata of functions.
+    pub(crate) global_metadata: GlobalMetadataChecks,
+    /// The module flag `require-logical-pointer`, looked up once.
+    logical_pointer_flag: Option<Option<u128>>,
 }
 
 impl AttrCheckCache {
+    /// Whether a call of a function type passes or returns a type with more
+    /// than the maximum alignment.
+    pub(crate) fn is_over_aligned(&mut self, module: &Module, ty: TypeId) -> bool {
+        *self.over_aligned.entry(ty).or_insert_with(|| {
+            let Type::Function { ret, params, .. } = module.types.get(ty) else {
+                return false;
+            };
+            std::iter::once(ret)
+                .chain(params)
+                .any(|&ty| is_over_aligned(module, ty))
+        })
+    }
+
+    /// Whether the module requires logical pointers: every alloca and
+    /// `getelementptr` is then rejected.
+    pub(crate) fn logical_pointer_required(&mut self, module: &Module) -> bool {
+        let value = match self.logical_pointer_flag {
+            Some(value) => value,
+            None => {
+                let value = module.module_flag_value(b"require-logical-pointer");
+                self.logical_pointer_flag = Some(value);
+                value
+            }
+        };
+        value.is_some_and(|value| value != 0)
+    }
+
+    /// `CallBase::paramHasAttr`: an attribute of an argument, on the call or
+    /// on the function that it calls.
+    pub(crate) fn argument_has(
+        &mut self,
+        module: &Module,
+        data: &CallData,
+        index: usize,
+        kind: Kinds,
+    ) -> bool {
+        let on_call = data.arg_attrs.get(index);
+        on_call.is_some_and(|attrs| self.facts(module, attrs).has(kind))
+            || called_function(module, data).is_some_and(|function| {
+                index < function.param_count()
+                    && self.facts(module, function.param_attrs(index)).has(kind)
+            })
+    }
+
+    /// The first argument that has the attribute, on the call or else on the
+    /// function that it calls (`CallBase::getArgOperandWithAttribute`).
+    pub(crate) fn argument_with(
+        &mut self,
+        module: &Module,
+        data: &CallData,
+        kind: Kinds,
+    ) -> Option<usize> {
+        let mut on_call = data.arg_attrs.iter();
+        let index = on_call.position(|attrs| self.facts(module, attrs).has(kind));
+        index
+            .or_else(|| {
+                let function = called_function(module, data)?;
+                (0..function.param_count())
+                    .find(|&index| self.facts(module, function.param_attrs(index)).has(kind))
+            })
+            .filter(|index| *index < data.args.len())
+    }
+
+    /// The type that an attribute of an argument names, on the call or on the
+    /// function that it calls.
+    pub(crate) fn argument_type(
+        &mut self,
+        module: &Module,
+        data: &CallData,
+        index: usize,
+        kind: Kinds,
+    ) -> Option<TypeId> {
+        let on_call = data.arg_attrs.get(index);
+        if let Some(ty) = on_call.and_then(|attrs| self.type_of(module, attrs, kind)) {
+            return Some(ty);
+        }
+        let function = called_function(module, data)?;
+        (index < function.param_count())
+            .then(|| self.type_of(module, function.param_attrs(index), kind))?
+    }
+
+    fn type_of(&mut self, module: &Module, attrs: &[Attribute], kind: Kinds) -> Option<TypeId> {
+        if !self.facts(module, attrs).has(kind) {
+            return None;
+        }
+        attribute_type(module, self.effective(module, attrs).first(kind)?)
+    }
+
+    /// `CallBase::getMemoryEffects`.
+    pub(crate) fn call_memory(&mut self, module: &Module, data: &CallData) -> CallMemory {
+        let mut memory = self.memory(module, &data.attrs);
+        let Some(function) = called_function(module, data) else {
+            return memory;
+        };
+        let mut called = self.memory(module, &function.attrs);
+        // `llvm.assume` has bundles that are only assumptions.
+        if module.name(function.name) != "llvm.assume" {
+            for bundle in &data.operand_bundles {
+                called.add(match bundle.tag.as_str() {
+                    "ptrauth" | "kcfi" | "convergencectrl" | "deactivation-symbol" => 0,
+                    "deopt" | "funclet" => CallMemory::READ,
+                    _ => CallMemory::READ | CallMemory::WRITE,
+                });
+            }
+        }
+        for (effect, called) in memory.0.iter_mut().zip(called.0) {
+            *effect &= called;
+        }
+        memory
+    }
+
+    fn memory(&mut self, module: &Module, attrs: &[Attribute]) -> CallMemory {
+        if !self.facts(module, attrs).has(MEMORY) {
+            return CallMemory::ALL;
+        }
+        let list = self.effective(module, attrs);
+        let parsed = list.first(MEMORY).and_then(parse_memory_attribute_parts);
+        parsed.map_or(CallMemory::ALL, |memory| {
+            let other = memory.default_modref.unwrap_or(0);
+            CallMemory([
+                memory.effects >> MEMORY_EFFECT_ARG & 3,
+                memory.effects >> MEMORY_EFFECT_INACCESSIBLE & 3,
+                memory.effects >> MEMORY_EFFECT_OTHER & 3,
+                memory.errno.unwrap_or(other),
+                memory.target0,
+                memory.target1,
+            ])
+        })
+    }
+
+    /// `getParameterABIAttributes`, with the kinds in order.
+    pub(crate) fn abi_attributes(
+        &mut self,
+        module: &Module,
+        attrs: &[Attribute],
+    ) -> Vec<AbiAttribute> {
+        const ALWAYS: Kinds = SRET
+            | BYVAL
+            | INALLOCA
+            | INREG
+            | ALIGNSTACK
+            | SWIFTSELF
+            | SWIFTASYNC
+            | SWIFTERROR
+            | PREALLOCATED
+            | BYREF;
+        let facts = self.facts(module, attrs);
+        if !facts.has(ALWAYS) {
+            return Vec::new();
+        }
+        let wanted = if facts.has(BYVAL | BYREF) {
+            ALWAYS | ALIGN
+        } else {
+            ALWAYS
+        };
+        let list = self.effective(module, attrs);
+        let wanted = list
+            .texts
+            .iter()
+            .filter(|(kind, _)| wanted >> kind & 1 != 0);
+        wanted
+            .map(|(kind, text)| match attribute_type(module, text) {
+                Some(ty) => AbiAttribute {
+                    kind: *kind,
+                    ty: Some(ty),
+                    text: None,
+                },
+                None => AbiAttribute {
+                    kind: *kind,
+                    ty: None,
+                    text: Some(text.clone()),
+                },
+            })
+            .collect()
+    }
+
+    /// The ABI attributes of the parameters of a function with a `musttail`
+    /// call.
+    pub(crate) fn caller_abi(
+        &mut self,
+        module: &Module,
+        id: FuncId,
+        function: &Function,
+    ) -> Rc<CallerAbi> {
+        if let Some((known, abi)) = &self.must_tail_caller
+            && *known == id
+        {
+            return Rc::clone(abi);
+        }
+        let params: Vec<_> = (0..function.param_count())
+            .map(|index| self.abi_attributes(module, function.param_attrs(index)))
+            .collect();
+        let refused = params
+            .iter()
+            .filter_map(|attrs| refused_by_tail_cc(attrs))
+            .take(MAX_CALL_ERRORS)
+            .collect();
+        let abi = Rc::new(CallerAbi {
+            last: params.iter().rposition(|attrs| !attrs.is_empty()),
+            params,
+            refused,
+        });
+        self.must_tail_caller = Some((id, Rc::clone(&abi)));
+        abi
+    }
+
     /// The facts of a list.
     pub(crate) fn facts(&mut self, module: &Module, attrs: &[Attribute]) -> AttrFacts {
         match attrs {
@@ -1494,6 +1806,15 @@ fn verify_fn_attrs<'a, P>(
             "invalid value for 'frame-pointer' attribute: {value}"
         ));
     }
+    if let Some(value) = list.string("align-loops") {
+        match parse_alignment(value) {
+            Some(n) if n.is_power_of_two() && n <= 1 << 32 => {}
+            Some(n) if n.is_power_of_two() => report.fail(format!(
+                "\"align-loops\" is larger than the implementation defined limit: {value}"
+            )),
+            _ => report.fail(format!("\"align-loops\" must be a power of two: {value}")),
+        }
+    }
     let takes_unsigned = |name: &str, report: &mut Report<'_>| {
         if let Some(value) = invalid(name) {
             report.fail(format!("\"{name}\" takes an unsigned integer: {value}"));
@@ -1782,6 +2103,7 @@ fn verify_calling_convention(
     // The numbers of `CallingConv.h`.
     const FAST: u32 = 8;
     const COLD: u32 = 9;
+    const TAIL: u32 = 18;
     const PTX_KERNEL: u32 = 71;
     const PTX_DEVICE: u32 = 72;
     const SPIR_KERNEL: u32 = 76;
@@ -1791,6 +2113,8 @@ fn verify_calling_convention(
     const AMDGPU_CS: u32 = 90;
     const AMDGPU_KERNEL: u32 = 91;
     const AMDGPU_HS: u32 = 93;
+    const AMDGPU_LS: u32 = 95;
+    const AMDGPU_ES: u32 = 96;
     const AMDGPU_CS_CHAIN: u32 = 104;
     const AMDGPU_CS_CHAIN_PRESERVE: u32 = 105;
     const AMDGPU_GFX_WHOLE_WAVE: u32 = 124;
@@ -1807,11 +2131,15 @@ fn verify_calling_convention(
         | SPIR_KERNEL
         | AMDGPU_CS_CHAIN
         | AMDGPU_CS_CHAIN_PRESERVE
+        | AMDGPU_VS..=AMDGPU_CS
         | AMDGPU_HS
-        | AMDGPU_VS..=AMDGPU_CS) => {
-            if !matches!(kernel, AMDGPU_HS | AMDGPU_VS..=AMDGPU_CS)
-                && !module.types.get(ret).is_void()
-            {
+        | AMDGPU_LS
+        | AMDGPU_ES) => {
+            let is_shader = matches!(
+                kernel,
+                AMDGPU_VS..=AMDGPU_CS | AMDGPU_HS | AMDGPU_LS | AMDGPU_ES
+            );
+            if !is_shader && !module.types.get(ret).is_void() {
                 return report.fail("Calling convention requires void return type");
             }
             // `hasStructRetAttr` looks at the first two parameters.
@@ -1855,7 +2183,7 @@ fn verify_calling_convention(
                 return report.fail("Calling convention requires first argument to not be inreg");
             }
         }
-        FAST | COLD | INTEL_OCL_BI | PTX_DEVICE => {}
+        FAST | COLD | TAIL | INTEL_OCL_BI | PTX_DEVICE => {}
         _ => return,
     }
     if varargs {
@@ -2201,8 +2529,8 @@ fn verify_argument_values(
     true
 }
 
-/// The checks of an `immarg` argument. `Intrinsic::isImmArgValueInRangeSet`
-/// is not ported.
+/// The checks of an `immarg` argument. Of `Intrinsic::isImmArgValueInRangeSet`,
+/// only the AMDGPU prefetches are ported.
 fn verify_immarg(
     module: &Module,
     data: &CallData,
@@ -2257,6 +2585,19 @@ fn verify_immarg(
                 "immarg value {value} for arg {index} out of range {range}"
             )));
         }
+    }
+    if index == 1
+        && let Some((_, _, name)) = called
+        && matches!(
+            name,
+            "llvm.amdgcn.flat.prefetch" | "llvm.amdgcn.global.prefetch"
+        )
+        && let Some(value) = signed_constant_value(module, arg)
+        && !(0..64).contains(&value)
+    {
+        return Err(Error::verify(format!(
+            "immarg value {value} for arg {index} out of range set"
+        )));
     }
     Ok(())
 }

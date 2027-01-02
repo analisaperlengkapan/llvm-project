@@ -16,6 +16,7 @@ use crate::inst::{
 };
 use crate::layout::{LayoutSpecs, TypeLayouts};
 use crate::linkage::{Linkage, Visibility};
+use crate::node_operands::{NodeOperands, as_integer, as_string};
 use crate::parser::MetadataBlock;
 use crate::summary::ModuleSummary;
 use crate::ty::{
@@ -24,6 +25,7 @@ use crate::ty::{
 };
 use crate::unique_nodes::merge_equal_nodes;
 use crate::value::{Operand, OperandKind};
+use crate::verify_debug::by_kind;
 
 /// Handle to a global variable.
 pub type GlobalId = Idx<Global>;
@@ -2464,6 +2466,18 @@ impl Module {
         self.ordered_metadata_with_live().1
     }
 
+    /// Drops the index that `llvm-as` does not write: one without an entry or
+    /// a flag (`WriteOutputFile`), which would make an empty summary block.
+    pub fn drop_index_with_no_entry_or_flag(&mut self) {
+        if self
+            .summary
+            .as_ref()
+            .is_some_and(|summary| summary.entries.is_empty() && summary.flags == 0)
+        {
+            self.summary = None;
+        }
+    }
+
     /// Caches the metadata traversal for a verify-then-write pipeline.
     ///
     /// The module must not change structurally after this call. The writer
@@ -2665,7 +2679,7 @@ impl Module {
             .into_iter()
             .chain(self.ordered_ifuncs())
         {
-            for attachment in self.globals[id].metadata() {
+            for attachment in by_kind(self.globals[id].metadata()).iter() {
                 live_stack.push(attachment.node);
                 if self.is_printable_metadata(attachment.node) {
                     global_roots.push(attachment.node);
@@ -2701,7 +2715,7 @@ impl Module {
         let mut refs = Vec::new();
         for id in self.ordered_functions() {
             let function = &self.functions[id];
-            for attachment in function.metadata() {
+            for attachment in by_kind(function.metadata()).iter() {
                 live_stack.push(attachment.node);
                 if self.is_printable_metadata(attachment.node) {
                     function_roots.push(attachment.node);
@@ -2763,8 +2777,10 @@ impl Module {
                         }
                     }
                 }
-                // `!dbg` first, as the printer orders attachments.
-                for node in inst_metadata.nodes() {
+                // `!dbg` first and then by kind, as the printer orders attachments.
+                let others = by_kind(inst_metadata.metadata);
+                let others = others.iter().map(|attachment| attachment.node);
+                for node in inst_metadata.debug_loc.into_iter().chain(others) {
                     live_stack.push(node);
                     if self.is_printable_metadata(node) {
                         function_roots.push(node);
@@ -2874,41 +2890,16 @@ impl Module {
         self.named_metadata.insert(name, nodes)
     }
 
-    /// Returns the integer value of a `llvm.module.flags` entry.
+    /// The value of the module flag `key`, if it is an integer: that of the
+    /// first flag with the name, as `Module::getModuleFlag` returns it.
     pub(crate) fn module_flag_value(&self, key: &[u8]) -> Option<u128> {
-        for (name, roots) in &self.named_metadata {
-            if self.name(*name) != "llvm.module.flags" {
-                continue;
-            }
-            for root in roots {
-                let Metadata::Node { operands, .. } = self.metadata(*root) else {
-                    continue;
-                };
-                if operands.len() < 3 {
-                    continue;
-                }
-                let key_id = match operands[1] {
-                    MetadataOperand::Inline(key) | MetadataOperand::Node(key) => key,
-                    MetadataOperand::Null => continue,
-                };
-                let Metadata::String(flag_key) = self.metadata(key_id) else {
-                    continue;
-                };
-                if flag_key.as_ref() != key {
-                    continue;
-                }
-                let value = match operands[2] {
-                    MetadataOperand::Inline(value) | MetadataOperand::Node(value) => value,
-                    MetadataOperand::Null => continue,
-                };
-                if let Metadata::Value { value, .. } = self.metadata(value)
-                    && let ConstKind::Int(bits) = self.constant(*value).kind
-                {
-                    return Some(bits);
-                }
-            }
-        }
-        None
+        let mut named = self.named_metadata.iter();
+        let (_, roots) = named.find(|(name, _)| self.name(*name) == "llvm.module.flags")?;
+        let flag = roots.iter().find_map(|&root| {
+            NodeOperands::of(self, root)
+                .filter(|operands| as_string(self, operands.get(1)) == Some(key))
+        });
+        as_integer(self, flag?.get(2)).map(|(_, value)| value)
     }
 
     /// Returns the `"Debug Info Version"` module flag, if present.

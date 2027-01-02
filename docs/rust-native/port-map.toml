@@ -68,11 +68,11 @@ notes = "moves to crates/asmwriter in the M1 split"
 id = "verifier"
 milestone = "M1"
 status = "partial"
-cpp = ["llvm/lib/IR/Verifier.cpp"]
+cpp = ["llvm/lib/IR/Verifier.cpp", "llvm/lib/IR/VerifierAMDGPU.cpp"]
 tests = ["llvm/test/Verifier"]
-rust = ["llvm-rs/crates/ir/src/verify.rs", "llvm-rs/crates/ir/src/verify_attrs.rs", "llvm-rs/crates/ir/src/verify_debug.rs", "llvm-rs/crates/ir/src/verify_globals.rs", "llvm-rs/crates/tools/src/verify.rs"]
+rust = ["llvm-rs/crates/ir/src/node_operands.rs", "llvm-rs/crates/ir/src/verify.rs", "llvm-rs/crates/ir/src/verify_amdgpu.rs", "llvm-rs/crates/ir/src/verify_attrs.rs", "llvm-rs/crates/ir/src/verify_debug.rs", "llvm-rs/crates/ir/src/verify_gc.rs", "llvm-rs/crates/ir/src/verify_global_metadata.rs", "llvm-rs/crates/ir/src/verify_globals.rs", "llvm-rs/crates/ir/src/verify_metadata_checks.rs", "llvm-rs/crates/ir/src/verify_module.rs", "llvm-rs/crates/ir/src/verify_musttail.rs", "llvm-rs/crates/ir/src/verify_tbaa.rs", "llvm-rs/crates/tools/src/verify.rs"]
 synced_upstream = "ef06fe5930a5a61971b02cef591ac1532fdea02d"
-notes = "verify_debug.rs holds the CheckDI checks; values printed after a message number metadata as the printed module does, while C++ numbers nodes in the order LLParser created them; missing rules: dominance (Instruction does not dominate all uses!), self-referencing non-PHI values, entry block predecessors, MDFunctionLocalContext, DILayerLoc, DIProperty; call checks report every failure where C++ stops at the first, and some messages carry a ' in <context>' suffix C++ does not print"
+notes = "verify_debug.rs holds the CheckDI checks; verify_module.rs holds the module flags, llvm.ident, llvm.commandline, llvm.raw.sections and llvm.errno.tbaa checks; verify_metadata_checks.rs holds the per-kind instruction metadata checks (fpmath, range, noalias.addrspace, nofpclass, nonnull, noundef, align, dereferenceable, dereferenceable_or_null, nofreeobj, alias.scope, noalias, llvm.access.group, callee_type, annotation, mem.cache_hint, memprof, callsite, amdgpu.expected.active.lanes, amdgpu.cfs), and verify_tbaa.rs tbaa, tbaa.struct and what the bitcode reader upgrades and strips of them; verify_global_metadata.rs holds associated, absolute_symbol, implicit.ref and elf_section_properties; verify_musttail.rs, verify_gc.rs and verify_amdgpu.rs hold the checks their names say, and verify_intrinsics.rs the other ported cases of visitIntrinsicCall. Missing metadata checks: DIAssignID, mmra, captures, alloc_token, inline_history, invariant.group, invariant.load. Missing rules: instruction dominance of uses, entry block predecessors, the predecessors and the place of EH pads, the operand bundles of a call, swifterror values, comdats, the calling convention of llvm.experimental.deoptimize, MDFunctionLocalContext, DILayerLoc, DIProperty, and the intrinsics that verify_intrinsics.rs does not name, among them preallocated, callbr.landingpad, speculative.load and most of llvm.nvvm. Order of the errors: functions are checked on several threads and the metadata of their instructions after all of them, so its errors follow those of all function bodies (C++ has them with each instruction), and the metadata of an instruction is also checked when the instruction itself has an error, where C++ has stopped. An instruction that is no call reports its first error only, and a call at most eight. The values printed after a message number metadata as the printed module does, while C++ numbers nodes in the order LLParser created them; some messages carry a ' in <context>' suffix C++ does not print"
 
 [[component]]
 id = "autoupgrade"
@@ -80,9 +80,9 @@ milestone = "M1"
 status = "partial"
 cpp = ["llvm/lib/IR/AutoUpgrade.cpp"]
 tests = ["llvm/test/Bitcode", "llvm/test/Assembler"]
-rust = ["llvm-rs/crates/ir/src/sve.rs", "llvm-rs/crates/ir/src/nvvm.rs", "llvm-rs/crates/ir/src/intrinsics.rs", "llvm-rs/crates/ir/src/intrinsic_legacy.rs", "llvm-rs/crates/ir/src/struct_returns.rs", "llvm-rs/crates/ir/src/alias_scope.rs"]
+rust = ["llvm-rs/crates/ir/src/sve.rs", "llvm-rs/crates/ir/src/nvvm.rs", "llvm-rs/crates/ir/src/intrinsics.rs", "llvm-rs/crates/ir/src/intrinsic_legacy.rs", "llvm-rs/crates/ir/src/struct_returns.rs", "llvm-rs/crates/ir/src/alias_scope.rs", "llvm-rs/crates/ir/src/verify_tbaa.rs"]
 synced_upstream = "ef06fe5930a5a61971b02cef591ac1532fdea02d"
-notes = "upgrade code is spread over parser.rs too; consolidate in the M1 split. Not ported: missing default arguments (upgradeIntrinsicCallWithDefaultArgs), vp.*, most of x86, and what intrinsic_legacy.rs only accepts. Rejected, unlike in C++: an undeclared old intrinsic called with several types, and calls of an old one with types that no version had. Accepted, unlike in C++: a named struct return and a short name in the last function of a module. UpgradeDebugInfo is Module::upgrade_debug_info (module.rs), run by llvm-as; the bitcode reader and parse_module still drop invalid debug info with a heuristic instead of the verifier"
+notes = "upgrade code is spread over parser.rs too; consolidate in the M1 split. Not ported: missing default arguments (upgradeIntrinsicCallWithDefaultArgs), vp.*, most of x86, and what intrinsic_legacy.rs only accepts. Rejected, unlike in C++: an undeclared old intrinsic called with several types, and calls of an old one with types that no version had. Accepted, unlike in C++: a named struct return and a short name in the last function of a module. UpgradeTBAANode and UpgradeTBAAStructNode are in verify_tbaa.rs, for the bitcode reader only. UpgradeDebugInfo is Module::upgrade_debug_info (module.rs), run by llvm-as; the bitcode reader and parse_module still drop invalid debug info with a heuristic instead of the verifier"
 
 [[component]]
 id = "intrinsics"
@@ -93,7 +93,7 @@ cpp = ["llvm/include/llvm/IR/Intrinsics.td", "llvm/include/llvm/IR/IntrinsicsX86
 tests = ["llvm/test/Assembler", "llvm/test/Verifier"]
 rust = ["llvm-rs/crates/ir/src/intrinsic_attrs.rs", "llvm-rs/crates/ir/src/intrinsic_types.rs", "llvm-rs/crates/ir/src/verify_intrinsics.rs"]
 synced_upstream = "9b8fbbe26435fbbd14109ad848db29c56b2e97c7"
-notes = "intrinsic_attrs.rs is generated by utils/rust-native/gen_intrinsics.py with the oracle's TableGen; generate it from .td in Rust in M2 (ADR-0005). intrinsic_types.rs ports the signature check and the name mangling of llvm/lib/IR/Intrinsics.cpp. verify_intrinsics.rs has a few of the per-intrinsic verifier checks, not all"
+notes = "intrinsic_attrs.rs is generated by utils/rust-native/gen_intrinsics.py with the oracle's TableGen; generate it from .td in Rust in M2 (ADR-0005). intrinsic_types.rs ports the signature check and the name mangling of llvm/lib/IR/Intrinsics.cpp. verify_intrinsics.rs, verify_gc.rs and verify_amdgpu.rs have some of the per-intrinsic verifier checks, not all; the notes of the verifier say which are missing"
 
 [[component]]
 id = "module-summary"

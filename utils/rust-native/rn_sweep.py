@@ -279,7 +279,9 @@ def compare(ledger: dict[str, str], states: dict[str, str], rust: dict[str, tupl
         print(f"{'CHANGED' if synced else 'WORSE'} {path}: {before(path)} -> {states[path]}")
         if states[path] in ("message", "rejects", "crash"):
             print("    " + rust[path][1].strip().replace("\n", "\n    ")[:600])
-    for path in better[:50]:
+    # A pull request has to record every improvement, so the list is complete
+    # there; a sync may move thousands of files.
+    for path in (better[:50] if synced else better):
         print(f"BETTER {path}: {before(path)} -> {states[path]}")
     print(f"rn_sweep: {len(worse)} files are worse than the ledger says, {len(better)} better")
     crashes = [path for path in worse if states[path] == "crash"]

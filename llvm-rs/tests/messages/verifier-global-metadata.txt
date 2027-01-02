@@ -1,0 +1,449 @@
+>>> absolute symbol uses the index width
+target datalayout = "p0:64:64"
+
+@g = external global i32, !absolute_symbol !0
+
+!0 = !{i32 1, i32 2}
+<<<
+assembly parsed, but does not verify as correct!
+Range types must match instruction type!
+ptr @g
+>>> global metadata kinds check their operands
+@g1 = global i32 0, !associated !0
+@g2 = global i32 0, !implicit.ref !1
+@g3 = global i32 0, !elf_section_properties !2
+
+!0 = !{i32 1}
+!1 = !{ptr @g2}
+!2 = !{i32 0}
+<<<
+assembly parsed, but does not verify as correct!
+associated value must be pointer typed
+ptr @g1
+!0 = !{i32 1}
+values should not reference themselves
+ptr @g2
+!1 = !{ptr @g2}
+elf_section_properties metadata must have two operands
+ptr @g3
+!2 = !{i32 0}
+>>> absolute symbol with 32 bit pointers
+target datalayout = "p:64:64:64:32"
+@g = external global i32, !absolute_symbol !0
+!0 = !{i64 0, i64 1}
+<<<
+ok
+>>> absolute symbol with an index width
+target datalayout = "p:64:64:64:32"
+@g = external global i32, !absolute_symbol !0
+!0 = !{i32 0, i32 1}
+<<<
+assembly parsed, but does not verify as correct!
+Range types must match instruction type!
+ptr @g
+>>> associated with an alias of itself
+@g = global i32 0, !associated !0
+@a = alias i32, ptr @g
+!0 = !{ptr @a}
+<<<
+assembly parsed, but does not verify as correct!
+global values should not associate to themselves
+ptr @g
+!0 = !{ptr @a}
+>>> associated with a cast of itself
+@g = global i32 0, !associated !0
+!0 = !{ptr addrspace(1) addrspacecast (ptr @g to ptr addrspace(1))}
+<<<
+assembly parsed, but does not verify as correct!
+global values should not associate to themselves
+ptr @g
+!0 = !{ptr addrspace(1) addrspacecast (ptr @g to ptr addrspace(1))}
+>>> associated on a function
+define void @f() !associated !0 {
+  ret void
+}
+!0 = !{ptr @f}
+<<<
+assembly parsed, but does not verify as correct!
+global values should not associate to themselves
+ptr @f
+!0 = !{ptr @f}
+>>> associated with the function itself
+define void @f() !associated !0 {
+  ret void
+}
+!0 = !{}
+<<<
+assembly parsed, but does not verify as correct!
+associated metadata must have one operand
+ptr @f
+!0 = !{}
+>>> associated before implicit ref
+@g = external global i32, !associated !0, !implicit.ref !1
+!0 = !{}
+!1 = !{}
+<<<
+assembly parsed, but does not verify as correct!
+associated metadata must have one operand
+ptr @g
+!0 = !{}
+>>> section properties with strings
+@g = global i32 0, !elf_section_properties !0
+!0 = !{!"a", !"b"}
+<<<
+assembly parsed, but does not verify as correct!
+type field must be ConstantAsMetadata
+ptr @g
+!0 = !{!"a", !"b"}
+>>> section properties with floats
+@g = global i32 0, !elf_section_properties !0
+!0 = !{float 0.0, float 1.0}
+<<<
+assembly parsed, but does not verify as correct!
+type field must be ConstantInt
+ptr @g
+!0 = !{float 0.000000e+00, float 1.000000e+00}
+>>> section properties with two failures
+@g = global i32 0, !elf_section_properties !0
+!0 = !{i32 undef, i32 1}
+<<<
+assembly parsed, but does not verify as correct!
+type field must be ConstantInt
+ptr @g
+!0 = !{i32 undef, i32 1}
+>>> section properties on a function
+define void @f() !elf_section_properties !0 {
+  ret void
+}
+!0 = !{i32 1}
+<<<
+assembly parsed, but does not verify as correct!
+elf_section_properties metadata must have two operands
+ptr @f
+!0 = !{i32 1}
+>>> implicit ref on a declaration
+@g = external global i32, !implicit.ref !1
+!1 = !{}
+<<<
+assembly parsed, but does not verify as correct!
+ref metadata must not be placed on a declaration
+ptr @g
+>>> implicit ref on a function
+define void @f() !implicit.ref !0 {
+  ret void
+}
+!0 = !{ptr @f}
+<<<
+assembly parsed, but does not verify as correct!
+values should not reference themselves
+ptr @f
+!0 = !{ptr @f}
+>>> implicit ref with many failures
+@g = global i32 0, !implicit.ref !1, !implicit.ref !2
+!1 = !{}
+!2 = !{null}
+<<<
+assembly parsed, but does not verify as correct!
+ref metadata must have one operand
+ptr @g
+!0 = !{}
+>>> absolute symbol on a function with 32 bit pointers
+target datalayout = "p:64:64:64:32"
+declare !absolute_symbol !0 void @f()
+!0 = !{i64 0, i64 1}
+<<<
+ok
+>>> two absolute symbols on a function
+declare !absolute_symbol !1 !absolute_symbol !0 void @f()
+!0 = !{i64 0, i64 1}
+!1 = !{i32 0, i32 1}
+<<<
+ok
+>>> two absolute symbols and the last is right
+@g = external global i32, !absolute_symbol !1, !absolute_symbol !0
+!0 = !{i64 0, i64 1}
+!1 = !{i32 0, i32 1}
+<<<
+ok
+>>> two associated and the last is right
+@h = global i32 0
+@g = global i32 0, !associated !1, !associated !0
+!0 = !{ptr @h}
+!1 = !{}
+<<<
+ok
+>>> two section properties
+@g = global i32 0, !elf_section_properties !1, !elf_section_properties !0
+!0 = !{i32 0, i32 1}
+!1 = !{i32 0}
+<<<
+ok
+>>> absolute symbol with an index narrower than pointers
+target datalayout = "p:64:64:64:32"
+@g = external global i32, !absolute_symbol !0
+@h = external global i32, !absolute_symbol !1
+declare !absolute_symbol !0 void @fd()
+!0 = !{i64 1, i64 2}
+!1 = !{i32 1, i32 2}
+<<<
+assembly parsed, but does not verify as correct!
+Range types must match instruction type!
+ptr @h
+>>> absolute symbol on a declared function
+target datalayout = "p:64:64:64:32"
+declare !absolute_symbol !0 void @fd()
+!0 = !{i64 1, i64 2}
+<<<
+ok
+>>> absolute symbol on a variable
+target datalayout = "p:64:64:64:32"
+@g = external global i32, !absolute_symbol !0
+!0 = !{i64 1, i64 2}
+<<<
+ok
+>>> absolute symbol with a string
+@g = external global i32, !absolute_symbol !0
+!0 = !{!"x", i64 2}
+<<<
+assembly parsed, but does not verify as correct!
+The lower limit must be an integer!
+>>> associated with each failure
+@g0 = global i32 0, !associated !0
+@g1 = global i32 0, !associated !1
+@g2 = global i32 0, !associated !2
+@g3 = global i32 0, !associated !3
+@g4 = global i32 0, !associated !4
+@g5 = external global i32, !implicit.ref !4
+@g6 = global i32 0, !implicit.ref !0
+@g7 = global i32 0, !implicit.ref !5
+@g8 = global i32 0, !implicit.ref !2
+@g9 = global i32 0, !implicit.ref !6
+define void @f() !associated !0 { ret void }
+define void @h() !implicit.ref !0 { ret void }
+declare !implicit.ref !4 void @d()
+!0 = !{}
+!1 = !{null}
+!2 = !{!"s"}
+!3 = !{ptr @g3}
+!4 = !{ptr @g0}
+!5 = !{null}
+!6 = !{ptr @g9}
+<<<
+assembly parsed, but does not verify as correct!
+associated metadata must have one operand
+ptr @f
+!0 = !{}
+ref metadata must have one operand
+ptr @h
+!0 = !{}
+ref metadata must not be placed on a declaration
+ptr @d
+associated metadata must have one operand
+ptr @g0
+!0 = !{}
+associated metadata must have a global value
+ptr @g1
+!1 = !{null}
+associated metadata must be ValueAsMetadata
+ptr @g2
+!2 = !{!"s"}
+global values should not associate to themselves
+ptr @g3
+!3 = !{ptr @g3}
+ref metadata must not be placed on a declaration
+ptr @g5
+ref metadata must have one operand
+ptr @g6
+!0 = !{}
+ref metadata must be ValueAsMetadata
+ptr @g7
+!1 = !{null}
+ref metadata must be ValueAsMetadata
+ptr @g8
+!2 = !{!"s"}
+values should not reference themselves
+ptr @g9
+!4 = !{ptr @g9}
+>>> section properties with each failure
+@g0 = global i32 0, !elf_section_properties !0
+@g1 = global i32 0, !elf_section_properties !1
+@g2 = global i32 0, !elf_section_properties !2
+@g3 = global i32 0, !elf_section_properties !3
+!0 = !{}
+!1 = !{!"a", !"b"}
+!2 = !{i64 1, !"b"}
+!3 = !{i32 1, i32 2}
+<<<
+assembly parsed, but does not verify as correct!
+elf_section_properties metadata must have two operands
+ptr @g0
+!0 = !{}
+type field must be ConstantAsMetadata
+ptr @g1
+!1 = !{!"a", !"b"}
+entsize field must be ConstantAsMetadata
+ptr @g2
+!2 = !{i64 1, !"b"}
+>>> associated with a chain of aliases
+@g3 = global i32 0, !associated !0
+@a = alias i32, ptr @g3
+!0 = !{ptr @a}
+<<<
+assembly parsed, but does not verify as correct!
+global values should not associate to themselves
+ptr @g3
+!0 = !{ptr @a}
+>>> associated ends the checks
+@g = external global i32, !associated !0, !absolute_symbol !0
+!0 = !{}
+<<<
+assembly parsed, but does not verify as correct!
+associated metadata must have one operand
+ptr @g
+!0 = !{}
+>>> section properties on a definition
+define void @f() !elf_section_properties !0 { ret void }
+!0 = !{}
+<<<
+assembly parsed, but does not verify as correct!
+elf_section_properties metadata must have two operands
+ptr @f
+!0 = !{}
+>>> implicit ref on a definition
+define void @f() !implicit.ref !0 { ret void }
+!0 = !{}
+<<<
+assembly parsed, but does not verify as correct!
+ref metadata must have one operand
+ptr @f
+!0 = !{}
+>>> absolute symbol in address space 1
+target datalayout = "p:32:32"
+@g = external addrspace(1) global i8, !absolute_symbol !0
+!0 = !{i32 0, i32 256}
+<<<
+ok
+>>> absolute symbol of a function in an address space
+target datalayout = "p:64:64:64:32"
+declare !absolute_symbol !0 void @g()
+!0 = !{i64 0, i64 256}
+<<<
+ok
+>>> absolute symbol with an index width in an address space
+target datalayout = "p:64:64:64:32"
+@g = external global i8, !absolute_symbol !0
+!0 = !{i64 0, i64 256}
+<<<
+ok
+>>> absolute symbol with undef
+@g = external global i8, !absolute_symbol !0
+!0 = !{i64 undef, i64 1}
+<<<
+assembly parsed, but does not verify as correct!
+The lower limit must be an integer!
+>>> associated with itself behind an alias
+@g = global i8 0, !associated !0
+@a = alias i8, ptr @g
+!0 = !{ptr @a}
+<<<
+assembly parsed, but does not verify as correct!
+global values should not associate to themselves
+ptr @g
+!0 = !{ptr @a}
+>>> associated that is a debug node
+@g = global i8 0, !associated !0
+!0 = !DIFile(filename: "a", directory: "b")
+<<<
+assembly parsed, but does not verify as correct!
+associated metadata must have one operand
+ptr @g
+!0 = !DIFile(filename: "a", directory: "b")
+>>> two associated on a function
+define void @f() !associated !0 { ret void }
+@g = global i8 0
+!0 = !{ptr @g, ptr @g}
+<<<
+assembly parsed, but does not verify as correct!
+associated metadata must have one operand
+ptr @f
+!0 = !{ptr @g, ptr @g}
+>>> associated on functions and variables
+@g = global i8 0, !associated !0
+@h = common global i8 1
+@i = global i8 0, !associated !0
+!0 = !{i32 1}
+<<<
+assembly parsed, but does not verify as correct!
+associated value must be pointer typed
+ptr @g
+!0 = !{i32 1}
+'common' global must have a zero initializer!
+ptr @h
+associated value must be pointer typed
+ptr @i
+!0 = !{i32 1}
+>>> section properties on a function with one operand
+define void @f() section "s" !elf_section_properties !0 { ret void }
+!0 = !{i32 1}
+<<<
+assembly parsed, but does not verify as correct!
+elf_section_properties metadata must have two operands
+ptr @f
+!0 = !{i32 1}
+>>> section properties with one string
+@g = global i8 0, section "s", !elf_section_properties !0
+!0 = !{!"x", !"y"}
+<<<
+assembly parsed, but does not verify as correct!
+type field must be ConstantAsMetadata
+ptr @g
+!0 = !{!"x", !"y"}
+>>> section properties with undef
+@g = global i8 0, section "s", !elf_section_properties !0
+!0 = !{i32 undef, i32 4}
+<<<
+assembly parsed, but does not verify as correct!
+type field must be ConstantInt
+ptr @g
+!0 = !{i32 undef, i32 4}
+>>> all kinds on one variable
+@g = external global i8, !elf_section_properties !1, !implicit.ref !1, !absolute_symbol !0, !associated !0
+!0 = !{i64 0, i64 1, i64 2}
+!1 = !{i32 1}
+<<<
+assembly parsed, but does not verify as correct!
+associated metadata must have one operand
+ptr @g
+!0 = !{i64 0, i64 1, i64 2}
+>>> implicit ref on a declared variable
+@g = external global i8, !implicit.ref !0
+!0 = !{ptr @g, ptr @g}
+<<<
+assembly parsed, but does not verify as correct!
+ref metadata must not be placed on a declaration
+ptr @g
+>>> implicit ref of a number on a function
+define void @f() !implicit.ref !0 { ret void }
+!0 = !{i32 1}
+<<<
+assembly parsed, but does not verify as correct!
+ref value must be pointer typed
+ptr @f
+!0 = !{i32 1}
+>>> implicit ref on a declared function
+declare !implicit.ref !0 void @f()
+@g = global i8 0
+!0 = !{ptr @g}
+<<<
+assembly parsed, but does not verify as correct!
+ref metadata must not be placed on a declaration
+ptr @f
+>>> two implicit refs
+@g = global i8 0, !implicit.ref !0, !implicit.ref !1
+!0 = !{i32 0}
+!1 = !{!"x"}
+<<<
+assembly parsed, but does not verify as correct!
+ref value must be pointer typed
+ptr @g
+!0 = !{i32 0}

@@ -6,7 +6,6 @@ use llvm_rust_support::{Error, FastHashMap, FastHashSet};
 
 use crate::constant::{ConstExpr, ConstId, ConstKind};
 use crate::function::FuncId;
-use crate::inst::CastOp;
 use crate::linkage::{Linkage, Visibility};
 use crate::module::{
     DllStorageClass, Global, GlobalId, GlobalKind, Module, for_each_const_expr_operand,
@@ -15,11 +14,26 @@ use crate::module::{
 use crate::ty::{Type, TypeId};
 use crate::value::OperandKind;
 use crate::verify::{Dump, VerifyError, is_first_class_type, push_dumps, without_dump};
+use crate::verify_amdgpu::target_is_amdgpu;
 use crate::verify_attrs::TypeMeasures;
+use crate::verify_global_metadata::{
+    GlobalMetadataChecks, GlobalObject, ObjectSite, stripped_once,
+};
+
+/// Checks the variables, then the aliases and the ifuncs.
+pub(crate) fn verify_globals(module: &Module, errors: &mut Vec<VerifyError>) {
+    let mut metadata = GlobalMetadataChecks::default();
+    verify_global_variables(module, &mut metadata, errors);
+    verify_aliases(module, &mut metadata, errors);
+}
 
 /// Checks every global variable. Like C++'s `Check`, the first failure ends
 /// the checks of a variable.
-pub(crate) fn verify_global_variables(module: &Module, errors: &mut Vec<VerifyError>) {
+fn verify_global_variables(
+    module: &Module,
+    metadata: &mut GlobalMetadataChecks,
+    errors: &mut Vec<VerifyError>,
+) {
     let special: FastHashSet<GlobalId> = module
         .globals
         .iter()
@@ -35,6 +49,7 @@ pub(crate) fn verify_global_variables(module: &Module, errors: &mut Vec<VerifyEr
     };
     let mut types = TypeMeasures::default();
     let mut address_bits = FastHashMap::default();
+    let is_amdgpu = target_is_amdgpu(module);
     for (id, global) in module.globals.iter() {
         if global.kind != GlobalKind::Variable {
             continue;
@@ -47,6 +62,10 @@ pub(crate) fn verify_global_variables(module: &Module, errors: &mut Vec<VerifyEr
                 )));
             }
             continue;
+        }
+        if is_amdgpu && global.addrspace == 13 {
+            let message = "global variable on amdgpu must not be in addrspace(13)";
+            errors.push(on_global(id, message));
         }
         if let Err(error) = verify_initializer(module, id, global) {
             errors.push(error);
@@ -71,9 +90,9 @@ pub(crate) fn verify_global_variables(module: &Module, errors: &mut Vec<VerifyEr
                 .or_insert_with(|| module.address_bits(global.addrspace));
             verify_type(module, id, global, bits, &mut types)
         });
-        let result = result.and_then(|()| verify_global_value(module, id, global));
-        if let Err(error) = result {
-            errors.push(error);
+        match result {
+            Ok(()) => verify_global_value(module, id, global, metadata, errors),
+            Err(error) => errors.push(error),
         }
     }
 }
@@ -129,52 +148,52 @@ pub(crate) struct GlobalValue {
 }
 
 impl GlobalValue {
-    /// The message of `visitGlobalValue`, but for those about metadata and
-    /// about appending linkage.
-    pub fn error(&self) -> Option<String> {
+    /// The first message of `visitGlobalValue`, before its metadata checks.
+    pub fn declaration_error(&self) -> Option<String> {
         let is_external = matches!(self.linkage, Linkage::External | Linkage::ExternWeak);
-        if self.is_declaration && !is_external {
-            return Some(format!(
+        (self.is_declaration && !is_external).then(|| {
+            format!(
                 "Global declaration has '{}' linkage. A declaration must have 'external' or \
                  'extern_weak' linkage.",
                 self.linkage.as_str()
-            ));
-        }
+            )
+        })
+    }
+
+    /// The first message after the metadata checks, but for those about
+    /// appending linkage.
+    pub fn error(&self) -> Option<&'static str> {
         let is_available = self.linkage == Linkage::AvailableExternally;
-        let message = if self.has_comdat && (self.is_declaration || is_available) {
-            "Declaration may not be in a Comdat!"
-        } else if self.dll_storage == DllStorageClass::Export
-            && self.visibility == Visibility::Hidden
-        {
-            "dllexport GlobalValue must have default or protected visibility"
-        } else if self.dll_storage != DllStorageClass::Import {
-            return None;
-        } else if self.visibility != Visibility::Default {
-            "dllimport GlobalValue must have default visibility"
-        } else if self.is_dso_local {
-            "GlobalValue with DLLImport Storage is dso_local!"
-        } else if !(self.is_declaration || is_available) {
-            "Global is marked as dllimport, but not external"
-        } else {
-            return None;
-        };
-        Some(message.to_string())
+        Some(
+            if self.has_comdat && (self.is_declaration || is_available) {
+                "Declaration may not be in a Comdat!"
+            } else if self.dll_storage == DllStorageClass::Export
+                && self.visibility == Visibility::Hidden
+            {
+                "dllexport GlobalValue must have default or protected visibility"
+            } else if self.dll_storage != DllStorageClass::Import {
+                return None;
+            } else if self.visibility != Visibility::Default {
+                "dllimport GlobalValue must have default visibility"
+            } else if self.is_dso_local {
+                "GlobalValue with DLLImport Storage is dso_local!"
+            } else if !(self.is_declaration || is_available) {
+                "Global is marked as dllimport, but not external"
+            } else {
+                return None;
+            },
+        )
     }
 }
 
-fn verify_global_value(module: &Module, id: GlobalId, global: &Global) -> Result<(), VerifyError> {
-    if global.linkage == Linkage::Appending && global.init.is_some() {
-        let message = if global.kind.is_alias() {
-            "Only global variables can have appending linkage!"
-        } else if !matches!(module.types.get(global.ty), Type::Array { .. }) {
-            "Only global arrays can have appending linkage!"
-        } else {
-            ""
-        };
-        if !message.is_empty() {
-            return Err(on_global(id, message));
-        }
-    }
+/// `visitGlobalValue` for a variable, an alias or an ifunc.
+fn verify_global_value(
+    module: &Module,
+    id: GlobalId,
+    global: &Global,
+    metadata: &mut GlobalMetadataChecks,
+    errors: &mut Vec<VerifyError>,
+) {
     let value = GlobalValue {
         linkage: global.linkage,
         visibility: global.visibility,
@@ -183,13 +202,39 @@ fn verify_global_value(module: &Module, id: GlobalId, global: &Global) -> Result
         is_declaration: global.init.is_none(),
         has_comdat: global.comdat.is_some(),
     };
-    value
-        .error()
-        .map_or(Ok(()), |message| Err(on_global(id, &message)))
+    if let Some(message) = value.declaration_error() {
+        errors.push(on_global(id, &message));
+        return;
+    }
+    if global.kind != GlobalKind::Alias {
+        let site = ObjectSite {
+            object: GlobalObject::Global(id),
+            address_space: global.addrspace,
+            is_declaration: global.init.is_none(),
+            metadata: global.metadata(),
+        };
+        if !metadata.visit(module, &site, errors) {
+            return;
+        }
+    }
+    let message = if global.linkage != Linkage::Appending || global.init.is_none() {
+        value.error()
+    } else if global.kind.is_alias() {
+        Some("Only global variables can have appending linkage!")
+    } else if !matches!(module.types.get(global.ty), Type::Array { .. }) {
+        Some("Only global arrays can have appending linkage!")
+    } else {
+        value.error()
+    };
+    errors.extend(message.map(|message| on_global(id, message)));
 }
 
 /// Checks the aliases, then the ifuncs.
-pub(crate) fn verify_aliases(module: &Module, errors: &mut Vec<VerifyError>) {
+fn verify_aliases(
+    module: &Module,
+    metadata: &mut GlobalMetadataChecks,
+    errors: &mut Vec<VerifyError>,
+) {
     let count = module.globals.iter();
     let count = count.filter(|(_, global)| global.kind.is_alias()).count();
     if count == 0 {
@@ -205,12 +250,11 @@ pub(crate) fn verify_aliases(module: &Module, errors: &mut Vec<VerifyError>) {
             let Some(target) = global.init.filter(|_| global.kind == kind) else {
                 continue;
             };
-            let value = verify_global_value(module, id, global);
             if kind == GlobalKind::Alias {
                 checks.verify_alias(module, id, target, errors);
-                errors.extend(value.err());
+                verify_global_value(module, id, global, metadata, errors);
             } else {
-                errors.extend(value.err());
+                verify_global_value(module, id, global, metadata, errors);
                 errors.extend(
                     checks
                         .ifunc_error(module, global, target)
@@ -745,25 +789,11 @@ fn verify_type(
 
 /// `Value::stripPointerCasts` for a constant. A global or a function comes
 /// back as such, however the module holds it.
-fn strip_pointer_casts(module: &Module, mut value: OperandKind) -> OperandKind {
-    while let OperandKind::Const(id) = value {
-        value = match &module.constant(id).kind {
-            ConstKind::Global(global) => OperandKind::Global(*global),
-            ConstKind::Function(function) => OperandKind::Function(*function),
-            ConstKind::Expr(ConstExpr::Cast {
-                op: CastOp::BitCast | CastOp::AddrSpaceCast,
-                value,
-            }) => value.kind(),
-            ConstKind::Expr(ConstExpr::Gep(gep))
-                if gep.indices.iter().all(|index| {
-                    matches!(index.value.kind(), OperandKind::Const(index)
-                        if matches!(module.constant(index).kind, ConstKind::Int(0)))
-                }) =>
-            {
-                gep.ptr.kind()
-            }
-            _ => break,
-        };
+pub(crate) fn strip_pointer_casts(module: &Module, mut value: OperandKind) -> OperandKind {
+    while let OperandKind::Const(id) = value
+        && let Some(next) = stripped_once(module, id)
+    {
+        value = next;
     }
     value
 }

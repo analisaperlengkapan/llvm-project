@@ -1,0 +1,987 @@
+>>> tbaa access types are checked
+define void @root_access(ptr %p) {
+  store i32 0, ptr %p, align 4, !tbaa !0
+  ret void
+}
+
+define void @cyclic_access(ptr %p) {
+  store i32 1, ptr %p, align 4, !tbaa !3
+  ret void
+}
+
+define void @acyclic_access(ptr %p) {
+  store i32 2, ptr %p, align 4, !tbaa !5
+  ret void
+}
+
+!0 = !{!1, !1, i64 0}
+!1 = !{!"Simple C/C++ TBAA"}
+!2 = distinct !{!2, i64 4, !"self"}
+!3 = !{!2, !2, i64 0, i64 4}
+!4 = !{!1, i64 4, !"int"}
+!5 = !{!4, !4, i64 0, i64 4}
+<<<
+assembly parsed, but does not verify as correct!
+Access type node must be a valid scalar type
+  store i32 0, ptr %p, align 4, !tbaa !0
+!0 = !{!1, !1, i64 0}
+!1 = !{!"Simple C/C++ TBAA"}
+Cycle detected in access type parent chain
+  store i32 1, ptr %p, align 4, !tbaa !2
+!2 = !{!3, !3, i64 0, i64 4}
+!3 = distinct !{!3, i64 4, !"self"}
+>>> tbaa struct fields are checked
+define void @size_not_integer(ptr %p) {
+  store i8 1, ptr %p, align 1, !tbaa.struct !0
+  ret void
+}
+
+define void @offset_not_integer(ptr %p) {
+  store i8 1, ptr %p, align 1, !tbaa.struct !1
+  ret void
+}
+
+define void @offsets_not_increasing(ptr %p) {
+  store i8 1, ptr %p, align 1, !tbaa.struct !2
+  ret void
+}
+
+define void @tag_not_node(ptr %p) {
+  store i8 1, ptr %p, align 1, !tbaa.struct !3
+  ret void
+}
+
+define void @null_tag_is_valid(ptr %p) {
+  store i8 1, ptr %p, align 1, !tbaa.struct !4
+  ret void
+}
+
+!0 = !{i64 0, !"size", null}
+!1 = !{!"offset", i64 4, null}
+!2 = !{i64 4, i64 4, null, i64 0, i64 4, null}
+!3 = !{i64 0, i64 4, !"int"}
+!4 = !{i64 0, i64 4, null}
+<<<
+assembly parsed, but does not verify as correct!
+!tbaa.struct field size must be a constant integer
+  store i8 1, ptr %p, align 1, !tbaa.struct !0
+!0 = !{i64 0, !"size", null}
+!tbaa.struct field offset must be a constant integer
+  store i8 1, ptr %p, align 1, !tbaa.struct !1
+!1 = !{!"offset", i64 4, null}
+!tbaa.struct field offsets must be non-decreasing
+  store i8 1, ptr %p, align 1, !tbaa.struct !2
+!2 = !{i64 4, i64 4, null, i64 0, i64 4, null}
+!tbaa.struct field tag must be null or an MDNode
+  store i8 1, ptr %p, align 1, !tbaa.struct !3
+!3 = !{i64 0, i64 4, !"int"}
+>>> tag with a cyclic struct path
+define i32 @f(ptr %p) {
+  %x = load i32, ptr %p, align 4, !tbaa !0
+  ret i32 %x
+}
+!0 = !{!3, !1, i64 4}
+!1 = !{!"int", !2, i64 0}
+!2 = !{!"root"}
+!3 = !{!"s", !3, i64 0}
+<<<
+assembly parsed, but does not verify as correct!
+Cycle detected in struct path
+  %x = load i32, ptr %p, align 4, !tbaa !0
+!0 = !{!1, !2, i64 4}
+>>> tag with a wrong immutability
+define i32 @f(ptr %p) {
+  %x = load i32, ptr %p, align 4, !tbaa !0
+  ret i32 %x
+}
+!0 = !{!1, !1, i64 0, i64 2}
+!1 = !{!"int", !2, i64 0}
+!2 = !{!"root"}
+<<<
+assembly parsed, but does not verify as correct!
+Immutability part of the struct tag metadata must be either 0 or 1
+  %x = load i32, ptr %p, align 4, !tbaa !0
+!0 = !{!1, !1, i64 0, i64 2}
+>>> tag with an offset before the first field
+define i32 @f(ptr %p) {
+  %x = load i32, ptr %p, align 4, !tbaa !0
+  ret i32 %x
+}
+!0 = !{!1, !1}
+!1 = !{!"int", !2, i64 0}
+!2 = !{!"root"}
+<<<
+assembly parsed, but does not verify as correct!
+Old-style TBAA is no longer allowed, use struct-path TBAA instead
+  %x = load i32, ptr %p, align 4, !tbaa !0
+>>> tag with the access type not on a struct path
+define i32 @f(ptr %p) {
+  %x = load i32, ptr %p, align 4, !tbaa !0
+  ret i32 %x
+}
+!0 = !{!3, !1, i64 0}
+!1 = !{!"int", !2, i64 0}
+!2 = !{!"root"}
+!3 = !{!"s", !4, i64 0}
+!4 = !{!"other", !2, i64 0}
+<<<
+assembly parsed, but does not verify as correct!
+Did not see access type in access path!
+  %x = load i32, ptr %p, align 4, !tbaa !0
+!0 = !{!1, !2, i64 0}
+>>> tag with an offset in a scalar field
+define i32 @f(ptr %p) {
+  %x = load i32, ptr %p, align 4, !tbaa !0
+  ret i32 %x
+}
+!0 = !{!1, !1, i64 4}
+!1 = !{!"int", !2, i64 0}
+!2 = !{!"root"}
+<<<
+assembly parsed, but does not verify as correct!
+Offset not zero at the point of scalar access
+  %x = load i32, ptr %p, align 4, !tbaa !0
+!0 = !{!1, !1, i64 4}
+4
+>>> struct with decreasing offsets
+define i32 @f(ptr %p) {
+  %x = load i32, ptr %p, align 4, !tbaa !0
+  ret i32 %x
+}
+!0 = !{!3, !1, i64 0}
+!1 = !{!"int", !2, i64 0}
+!2 = !{!"root"}
+!3 = !{!"s", !1, i64 8, !1, i64 4}
+<<<
+assembly parsed, but does not verify as correct!
+Offsets must be increasing!
+  %x = load i32, ptr %p, align 4, !tbaa !0
+!1 = !{!"s", !2, i64 8, !2, i64 4}
+>>> struct with an even number of operands
+define i32 @f(ptr %p) {
+  %x = load i32, ptr %p, align 4, !tbaa !0
+  ret i32 %x
+}
+!0 = !{!1}
+!1 = !{!"int", !2, i64 0}
+!2 = !{!"root"}
+<<<
+assembly parsed, but does not verify as correct!
+Old-style TBAA is no longer allowed, use struct-path TBAA instead
+  %x = load i32, ptr %p, align 4, !tbaa !0
+>>> struct with offsets of another width
+define i32 @f(ptr %p) {
+  %x = load i32, ptr %p, align 4, !tbaa !0
+  ret i32 %x
+}
+!0 = !{!3, !1, i32 0}
+!1 = !{!"int", !2, i64 0}
+!2 = !{!"root"}
+!3 = !{!"s", !1, i64 0}
+<<<
+assembly parsed, but does not verify as correct!
+Access bit-width not the same as description bit-width
+  %x = load i32, ptr %p, align 4, !tbaa !0
+!0 = !{!1, !2, i32 0}
+64
+32
+>>> tag with a null access type
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{!3, null, i64 0}
+<<<
+assembly parsed, but does not verify as correct!
+Malformed struct tag metadata: base and access-type should be non-null and point to Metadata nodes
+  store i32 0, ptr %p, align 4, !tbaa !0
+!0 = !{!1, null, i64 0}
+!1 = !{!"int", !2, i64 0}
+>>> tag with a string access type
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{!3, !"a", i64 0}
+<<<
+assembly parsed, but does not verify as correct!
+Malformed struct tag metadata: base and access-type should be non-null and point to Metadata nodes
+  store i32 0, ptr %p, align 4, !tbaa !0
+!0 = !{!1, !"a", i64 0}
+!1 = !{!"int", !2, i64 0}
+>>> tag with a struct access type
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{!4, !4, i64 0}
+<<<
+assembly parsed, but does not verify as correct!
+Access type node must be a valid scalar type
+  store i32 0, ptr %p, align 4, !tbaa !0
+!0 = !{!1, !1, i64 0}
+!1 = !{!"S", !2, i64 0, !2, i64 4}
+>>> tag with a cyclic base type
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{!5, !3, i64 0}
+!5 = distinct !{!"T", !5, i64 0, !3, i64 8}
+<<<
+assembly parsed, but does not verify as correct!
+Cycle detected in struct path
+  store i32 0, ptr %p, align 4, !tbaa !0
+!0 = !{!1, !2, i64 0}
+>>> base type with an even number of operands
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{!5, !3, i64 0}
+!5 = !{!"T", !3, i64 4, !3}
+<<<
+assembly parsed, but does not verify as correct!
+Struct tag nodes must have an odd number of operands!
+!0 = !{!"T", !1, i64 4, !1}
+>>> base type with a string offset
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{!5, !3, i64 0}
+!5 = !{!"T", !3, i64 8, !3, i64 0}
+<<<
+assembly parsed, but does not verify as correct!
+Offsets must be increasing!
+  store i32 0, ptr %p, align 4, !tbaa !0
+!1 = !{!"T", !2, i64 8, !2, i64 0}
+>>> base type without a name
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{!5, !3, i64 0}
+!5 = !{i32 1, !3, i64 0}
+<<<
+assembly parsed, but does not verify as correct!
+Struct tag nodes have a string as their first operand
+!0 = !{i32 1, !1, i64 0}
+>>> tag that is a debug node
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa !DIExpression()
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+<<<
+assembly parsed, but does not verify as correct!
+TBAA metadata cannot have 0 operands
+  store i32 0, ptr %p, align 4, !tbaa !DIExpression()
+!DIExpression()
+>>> tag without operands
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{}
+<<<
+assembly parsed, but does not verify as correct!
+TBAA metadata cannot have 0 operands
+  store i32 0, ptr %p, align 4, !tbaa !0
+!0 = !{}
+>>> tag with five operands
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{!3, !3, i64 0, i64 0, i64 0}
+<<<
+assembly parsed, but does not verify as correct!
+Struct tag metadata must have either 3 or 4 operands
+  store i32 0, ptr %p, align 4, !tbaa !0
+!0 = !{!1, !1, i64 0, i64 0, i64 0}
+>>> tag with an immutability of 2
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{!3, !3, i64 0, i64 2}
+<<<
+assembly parsed, but does not verify as correct!
+Immutability part of the struct tag metadata must be either 0 or 1
+  store i32 0, ptr %p, align 4, !tbaa !0
+!0 = !{!1, !1, i64 0, i64 2}
+>>> tag with a string immutability and a wrong access type
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{!3, !1, !"o", !"x"}
+<<<
+assembly parsed, but does not verify as correct!
+Immutability tag on struct tag metadata must be a constant
+  store i32 0, ptr %p, align 4, !tbaa !0
+!0 = !{!1, !2, !"o", !"x"}
+>>> tag with a string immutability
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{!3, !3, i64 0, !"x"}
+<<<
+assembly parsed, but does not verify as correct!
+Immutability tag on struct tag metadata must be a constant
+  store i32 0, ptr %p, align 4, !tbaa !0
+!0 = !{!1, !1, i64 0, !"x"}
+>>> new format tag with three operands
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{!5, !5, i64 0}
+!5 = !{!1, i64 4, !"int"}
+<<<
+assembly parsed, but does not verify as correct!
+Access tag metadata must have either 4 or 5 operands
+  store i32 0, ptr %p, align 4, !tbaa !0
+!0 = !{!1, !1, i64 0}
+>>> new format tag with a wrong immutability
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{!5, !5, i64 0, i64 4, i64 3}
+!5 = !{!1, i64 4, !"int"}
+<<<
+assembly parsed, but does not verify as correct!
+Immutability part of the struct tag metadata must be either 0 or 1
+  store i32 0, ptr %p, align 4, !tbaa !0
+!0 = !{!1, !1, i64 0, i64 4, i64 3}
+>>> new format struct with a string size
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{!5, !6, i64 0, i64 4}
+!6 = !{!1, i64 4, !"int"}
+!5 = !{!1, i64 4, !"int", !6, i64 0, !"x"}
+<<<
+assembly parsed, but does not verify as correct!
+Member size entries must be constants!
+  store i32 0, ptr %p, align 4, !tbaa !0
+!1 = !{!2, i64 4, !"int", !3, i64 0, !"x"}
+>>> new format tag with a string size
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{!5, !5, i64 0, !"x"}
+!5 = !{!1, i64 4, !"int"}
+<<<
+assembly parsed, but does not verify as correct!
+Access size field must be a constant
+  store i32 0, ptr %p, align 4, !tbaa !0
+!0 = !{!1, !1, i64 0, !"x"}
+>>> tag with an offset and no field there
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{!5, !3, i64 0}
+!5 = !{!"T", !3, i64 4}
+<<<
+assembly parsed, but does not verify as correct!
+Could not find TBAA parent in struct type node
+  store i32 0, ptr %p, align 4, !tbaa !0
+!1 = !{!"T", !2, i64 4}
+0
+Did not see access type in access path!
+  store i32 0, ptr %p, align 4, !tbaa !0
+!0 = !{!1, !2, i64 0}
+>>> tag with the access type not on the scalar path
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{!2, !3, i64 0}
+<<<
+assembly parsed, but does not verify as correct!
+Did not see access type in access path!
+  store i32 0, ptr %p, align 4, !tbaa !0
+!0 = !{!1, !2, i64 0}
+>>> tag with an offset in a scalar
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{!3, !3, i64 4}
+<<<
+assembly parsed, but does not verify as correct!
+Offset not zero at the point of scalar access
+  store i32 0, ptr %p, align 4, !tbaa !0
+!0 = !{!1, !1, i64 4}
+4
+>>> tag with a null offset
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{!3, !3, null}
+<<<
+assembly parsed, but does not verify as correct!
+Offset must be constant integer
+  store i32 0, ptr %p, align 4, !tbaa !0
+!0 = !{!1, !1, null}
+>>> tag with a string offset
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{!3, !3, !"x"}
+<<<
+assembly parsed, but does not verify as correct!
+Offset must be constant integer
+  store i32 0, ptr %p, align 4, !tbaa !0
+!0 = !{!1, !1, !"x"}
+>>> old tag in text
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{!"int", !1}
+<<<
+assembly parsed, but does not verify as correct!
+Old-style TBAA is no longer allowed, use struct-path TBAA instead
+  store i32 0, ptr %p, align 4, !tbaa !0
+>>> tag on an invoke
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p) personality ptr @__gxx_personality_v0 {
+  invoke void @ext(ptr %p) to label %ok unwind label %bad, !tbaa !0
+ok:
+  ret void
+bad:
+  %l = landingpad { ptr, i32 } cleanup
+  ret void
+}
+!0 = !{!1, !1, i64 0}
+!1 = !{!"int", !2, i64 0}
+!2 = !{!"root"}
+<<<
+assembly parsed, but does not verify as correct!
+This instruction shall not have a TBAA access tag!
+  invoke void @ext(ptr %p)
+          to label %ok unwind label %bad, !tbaa !0
+This instruction shall not have a TBAA access tag!
+  invoke void @ext(ptr %p)
+          to label %ok unwind label %bad, !tbaa !0
+>>> cyclic scalar types
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{!5, !5, i64 0}
+!5 = distinct !{!"T", !5, i64 0}
+<<<
+assembly parsed, but does not verify as correct!
+Access type node must be a valid scalar type
+  store i32 0, ptr %p, align 4, !tbaa !0
+!0 = !{!1, !1, i64 0}
+!1 = distinct !{!"T", !1, i64 0}
+>>> scalar type with an offset
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{!5, !5, i64 0}
+!5 = !{!"T", !1, i64 1}
+<<<
+assembly parsed, but does not verify as correct!
+Access type node must be a valid scalar type
+  store i32 0, ptr %p, align 4, !tbaa !0
+!0 = !{!1, !1, i64 0}
+!1 = !{!"T", !2, i64 1}
+>>> tbaa struct with a wrong tag before a wrong offset
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa.struct !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{i64 8, i64 4, null, i64 0, i64 4, !5}
+!5 = !{}
+<<<
+assembly parsed, but does not verify as correct!
+TBAA metadata cannot have 0 operands
+  store i32 0, ptr %p, align 4, !tbaa.struct !0
+!1 = !{}
+>>> tbaa struct with two failures
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa.struct !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{!"a", !"b", !"c"}
+<<<
+assembly parsed, but does not verify as correct!
+!tbaa.struct field offset must be a constant integer
+  store i32 0, ptr %p, align 4, !tbaa.struct !0
+!0 = !{!"a", !"b", !"c"}
+>>> tbaa struct with decreasing offsets
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa.struct !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{i64 4, i64 4, null, i64 0, i64 4, null, i64 2, i64 4, null, i64 1, i64 4, null}
+<<<
+assembly parsed, but does not verify as correct!
+!tbaa.struct field offsets must be non-decreasing
+  store i32 0, ptr %p, align 4, !tbaa.struct !0
+!0 = !{i64 4, i64 4, null, i64 0, i64 4, null, i64 2, i64 4, null, i64 1, i64 4, null}
+>>> tbaa struct with an empty tag
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa.struct !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{i64 0, i64 4, !5}
+!5 = !{}
+<<<
+assembly parsed, but does not verify as correct!
+TBAA metadata cannot have 0 operands
+  store i32 0, ptr %p, align 4, !tbaa.struct !0
+!1 = !{}
+>>> tbaa struct with four operands
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa.struct !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{!"a", i64 4, null, i64 1}
+<<<
+assembly parsed, but does not verify as correct!
+!tbaa.struct operands must come in groups of three
+  store i32 0, ptr %p, align 4, !tbaa.struct !0
+!0 = !{!"a", i64 4, null, i64 1}
+>>> tbaa struct on many instructions
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa.struct !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{!"a", !"b", null, !"c", !"d", null}
+<<<
+assembly parsed, but does not verify as correct!
+!tbaa.struct field offset must be a constant integer
+  store i32 0, ptr %p, align 4, !tbaa.struct !0
+!0 = !{!"a", !"b", null, !"c", !"d", null}
+>>> tbaa struct with an old tag
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa.struct !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{i64 0, i64 4, !3}
+<<<
+assembly parsed, but does not verify as correct!
+Old-style TBAA is no longer allowed, use struct-path TBAA instead
+  store i32 0, ptr %p, align 4, !tbaa.struct !0
+>>> tbaa struct on an add
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  %a = add i32 %x, %x, !tbaa.struct !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{i64 0, i64 4, !5}
+!5 = !{!3, !3, i64 0}
+<<<
+assembly parsed, but does not verify as correct!
+This instruction shall not have a TBAA access tag!
+  %a = add i32 %x, %x, !tbaa.struct !0
+>>> tbaa struct with two operands
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa.struct !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{i64 0, i64 4}
+<<<
+assembly parsed, but does not verify as correct!
+!tbaa.struct operands must come in groups of three
+  store i32 0, ptr %p, align 4, !tbaa.struct !0
+!0 = !{i64 0, i64 4}
+>>> tag with an offset of another width
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p, i32 %x) personality ptr @__gxx_personality_v0 {
+  store i32 0, ptr %p, !tbaa !0
+  ret void
+}
+!1 = !{!"root"}
+!2 = !{!"char", !1, i64 0}
+!3 = !{!"int", !2, i64 0}
+!4 = !{!"S", !3, i64 0, !3, i64 4}
+!0 = !{!4, !3, i32 4}
+<<<
+assembly parsed, but does not verify as correct!
+Access bit-width not the same as description bit-width
+  store i32 0, ptr %p, align 4, !tbaa !0
+!0 = !{!1, !2, i32 4}
+64
+32
+>>> inline tag with an inline type
+define void @f(ptr %p) {
+  store i32 0, ptr %p, !tbaa !{!{!"int", !1, i64 0}, !{!"int", !1, i64 0}, i64 0}
+  ret void
+}
+!1 = !{!"root"}
+<<<
+ok
+>>> inline tag with two inline types
+define void @f(ptr %p) {
+  store i32 0, ptr %p, !tbaa !0
+  ret void
+}
+!0 = !{!{!"int", !1, i64 0}, !{!"int", !1, i64 0}, i64 0}
+!1 = !{!"root"}
+<<<
+ok
+>>> one wrong type for many tags
+define void @f(ptr %p) {
+  %a = load i32, ptr %p, !tbaa !3
+  %b = load float, ptr %p, !tbaa !4, !fpmath !5
+  ret void
+}
+!0 = distinct !{!0, !"Simple C++ TBAA"}
+!1 = !{!"omnipotent char", !0, i64 0}
+!2 = !{!"int", !1, i64 0}
+!3 = !{!2, !2, i64 0}
+!4 = !{!6, !2, i64 8, i64 1}
+!5 = !{float 2.5}
+!6 = !{!"A", !2, i64 0, !7, i64 4}
+!7 = !{!"B", !1, i64 0, !2, i64 4}
+<<<
+assembly parsed, but does not verify as correct!
+Access type node must be a valid scalar type
+  %a = load i32, ptr %p, align 4, !tbaa !0
+!0 = !{!1, !1, i64 0}
+!1 = !{!"int", !2, i64 0}
+Access type node must be a valid scalar type
+  %b = load float, ptr %p, align 4, !tbaa !3, !fpmath !4
+!3 = !{!5, !1, i64 8, i64 1}
+!1 = !{!"int", !2, i64 0}
+>>> old tag for constant memory
+define void @f(ptr %p) {
+  %a = load i32, ptr %p, !tbaa !0
+  ret void
+}
+!0 = !{!"vtable", !1, i64 1}
+!1 = !{!"root"}
+<<<
+assembly parsed, but does not verify as correct!
+Old-style TBAA is no longer allowed, use struct-path TBAA instead
+  %a = load i32, ptr %p, align 4, !tbaa !0
+>>> type that is its own parent
+define void @f(ptr %p) {
+  %a = load i32, ptr %p, !tbaa !3
+  ret void
+}
+!0 = distinct !{!0, !"Simple C++ TBAA"}
+!1 = !{!"omnipotent char", !0, i64 0}
+!3 = !{!1, !1, i64 0}
+<<<
+assembly parsed, but does not verify as correct!
+Access type node must be a valid scalar type
+  %a = load i32, ptr %p, align 4, !tbaa !0
+!0 = !{!1, !1, i64 0}
+!1 = !{!"omnipotent char", !2, i64 0}
+>>> one wrong tag on many instructions
+define void @f(ptr %p) {
+  store i32 0, ptr %p, !tbaa !0
+  ret void
+}
+!0 = !{!1, !1, i64 0}
+!1 = !{!"int"}
+<<<
+assembly parsed, but does not verify as correct!
+Access type node must be a valid scalar type
+  store i32 0, ptr %p, align 4, !tbaa !0
+!0 = !{!1, !1, i64 0}
+!1 = !{!"int"}
+>>> errno tag with a wrong offset
+!llvm.errno.tbaa = !{!0}
+!0 = !{!1, !1, !"x"}
+!1 = !{!"int", !2, i64 0}
+!2 = !{!"root"}
+<<<
+assembly parsed, but does not verify as correct!
+Offset must be constant integer
+!0 = !{!1, !1, !"x"}
+>>> errno tag with a wrong access type
+!llvm.errno.tbaa = !{!0}
+!0 = !{!1, i64 0, !1}
+!1 = !{!"int", !2, i64 0}
+!2 = !{!"root"}
+<<<
+assembly parsed, but does not verify as correct!
+Malformed struct tag metadata: base and access-type should be non-null and point to Metadata nodes
+!0 = !{!1, i64 0, !1}
+!1 = !{!"int", !2, i64 0}
+>>> errno with many tags
+!llvm.errno.tbaa = !{!0, !3}
+!0 = !{!1, i64 0, !1}
+!1 = !{!"int", !2, i64 0}
+!2 = !{!"root"}
+!3 = !{!1, i64 0, !1, i64 0, i64 0}
+<<<
+assembly parsed, but does not verify as correct!
+Malformed struct tag metadata: base and access-type should be non-null and point to Metadata nodes
+!0 = !{!1, i64 0, !1}
+!1 = !{!"int", !2, i64 0}
+Struct tag metadata must have either 3 or 4 operands
+!3 = !{!1, i64 0, !1, i64 0, i64 0}
+>>> errno tag with a null access type
+!llvm.errno.tbaa = !{!0}
+!0 = !{!1, null, i64 0}
+!1 = !{!"int", !2, i64 0}
+!2 = !{!"root"}
+<<<
+assembly parsed, but does not verify as correct!
+Malformed struct tag metadata: base and access-type should be non-null and point to Metadata nodes
+!0 = !{!1, null, i64 0}
+!1 = !{!"int", !2, i64 0}
+>>> errno with an old tag
+!llvm.errno.tbaa = !{!0}
+!0 = !{!"int", !1, i64 0}
+!1 = !{!"root"}
+<<<
+assembly parsed, but does not verify as correct!
+Old-style TBAA is no longer allowed, use struct-path TBAA instead
+>>> errno tag with a struct access type
+!llvm.errno.tbaa = !{!0}
+!0 = !{!1, !1, i64 4}
+!1 = !{!"int", !2, i64 0}
+!2 = !{!"root"}
+<<<
+assembly parsed, but does not verify as correct!
+Offset not zero at the point of scalar access
+!0 = !{!1, !1, i64 4}
+4
+>>> errno tag with two operands
+!llvm.errno.tbaa = !{!0}
+!0 = !{!1, i64 0}
+!1 = !{!"int", !2, i64 0}
+!2 = !{!"root"}
+<<<
+assembly parsed, but does not verify as correct!
+Old-style TBAA is no longer allowed, use struct-path TBAA instead
+>>> errno tag for constant memory
+!llvm.errno.tbaa = !{!0}
+!0 = !{!1, !1, i64 0, i64 2}
+!1 = !{!"int", !2, i64 0}
+!2 = !{!"root"}
+<<<
+assembly parsed, but does not verify as correct!
+Immutability part of the struct tag metadata must be either 0 or 1
+!0 = !{!1, !1, i64 0, i64 2}
+>>> errno tag without operands
+!llvm.errno.tbaa = !{!0}
+!0 = !{}
+<<<
+assembly parsed, but does not verify as correct!
+TBAA metadata cannot have 0 operands
+!0 = !{}

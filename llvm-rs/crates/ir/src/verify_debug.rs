@@ -11,6 +11,7 @@
 //! records, its location and its other attachments; then global variables,
 //! ifuncs, named metadata and the compile units.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use llvm_rust_support::{ClearForReuse, Error, FastHashMap, FastHashSet};
@@ -90,13 +91,40 @@ const OP_LLVM_ARG: u64 = 0x1005;
 const OP_LLVM_TAG_OFFSET: u64 = 0x1002;
 
 /// Runs every debug-info check and appends what fails to `errors`.
-pub(crate) fn verify_debug_info(module: &Module, errors: &mut Vec<VerifyError>) {
+/// Returns the compile units, for [`verify_compile_units`].
+pub(crate) fn verify_debug_info(module: &Module, errors: &mut Vec<VerifyError>) -> Vec<MetadataId> {
     if module.metadata.is_empty() && module.named_metadata.is_empty() {
-        return;
+        return Vec::new();
     }
     let mut verifier = DebugVerifier::new(module);
     verifier.run();
     errors.append(&mut verifier.errors);
+    verifier.compile_units
+}
+
+/// `Verifier::verifyCompileUnits`, which comes after all other metadata.
+pub(crate) fn verify_compile_units(
+    module: &Module,
+    units: &[MetadataId],
+    errors: &mut Vec<VerifyError>,
+) {
+    if units.is_empty() {
+        return;
+    }
+    let listed: FastHashSet<MetadataId> = module
+        .named_metadata
+        .iter()
+        .filter(|(name, _)| module.name(*name) == "llvm.dbg.cu")
+        .flat_map(|(_, nodes)| nodes.iter().copied())
+        .collect();
+    for &unit in units {
+        if !listed.contains(&unit) {
+            let message = "DICompileUnit not listed in llvm.dbg.cu";
+            let mut error = Error::verify_debug_info(message);
+            push_dumps(&mut error, &[Dump::Metadata(unit)]);
+            errors.push(error);
+        }
+    }
 }
 
 /// What a check prints after its message, and in what order: C++'s
@@ -682,7 +710,7 @@ impl<'m> DebugVerifier<'m> {
             if global.kind != GlobalKind::IFunc {
                 continue;
             }
-            for attachment in by_kind(global.metadata()) {
+            for attachment in by_kind(global.metadata()).iter() {
                 if attachment.kind == "dbg" {
                     self.fail(
                         "an ifunc may not have a !dbg attachment",
@@ -713,20 +741,6 @@ impl<'m> DebugVerifier<'m> {
                 if self.is_md_node(id) {
                     self.visit_md_node(id, true);
                 }
-            }
-        }
-        if self.compile_units.is_empty() {
-            return;
-        }
-        let listed: FastHashSet<MetadataId> = module
-            .named_metadata
-            .iter()
-            .filter(|(name, _)| module.name(*name) == "llvm.dbg.cu")
-            .flat_map(|(_, nodes)| nodes.iter().copied())
-            .collect();
-        for unit in std::mem::take(&mut self.compile_units) {
-            if !listed.contains(&unit) {
-                self.fail("DICompileUnit not listed in llvm.dbg.cu", [node(unit)]);
             }
         }
     }
@@ -783,7 +797,7 @@ impl<'m> DebugVerifier<'m> {
         let function_dump = Some(Dump::Function(func_id));
         let ordered = by_kind(function.metadata());
         if function.is_declaration {
-            for attachment in ordered {
+            for attachment in ordered.iter() {
                 if attachment.kind == "dbg" && self.is_distinct(attachment.node) {
                     self.fail(
                         "function declaration may only have a unique !dbg attachment",
@@ -799,7 +813,7 @@ impl<'m> DebugVerifier<'m> {
             return;
         }
         let mut debug_attachments = 0;
-        for attachment in ordered {
+        for attachment in ordered.iter() {
             let mut allow_locations = false;
             if attachment.kind == "dbg" {
                 let sp = attachment.node;
@@ -1079,7 +1093,7 @@ impl<'m> DebugVerifier<'m> {
                 }
             }
         }
-        for attachment in by_kind(attachments) {
+        for attachment in by_kind(attachments).iter() {
             if self.is_md_node(attachment.node) {
                 self.visit_md_node(attachment.node, attachment.kind == "llvm.loop");
             }
@@ -2851,21 +2865,25 @@ impl<'m> DebugVerifier<'m> {
 
 /// Attachments in the order `getAllMetadata` gives them: sorted by kind
 /// ID, so `!dbg` first and kinds the module named after the fixed ones.
-/// Attachments are almost always in order already; only then is a copy
-/// sorted.
-pub(crate) fn by_kind(
-    attachments: &[MetadataAttachment],
-) -> impl Iterator<Item = &MetadataAttachment> {
-    let sorted = attachments
-        .windows(2)
-        .all(|pair| metadata_kind_rank(&pair[0].kind) <= metadata_kind_rank(&pair[1].kind));
-    let mut copy: Vec<&MetadataAttachment> = Vec::new();
-    if !sorted {
-        copy.extend(attachments);
-        copy.sort_by_key(|attachment| metadata_kind_rank(&attachment.kind));
+/// They are almost always in this order already, and only if not is a copy
+/// sorted. The printer asks for those of every instruction, and most have
+/// none or one.
+#[inline]
+pub(crate) fn by_kind(attachments: &[MetadataAttachment]) -> Cow<'_, [MetadataAttachment]> {
+    if attachments.len() < 2 {
+        return Cow::Borrowed(attachments);
     }
-    let direct = if sorted { attachments } else { &[] };
-    direct.iter().chain(copy)
+    sorted_by_kind(attachments)
+}
+
+fn sorted_by_kind(attachments: &[MetadataAttachment]) -> Cow<'_, [MetadataAttachment]> {
+    let rank = |attachment: &MetadataAttachment| metadata_kind_rank(&attachment.kind);
+    if attachments.is_sorted_by_key(rank) {
+        return Cow::Borrowed(attachments);
+    }
+    let mut copy = attachments.to_vec();
+    copy.sort_by_key(rank);
+    Cow::Owned(copy)
 }
 
 /// A type's scope, file and line: what `visitDIType` checks.

@@ -1,0 +1,1200 @@
+>>> access group checks scopes
+define void @f(ptr %p) {
+  load i8, ptr %p, !llvm.access.group !0
+  load i8, ptr %p, !llvm.access.group !1
+  load i8, ptr %p, !llvm.access.group !2
+  load i8, ptr %p, !llvm.access.group !3
+  ret void
+}
+
+!0 = !{}
+!1 = !{!0}
+!2 = !{!"foo"}
+!3 = distinct !{}
+<<<
+assembly parsed, but does not verify as correct!
+Access scope must be 'distinct'
+!0 = !{}
+Access scope list contains invalid access scope
+!1 = !{!0}
+Access scope list must consist of MDNodes
+!2 = !{!"foo"}
+>>> align checks the value
+define ptr @f(ptr %x) {
+  %a = load ptr, ptr %x, !align !0
+  %b = load ptr, ptr %x, !align !1
+  %c = load ptr, ptr %x, !align !2
+  %d = load ptr, ptr %x, !align !3
+  %e = load ptr, ptr %x, !align !4
+  ret ptr %e
+}
+
+!0 = !{}
+!1 = !{i32 2}
+!2 = !{i64 3}
+!3 = !{i64 8589934592}
+!4 = !{i64 2}
+<<<
+assembly parsed, but does not verify as correct!
+align takes one operand!
+  %a = load ptr, ptr %x, align 8, !align !0
+align metadata value must be an i64!
+  %b = load ptr, ptr %x, align 8, !align !1
+align metadata value must be a power of 2!
+  %c = load ptr, ptr %x, align 8, !align !2
+alignment is larger that implementation defined limit
+  %d = load ptr, ptr %x, align 8, !align !3
+>>> amdgpu metadata checks its constant
+define i32 @f(ptr %p) {
+  %a = load i32, ptr %p, !amdgpu.cfs !0
+  %b = load i32, ptr %p, !amdgpu.cfs !1
+  %c = load i32, ptr %p, !amdgpu.cfs !2
+  %d = load i32, ptr %p, !amdgpu.cfs !3
+  ret i32 %a
+}
+
+!0 = !{}
+!1 = !{!"str"}
+!2 = !{i32 4}
+!3 = !{i32 3}
+<<<
+assembly parsed, but does not verify as correct!
+!amdgpu.cfs must have exactly one operand
+  %a = load i32, ptr %p, align 4, !amdgpu.cfs !0
+!0 = !{}
+!amdgpu.cfs operand must be an i32 constant
+  %b = load i32, ptr %p, align 4, !amdgpu.cfs !1
+!1 = !{!"str"}
+!amdgpu.cfs operand must be in the range [0, 3]
+  %c = load i32, ptr %p, align 4, !amdgpu.cfs !2
+!2 = !{i32 4}
+>>> annotation checks strings
+define void @f(ptr %p) {
+  %a = alloca ptr, !annotation !0
+  ret void, !annotation !1
+}
+
+!0 = !{}
+!1 = !{i32 10}
+
+define void @g() !annotation !1 {
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+annotation must have at least one operand
+operands must be a string or a tuple of strings
+operands must be a string or a tuple of strings
+>>> callee type checks callgraph nodes
+define void @f(ptr %p) {
+  call void %p(), !callee_type !0
+  call void %p(), !callee_type !2
+  call void %p(), !callee_type !4
+  ret void
+}
+
+!0 = !{i64 0, !"_ZTSFiPvcE"}
+!1 = !{!"_ZTSFicE"}
+!2 = !{!2}
+!3 = !{i64 1, !"_ZTSFicE"}
+!4 = !{!3}
+<<<
+assembly parsed, but does not verify as correct!
+The callee_type metadata must be a list of callgraph metadata nodes
+i64 0
+The operand of callgraph metadata for functions must be an MDString
+!0 = distinct !{!0}
+Well-formed callgraph metadata must contain exactly one operand
+!1 = !{i64 1, !"_ZTSFicE"}
+>>> dereferenceable and nofreeobj check the instruction kind
+declare ptr @dummy()
+
+define void @f(ptr %p, i8 %v) {
+  %a = call ptr @dummy(), !dereferenceable !0
+  %b = inttoptr i8 %v to ptr, !dereferenceable !1
+  %c = inttoptr i8 %v to ptr, !nofreeobj !2
+  ret void
+}
+
+!0 = !{}
+!1 = !{!"str"}
+!2 = !{i32 0}
+<<<
+assembly parsed, but does not verify as correct!
+dereferenceable, dereferenceable_or_null apply only to load and inttoptr instructions, use attributes for calls or invokes
+  %a = call ptr @dummy(), !dereferenceable !0
+dereferenceable, dereferenceable_or_null metadata value must be an i64!
+  %b = inttoptr i8 %v to ptr, !dereferenceable !1
+nofreeobj metadata must be empty
+  %c = inttoptr i8 %v to ptr, !nofreeobj !2
+>>> fpmath checks match cxx
+define void @f(i32 %i, float %f) {
+  %s = add i32 %i, %i, !fpmath !0
+  %t = fadd float %f, %f, !fpmath !1
+  %u = fadd float %f, %f, !fpmath !2
+  %v = fadd float %f, %f, !fpmath !3
+  %w = fadd float %f, %f, !fpmath !4
+  %x = fadd float %f, %f, !fpmath !5
+  ret void
+}
+
+!0 = !{ float 1.0 }
+!1 = !{ }
+!2 = !{ float 1.0, float 1.0 }
+!3 = !{ i32 1 }
+!4 = !{ float -1.0 }
+!5 = !{ double 1.0 }
+<<<
+assembly parsed, but does not verify as correct!
+fpmath requires a floating point result!
+  %s = add i32 %i, %i, !fpmath !0
+fpmath takes one operand!
+  %t = fadd float %f, %f, !fpmath !1
+fpmath takes one operand!
+  %u = fadd float %f, %f, !fpmath !2
+invalid fpmath accuracy!
+  %v = fadd float %f, %f, !fpmath !3
+fpmath accuracy not a positive number!
+  %w = fadd float %f, %f, !fpmath !4
+fpmath accuracy must have float type
+  %x = fadd float %f, %f, !fpmath !5
+>>> mem cache hint checks operands and pairs
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+
+define void @f(ptr %p, i32 %x) {
+  %z = add i32 %x, %x, !mem.cache_hint !{i32 0, !{!"nvvm.l1_eviction", !"first"}}
+  %a = load i32, ptr %p, !mem.cache_hint !{i32 0}
+  %b = load i32, ptr %p, !mem.cache_hint !{i32 1, !{}}
+  %c = load i32, ptr %p, !mem.cache_hint !{i32 0, !{!"k"}}
+  call void @llvm.memcpy.p0.p0.i64(ptr %p, ptr %p, i64 8, i1 false), !mem.cache_hint !{i32 0, !{!"k", !"a"}, i32 0, !{!"k", !"a"}}
+  call void @llvm.memcpy.p0.p0.i64(ptr %p, ptr %p, i64 8, i1 false), !mem.cache_hint !{i32 1, !{!"k", !"a"}, i32 0, !{!"k", !"a"}}
+  call void @llvm.memcpy.p0.p0.i64(ptr %p, ptr %p, i64 8, i1 false), !mem.cache_hint !{i32 2, !{!"k", !"a"}}
+  call void @llvm.memcpy.p0.p0.i64(ptr %p, ptr %p, i64 8, i1 false), !mem.cache_hint !{i32 0, !{!"k", !"a", !"k", i32 1}}
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+!mem.cache_hint is only valid on memory operations
+  %z = add i32 %x, %x, !mem.cache_hint !0
+!mem.cache_hint must have even number of operands (operand_no, hint_node pairs)
+!1 = !{i32 0}
+!mem.cache_hint operand number is out of range
+  %b = load i32, ptr %p, align 4, !mem.cache_hint !2
+!mem.cache_hint hint node must have even number of operands (key-value pairs)
+!3 = !{!"k"}
+!mem.cache_hint contains duplicate operand number
+!4 = !{i32 0, !5, i32 0, !5}
+!mem.cache_hint operand numbers must be in increasing order
+!6 = !{i32 1, !5, i32 0, !5}
+!mem.cache_hint operand number must refer to a pointer operand
+  call void @llvm.memcpy.p0.p0.i64(ptr %p, ptr %p, i64 8, i1 false), !mem.cache_hint !7
+!mem.cache_hint hint node contains duplicate key
+!8 = !{!"k", !"a", !"k", i32 1}
+>>> memprof and callsite metadata are checked
+declare ptr @malloc(i64)
+
+define ptr @f() {
+  %a = call ptr @malloc(i64 1), !memprof !0, !callsite !6
+  %b = call ptr @malloc(i64 1), !memprof !1, !callsite !6
+  %c = call ptr @malloc(i64 1), !memprof !2, !callsite !6
+  %e = call ptr @malloc(i64 1), !memprof !4, !callsite !6
+  %g = call ptr @malloc(i64 1), !memprof !5
+  %h = call ptr @malloc(i64 1), !callsite !7
+  ret ptr %a
+}
+
+define void @not_call(i32 %x) {
+  %z = add i32 %x, %x, !memprof !0, !callsite !6
+  ret void
+}
+
+!0 = !{}
+!1 = !{!8}
+!2 = !{!9}
+!3 = !{}
+!4 = !{!9, !"default", !"tag"}
+!5 = !{!9, !"default"}
+!6 = !{i64 123}
+!7 = !{!"wrongtype"}
+!8 = !{!0, !"default", i64 0}
+!9 = !{i64 234}
+<<<
+assembly parsed, but does not verify as correct!
+!memprof annotations should have at least 1 metadata operand (MemInfoBlock)
+!0 = !{}
+call stack metadata should have at least 1 operand
+!0 = !{}
+Not all !memprof MemInfoBlock operands 2 to N are MDNode
+!1 = !{!0, !"default", i64 0}
+Each !memprof MemInfoBlock should have at least 2 operands
+!2 = !{i64 234}
+Each !memprof MemInfoBlock should have at least 2 operands
+!2 = !{i64 234}
+!memprof metadata requires !callsite metadata
+  %g = call ptr @malloc(i64 1), !memprof !3
+!3 = !{!2, !"default"}
+call stack metadata operand should be constant integer
+!"wrongtype"
+!memprof metadata should only exist on calls
+  %z = add i32 %x, %x, !memprof !0, !callsite !4
+!callsite metadata should only exist on calls
+  %z = add i32 %x, %x, !memprof !0, !callsite !4
+>>> memprof and callsite metadata are checked 1
+declare ptr @malloc(i64)
+define ptr @f() {
+  %a = call ptr @malloc(i64 1), !memprof !0, !callsite !2
+  ret ptr %a
+}
+!0 = !{!1}
+!1 = !{null, !"cold"}
+!2 = !{i64 1}
+<<<
+assembly parsed, but does not verify as correct!
+!memprof MemInfoBlock first operand should not be null
+!0 = !{null, !"cold"}
+>>> noalias addrspace needs i32 pairs
+define i64 @f(ptr %p, i64 %v) {
+  %r = atomicrmw add ptr %p, i64 %v seq_cst, !noalias.addrspace !0
+  ret i64 %r
+}
+
+!0 = !{i64 1, i64 5}
+<<<
+assembly parsed, but does not verify as correct!
+noalias.addrspace type must be i32!
+  %r = atomicrmw add ptr %p, i64 %v seq_cst, align 8, !noalias.addrspace !0
+>>> nofpclass checks the mask
+define void @f(ptr %p) {
+  %a = load i32, ptr %p, !nofpclass !0
+  %b = load float, ptr %p, !nofpclass !1
+  %c = load float, ptr %p, !nofpclass !2
+  %d = load float, ptr %p, !nofpclass !3
+  %e = load float, ptr %p, !nofpclass !4
+  %g = load float, ptr %p, !nofpclass !5
+  ret void
+}
+
+!0 = !{i32 3}
+!1 = !{i64 1}
+!2 = !{i32 0}
+!3 = !{i32 1024}
+!4 = !{i32 3}
+!5 = !{i32 1, i32 2}
+<<<
+assembly parsed, but does not verify as correct!
+nofpclass only applies to floating-point typed loads
+  %a = load i32, ptr %p, align 4, !nofpclass !0
+nofpclass entry must be a constant i32
+!1 = !{i64 1}
+'nofpclass' must have at least one test bit set
+!2 = !{i32 0}
+  %c = load float, ptr %p, align 4, !nofpclass !2
+Invalid value for 'nofpclass' test mask
+!3 = !{i32 1024}
+  %d = load float, ptr %p, align 4, !nofpclass !3
+nofpclass must have exactly one entry
+!4 = !{i32 1, i32 2}
+>>> nonnull and noundef check the instruction kind
+declare ptr @dummy()
+
+define void @f(ptr %p) {
+  %a = load i32, ptr %p, !nonnull !0
+  %b = call ptr @dummy(), !nonnull !0
+  %c = load ptr, ptr %p, !nonnull !1
+  store i32 0, ptr %p, !noundef !0
+  ret void
+}
+
+!0 = !{}
+!1 = !{i32 0}
+<<<
+assembly parsed, but does not verify as correct!
+nonnull applies only to pointer types
+  %a = load i32, ptr %p, align 4, !nonnull !0
+nonnull applies only to load instructions or phi nodes, use attributes for calls or invokes
+  %b = call ptr @dummy(), !nonnull !0
+nonnull metadata must be empty
+  %c = load ptr, ptr %p, align 8, !nonnull !1
+noundef applies only to load instructions or phi nodes
+  store i32 0, ptr %p, align 4, !noundef !0
+>>> range metadata checks placement and intervals
+define void @f(ptr %p) {
+  store i8 0, ptr %p, !range !0
+  %a = load i8, ptr %p, !range !1
+  %b = load i8, ptr %p, !range !2
+  ret void
+}
+
+!0 = !{i8 0, i8 1}
+!1 = !{i8 0, i8 0}
+!2 = !{i8 0, i8 2, i8 1, i8 3}
+<<<
+assembly parsed, but does not verify as correct!
+Ranges are only for loads, calls, invokes and phi nodes!
+  store i8 0, ptr %p, align 1, !range !0
+Range must not be empty!
+!1 = !{i8 0, i8 0}
+Intervals are overlapping
+!2 = !{i8 0, i8 2, i8 1, i8 3}
+>>> memory hint on calls with bundles
+declare void @none() memory(none)
+declare void @g()
+define void @f() {
+  call void @none(), !mem.cache_hint !0
+  call void @none() [ "deopt"() ], !mem.cache_hint !0
+  call void @none() [ "x"() ], !mem.cache_hint !0
+  call void @none() [ "kcfi"(i32 1) ], !mem.cache_hint !0
+  call void @g() memory(none), !mem.cache_hint !0
+  call void @g() memory(none) [ "x"() ], !mem.cache_hint !0
+  call void @g() readnone, !mem.cache_hint !0
+  call void @g() memory(errnomem: read), !mem.cache_hint !0
+  ret void
+}
+!0 = !{}
+<<<
+assembly parsed, but does not verify as correct!
+!mem.cache_hint is only valid on memory operations
+  call void @none(), !mem.cache_hint !0
+!mem.cache_hint is not supported on non-intrinsic calls
+  call void @none() [ "deopt"() ], !mem.cache_hint !0
+!mem.cache_hint is not supported on non-intrinsic calls
+  call void @none() [ "x"() ], !mem.cache_hint !0
+!mem.cache_hint is only valid on memory operations
+  call void @none() [ "kcfi"(i32 1) ], !mem.cache_hint !0
+!mem.cache_hint is only valid on memory operations
+  call void @g() #0, !mem.cache_hint !0
+!mem.cache_hint is only valid on memory operations
+  call void @g() #0 [ "x"() ], !mem.cache_hint !0
+!mem.cache_hint is only valid on memory operations
+  call void @g() #0, !mem.cache_hint !0
+!mem.cache_hint is not supported on non-intrinsic calls
+  call void @g() #1, !mem.cache_hint !0
+>>> align that is a debug node
+define void @f(ptr %p) {
+  %a = load ptr, ptr %p, !align !DIExpression()
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+align takes one operand!
+  %a = load ptr, ptr %p, align 8, !align !DIExpression()
+>>> dereferenceable that is a debug node
+define void @f(ptr %p) {
+  %a = load ptr, ptr %p, !dereferenceable !DIExpression()
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+dereferenceable, dereferenceable_or_null take one operand!
+  %a = load ptr, ptr %p, align 8, !dereferenceable !DIExpression()
+>>> fpmath that is a debug node
+define void @f(float %x) {
+  %a = fadd float %x, %x, !fpmath !DIExpression()
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+fpmath takes one operand!
+  %a = fadd float %x, %x, !fpmath !DIExpression()
+>>> fpmath on a store
+define void @f(ptr %p) {
+  store i32 0, ptr %p, !fpmath !0
+  ret void
+}
+!0 = !{float 1.0}
+<<<
+assembly parsed, but does not verify as correct!
+fpmath requires a floating point result!
+  store i32 0, ptr %p, align 4, !fpmath !0
+>>> nofpclass with a large mask
+define void @f(ptr %p) {
+  %a = load float, ptr %p, !nofpclass !0
+  ret void
+}
+!0 = !{i32 1024}
+<<<
+assembly parsed, but does not verify as correct!
+Invalid value for 'nofpclass' test mask
+!0 = !{i32 1024}
+  %a = load float, ptr %p, align 4, !nofpclass !0
+>>> nofpclass with no mask
+define void @f(ptr %p) {
+  %a = load float, ptr %p, !nofpclass !0
+  ret void
+}
+!0 = !{i32 0}
+<<<
+assembly parsed, but does not verify as correct!
+'nofpclass' must have at least one test bit set
+!0 = !{i32 0}
+  %a = load float, ptr %p, align 4, !nofpclass !0
+>>> nofreeobj that is a debug node
+define void @f(i64 %p) {
+  %a = inttoptr i64 %p to ptr, !nofreeobj !DIExpression()
+  ret void
+}
+<<<
+ok
+>>> nonnull that is a debug node
+define void @f(ptr %p) {
+  %a = load ptr, ptr %p, !nonnull !DIExpression()
+  ret void
+}
+<<<
+ok
+>>> noundef that is a debug node
+define void @f(ptr %p) {
+  %a = load ptr, ptr %p, !noundef !DIExpression()
+  ret void
+}
+<<<
+ok
+>>> range that is a debug node
+define void @f(ptr %p) {
+  %a = load i8, ptr %p, !range !DIExpression()
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+It should have at least one range!
+!DIExpression()
+>>> empty range on a float
+define void @f(ptr %p) {
+  %a = load float, ptr %p, !range !0
+  ret void
+}
+!0 = !{}
+<<<
+assembly parsed, but does not verify as correct!
+It should have at least one range!
+!0 = !{}
+>>> range on a float
+define void @f(ptr %p) {
+  %a = load float, ptr %p, !range !0
+  ret void
+}
+!0 = !{i8 0, i8 1}
+<<<
+assembly parsed, but does not verify as correct!
+Range types must match instruction type!
+  %a = load float, ptr %p, align 4, !range !0
+>>> range with a float upper limit
+define void @f(ptr %p) {
+  %a = load i8, ptr %p, !range !0
+  ret void
+}
+!0 = !{i8 1, float 1.0}
+<<<
+assembly parsed, but does not verify as correct!
+The upper limit must be an integer!
+>>> range with a float lower limit
+define void @f(ptr %p) {
+  %a = load i8, ptr %p, !range !0
+  ret void
+}
+!0 = !{!"a", i8 1}
+<<<
+assembly parsed, but does not verify as correct!
+The lower limit must be an integer!
+>>> range on a pointer
+define void @f(ptr %p) {
+  %a = load ptr, ptr %p, !range !0
+  ret void
+}
+!0 = !{i64 0, i64 1}
+<<<
+assembly parsed, but does not verify as correct!
+Range types must match instruction type!
+  %a = load ptr, ptr %p, align 8, !range !0
+>>> range on a call without a value
+declare void @g()
+define void @f(ptr %p) {
+  call void @g(), !range !0
+  ret void
+}
+!0 = !{i64 0, i64 1}
+<<<
+assembly parsed, but does not verify as correct!
+Range types must match instruction type!
+  call void @g(), !range !0
+>>> align on a call without a value
+define void @f(ptr %p) {
+  store i32 0, ptr %p, !align !0
+  ret void
+}
+!0 = !{}
+<<<
+assembly parsed, but does not verify as correct!
+align applies only to pointer types
+  store i32 0, ptr %p, align 4, !align !0
+>>> dereferenceable on a call without a value
+define void @f(ptr %p) {
+  store i32 0, ptr %p, !dereferenceable !0
+  ret void
+}
+!0 = !{}
+<<<
+assembly parsed, but does not verify as correct!
+dereferenceable, dereferenceable_or_null apply only to pointer types
+  store i32 0, ptr %p, align 4, !dereferenceable !0
+>>> dereferenceable or null on a call without a value
+define void @f(ptr %p) {
+  store i32 0, ptr %p, !dereferenceable_or_null !0
+  ret void
+}
+!0 = !{}
+<<<
+assembly parsed, but does not verify as correct!
+dereferenceable, dereferenceable_or_null apply only to pointer types
+  store i32 0, ptr %p, align 4, !dereferenceable_or_null !0
+>>> nofreeobj on a call without a value
+define void @f(ptr %p) {
+  store i32 0, ptr %p, !nofreeobj !0
+  ret void
+}
+!0 = !{}
+<<<
+assembly parsed, but does not verify as correct!
+nofreeobj applies only to pointer types
+  store i32 0, ptr %p, align 4, !nofreeobj !0
+>>> nonnull on a call without a value
+define void @f(ptr %p) {
+  store i32 0, ptr %p, !nonnull !0
+  ret void
+}
+!0 = !{}
+<<<
+assembly parsed, but does not verify as correct!
+nonnull applies only to pointer types
+  store i32 0, ptr %p, align 4, !nonnull !0
+>>> access group that is a debug node
+declare ptr @malloc(i64)
+define ptr @f(i32 %x) {
+  %a = add i32 %x, %x, !llvm.access.group !DIExpression()
+  ret ptr null
+}
+<<<
+assembly parsed, but does not verify as correct!
+Access scope must be 'distinct'
+!DIExpression()
+>>> callsite with a string
+declare ptr @malloc(i64)
+define ptr @f(i32 %x) {
+  %a = call ptr @malloc(i64 1), !callsite !2
+  ret ptr null
+}
+!2 = !{i64 1, !"bad", !"bad2"}
+<<<
+assembly parsed, but does not verify as correct!
+call stack metadata operand should be constant integer
+!"bad"
+>>> callsite on an add
+declare ptr @malloc(i64)
+define ptr @f(i32 %x) {
+  %a = add i32 %x, %x, !callsite !2
+  ret ptr null
+}
+!2 = !{}
+<<<
+assembly parsed, but does not verify as correct!
+!callsite metadata should only exist on calls
+  %a = add i32 %x, %x, !callsite !0
+>>> callsite with null
+declare ptr @malloc(i64)
+define ptr @f(i32 %x) {
+  %a = call ptr @malloc(i64 1), !callsite !2
+  ret ptr null
+}
+!2 = !{i64 1, null}
+<<<
+assembly parsed, but does not verify as correct!
+call stack metadata operand should be constant integer
+>>> memprof with a null call stack
+declare ptr @malloc(i64)
+define ptr @f(i32 %x) {
+  %a = call ptr @malloc(i64 1), !memprof !0, !callsite !2
+  ret ptr null
+}
+!0 = !{!1}
+!1 = !{null, i64 3}
+!2 = !{i64 1}
+<<<
+assembly parsed, but does not verify as correct!
+!memprof MemInfoBlock first operand should not be null
+!0 = !{null, i64 3}
+>>> memprof with many failures
+declare ptr @malloc(i64)
+define ptr @f(i32 %x) {
+  %a = call ptr @malloc(i64 1), !memprof !0, !callsite !2
+  ret ptr null
+}
+!0 = !{!1, !1}
+!1 = !{!3, i64 1, i64 2, i64 3}
+!2 = !{i64 1}
+!3 = !{}
+<<<
+assembly parsed, but does not verify as correct!
+call stack metadata should have at least 1 operand
+!0 = !{}
+!memprof MemInfoBlock second operand should be an MDString
+!1 = !{!0, i64 1, i64 2, i64 3}
+>>> memprof without callsite
+declare ptr @malloc(i64)
+define ptr @f(i32 %x) {
+  %a = call ptr @malloc(i64 1), !memprof !0
+  ret ptr null
+}
+!0 = !{!1}
+!1 = !{!2, !"cold"}
+!2 = !{i64 1}
+<<<
+assembly parsed, but does not verify as correct!
+!memprof metadata requires !callsite metadata
+  %a = call ptr @malloc(i64 1), !memprof !0
+!0 = !{!1}
+>>> memprof on an add
+declare ptr @malloc(i64)
+define ptr @f(i32 %x) {
+  %a = add i32 %x, %x, !memprof !0, !callsite !2
+  ret ptr null
+}
+!0 = !{}
+!2 = !{i64 1}
+<<<
+assembly parsed, but does not verify as correct!
+!memprof metadata should only exist on calls
+  %a = add i32 %x, %x, !memprof !0, !callsite !1
+!callsite metadata should only exist on calls
+  %a = add i32 %x, %x, !memprof !0, !callsite !1
+>>> memprof with a short string block
+declare ptr @malloc(i64)
+define ptr @f(i32 %x) {
+  %a = call ptr @malloc(i64 1), !memprof !0, !callsite !2
+  ret ptr null
+}
+!0 = !{!1}
+!1 = !{!"s"}
+!2 = !{i64 1}
+<<<
+assembly parsed, but does not verify as correct!
+Each !memprof MemInfoBlock should have at least 2 operands
+!0 = !{!"s"}
+>>> memprof with a string in its call stack
+declare ptr @malloc(i64)
+define ptr @f(i32 %x) {
+  %a = call ptr @malloc(i64 1), !memprof !0, !callsite !2
+  ret ptr null
+}
+!0 = !{!1}
+!1 = !{!3, !"cold"}
+!2 = !{i64 1}
+!3 = !{i64 1, !"bad", !"bad2"}
+<<<
+assembly parsed, but does not verify as correct!
+call stack metadata operand should be constant integer
+!"bad"
+>>> cache hint with a key that is no string
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+declare i32 @llvm.ctpop.i32(i32)
+declare ptr @llvm.ptrmask.p0.i64(ptr, i64)
+declare void @ext(ptr)
+declare void @readnone(ptr) memory(none)
+define void @f(ptr %p, i32 %x, <2 x ptr> %vp, ptr %q) {
+  %a = load i32, ptr %p, !mem.cache_hint !0
+  ret void
+}
+!0 = !{i32 0, !{i32 1, !{}, !"k", !{}}}
+<<<
+assembly parsed, but does not verify as correct!
+!mem.cache_hint key must be a string
+!0 = !{i32 1, !1, !"k", !1}
+>>> cache hint with a value of another kind
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+declare i32 @llvm.ctpop.i32(i32)
+declare ptr @llvm.ptrmask.p0.i64(ptr, i64)
+declare void @ext(ptr)
+declare void @readnone(ptr) memory(none)
+define void @f(ptr %p, i32 %x, <2 x ptr> %vp, ptr %q) {
+  %a = load i32, ptr %p, !mem.cache_hint !0
+  ret void
+}
+!0 = !{i32 0, !{!"k", !{}, !"k", !{}}}
+<<<
+assembly parsed, but does not verify as correct!
+!mem.cache_hint value must be a string or integer
+!0 = !{!"k", !1, !"k", !1}
+>>> cache hint on a catchpad
+declare i32 @__CxxFrameHandler3(...)
+declare void @g()
+define void @f(ptr %p) personality ptr @__CxxFrameHandler3 {
+  invoke void @g() to label %ok unwind label %bad
+ok:
+  ret void
+bad:
+  %cs = catchswitch within none [label %h] unwind to caller
+h:
+  %c = catchpad within %cs [ptr null, i32 64, ptr null], !mem.cache_hint !0
+  catchret from %c to label %ok, !mem.cache_hint !0
+}
+!0 = !{}
+<<<
+ok
+>>> cache hint on ctpop
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+declare i32 @llvm.ctpop.i32(i32)
+declare ptr @llvm.ptrmask.p0.i64(ptr, i64)
+declare void @ext(ptr)
+declare void @readnone(ptr) memory(none)
+define void @f(ptr %p, i32 %x, <2 x ptr> %vp, ptr %q) {
+  %a = call i32 @llvm.ctpop.i32(i32 %x), !mem.cache_hint !0
+  ret void
+}
+!0 = !{}
+<<<
+assembly parsed, but does not verify as correct!
+!mem.cache_hint is only valid on memory operations
+  %a = call i32 @llvm.ctpop.i32(i32 %x), !mem.cache_hint !0
+>>> cache hint with repeated operand numbers
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+declare i32 @llvm.ctpop.i32(i32)
+declare ptr @llvm.ptrmask.p0.i64(ptr, i64)
+declare void @ext(ptr)
+declare void @readnone(ptr) memory(none)
+define void @f(ptr %p, i32 %x, <2 x ptr> %vp, ptr %q) {
+  call void @llvm.memcpy.p0.p0.i64(ptr %p, ptr %q, i64 8, i1 false), !mem.cache_hint !0
+  ret void
+}
+!0 = !{i32 1, !{}, i32 0, !{}, i32 1, !{}}
+<<<
+assembly parsed, but does not verify as correct!
+!mem.cache_hint operand numbers must be in increasing order
+!0 = !{i32 1, !1, i32 0, !1, i32 1, !1}
+>>> cache hint past the arguments of a call
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+declare i32 @llvm.ctpop.i32(i32)
+declare ptr @llvm.ptrmask.p0.i64(ptr, i64)
+declare void @ext(ptr)
+declare void @readnone(ptr) memory(none)
+define void @f(ptr %p, i32 %x, <2 x ptr> %vp, ptr %q) {
+  call void @ext(ptr %p), !mem.cache_hint !0
+  ret void
+}
+!0 = !{i32 5, !{!"k", !"v"}}
+<<<
+assembly parsed, but does not verify as correct!
+!mem.cache_hint is not supported on non-intrinsic calls
+  call void @ext(ptr %p), !mem.cache_hint !0
+>>> cache hint on a fence
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+declare i32 @llvm.ctpop.i32(i32)
+declare ptr @llvm.ptrmask.p0.i64(ptr, i64)
+declare void @ext(ptr)
+declare void @readnone(ptr) memory(none)
+define void @f(ptr %p, i32 %x, <2 x ptr> %vp, ptr %q) {
+  fence seq_cst, !mem.cache_hint !0
+  ret void
+}
+!0 = !{}
+<<<
+ok
+>>> cache hint with an i64 operand number
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+declare i32 @llvm.ctpop.i32(i32)
+declare ptr @llvm.ptrmask.p0.i64(ptr, i64)
+declare void @ext(ptr)
+declare void @readnone(ptr) memory(none)
+define void @f(ptr %p, i32 %x, <2 x ptr> %vp, ptr %q) {
+  %a = load i32, ptr %p, !mem.cache_hint !0
+  ret void
+}
+!0 = !{i64 0, !{!"k", !"v"}}
+<<<
+ok
+>>> cache hint with a large i64 operand number
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+declare i32 @llvm.ctpop.i32(i32)
+declare ptr @llvm.ptrmask.p0.i64(ptr, i64)
+declare void @ext(ptr)
+declare void @readnone(ptr) memory(none)
+define void @f(ptr %p, i32 %x, <2 x ptr> %vp, ptr %q) {
+  %a = load i32, ptr %p, !mem.cache_hint !0
+  ret void
+}
+!0 = !{i64 4294967296, !{!"k", !"v"}}
+<<<
+assembly parsed, but does not verify as correct!
+!mem.cache_hint operand number is out of range
+  %a = load i32, ptr %p, align 4, !mem.cache_hint !0
+>>> cache hint with an i8 operand number
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+declare i32 @llvm.ctpop.i32(i32)
+declare ptr @llvm.ptrmask.p0.i64(ptr, i64)
+declare void @ext(ptr)
+declare void @readnone(ptr) memory(none)
+define void @f(ptr %p, i32 %x, <2 x ptr> %vp, ptr %q) {
+  %a = load i32, ptr %p, !mem.cache_hint !0
+  ret void
+}
+!0 = !{i8 0, !{!"k", !"v"}}
+<<<
+ok
+>>> cache hint on an invoke
+declare void @llvm.donothing()
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p) personality ptr @__gxx_personality_v0 {
+  invoke void @llvm.donothing() to label %ok unwind label %bad, !mem.cache_hint !0
+ok:
+  ret void
+bad:
+  %l = landingpad { ptr, i32 } cleanup
+  ret void
+}
+!0 = !{}
+<<<
+assembly parsed, but does not verify as correct!
+!mem.cache_hint is only valid on memory operations
+  invoke void @llvm.donothing()
+          to label %ok unwind label %bad, !mem.cache_hint !0
+!mem.cache_hint is only valid on memory operations
+  invoke void @llvm.donothing()
+          to label %ok unwind label %bad, !mem.cache_hint !0
+>>> cache hint on a memcpy that accesses nothing
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+declare i32 @llvm.ctpop.i32(i32)
+declare ptr @llvm.ptrmask.p0.i64(ptr, i64)
+declare void @ext(ptr)
+declare void @readnone(ptr) memory(none)
+define void @f(ptr %p, i32 %x, <2 x ptr> %vp, ptr %q) {
+  call void @llvm.memcpy.p0.p0.i64(ptr %p, ptr %q, i64 8, i1 false) memory(none), !mem.cache_hint !0
+  ret void
+}
+!0 = !{i32 0, !{}}
+<<<
+assembly parsed, but does not verify as correct!
+!mem.cache_hint is only valid on memory operations
+  call void @llvm.memcpy.p0.p0.i64(ptr %p, ptr %q, i64 8, i1 false) #2, !mem.cache_hint !0
+>>> cache hint on the length of a memcpy
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+declare i32 @llvm.ctpop.i32(i32)
+declare ptr @llvm.ptrmask.p0.i64(ptr, i64)
+declare void @ext(ptr)
+declare void @readnone(ptr) memory(none)
+define void @f(ptr %p, i32 %x, <2 x ptr> %vp, ptr %q) {
+  call void @llvm.memcpy.p0.p0.i64(ptr %p, ptr %q, i64 8, i1 false), !mem.cache_hint !0
+  ret void
+}
+!0 = !{i32 3, !{!"k", !"v"}, i32 1, !{!"k", i32 5}}
+<<<
+assembly parsed, but does not verify as correct!
+!mem.cache_hint operand number must refer to a pointer operand
+  call void @llvm.memcpy.p0.p0.i64(ptr %p, ptr %q, i64 8, i1 false), !mem.cache_hint !0
+>>> cache hint with many failures
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+declare i32 @llvm.ctpop.i32(i32)
+declare ptr @llvm.ptrmask.p0.i64(ptr, i64)
+declare void @ext(ptr)
+declare void @readnone(ptr) memory(none)
+define void @f(ptr %p, i32 %x, <2 x ptr> %vp, ptr %q) {
+  %a = load i32, ptr %p, !mem.cache_hint !0
+  ret void
+}
+!0 = !{i32 5, !{}, i32 6, !{}}
+<<<
+assembly parsed, but does not verify as correct!
+!mem.cache_hint operand number is out of range
+  %a = load i32, ptr %p, align 4, !mem.cache_hint !0
+>>> cache hint with three operands
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+declare i32 @llvm.ctpop.i32(i32)
+declare ptr @llvm.ptrmask.p0.i64(ptr, i64)
+declare void @ext(ptr)
+declare void @readnone(ptr) memory(none)
+define void @f(ptr %p, i32 %x, <2 x ptr> %vp, ptr %q) {
+  %a = load i32, ptr %p, !mem.cache_hint !0
+  ret void
+}
+!0 = !{i32 0, !{i32 1, i32 1}, i32 1}
+<<<
+assembly parsed, but does not verify as correct!
+!mem.cache_hint must have even number of operands (operand_no, hint_node pairs)
+!0 = !{i32 0, !1, i32 1}
+>>> cache hint on ptrmask
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+declare i32 @llvm.ctpop.i32(i32)
+declare ptr @llvm.ptrmask.p0.i64(ptr, i64)
+declare void @ext(ptr)
+declare void @readnone(ptr) memory(none)
+define void @f(ptr %p, i32 %x, <2 x ptr> %vp, ptr %q) {
+  %a = call ptr @llvm.ptrmask.p0.i64(ptr %p, i64 1), !mem.cache_hint !0
+  ret void
+}
+!0 = !{i32 0, !{}}
+<<<
+assembly parsed, but does not verify as correct!
+!mem.cache_hint is only valid on memory operations
+  %a = call ptr @llvm.ptrmask.p0.i64(ptr %p, i64 1), !mem.cache_hint !0
+>>> cache hint on a call that accesses nothing
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+declare i32 @llvm.ctpop.i32(i32)
+declare ptr @llvm.ptrmask.p0.i64(ptr, i64)
+declare void @ext(ptr)
+declare void @readnone(ptr) memory(none)
+define void @f(ptr %p, i32 %x, <2 x ptr> %vp, ptr %q) {
+  call void @readnone(ptr %p), !mem.cache_hint !0
+  ret void
+}
+!0 = !{i32 0, !{!"k", !"v"}}
+<<<
+assembly parsed, but does not verify as correct!
+!mem.cache_hint is only valid on memory operations
+  call void @readnone(ptr %p), !mem.cache_hint !0
+>>> cache hint on va arg
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+declare i32 @llvm.ctpop.i32(i32)
+declare ptr @llvm.ptrmask.p0.i64(ptr, i64)
+declare void @ext(ptr)
+declare void @readnone(ptr) memory(none)
+define void @f(ptr %p, i32 %x, <2 x ptr> %vp, ptr %q) {
+  %a = va_arg ptr %p, i32, !mem.cache_hint !0
+  ret void
+}
+!0 = !{i32 0, !{!"k", !"v"}}
+<<<
+ok
+>>> cache hint with a wide operand number
+; RUN: not llvm-as -disable-output < %s 2>&1 | FileCheck %s
+; The operand number of !mem.cache_hint came from an integer constant wider
+; than 32 bits (i302): reading its sign shifted past the end of the value.
+
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+
+; CHECK: !mem.cache_hint operand number must be non-negative
+define void @duplicate_key(ptr %p) {
+  %v = load i32, ptr %p, !mem.cache_hint !{i302 0, !{
+      !"nvvm.l1_eviction", !"first",
+      !"nvvm.l1_eviction", !"last"}}
+  ret void
+}
+<<<
+assembly parsed, but does not verify as correct!
+!mem.cache_hint hint node contains duplicate key
+!0 = !{!"nvvm.l1_eviction", !"first", !"nvvm.l1_eviction", !"last"}
+>>> annotation on a declaration
+declare !annotation !0 void @f(ptr %p)
+!0 = !{}
+<<<
+ok
+>>> annotation on an invoke
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p) personality ptr @__gxx_personality_v0 {
+  invoke void @ext(ptr %p) to label %ok unwind label %bad, !annotation !0
+ok:
+  ret void
+bad:
+  %l = landingpad { ptr, i32 } cleanup
+  ret void
+}
+!0 = !{}
+<<<
+assembly parsed, but does not verify as correct!
+annotation must have at least one operand
+annotation must have at least one operand
+>>> range before the other kinds
+define void @f(ptr %p) {
+  store i32 0, ptr %p, !range !0, !annotation !0
+  ret void
+}
+!0 = !{}
+<<<
+assembly parsed, but does not verify as correct!
+Ranges are only for loads, calls, invokes and phi nodes!
+  store i32 0, ptr %p, align 4, !range !0, !annotation !0
+>>> a kind that ends the checks of an instruction
+define void @f(ptr %p) {
+  %a = load i32, ptr %p, !nonnull !0, !annotation !0
+  ret void
+}
+!0 = !{}
+<<<
+assembly parsed, but does not verify as correct!
+nonnull applies only to pointer types
+  %a = load i32, ptr %p, align 4, !nonnull !0, !annotation !0
+>>> callsite with i1
+declare void @g()
+define void @f(ptr %p) {
+  call void @g(), !callsite !0
+  ret void
+}
+!0 = !{i1 true, i1 false, i64 undef}
+<<<
+assembly parsed, but does not verify as correct!
+call stack metadata operand should be constant integer
+i64 undef
+>>> range with an expression
+@g = global i32 0
+define void @f(ptr %p) {
+  %a = load i64, ptr %p, !range !0
+  ret void
+}
+!0 = !{i64 ptrtoint (ptr @g to i64), i64 7}
+<<<
+assembly parsed, but does not verify as correct!
+The lower limit must be an integer!
+>>> fpmath of zero
+define void @f(float %p) {
+  %a = fadd float %p, %p, !fpmath !0
+  ret void
+}
+!0 = !{float zeroinitializer}
+<<<
+assembly parsed, but does not verify as correct!
+fpmath accuracy not a positive number!
+  %a = fadd float %p, %p, !fpmath !0
+>>> scope list on an invoke
+declare void @ext(ptr)
+declare i32 @__gxx_personality_v0(...)
+define void @f(ptr %p) personality ptr @__gxx_personality_v0 {
+  invoke void @ext(ptr %p) to label %ok unwind label %bad, !noalias !0
+ok:
+  ret void
+bad:
+  %l = landingpad { ptr, i32 } cleanup
+  ret void
+}
+!0 = !{!"x"}
+<<<
+assembly parsed, but does not verify as correct!
+scope list must consist of MDNodes
+!0 = !{!"x"}
+scope list must consist of MDNodes
+!0 = !{!"x"}
+>>> memprof with each failure
+declare ptr @malloc(i64)
+
+define ptr @f() {
+  %a = call ptr @malloc(i64 1), !memprof !0, !callsite !6
+  %b = call ptr @malloc(i64 1), !memprof !1, !callsite !6
+
+
+  %e = call ptr @malloc(i64 1), !memprof !4, !callsite !6
+  %g = call ptr @malloc(i64 1), !memprof !5
+  %h = call ptr @malloc(i64 1), !callsite !7
+  ret ptr %a
+}
+
+define void @not_call(i32 %x) {
+  %z = add i32 %x, %x, !memprof !0, !callsite !6
+  ret void
+}
+
+!0 = !{}
+!1 = !{!8}
+!2 = !{null, !"cold"}
+!3 = !{i64 0, !"cold"}
+!4 = !{!9, !"default", !"tag"}
+!5 = !{!9, !"default"}
+!6 = !{i64 123}
+!7 = !{!"wrongtype"}
+!8 = !{!0, !"default", i64 0}
+!9 = !{i64 234}
+<<<
+assembly parsed, but does not verify as correct!
+!memprof annotations should have at least 1 metadata operand (MemInfoBlock)
+!0 = !{}
+call stack metadata should have at least 1 operand
+!0 = !{}
+Not all !memprof MemInfoBlock operands 2 to N are MDNode
+!1 = !{!0, !"default", i64 0}
+Each !memprof MemInfoBlock should have at least 2 operands
+!2 = !{i64 234}
+!memprof metadata requires !callsite metadata
+  %g = call ptr @malloc(i64 1), !memprof !3
+!3 = !{!2, !"default"}
+call stack metadata operand should be constant integer
+!"wrongtype"
+!memprof metadata should only exist on calls
+  %z = add i32 %x, %x, !memprof !0, !callsite !4
+!callsite metadata should only exist on calls
+  %z = add i32 %x, %x, !memprof !0, !callsite !4
+>>> null fpmath
+declare ptr @m(i64)
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+define void @f(ptr %p, float %x, i64 %i) {
+  load i8, ptr %p, !tbaa !0
+  ret void
+}
+!0 = distinct !{!0, !1, !0, i64 1, i64 1}
+!1 = !{i64 1}
+<<<
+assembly parsed, but does not verify as correct!
+Struct tag metadata must have either 3 or 4 operands
+  %1 = load i8, ptr %p, align 1, !tbaa !0
+!0 = distinct !{!0, !1, !0, i64 1, i64 1}
+>>> null noalias addrspace
+declare ptr @m(i64)
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+define void @f(ptr %p, float %x, i64 %i) {
+  load i8, ptr %p, !tbaa.struct !0
+  ret void
+}
+!0 = distinct !{!0, !0, !0}
+<<<
+assembly parsed, but does not verify as correct!
+!tbaa.struct field offset must be a constant integer
+  %1 = load i8, ptr %p, align 1, !tbaa.struct !0
+!0 = distinct !{!0, !0, !0}
+>>> null upper limit
+declare ptr @m(i64)
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+define void @f(ptr %p, float %x, i64 %i) {
+  load i8, ptr %p, !tbaa.struct !0
+  ret void
+}
+!0 = !{i64 0, i64 1, !DIExpression()}
+<<<
+assembly parsed, but does not verify as correct!
+TBAA metadata cannot have 0 operands
+  %1 = load i8, ptr %p, align 1, !tbaa.struct !0
+!DIExpression()
+>>> null in a call stack
+declare ptr @m(i64)
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+define void @f(ptr %p, float %x, i64 %i) {
+  call ptr @m(i64 1), !callsite !1, !memprof !0
+  ret void
+}
+!0 = distinct !{!0, !0, !0, null}
+!1 = !{i64 1}
+<<<
+assembly parsed, but does not verify as correct!
+call stack metadata operand should be constant integer
+!0 = distinct !{!0, !0, !0, null}
+!memprof MemInfoBlock second operand should be an MDString
+!0 = distinct !{!0, !0, !0, null}
+>>> null scope in a list
+declare ptr @m(i64)
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+define void @f(ptr %p, float %x, i64 %i) {
+  load i8, ptr %p, !tbaa !0
+  ret void
+}
+!0 = distinct !{!0, !0, !0, !0}
+<<<
+assembly parsed, but does not verify as correct!
+Access size field must be a constant
+  %1 = load i8, ptr %p, align 1, !tbaa !0
+!0 = distinct !{!0, !0, !0, !0}
+>>> null domain of a scope
+declare ptr @m(i64)
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+define void @f(ptr %p, float %x, i64 %i) {
+  load i8, ptr %p, !tbaa !0
+  ret void
+}
+!0 = distinct !{!0, !0, !0}
+<<<
+assembly parsed, but does not verify as correct!
+Access tag metadata must have either 4 or 5 operands
+  %1 = load i8, ptr %p, align 1, !tbaa !0
+!0 = distinct !{!0, !0, !0}

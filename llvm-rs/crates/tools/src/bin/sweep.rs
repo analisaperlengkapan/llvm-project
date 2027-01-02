@@ -29,6 +29,9 @@ fn round_trip(path: &str) -> Result<String, Vec<u8>> {
         Verdict::Valid(_) => {}
         Verdict::Invalid(message) | Verdict::Broken(message) => return Err(message.into()),
     }
+    // `llvm-as` writes the index only when it has an entry or a flag
+    // (`WriteOutputFile`).
+    module.drop_index_with_no_entry_or_flag();
     let bitcode = write_bitcode(&mut module).map_err(|error| match error.kind {
         ErrorKind::FatalUsage => render_fatal_usage(&error),
         _ => format!("{error}\n"),

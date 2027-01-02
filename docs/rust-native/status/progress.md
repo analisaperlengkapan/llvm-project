@@ -12,7 +12,7 @@ neither. The conditions are those of [ROADMAP.md](../ROADMAP.md); rules R1 to R8
 
 | Condition | State | Evidence |
 | --- | --- | --- |
-| lit `Assembler/`, `Bitcode/`, `Verifier/`: every test that exercises `llvm-as`/`llvm-dis` passes, or is an XFAIL with a reason in the ledger | **open** | of 1,174 tests, 912 pass, 1 XFAIL in LLVM itself, 228 fail and 33 did not run (`lit-ledger.json`) |
+| lit `Assembler/`, `Bitcode/`, `Verifier/`: every test that exercises `llvm-as`/`llvm-dis` passes, or is an XFAIL with a reason in the ledger | **open** | of 1,174 tests, 997 pass, 1 XFAIL in LLVM itself, 143 fail and 33 did not run (`lit-ledger.json`) |
 | differential corpus 100% against the same-revision oracle | **enforced** | each pull request has to pass `cargo xtask diff` on the whole corpus (required check `oracle-gates`) |
 | 24 h of fuzzing of each target without a finding | **not measured** | no file records how long each target ran without a finding |
 | ADR-0007 tool gates on the bench corpus: ≥2.0x wall, ≤0.5x peak RSS | **not measured** | `perf-baseline.json` is older than the protocol of ADR-0011; `cargo xtask bench --update` replaces it |
@@ -46,20 +46,20 @@ From `lit-ledger.json`, at upstream `5fcf0e1e3fd1`.
 | Suite | Pass | XFAIL | Fail | Did not run | Pass or XFAIL, of all |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Assembler | 466 | 0 | 41 | 4 | 91.2% |
-| Bitcode | 233 | 1 | 66 | 0 | 78.0% |
-| Verifier | 213 | 0 | 121 | 29 | 58.7% |
-| **All** | 912 | 1 | 228 | 33 | 77.8% |
+| Bitcode | 237 | 1 | 62 | 0 | 79.3% |
+| Verifier | 294 | 0 | 40 | 29 | 81.0% |
+| **All** | 997 | 1 | 143 | 33 | 85.0% |
 
 ## Every IR file in llvm/test
 
-At upstream `5fcf0e1e3fd1`, 47,008 of 49,501 files (95.0%) give what C++ LLVM
+At upstream `5fcf0e1e3fd1`, 47,112 of 49,501 files (95.2%) give what C++ LLVM
 gives. C++ has no answer for 193 more. The files that differ are in `ir-sweep.txt`:
 
 | State | Files | They |
 | --- | ---: | --- |
-| text | 1,822 | print another text |
-| message | 156 | fail with another message |
-| accepts | 158 | fail only in C++ |
+| text | 1,808 | print another text |
+| message | 182 | fail with another message |
+| accepts | 42 | fail only in C++ |
 | rejects | 357 | fail only in llvm-rs |
 | crash | 0 | crash llvm-rs |
 

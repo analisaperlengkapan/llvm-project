@@ -6,6 +6,10 @@ then comes the source, and after `<<<` what C++ llvm-as says about it, or `ok`
 if it accepts it. The Rust test `crates/tools/tests/messages.rs` compares
 llvm-as-rust with that text and needs no oracle.
 
+What the verifier says has the numbers of metadata nodes. C++ numbers them in
+the order in which its parser made them, and llvm-as-rust as the printed module
+does. So both are compared with the nodes numbered as the text names them.
+
 This script runs both tools. A case fails if what C++ llvm-as says is not what
 the file has (`--update` rewrites the files), if llvm-as-rust says something
 else, or if C++ llvm-dis prints another module for the bitcode that
@@ -17,6 +21,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -47,6 +52,12 @@ def run(command: list[str]) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(command, capture_output=True, timeout=TIMEOUT, check=False)
 
 
+def renumber(said: str) -> str:
+    """The text with the metadata nodes numbered in the order of their names."""
+    numbers: dict[str, str] = {}
+    return re.sub(r"!\d+", lambda name: numbers.setdefault(name[0], f"!{len(numbers)}"), said)
+
+
 def assemble(tool: str, source: Path, bitcode: Path) -> str:
     """What `tool` says about `source`, without its own name and the file's."""
     result = run([tool, str(source), "-o", str(bitcode)])
@@ -54,6 +65,8 @@ def assemble(tool: str, source: Path, bitcode: Path) -> str:
         return "ok"
     said = result.stderr.decode(errors="replace").replace(f"{tool}: ", "")
     said = said.replace(f"{source}:", "").replace(str(source), "case.ll").rstrip("\n")
+    if "does not verify" in said:
+        said = renumber(said)
     return said if result.returncode == 1 else f"exit {result.returncode}: {said}"
 
 

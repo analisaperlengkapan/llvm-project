@@ -1118,6 +1118,109 @@ needs no test.
 - **Reason:** ADR-0010 exception 1.
 - **Upstream:** not reported yet. Found in a review of the port.
 
+## D-0058: a "CG Profile" module flag whose value is not a node
+
+- **Input:** `llvm-as` on
+  ```llvm
+  !llvm.module.flags = !{!0}
+  !0 = !{i32 1, !"CG Profile", !""}
+  ```
+- **C++** (oracle at upstream 5fcf0e1e3fd1): the `Error` merge behavior accepts
+  any value in `visitModuleFlag`'s switch, and the `"CG Profile"` branch then
+  does `cast<MDNode>(Op->getOperand(2))`, which fails an assertion for a string,
+  an integer and `null`. Without assertions, it reads the value as a node: the
+  string and `null` crash `llvm-as`, and `i32 7` is accepted.
+- **Rust:** leaves the entries alone when the value is not a node, so the
+  module verifies. The `Append` and `AppendUnique` behaviors still reject a
+  non-node value before the name is looked at, as in C++.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found while porting `visitModuleFlag`.
+
+## D-0059: metadata operands that the verifier casts without a check
+
+- **Input:** `llvm-as` on
+  ```llvm
+  define void @f(ptr %p) {
+    %v = load i8, ptr %p, !range !0
+    ret void
+  }
+  !0 = !{null, null}
+  ```
+  The same holds for a null operand in `!align`, `!dereferenceable`,
+  `!nofpclass`, `!llvm.access.group`, `!annotation`, `!tbaa`,
+  `!mem.cache_hint`, `!callee_type` and `!memprof`, in `llvm.errno.tbaa`, in an
+  `append` or `require` module flag, and in the name of the flag that a
+  `require` asks for; for a `!memprof` whose MemInfoBlock is no node; and for a
+  `require-logical-pointer` flag that is no integer in a module with a
+  `getelementptr` or an `alloca`.
+- **C++** (oracle at upstream 5fcf0e1e3fd1): uses `dyn_cast`, `isa`, `cast` or
+  `mdconst::extract` on the operand, which fail an assertion for null or a
+  value of another kind. Without assertions, `llvm-as` crashes, apart from the
+  `require-logical-pointer` flag, where a string counts as no flag.
+- **Rust:** the operand is not what the check wants, so its error is the one for
+  an operand of the wrong kind. A `require-logical-pointer` flag that is no
+  integer asks for nothing.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in a review of the port.
+
+## D-0060: metadata integers that do not fit in 64 bits
+
+- **Input:** `llvm-as` on
+  ```llvm
+  !llvm.raw.sections = !{!0}
+  !0 = !{!"s", i32 8, i128 18446744073709551616, !"d"}
+  ```
+  The same holds for the alignment of a raw section, the module flags
+  `ptrauth-init-fini` and `amdgpu.xnack`, and the operand numbers of
+  `!mem.cache_hint`.
+- **C++** (oracle at upstream 5fcf0e1e3fd1): calls `getZExtValue`, which fails an
+  assertion for a value with more than 64 bits. Without assertions, it takes
+  the low 64 bits, which are 0 for 2^64: valid flags, and an alignment that is no
+  power of two.
+- **Rust:** checks the value itself: 2^64 is no valid flag, and an alignment that
+  is a power of two.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in a review of the port.
+
+## D-0061: verifier checks of operands that a call does not have
+
+- **Input:** `llvm-as` on
+  ```llvm
+  declare void @llvm.donothing()
+  define void @f(i32 %a, i32 inreg %b) {
+    musttail call void @llvm.donothing()
+    ret void
+  }
+  ```
+  The same holds for a `gc.statepoint` with fewer arguments than it says, for a
+  `gc.relocate` of a statepoint with no `gc-live` bundle and an index past its
+  arguments, and for a `gc.relocate` whose token is from a funclet pad.
+- **C++** (oracle at upstream 5fcf0e1e3fd1): reads the operand with the number of
+  the parameter, past the operands of the call, or casts the token to a
+  statepoint. Each fails an assertion. Without assertions, the `musttail` call
+  and the relocation crash `llvm-as`; for the others it prints the errors
+  below.
+- **Rust:** the operand is not what the check wants. The errors are `cannot
+  guarantee tail call due to mismatched ABI impacting function attributes` with
+  only the call, `gc.statepoint call argument does not match wrapped function
+  type`, `gc.statepoint number of transition arguments must be constant
+  integer`, `gc.relocate: statepoint base index out of bounds`, and `gc relocate
+  is incorrectly tied to the statepoint`.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in a review of the port.
+
+## D-0062: a relocation in a function with an unknown collector
+
+- **Input:** `llvm-as` on a `gc.relocate` in a function with `gc "other"`, where
+  no collector of that name is registered.
+- **C++** (oracle at upstream 5fcf0e1e3fd1): `getGCStrategy` looks the name up to
+  ask whether the pointers are managed, and stops with `LLVM ERROR: unsupported
+  GC: other`.
+- **Rust:** nothing is known about the pointers of that collector, so this check
+  does not fail, as for a collector whose strategy has no opinion.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in a review of the port.
+
 ## Closed
 
 None yet.

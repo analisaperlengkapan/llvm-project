@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 232,
-   "PASS": 1092,
+   "FAIL": 147,
+   "PASS": 1177,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 228,
-   "PASS": 912,
+   "FAIL": 143,
+   "PASS": 997,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -3395,7 +3395,7 @@
    "rust": true
   },
   "Bitcode/upgrade-linker-options.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Bitcode/upgrade-loop-distribute-enable.ll": {
@@ -3487,15 +3487,15 @@
    "rust": true
   },
   "Bitcode/upgrade-tbaa-struct-non-monotonic.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Bitcode/upgrade-tbaa-struct.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Bitcode/upgrade-tbaa.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Bitcode/upgrade-uniform-work-group-size.ll": {
@@ -3643,7 +3643,7 @@
    "rust": true
   },
   "Verifier/AArch64/intrinsic-immarg.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/AMDGPU/alloca.ll": {
@@ -3887,11 +3887,11 @@
    "rust": false
   },
   "Verifier/absolute_symbol.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/access_group.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/alias-scope-metadata.ll": {
@@ -3903,11 +3903,11 @@
    "rust": true
   },
   "Verifier/align-loops-attr.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/align-md.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/align.ll": {
@@ -3931,15 +3931,15 @@
    "rust": true
   },
   "Verifier/amdgpu-cc.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/amdgpu-cfs.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/amdgpu-expected-active-lanes.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/amdgpu-stridemark-structured-gep.ll": {
@@ -3951,7 +3951,7 @@
    "rust": true
   },
   "Verifier/annotation-metadata.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/arbitrary-fp-convert.ll": {
@@ -3979,7 +3979,7 @@
    "rust": true
   },
   "Verifier/associated-metadata.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/assume-bundles.ll": {
@@ -4083,11 +4083,11 @@
    "rust": false
   },
   "Verifier/bswap.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/byref.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/byval-1.ll": {
@@ -4107,7 +4107,7 @@
    "rust": true
   },
   "Verifier/call-to-non-callable-functions.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/callbr-intrinsic.ll": {
@@ -4119,7 +4119,7 @@
    "rust": false
   },
   "Verifier/callee-type-metadata.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/callees-inline-asm.ll": {
@@ -4155,19 +4155,19 @@
    "rust": true
   },
   "Verifier/commandline-meta1.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/commandline-meta2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/commandline-meta3.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/commandline-meta4.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/convergencectrl-invalid.ll": {
@@ -4251,7 +4251,7 @@
    "rust": true
   },
   "Verifier/dereferenceable-md.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/di-subroutine-localvar.ll": {
@@ -4391,15 +4391,15 @@
    "rust": true
   },
   "Verifier/elf-section-properties.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/errno-tbaa-metadata-1.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/errno-tbaa-metadata-2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/flmd-incorrect-attachment.ll": {
@@ -4431,7 +4431,7 @@
    "rust": false
   },
   "Verifier/fpmath.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/fragment.ll": {
@@ -4463,19 +4463,19 @@
    "rust": false
   },
   "Verifier/gc_relocate_operand.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/gc_relocate_out_of_bounds.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/gc_relocate_return.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/gc_relocate_type.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/gc_result_token.ll": {
@@ -4483,15 +4483,15 @@
    "rust": false
   },
   "Verifier/gcread-ptrptr.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/gcroot.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/gcwrite-ptrptr.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/gep-vector-non-byte-element.ll": {
@@ -4499,15 +4499,15 @@
    "rust": true
   },
   "Verifier/get-active-lane-mask.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/get_dynamic_area_offset.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/get_vector_length.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/global-ctors-2.ll": {
@@ -4539,19 +4539,19 @@
    "rust": true
   },
   "Verifier/ident-meta1.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/ident-meta2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/ident-meta3.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/ident-meta4.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/ifunc-opaque.ll": {
@@ -4639,7 +4639,7 @@
    "rust": true
   },
   "Verifier/invalid-eh.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/invalid-frame-pointer-attr-empty.ll": {
@@ -4847,7 +4847,7 @@
    "rust": true
   },
   "Verifier/logical-pointer-required-failure.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/logical-pointer-required.ll": {
@@ -4855,7 +4855,7 @@
    "rust": true
   },
   "Verifier/loop-dependence-mask.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/mask-beforefirst.ll": {
@@ -4875,7 +4875,7 @@
    "rust": true
   },
   "Verifier/mem-cache-hint.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/memcpy-inline.ll": {
@@ -4887,7 +4887,7 @@
    "rust": false
   },
   "Verifier/memprof-metadata-bad.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/memprof-metadata-good.ll": {
@@ -4939,55 +4939,55 @@
    "rust": true
   },
   "Verifier/module-flags-1.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/module-flags-2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/module-flags-3.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/module-flags-cgprofile.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/module-flags-debugger-tuning.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/module-flags-exception-model.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/module-flags-float-abi.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/module-flags-long-double-type.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/module-flags-note-gnu-property-elf-pauthabi.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/module-flags-semantic-interposition.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/module-flags-target-abi.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/module-flags-thread-model.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/module-flags-wchar-size.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/mrecord-mcount.ll": {
@@ -4995,7 +4995,7 @@
    "rust": true
   },
   "Verifier/musttail-invalid.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/musttail-valid.ll": {
@@ -5007,7 +5007,7 @@
    "rust": true
   },
   "Verifier/noalias-addrspace.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/noalias_scope_decl.ll": {
@@ -5015,7 +5015,7 @@
    "rust": true
   },
   "Verifier/nofpclass-metadata.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/nofpclass.ll": {
@@ -5027,7 +5027,7 @@
    "rust": false
   },
   "Verifier/nofree_metadata.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/non-integer-gep-index.ll": {
@@ -5039,7 +5039,7 @@
    "rust": false
   },
   "Verifier/nonnull-metadata.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/nonnull.ll": {
@@ -5047,7 +5047,7 @@
    "rust": true
   },
   "Verifier/noundef-metadata.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/noundef.ll": {
@@ -5079,7 +5079,7 @@
    "rust": true
   },
   "Verifier/param-align.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/param-attr-align.ll": {
@@ -5087,11 +5087,11 @@
    "rust": true
   },
   "Verifier/param-ret-align.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/partial_reduce_intrinsics.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/pisa-kernel-calling-conv.ll": {
@@ -5123,7 +5123,7 @@
    "rust": false
   },
   "Verifier/ptrmask.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/range-2.ll": {
@@ -5135,19 +5135,19 @@
    "rust": true
   },
   "Verifier/range-metadata.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/raw-sections-align.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/raw-sections-flags.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/raw-sections.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/recursive-type-3.ll": {
@@ -5159,15 +5159,15 @@
    "rust": true
   },
   "Verifier/ref.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/reloc-none.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/resume.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/rtsan-attrs.ll": {
@@ -5235,11 +5235,11 @@
    "rust": false
   },
   "Verifier/structured-alloca-bad.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/structured-gep-indices-bad.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/structured-gep-indices.ll": {
@@ -5291,19 +5291,19 @@
    "rust": false
   },
   "Verifier/tbaa-cyclic-access-type.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/tbaa-cyclic.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/tbaa-struct.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/tbaa.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/threadlocal-pass.ll": {
@@ -5311,11 +5311,11 @@
    "rust": false
   },
   "Verifier/threadlocal.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/token1.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/token2.ll": {
@@ -5343,7 +5343,7 @@
    "rust": true
   },
   "Verifier/tokenlike1.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/tokenlike5.ll": {

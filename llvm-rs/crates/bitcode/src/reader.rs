@@ -817,6 +817,7 @@ fn read_bitcode_named_impl(
     reader.resolve_legacy_type_refs();
     reader.upgrade_cu_locals();
     reader.module.upgrade_alias_scope_domains();
+    llvm_rust_ir::upgrade_bitcode_tbaa(&mut reader.module);
     reader.module.drop_invalid_debug_info(true);
     reader.module.drop_invalid_debug_records();
     // Retirement waits until personalities, prefixes, prologues and global
