@@ -41,7 +41,7 @@ and *later* only say that a milestone comes before or after the open one.
 
 ## lit tests that run a Rust tool
 
-From `lit-ledger.json`, at upstream `acfebd048c65`.
+From `lit-ledger.json`, at upstream `f68abb1b085a`.
 
 | Suite | Pass | XFAIL | Fail | Did not run | Pass or XFAIL, of all |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -52,7 +52,7 @@ From `lit-ledger.json`, at upstream `acfebd048c65`.
 
 ## Every IR file in llvm/test
 
-At upstream `acfebd048c65`, 47,026 of 49,524 files (95.0%) give what C++ LLVM
+At upstream `f68abb1b085a`, 47,032 of 49,530 files (95.0%) give what C++ LLVM
 gives. C++ has no answer for 193 more. The files that differ are in `ir-sweep.txt`:
 
 | State | Files | They |
@@ -65,5 +65,5 @@ gives. C++ has no answer for 193 more. The files that differ are in `ir-sweep.tx
 
 ## Upstream commits to port
 
-106 commits up to `acfebd048c65` touch a ported component after the commit that its
+109 commits up to `f68abb1b085a` touch a ported component after the commit that its
 port is synced to (`upstream-backlog.md`).
