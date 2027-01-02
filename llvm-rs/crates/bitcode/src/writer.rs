@@ -5964,8 +5964,12 @@ fn encode_align(align: Option<u64>) -> u32 {
     }
 }
 
-/// requires: bits < 64
-/// ensures: bits == 0 || ret as u64 & ((1u64 << bits) - 1) == value as u64 & ((1u64 << bits) - 1)
+/// The signed value of the low `bits` bits, or the low 64 of a wider one.
+///
+/// ensures: bits > 0 || ret == 0
+/// ensures: bits < 64 || ret as u64 == value as u64
+/// ensures: bits == 0 || bits >= 64 || ret as u64 & ((1u64 << bits) - 1) == value as u64 & ((1u64 << bits) - 1)
+/// ensures: bits == 0 || bits >= 64 || ret >> (bits - 1) == 0 || ret >> (bits - 1) == -1
 fn sign_extend(value: u128, bits: u32) -> i64 {
     if bits == 0 {
         return 0;
