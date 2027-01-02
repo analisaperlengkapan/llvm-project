@@ -5,6 +5,8 @@ use core::fmt;
 pub use llvm_rust_support::is_unquoted_name;
 
 /// Writes `name`, adding quotes and escapes when required by LLVM syntax.
+///
+/// invariant: true
 pub fn write_name(f: &mut impl fmt::Write, name: &str) -> fmt::Result {
     if is_unquoted_name(name) {
         return f.write_str(name);
@@ -40,6 +42,9 @@ pub fn unescape_lexed_name(text: &str) -> String {
 
 /// Decodes the escapes of a lexed string as `UnEscapeLexed` does: `\\` and
 /// `\XX`. Any other `\` stands for itself.
+///
+/// ensures: result.len() <= bytes.len()
+/// invariant: out.len() + rest.len() <= bytes.len()
 pub fn unescape_lexed_bytes(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut rest = bytes;

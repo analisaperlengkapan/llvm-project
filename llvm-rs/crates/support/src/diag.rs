@@ -24,16 +24,26 @@ impl Span {
     }
 
     /// Returns the byte length of the span.
+    ///
+    /// requires: self.start <= self.end
+    /// ensures: ret as u64 == self.end as u64 - self.start as u64
     pub const fn len(self) -> usize {
         (self.end - self.start) as usize
     }
 
     /// Returns true when the span covers no bytes.
+    ///
+    /// ensures: ret == (self.start == self.end)
     pub const fn is_empty(self) -> bool {
         self.start == self.end
     }
 
     /// Returns the smallest span covering both inputs.
+    ///
+    /// requires: self.start <= self.end && other.start <= other.end
+    /// ensures: ret.start == if self.start < other.start { self.start } else { other.start }
+    /// ensures: ret.end == if self.end > other.end { self.end } else { other.end }
+    /// ensures: ret.start <= ret.end
     pub const fn merge(self, other: Self) -> Self {
         let start = if self.start < other.start {
             self.start

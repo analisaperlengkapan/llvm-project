@@ -317,6 +317,9 @@ fn run(argv0: &str) -> std::result::Result<(), Failure> {
         std::process::exit(0);
     }
 
+    // `WriteOutputFile` writes the index only when it has an entry or a flag:
+    // a text summary that names nothing of the module leaves no block behind.
+    module.drop_index_with_no_entry_or_flag();
     let output = match args.value("o") {
         Some(path) if !path.is_empty() => path.to_string(),
         _ => match &input {

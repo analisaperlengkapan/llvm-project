@@ -1012,16 +1012,15 @@ impl<'a> Writer<'a> {
         self.write_operand_bundle_tags();
         self.write_sync_scope_names();
         self.write_bodies()?;
+        // A module that carries an index writes it, even one that says
+        // nothing: an index the reader makes from an empty block is what keeps
+        // a second cycle from dropping it. `llvm-as` is the one that leaves an
+        // index without an entry or a flag out (WriteOutputFile), as C++ does.
         if let Some(summary) = self.module.summary.clone() {
-            // As llvm-as passes it to the writer: without an entry or a flag
-            // there is none. The flag 4 is reserved, and the index drops it.
-            let has_content = !summary.entries.is_empty() || summary.flags & !4 != 0;
-            if has_content {
-                if summary.combined {
-                    self.write_module_strtab(&summary);
-                }
-                self.write_summary(&summary)?;
+            if summary.combined {
+                self.write_module_strtab(&summary);
             }
+            self.write_summary(&summary)?;
         }
         self.stream.exit_block();
         self.write_strtab();
@@ -5965,7 +5964,16 @@ fn encode_align(align: Option<u64>) -> u32 {
     }
 }
 
+/// The signed value of the low `bits` bits, or the low 64 of a wider one.
+///
+/// ensures: bits > 0 || ret == 0
+/// ensures: bits < 64 || ret as u64 == value as u64
+/// ensures: bits == 0 || bits >= 64 || ret as u64 & ((1u64 << bits) - 1) == value as u64 & ((1u64 << bits) - 1)
+/// ensures: bits == 0 || bits >= 64 || ret >> (bits - 1) == 0 || ret >> (bits - 1) == -1
 fn sign_extend(value: u128, bits: u32) -> i64 {
+    if bits == 0 {
+        return 0;
+    }
     if bits >= 64 {
         value as u64 as i64
     } else {
@@ -6313,6 +6321,16 @@ mod tests {
             1
         );
     }
+    #[test]
+    fn a_zero_bit_integer_extends_to_zero() {
+        // `i0` is not a type the parsers accept, but the value of one has no bits to
+        // extend, and extending it is not a shift by 64.
+        assert_eq!(sign_extend(0x7f, 0), 0);
+        assert_eq!(sign_extend(u128::MAX, 0), 0);
+        assert_eq!(sign_extend(0x7f, 8), 0x7f);
+        assert_eq!(sign_extend(0x80, 8), -128);
+    }
+
     #[test]
     fn file_writer_matches_memory_writer() {
         let source = "define i32 @f() {\nentry:\n  ret i32 0\n}\n";

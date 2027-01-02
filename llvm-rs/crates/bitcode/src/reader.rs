@@ -2024,6 +2024,7 @@ impl Reader {
         Ok(calls)
     }
 
+    /// requires: index < usize::MAX
     fn strtab_string(&self, operands: &[u64], index: usize) -> Result<String> {
         let offset = usize::try_from(operands.get(index).copied().unwrap_or(u64::MAX))
             .map_err(|_| Error::bitcode("summary string offset is out of range"))?;

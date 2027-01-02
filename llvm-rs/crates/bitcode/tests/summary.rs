@@ -289,6 +289,10 @@ fn a_type_without_an_entry_makes_no_summary() {
         "define void @f() {\n  ret void\n}\n",
         "^1 = typeid: (name: \"A\", summary: (typeTestRes: (kind: allOnes, sizeM1BitWidth: 7)))\n",
     );
+    // `llvm-as` writes an index only when it has an entry or a flag
+    // (`WriteOutputFile`). The writer keeps one that says nothing, so that a
+    // reader makes the same index of it again.
+    module.drop_index_with_no_entry_or_flag();
     let bytes = write_bitcode(&mut module).expect("writes");
     let read = read_bitcode(&bytes).expect("reads");
     assert!(read.summary.is_none(), "{:?}", read.summary);

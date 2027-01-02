@@ -42,6 +42,10 @@ struct RecordPlan {
     selected: Vec<(u32, usize, Vec<u32>)>,
 }
 
+/// Records that wait for their abbreviations: the code of each, where its operands start, and how
+/// many there are.
+///
+/// invariant: (0..self.records.len()).all(|i| self.records[i].1 <= self.operands.len() && self.records[i].2 <= self.operands.len() - self.records[i].1)
 #[derive(Debug, Default)]
 struct DeferredRecords {
     records: Vec<(u32, usize, usize)>,
@@ -75,6 +79,7 @@ impl DeferredRecords {
     }
 }
 
+/// invariant: 2 <= self.prev_code_len && self.prev_code_len <= 32
 #[derive(Debug)]
 struct BlockFrame {
     prev_code_len: u32,
@@ -95,10 +100,16 @@ enum BitOutput {
 }
 
 /// Bit-level writer producing a complete bitcode stream.
+///
+/// `bit` counts the bits of `cur` that are taken, and a word is pushed before the
+/// thirty-second one, so every shift by it stays inside a word. An abbreviation ID takes
+/// `code_len` bits, of which the four that are built in need two.
+///
+/// invariant: self.bit < 32
+/// invariant: 2 <= self.code_len && self.code_len <= 32
 #[derive(Debug)]
 pub struct BitWriter {
     output: BitOutput,
-    len: usize,
     error: Option<io::Error>,
     cur: u32,
     bit: u32,
@@ -116,7 +127,6 @@ impl BitWriter {
     pub fn new() -> Self {
         Self {
             output: BitOutput::Memory(MAGIC.to_le_bytes().to_vec()),
-            len: 4,
             error: None,
             cur: 0,
             bit: 0,
@@ -139,7 +149,6 @@ impl BitWriter {
                 buffer: Vec::with_capacity(FILE_FLUSH_BYTES),
                 flushed: 0,
             },
-            len: 0,
             error: None,
             cur: 0,
             bit: 0,
@@ -163,7 +172,6 @@ impl BitWriter {
 
     #[inline]
     fn push_bytes(&mut self, bytes: &[u8]) {
-        self.len += bytes.len();
         let result = match &mut self.output {
             BitOutput::Memory(buffer) => {
                 buffer.extend_from_slice(bytes);
@@ -189,6 +197,21 @@ impl BitWriter {
         }
     }
 
+    /// The number of whole words that were written. Only blocks ask for it, so
+    /// that no word has to be counted.
+    fn words(&self) -> usize {
+        let bytes = match &self.output {
+            BitOutput::Memory(buffer) => buffer.len(),
+            BitOutput::File {
+                buffer, flushed, ..
+            } => usize::try_from(*flushed)
+                .unwrap_or(usize::MAX)
+                .saturating_add(buffer.len()),
+        };
+        bytes / 4
+    }
+
+    /// requires: word < self.words()
     fn patch_word(&mut self, word: usize, value: u32) {
         let offset = word * 4;
         let bytes = value.to_le_bytes();
@@ -240,6 +263,7 @@ impl BitWriter {
 
     // These bit primitives are a handful of instructions but run once per
     // record field; call overhead dominates when they stay out of line.
+    /// requires: 0 < bits && bits <= 32
     #[inline(always)]
     pub fn write_bits(&mut self, value: u64, bits: u32) {
         debug_assert!(bits > 0 && bits <= 32);
@@ -271,6 +295,9 @@ impl BitWriter {
         }
     }
 
+    /// requires: 1 < chunk_bits && chunk_bits <= 32
+    /// invariant: self.bit < 32
+    /// variant: value
     #[inline(always)]
     pub fn write_vbr(&mut self, value: u64, chunk_bits: u32) {
         debug_assert!(chunk_bits > 1 && chunk_bits <= 32);
@@ -290,6 +317,8 @@ impl BitWriter {
         self.write_bits(value, chunk_bits);
     }
 
+    /// invariant: self.bit < 32
+    /// variant: value
     #[inline(always)]
     fn write_vbr6(&mut self, mut value: u64) {
         while value >= 32 {
@@ -319,6 +348,8 @@ impl BitWriter {
 
     /// Enters a block whose abbreviations were already defined in a preceding
     /// blockinfo block. The placeholder operations are not emitted again.
+    ///
+    /// requires: 2 <= code_len && code_len <= 32
     pub fn enter_subblock_with_blockinfo(
         &mut self,
         block_id: u32,
@@ -330,12 +361,13 @@ impl BitWriter {
         self.abbrevs.resize_with(abbrev_count, Vec::new);
     }
 
+    /// requires: 2 <= code_len && code_len <= 32
     pub fn enter_subblock(&mut self, block_id: u32, code_len: u32) {
         self.write_code(ENTER_SUBBLOCK);
         self.write_vbr(block_id as u64, BLOCK_ID_WIDTH);
         self.write_vbr(code_len as u64, CODE_LEN_WIDTH);
         self.align32();
-        let size_word = self.len / 4;
+        let size_word = self.words();
         self.push_word(0);
         let prev_code_len = self.code_len;
         let prev_abbrevs = core::mem::take(&mut self.abbrevs);
@@ -347,11 +379,12 @@ impl BitWriter {
         self.code_len = code_len;
     }
 
+    /// requires: !self.blocks.is_empty()
     pub fn exit_block(&mut self) {
         self.write_code(END_BLOCK);
         self.align32();
         let frame = self.blocks.pop().expect("unbalanced bitstream blocks");
-        let size = (self.len / 4 - frame.size_word - 1) as u32;
+        let size = (self.words() - frame.size_word - 1) as u32;
         self.patch_word(frame.size_word, size);
         self.code_len = frame.prev_code_len;
         self.abbrevs = frame.prev_abbrevs;
@@ -469,6 +502,8 @@ impl BitWriter {
     /// abbreviations. `key` identifies the emitting section; plans are cached
     /// per key and code length. Nested blocks must not be entered until the
     /// buffer is flushed.
+    ///
+    /// requires: self.deferred.is_none()
     pub fn begin_deferred_records(&mut self, key: u32) {
         debug_assert!(self.deferred.is_none());
         let mut records = self.deferred_scratch.take().unwrap_or_default();
@@ -487,6 +522,8 @@ impl BitWriter {
 
     /// Emits buffered records, choosing fixed-width abbreviations for the
     /// record shapes with the largest net bit savings.
+    ///
+    /// requires: self.deferred.is_some()
     pub fn end_deferred_records(&mut self) {
         let (key, mut records) = self
             .deferred
@@ -612,6 +649,7 @@ impl BitWriter {
         }
     }
 
+    /// requires: self.blocks.is_empty() && matches!(self.output, BitOutput::Memory(_))
     pub fn finish(mut self) -> Vec<u8> {
         self.align32();
         debug_assert!(self.blocks.is_empty());
@@ -622,6 +660,8 @@ impl BitWriter {
     }
 
     /// Flushes a file-backed writer and reports any write error.
+    ///
+    /// requires: self.blocks.is_empty()
     pub fn finish_file(mut self) -> io::Result<()> {
         self.align32();
         debug_assert!(self.blocks.is_empty());
@@ -632,7 +672,7 @@ impl BitWriter {
 fn flush_file(file: &mut File, buffer: &mut Vec<u8>, flushed: &mut u64) -> io::Result<()> {
     if !buffer.is_empty() {
         file.write_all(buffer)?;
-        *flushed += buffer.len() as u64;
+        *flushed = flushed.saturating_add(buffer.len() as u64);
         buffer.clear();
     }
     Ok(())
@@ -644,7 +684,17 @@ impl Default for BitWriter {
     }
 }
 
+/// So many bytes have a number of bits that a position in them, and one that a
+/// block of any size ends at, is a `usize`.
+const MAX_BYTES: usize = usize::MAX / 16;
+
 /// Bit-level reader over a raw bitcode stream.
+///
+/// Only aligning goes behind the end, where the stream ends inside a word, and
+/// nothing is read from there.
+///
+/// invariant: self.bytes.len() <= MAX_BYTES && self.end_bit == self.bytes.len() * 8
+/// invariant: self.bit <= self.end_bit || self.bit % 32 == 0 && self.bit < self.end_bit + 32
 #[derive(Debug)]
 pub struct BitReader<'a> {
     bytes: &'a [u8],
@@ -656,6 +706,9 @@ impl<'a> BitReader<'a> {
     pub fn new(bytes: &'a [u8]) -> Result<Self> {
         if bytes.len() < 4 || &bytes[..4] != b"BC\xc0\xde" {
             return Err(Error::bitcode("missing bitcode magic"));
+        }
+        if bytes.len() > MAX_BYTES {
+            return Err(Error::bitcode("bitcode file is too large"));
         }
         Ok(Self {
             bytes,
@@ -729,6 +782,7 @@ impl<'a> BitReader<'a> {
         Ok((word >> offset) & mask)
     }
 
+    /// requires: self.bit % 8 == 0
     fn read_aligned_bytes(&mut self, len: usize) -> Result<&'a [u8]> {
         debug_assert_eq!(self.bit % 8, 0);
         let start = self.bit / 8;
@@ -743,6 +797,9 @@ impl<'a> BitReader<'a> {
         Ok(bytes)
     }
 
+    /// invariant: shift < 64
+    /// invariant: self.bit <= self.end_bit || self.bit % 32 == 0 && self.bit < self.end_bit + 32
+    /// variant: self.end_bit.saturating_sub(self.bit)
     #[inline(always)]
     pub fn read_vbr(&mut self, chunk_bits: u32) -> Result<u64> {
         if chunk_bits == 6 {
@@ -771,6 +828,9 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    /// invariant: shift <= 60 && shift % 5 == 0
+    /// invariant: self.bit <= self.end_bit || self.bit % 32 == 0 && self.bit < self.end_bit + 32
+    /// variant: 65 - shift
     #[inline(always)]
     fn read_vbr6(&mut self) -> Result<u64> {
         let mut value = 0u64;
@@ -812,6 +872,8 @@ impl<'a> BitReader<'a> {
 const INLINE_OPERANDS: usize = 7;
 
 /// Record operands, keeping small records inline to avoid a heap allocation.
+///
+/// invariant: self.len <= INLINE_OPERANDS
 #[derive(Clone, Debug)]
 pub struct Operands {
     inline: [u64; INLINE_OPERANDS],
@@ -836,6 +898,7 @@ impl Operands {
         operands
     }
 
+    /// requires: heap.len() > INLINE_OPERANDS
     fn from_heap(heap: Vec<u64>) -> Self {
         debug_assert!(heap.len() > INLINE_OPERANDS);
         Self {
@@ -1426,7 +1489,9 @@ fn read_unabbreviated(reader: &mut BitReader<'_>) -> Result<Record> {
         ));
     }
     let operands = if count > INLINE_OPERANDS {
-        let mut heap = Vec::with_capacity(count);
+        // A count that the input has no room for, as an operand takes six bits at
+        // least, does not get the memory it asks for.
+        let mut heap = Vec::with_capacity(count.min(reader.remaining_bits() / 8));
         for _ in 0..count {
             heap.push(reader.read_vbr(6)?);
         }
@@ -1455,7 +1520,7 @@ fn read_abbrev(reader: &mut BitReader<'_>) -> Result<Abbrev> {
             "abbreviation field count exceeds the input size",
         ));
     }
-    let mut flat = Vec::with_capacity(count);
+    let mut flat = Vec::with_capacity(count.min(reader.remaining_bits() / 8));
     for _ in 0..count {
         let literal = reader.read_bits(1)? != 0;
         if literal {
@@ -1685,6 +1750,9 @@ fn bit_width(value: u64) -> u32 {
     (u64::BITS - value.leading_zeros()).max(1)
 }
 
+/// requires: 1 < width && width <= 32
+/// invariant: bits <= 32 * value.leading_zeros() as u64
+/// variant: value
 fn vbr_bits(mut value: u64, width: u32) -> u64 {
     let threshold = 1u64 << (width - 1);
     let data = width - 1;

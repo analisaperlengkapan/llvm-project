@@ -168,7 +168,7 @@ pub fn parse_prefix(
     parser.record_uses = source.contains("uselistorder");
     parser.intern_exprs = parser.record_uses;
     parser.reserve_for(split);
-    parser.ensure(2);
+    parser.fill_window();
     parser.parse_top_level()?;
     if let Some(error) = parser.lex_error {
         return Err(error);
@@ -246,7 +246,7 @@ pub fn parse_metadata_block(source: &str) -> core::result::Result<MetadataBlock<
     parser.record_uses = false;
     parser.metadata_only = true;
     parser.redirected_numbers = Some(Vec::new());
-    parser.ensure(2);
+    parser.fill_window();
     parser.parse_top_level()?;
     Ok(MetadataBlock {
         redirected_numbers: parser.redirected_numbers.take().unwrap_or_default(),
@@ -282,7 +282,7 @@ fn parse_module_with_options<'a>(
     parser.intern_exprs = parser.record_uses;
     parser.release = Some(Box::new(release));
     parser.reserve_for(estimate_metadata_start(source));
-    parser.ensure(2);
+    parser.fill_window();
     parser.parse_top_level()?;
     if let Some(error) = parser.lex_error {
         return Err(error);
@@ -1620,6 +1620,39 @@ struct Token<'a> {
     negative: bool,
 }
 
+impl Token<'_> {
+    /// The end of the input, at this place.
+    fn end(span: Span) -> Self {
+        Token {
+            kind: TokenKind::Eof,
+            span,
+            quoted: false,
+            numeric: false,
+            negative: false,
+        }
+    }
+}
+
+/// The low 64 bits of a number, and `None` where C++ sees that it has more. It
+/// does not see that of every one that is too large.
+///
+/// requires: digits.iter().all(|d| d.is_ascii_digit())
+/// invariant: digits.iter().all(|d| d.is_ascii_digit())
+#[cold]
+fn low_64_bits(digits: &[u8]) -> Option<u64> {
+    let mut value = 0u64;
+    for digit in digits {
+        let next = value.wrapping_mul(10).wrapping_add(u64::from(digit - b'0'));
+        if next < value {
+            return None;
+        }
+        value = next;
+    }
+    Some(value)
+}
+
+/// invariant: self.source.len() == self.bytes.len()
+/// invariant: (0..self.bytes.len()).all(|i| self.bytes[i] >= 128 || self.source.as_bytes()[i] == self.bytes[i])
 struct Lexer<'a> {
     /// The source, for the words in it. If that is not UTF-8, each byte that
     /// is not ASCII is another one here: `bytes` has what a string holds.
@@ -1650,7 +1683,7 @@ impl<'a> Lexer<'a> {
         Ok(tokens)
     }
 
-    // A hint for `Parser::ensure`, which is inlined in every hot caller.
+    // A hint for `Parser::read_token`, which is inlined in every hot caller.
     #[inline]
     fn next_token(&mut self) -> Result<Option<Token<'a>>> {
         while self.pos < self.bytes.len() {
@@ -1788,6 +1821,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// requires: start < self.bytes.len()
     #[inline(always)]
     fn sigil_token(&self, kind: TokenKind<'a>, start: usize) -> Token<'a> {
         // A name that starts with a digit has only digits.
@@ -1801,6 +1835,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// requires: start < self.bytes.len()
     fn meta_token(&self, name: Cow<'a, str>, start: usize) -> Token<'a> {
         let quoted = self.bytes.get(start + 1) == Some(&b'"');
         let numeric = self
@@ -1817,13 +1852,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn eof_token(&self) -> Token<'a> {
-        Token {
-            kind: TokenKind::Eof,
-            span: Span::point(self.bytes.len()),
-            quoted: false,
-            numeric: false,
-            negative: false,
-        }
+        Token::end(Span::point(self.bytes.len()))
     }
 
     #[inline(always)]
@@ -1837,6 +1866,9 @@ impl<'a> Lexer<'a> {
     }
 
     /// Moves past the bytes that `predicate` holds for.
+    ///
+    /// invariant: self.pos <= pos && (pos <= bytes.len() || pos == self.pos)
+    /// invariant: (self.pos..pos).all(|k| predicate(bytes[k]))
     #[inline(always)]
     fn read_bytes_while(&mut self, predicate: impl Fn(u8) -> bool) {
         let bytes = self.bytes;
@@ -1847,6 +1879,11 @@ impl<'a> Lexer<'a> {
         self.pos = pos;
     }
 
+    /// The bytes that `predicate` holds for, which are whole characters where
+    /// it treats all that are not ASCII the same.
+    ///
+    /// requires: self.source.is_char_boundary(self.pos)
+    /// ensures: old(self.pos) <= self.pos && self.source.is_char_boundary(self.pos)
     #[inline(always)]
     fn read_while(&mut self, predicate: impl Fn(u8) -> bool) -> &'a str {
         let start = self.pos;
@@ -1855,6 +1892,9 @@ impl<'a> Lexer<'a> {
     }
 
     /// The name after a `%` or `@`: `LLLexer::LexVar`.
+    ///
+    /// requires: self.source.is_char_boundary(self.pos)
+    /// ensures: old(self.pos) <= self.pos && self.source.is_char_boundary(self.pos)
     #[inline(always)]
     fn read_sigil_name(&mut self, start: usize) -> Result<Option<Cow<'a, str>>> {
         let name = match self.peek_byte() {
@@ -1874,6 +1914,9 @@ impl<'a> Lexer<'a> {
     /// It takes the low 32 bits of a number that has more, or 0 for one of
     /// more than 64 bits. That is an error only if there is another one, which
     /// is then not reported: see [`Parser::lexer_error_first`].
+    ///
+    /// requires: self.source.is_char_boundary(self.pos)
+    /// ensures: old(self.pos) <= self.pos && self.source.is_char_boundary(self.pos)
     fn read_id(&mut self, start: usize) -> Cow<'a, str> {
         let digits = self.read_while(|byte| byte.is_ascii_digit());
         // `%007` is `%7`.
@@ -1882,11 +1925,7 @@ impl<'a> Lexer<'a> {
         if digits.len() < 10 || digits.parse::<u32>().is_ok() {
             return Cow::Borrowed(digits);
         }
-        // As in C++, this does not see every number that is too large.
-        let value = digits.bytes().try_fold(0u64, |value, byte| {
-            let next = value.wrapping_mul(10).wrapping_add(u64::from(byte - b'0'));
-            (next >= value).then_some(next)
-        });
+        let value = low_64_bits(digits.as_bytes());
         let message = match value {
             Some(value) if u32::try_from(value).is_ok() => None,
             Some(_) => Some("invalid value number (too large)"),
@@ -1898,6 +1937,7 @@ impl<'a> Lexer<'a> {
         Cow::Owned((value.unwrap_or(0) as u32).to_string())
     }
 
+    /// requires: self.pos < self.bytes.len() && self.bytes[self.pos] == 34
     fn read_quoted_name(&mut self, start: usize, what: &str) -> Result<Cow<'a, str>> {
         let bytes = self.read_quoted(start, what)?;
         let error = |message| Error::parse_at(message, Span::new(start, self.pos));
@@ -1917,6 +1957,8 @@ impl<'a> Lexer<'a> {
 
     /// The bytes of a string at the next `"`. `start` is where C++ reports
     /// that the input ends in it, and `what` it says that it is.
+    ///
+    /// requires: self.pos < self.bytes.len() && self.bytes[self.pos] == 34
     fn read_quoted(&mut self, start: usize, what: &str) -> Result<Cow<'a, [u8]>> {
         debug_assert_eq!(self.bytes[self.pos], b'"');
         let content_start = self.pos + 1;
@@ -1945,6 +1987,9 @@ impl<'a> Lexer<'a> {
 
     /// `LLLexer::LexIdentifier`: a label takes every [`is_ident_char`], but
     /// another word ends where it can: `i32-1` is `i32` and `-1`.
+    ///
+    /// requires: start == self.pos && self.source.is_char_boundary(start)
+    /// requires: start < self.bytes.len() && self.bytes[start] < 128
     #[inline(always)]
     fn read_word(&mut self, start: usize) -> Result<Option<Token<'a>>> {
         self.read_bytes_while(is_word_char);
@@ -1975,6 +2020,9 @@ impl<'a> Lexer<'a> {
     }
 
     /// The digits of `i32` or `b8`, which end the word.
+    ///
+    /// requires: start < self.pos && self.pos <= self.bytes.len()
+    /// invariant: start < self.pos && self.pos <= self.bytes.len()
     #[inline(always)]
     fn read_bit_width(&mut self, start: usize) -> Result<()> {
         if matches!(
@@ -2001,6 +2049,8 @@ impl<'a> Lexer<'a> {
     }
 
     /// `isLabelTail`: whether a colon follows the rest of a label.
+    ///
+    /// requires: self.pos <= self.bytes.len()
     fn at_label_tail(&self) -> bool {
         self.bytes[self.pos..]
             .iter()
@@ -2010,6 +2060,9 @@ impl<'a> Lexer<'a> {
 
     /// The number that `word` is: `[us]0x` and an integer, or `f0x` and the
     /// bits of a floating-point value.
+    ///
+    /// requires: start + 3 <= self.pos && self.source.is_char_boundary(self.pos)
+    /// requires: self.source.is_char_boundary(start) && self.source.is_char_boundary(start + 3)
     #[cold]
     fn read_hex_word(&mut self, start: usize) -> Option<TokenKind<'a>> {
         let word = &self.source[start..self.pos];
@@ -2038,6 +2091,10 @@ impl<'a> Lexer<'a> {
     }
 
     /// `LLLexer::LexDigitOrNegative`, at a digit or at a `-` before one.
+    ///
+    /// requires: start == self.pos && self.source.is_char_boundary(start)
+    /// requires: start < self.bytes.len() && self.bytes[start] < 128
+    /// invariant: first <= pos && pos <= self.bytes.len() && (first..pos).all(|k| self.bytes[k] < 128)
     #[inline(always)]
     fn read_number(&mut self, start: usize) -> Result<Option<Token<'a>>> {
         let negative = self.bytes[start] == b'-';
@@ -2075,6 +2132,9 @@ impl<'a> Lexer<'a> {
     }
 
     /// What digits before a character of a label start, if no integer.
+    ///
+    /// requires: start < self.pos && self.source.is_char_boundary(self.pos)
+    /// requires: self.source.is_char_boundary(start)
     #[cold]
     fn read_number_tail(&mut self, start: usize) -> Result<Option<Token<'a>>> {
         let digits = &self.source[start..self.pos];
@@ -2103,6 +2163,9 @@ impl<'a> Lexer<'a> {
     }
 
     /// A decimal floating-point literal, from its `.`.
+    ///
+    /// requires: start < self.pos && self.pos < self.bytes.len() && self.bytes[self.pos] == 46 && self.source.is_char_boundary(self.pos)
+    /// requires: self.source.is_char_boundary(start)
     fn read_fraction(&mut self, start: usize) -> Token<'a> {
         self.pos += 1;
         self.read_while(|byte| byte.is_ascii_digit());
@@ -2120,12 +2183,16 @@ impl<'a> Lexer<'a> {
         self.float_token(start)
     }
 
+    /// requires: start <= self.pos && self.source.is_char_boundary(self.pos)
+    /// requires: self.source.is_char_boundary(start)
     fn float_token(&self, start: usize) -> Token<'a> {
         let text = Cow::Borrowed(&self.source[start..self.pos]);
         self.token(TokenKind::Float(text), start)
     }
 
     /// The byte at `start`, which no token starts with.
+    ///
+    /// requires: start < self.bytes.len()
     fn invalid_token(&mut self, start: usize) -> Token<'a> {
         self.pos = start + 1;
         self.token(TokenKind::Invalid, start)
@@ -2133,6 +2200,9 @@ impl<'a> Lexer<'a> {
 
     /// What starts with a `.`, with a `+`, or with a `-` that has no digit
     /// after it: `LLLexer::LexPositive` and the rest of `LexDigitOrNegative`.
+    ///
+    /// requires: start == self.pos && self.source.is_char_boundary(start)
+    /// requires: start < self.bytes.len() && self.bytes[start] < 128
     #[cold]
     fn read_signed(&mut self, start: usize) -> Result<Token<'a>> {
         let sign = self.bytes[start];
@@ -2161,6 +2231,9 @@ impl<'a> Lexer<'a> {
 
     /// `LLLexer::LexFloatStr`: a special value, or a hexadecimal literal with
     /// a `.`, after a sign or none.
+    ///
+    /// requires: start < self.bytes.len() && self.bytes[start] < 128
+    /// requires: self.source.is_char_boundary(start)
     fn read_float_word(&mut self, start: usize) -> Result<Token<'a>> {
         self.pos = start + usize::from(matches!(self.bytes[start], b'+' | b'-'));
         if self.peek_byte() != Some(b'0') {
@@ -2212,6 +2285,9 @@ impl<'a> Lexer<'a> {
 
     /// `LLLexer::Lex0x`: the bits of a floating-point value after a `0x`, and
     /// after a letter for the types other than double.
+    ///
+    /// requires: self.source.is_char_boundary(start) && self.source.is_char_boundary(start + 2)
+    /// requires: start + 2 <= self.bytes.len()
     fn read_hex_float(&mut self, start: usize) -> Result<Token<'a>> {
         self.pos = start + 2;
         let letter = self
@@ -4762,63 +4838,65 @@ pub fn upgrade_bf16_intrinsics(module: &mut Module) {
     module.renumber_unnamed_locals();
 }
 
-/// Upgrades the pre-pointer-overload masked intrinsics: the alignment operand
-/// becomes a parameter attribute and the pointer address space joins the name.
+/// Upgrades the masked intrinsics that take the alignment as an operand: it
+/// becomes an attribute of the pointer.
 fn upgrade_masked_intrinsics(module: &mut Module) -> core::result::Result<(), ParseError> {
-    fn base(name: &str) -> Option<(&'static str, usize, Option<usize>)> {
-        const KINDS: &[(&str, usize, Option<usize>)] = &[
-            ("llvm.masked.load", 0, Some(1)),
-            ("llvm.masked.store", 1, Some(2)),
-            ("llvm.masked.gather", 0, Some(1)),
-            ("llvm.masked.scatter", 1, Some(2)),
-            ("llvm.masked.expandload", 0, None),
-            ("llvm.masked.compressstore", 1, None),
+    /// The intrinsic, and which operands are the pointer and the alignment.
+    fn base(name: &str) -> Option<(&'static str, usize, usize)> {
+        const KINDS: [(&str, usize, usize); 4] = [
+            ("llvm.masked.load", 0, 1),
+            ("llvm.masked.store", 1, 2),
+            ("llvm.masked.gather", 0, 1),
+            ("llvm.masked.scatter", 1, 2),
         ];
-        KINDS.iter().find_map(|(kind, ptr, align)| {
-            let rest = name.strip_prefix(kind)?;
-            (rest.is_empty() || rest.starts_with('.')).then_some((*kind, *ptr, *align))
-        })
+        KINDS.into_iter().find(|(kind, ..)| name.starts_with(kind))
     }
 
-    fn pointer_addrspace(module: &Module, ty: TypeId) -> Option<u32> {
-        match module.types.get(ty) {
-            Type::Pointer(addrspace) => Some(*addrspace),
-            Type::Vector { elem, .. } => match module.types.get(*elem) {
-                Type::Pointer(addrspace) => Some(*addrspace),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    let declarations: Vec<(FuncId, String)> = module
+    // UpgradeIntrinsicFunction asks for four parameters and nothing else. The
+    // new declaration has the name and the type that the value and the pointer
+    // give it. All others are for remangle_intrinsic_declarations.
+    let mut declarations: Vec<(FuncId, Symbol, TypeId)> = Vec::new();
+    let old: Vec<(FuncId, &'static str, [TypeId; 2])> = module
         .functions
         .iter()
         .filter(|(_, function)| function.is_declaration)
         .filter_map(|(id, function)| {
-            let name = module.name(function.name).to_string();
-            let (_, ptr_index, _) = base(&name)?;
-            // A malformed declaration may lack the pointer parameter. C++
-            // remangles only a declaration whose signature matches the
-            // intrinsic, so it leaves this one alone too.
-            if ptr_index >= function.param_count() {
-                return None;
+            let (kind, pointer, _) = base(module.name(function.name))?;
+            // One that is not written has its type and no parameters yet.
+            match module.types.get(function.ty) {
+                Type::Function { ret, params, .. } if params.len() == 4 => {
+                    let value = if pointer == 0 { *ret } else { params[0] };
+                    Some((id, kind, [value, params[pointer]]))
+                }
+                _ => None,
             }
-            let addrspace = pointer_addrspace(module, function.local_type(ptr_index as u32))?;
-            let last = name.rsplit('.').next().unwrap_or("");
-            let encoded = last.ends_with(&format!("p{addrspace}"));
-            (!encoded).then(|| (id, format!("{name}.p{addrspace}")))
         })
         .collect();
+    for (id, kind, overloads) in old {
+        if let Some(intrinsic) = Intrinsic::lookup(kind)
+            && let Some(ty) = intrinsic.function_type(&mut module.types, &overloads)
+        {
+            let name = intrinsic.mangled_name(&module.types, &overloads).text;
+            declarations.push((id, module.intern(&name), ty));
+        }
+    }
+    // One that has the name already is there before the others ask for it.
+    declarations.sort_by_key(|&(id, name, _)| module.functions[id].name != name);
     let mut merges = Vec::new();
-    for (id, canonical) in declarations {
-        let canonical = module.intern(&canonical);
-        if let Some(existing) = module.function_named(canonical) {
-            if existing != id {
-                merges.push((id, existing));
+    for (id, name, ty) in declarations {
+        module.redeclare_function(id, ty);
+        match module.function_named(name) {
+            Some(existing) if existing == id => {}
+            Some(existing) if module.functions[existing].ty == ty => merges.push((id, existing)),
+            existing => {
+                // getOrInsertDeclaration takes the name from one of another type.
+                if let Some(existing) = existing {
+                    let invalid = format!("{}.invalid", module.name(name));
+                    let invalid = module.intern(&invalid);
+                    module.rename_function(existing, invalid);
+                }
+                module.rename_function(id, name);
             }
-        } else {
-            module.rename_function(id, canonical);
         }
     }
     module.merge_functions(&merges);
@@ -4848,17 +4926,12 @@ fn upgrade_masked_intrinsics(module: &mut Module) -> core::result::Result<(), Pa
                     continue;
                 };
                 let name = module.name(module.functions[callee].name);
-                let Some((kind, pointer, align_index)) = base(name) else {
+                let Some((kind, pointer, remove)) = base(name) else {
                     continue;
                 };
-                let Some(remove) = align_index.filter(|index| {
-                    matches!(
-                        data.args.get(*index).map(|arg| module.types.get(arg.ty)),
-                        Some(Type::Int(32))
-                    )
-                }) else {
+                if data.args.len() != 4 {
                     continue;
-                };
+                }
                 let align = match data.args[remove].kind() {
                     OperandKind::Const(id) => match module.constant(id).kind {
                         crate::constant::ConstKind::Int(value) => u64::try_from(value).ok(),
@@ -4941,41 +5014,6 @@ fn upgrade_masked_intrinsics(module: &mut Module) -> core::result::Result<(), Pa
         if let OperandKind::Function(id) = data.callee.kind() {
             data.callee = Operand::function(fn_ty, id);
         }
-        let params: Vec<(Option<Symbol>, TypeId)> =
-            upgrade.arg_tys.iter().map(|ty| (None, *ty)).collect();
-        let callee = match data.callee.kind() {
-            OperandKind::Function(id) => id,
-            _ => continue,
-        };
-        let declaration = &mut module.functions[callee];
-        if declaration.is_declaration
-            && (declaration.param_count() != params.len() || declaration.ty != fn_ty)
-        {
-            declaration.replace_signature(fn_ty, &params);
-        }
-    }
-
-    // C++ upgrades the declaration, so one that nothing calls changes too.
-    let unused: Vec<(FuncId, usize)> = module
-        .functions
-        .iter()
-        .filter(|(_, function)| function.is_declaration && function.param_count() == 4)
-        .filter_map(|(id, function)| {
-            let remove = base(module.name(function.name))?.2?;
-            let align = module.types.get(function.local_type(remove as u32));
-            matches!(align, Type::Int(32)).then_some((id, remove))
-        })
-        .collect();
-    for (id, remove) in unused {
-        let function = &module.functions[id];
-        let Type::Function { ret, varargs, .. } = *module.types.get(function.ty) else {
-            continue;
-        };
-        let mut params: Vec<TypeId> = (0..4).map(|index| function.local_type(index)).collect();
-        params.remove(remove);
-        let fn_ty = module.types.function(ret, params.clone(), varargs);
-        let params: Vec<(Option<Symbol>, TypeId)> = params.iter().map(|ty| (None, *ty)).collect();
-        module.functions[id].replace_signature(fn_ty, &params);
     }
     Ok(())
 }
@@ -7986,74 +8024,39 @@ fn slot_index(name: &str) -> Option<usize> {
 ///
 /// The parser only ever needs the current token and one token after it, so a
 /// fixed window avoids the per-token `VecDeque` bookkeeping on the hot path.
+/// Both are always there: after the last token comes the end of the input
+/// again and again.
 struct TokenWindow<'a> {
-    slots: [Option<Token<'a>>; 2],
-    head: usize,
-    len: usize,
+    slots: [Token<'a>; 2],
+    /// Whether the first token is in the second slot.
+    swapped: bool,
 }
 
 impl<'a> TokenWindow<'a> {
     fn new() -> Self {
         Self {
-            slots: [None, None],
-            head: 0,
-            len: 0,
+            slots: [Token::end(Span::point(0)), Token::end(Span::point(0))],
+            swapped: false,
         }
     }
 
     #[inline(always)]
-    fn len(&self) -> usize {
-        self.len
+    fn first(&self) -> &Token<'a> {
+        &self.slots[usize::from(self.swapped)]
     }
 
     #[inline(always)]
-    fn clear(&mut self) {
-        self.slots[0] = None;
-        self.slots[1] = None;
-        self.head = 0;
-        self.len = 0;
+    fn second(&self) -> &Token<'a> {
+        &self.slots[usize::from(!self.swapped)]
     }
 
-    #[inline(always)]
-    fn push(&mut self, token: Token<'a>) {
-        debug_assert!(self.len < 2);
-        let index = (self.head + self.len) & 1;
-        self.slots[index] = Some(token);
-        self.len += 1;
-    }
-
-    #[inline(always)]
-    fn front(&self) -> &Token<'a> {
-        self.slots[self.head]
-            .as_ref()
-            .expect("parser always keeps a token")
-    }
-
-    #[inline(always)]
-    fn get(&self, offset: usize) -> &Token<'a> {
-        let offset = offset.min(self.len.saturating_sub(1));
-        self.slots[(self.head + offset) & 1]
-            .as_ref()
-            .expect("parser always keeps a token")
-    }
-
-    #[inline(always)]
-    fn pop_front(&mut self) -> Token<'a> {
-        let token = self.slots[self.head]
-            .take()
-            .expect("parser always keeps a token");
-        self.head = (self.head + 1) & 1;
-        self.len -= 1;
-        token
-    }
-
-    /// Takes the first of two tokens, whose place `next` gets as the second.
+    /// Takes the first token. The second one gets its place, and `next` that of
+    /// the second.
     #[inline(always)]
     fn advance(&mut self, next: Token<'a>) -> Token<'a> {
-        debug_assert_eq!(self.len, 2);
-        let slot = &mut self.slots[self.head];
-        self.head = (self.head + 1) & 1;
-        slot.replace(next).expect("parser always keeps a token")
+        let first = core::mem::replace(&mut self.slots[usize::from(self.swapped)], next);
+        self.swapped = !self.swapped;
+        first
     }
 }
 
@@ -8917,20 +8920,21 @@ impl<'a> Parser<'a> {
         }
     }
 
-    // Keep the lexer call in the caller's frame; a second call per token
-    // costs more than the inlined copy.
-    #[inline(always)]
-    fn ensure(&mut self, lookahead: usize) {
-        while self.tokens.len() < lookahead && !self.finished {
-            let token = self.read_token();
-            self.tokens.push(token);
-        }
+    /// Reads the first two tokens from where the lexer is.
+    fn fill_window(&mut self) {
+        self.advance();
+        self.advance();
     }
 
     /// The next token of the input. The last one is the end of the file, or
-    /// stands for an error of the lexer.
+    /// stands for an error of the lexer, and comes again from then on.
+    // Keep the lexer call in the caller's frame; a second call per token
+    // costs more than the inlined copy.
     #[inline(always)]
     fn read_token(&mut self) -> Token<'a> {
+        if self.finished {
+            return Token::end(self.tokens.second().span);
+        }
         match self.lexer.next_token() {
             Ok(Some(token)) => token,
             Ok(None) => self.last_token(None),
@@ -9651,11 +9655,10 @@ impl<'a> Parser<'a> {
     fn reset_to_line_end(&mut self, line_end: usize) {
         // The cached line parsed successfully once; rewind the lexer and drop
         // lookahead tokens from the skipped body.
-        self.tokens.clear();
         self.lexer.pos = line_end;
         self.finished = false;
         self.lex_error = None;
-        self.ensure(2);
+        self.fill_window();
     }
 
     fn redirect_metadata_line_run(
@@ -10189,8 +10192,8 @@ impl<'a> Parser<'a> {
     fn parse_debug_field_label(&mut self) -> Result<(Cow<'a, str>, Span)> {
         let span = self.peek().span;
         let is_label = matches!(self.peek_kind(), TokenKind::Ident(_))
-            && matches!(self.peek_kind_at(1), TokenKind::Punct(':'))
-            && self.tokens.get(1).span.start == span.end;
+            && matches!(self.peek_second(), TokenKind::Punct(':'))
+            && self.tokens.second().span.start == span.end;
         if !is_label {
             return Err(self.error("expected field label here"));
         }
@@ -10281,7 +10284,7 @@ impl<'a> Parser<'a> {
                                 || debug::parse_emission_kind(text).is_some()
                                 || debug::parse_name_table_kind(text).is_some()
                                 || debug::parse_fixed_point_kind(text).is_some()
-                                || matches!(self.peek_kind_at(1), TokenKind::Punct(':')) =>
+                                || matches!(self.peek_second(), TokenKind::Punct(':')) =>
                         {
                             text.to_string()
                         }
@@ -11211,8 +11214,8 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Meta(_) => ("expected metadata type", span),
             TokenKind::MetaStr(_) => ("expected integer", after_bang),
-            TokenKind::Punct('!') => match self.peek_kind_at(1) {
-                TokenKind::Str(_) => ("expected integer", self.tokens.get(1).span),
+            TokenKind::Punct('!') => match self.peek_second() {
+                TokenKind::Str(_) => ("expected integer", self.tokens.second().span),
                 _ => return self.parse_metadata(None),
             },
             _ => ("expected '!' here", span),
@@ -11250,7 +11253,7 @@ impl<'a> Parser<'a> {
         mut function: Option<&mut Function>,
     ) -> Result<OperandStart<'a>> {
         // C++ reads `!` apart from its string: `! "a"` is one, too.
-        let is_apart = self.at_punct('!') && matches!(self.peek_kind_at(1), TokenKind::Str(_));
+        let is_apart = self.at_punct('!') && matches!(self.peek_second(), TokenKind::Str(_));
         if is_apart || matches!(self.peek_kind(), TokenKind::MetaStr(_)) {
             if is_apart {
                 self.advance();
@@ -11323,7 +11326,7 @@ impl<'a> Parser<'a> {
                     }
                     if &*name == "DIExpression"
                         && self.at_punct('(')
-                        && matches!(self.peek_kind_at(1), TokenKind::Punct(')'))
+                        && matches!(self.peek_second(), TokenKind::Punct(')'))
                     {
                         self.advance();
                         self.advance();
@@ -12101,7 +12104,7 @@ impl<'a> Parser<'a> {
         }
         let is_bracket = self.at_punct('<') || self.at_punct('{');
         let is_struct = self.at_punct('{')
-            || self.at_punct('<') && matches!(self.peek_kind_at(1), TokenKind::Punct('{'));
+            || self.at_punct('<') && matches!(self.peek_second(), TokenKind::Punct('{'));
         if !is_struct && entry.is_some() {
             return Err(Error::parse_at(
                 "forward references to non-struct type",
@@ -13093,7 +13096,7 @@ impl<'a> Parser<'a> {
                 }
                 // What ends a declaration is for the top-level loop.
                 _ if function.is_declaration => return Ok(builtin),
-                TokenKind::Punct(',') if matches!(self.peek_kind_at(1), TokenKind::Meta(_)) => {
+                TokenKind::Punct(',') if matches!(self.peek_second(), TokenKind::Meta(_)) => {
                     self.advance();
                     let attachment = self.parse_metadata_attachment()?;
                     // Copying the list for each attachment was quadratic:
@@ -13926,7 +13929,7 @@ impl<'a> Parser<'a> {
                 }
             };
             let result_name = if let TokenKind::Local(name) = self.peek_kind() {
-                if matches!(self.peek_kind_at(1), TokenKind::Punct('=')) {
+                if matches!(self.peek_second(), TokenKind::Punct('=')) {
                     let name = name.clone();
                     let numeric = self.peek().numeric;
                     self.advance();
@@ -13942,7 +13945,7 @@ impl<'a> Parser<'a> {
             };
             // LLParser's CallLoc: the token after the instruction keyword
             // (`call`, or the `call` of `tail call`).
-            let call_loc = self.tokens.get(1).span;
+            let call_loc = self.tokens.second().span;
             let (kind, result_ty) = self.parse_instruction(function)?;
             self.resolve_own_block_addresses(function)?;
             let mut parsed = Vec::new();
@@ -14205,8 +14208,8 @@ impl<'a> Parser<'a> {
     fn is_label_start(&self) -> bool {
         match self.peek_kind() {
             TokenKind::Ident(_) | TokenKind::Int(_) | TokenKind::Str(_) | TokenKind::Comdat(_) => {
-                matches!(self.peek_kind_at(1), TokenKind::Punct(':'))
-                    && self.tokens.get(1).span.start == self.peek().span.end
+                matches!(self.peek_second(), TokenKind::Punct(':'))
+                    && self.tokens.second().span.start == self.peek().span.end
             }
             _ => false,
         }
@@ -17984,8 +17987,8 @@ impl<'a> Parser<'a> {
         }
         // `!name` is one token to LLLexer, and `!0` is a `!`.
         if self.at_punct(',')
-            && matches!(self.peek_kind_at(1), TokenKind::Meta(_))
-            && self.tokens.get(1).numeric
+            && matches!(self.peek_second(), TokenKind::Meta(_))
+            && self.tokens.second().numeric
         {
             self.advance();
             return Err(self.error("expected integer"));
@@ -18726,7 +18729,7 @@ impl<'a> Parser<'a> {
 
     #[inline(always)]
     fn peek(&self) -> &Token<'a> {
-        self.tokens.front()
+        self.tokens.first()
     }
 
     #[inline(always)]
@@ -18735,40 +18738,19 @@ impl<'a> Parser<'a> {
     }
 
     #[inline(always)]
-    fn peek_kind_at(&self, offset: usize) -> &TokenKind<'a> {
-        &self.tokens.get(offset).kind
+    fn peek_second(&self) -> &TokenKind<'a> {
+        &self.tokens.second().kind
     }
 
     #[inline(always)]
     fn advance(&mut self) {
-        if self.tokens.len() < 2 {
-            self.fill_window();
-        } else if self.finished {
-            self.tokens.pop_front();
-        } else {
-            let token = self.read_token();
-            self.tokens.advance(token);
-        }
-    }
-
-    /// Fills the window when it does not hold two tokens: the input has
-    /// ended, or its first tokens are being read.
-    #[cold]
-    #[inline(never)]
-    fn fill_window(&mut self) {
-        self.ensure(2);
+        self.take();
     }
 
     #[inline(always)]
     fn take(&mut self) -> Token<'a> {
-        if self.tokens.len() < 2 {
-            self.peek().clone()
-        } else if self.finished {
-            self.tokens.pop_front()
-        } else {
-            let token = self.read_token();
-            self.tokens.advance(token)
-        }
+        let next = self.read_token();
+        self.tokens.advance(next)
     }
 
     #[inline(always)]
@@ -18793,7 +18775,7 @@ impl<'a> Parser<'a> {
     #[inline(always)]
     fn eat_punct(&mut self, ch: char) -> bool {
         if self.at_punct(ch) {
-            if ch == ',' && matches!(self.peek_kind_at(1), TokenKind::Meta(_)) {
+            if ch == ',' && matches!(self.peek_second(), TokenKind::Meta(_)) {
                 return false;
             }
             self.advance();

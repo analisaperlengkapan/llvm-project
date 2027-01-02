@@ -2,11 +2,13 @@
 
 use core::fmt;
 use core::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::{ClearForReuse, FastHashMap};
 
 /// Returns true when `name` can be printed without quotes.
+/// ensures: !ret || !name.is_empty()
+/// ensures: name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_digit()) || ret
 pub fn is_unquoted_name(name: &str) -> bool {
     if name.is_empty() {
         return false;
@@ -52,6 +54,24 @@ impl Symbol {
 ///
 /// The open-addressed table stores symbol indices rather than owned keys, so
 /// interning a name allocates only when the arena grows.
+///
+/// A handle is an index into `names`, the text it names is the slice of `storage` that the pair
+/// there gives, and a bucket holds one more than such a handle, because zero is what ends a
+/// probe. A name is only ever pushed whole, so both ends of every slice fall on a character
+/// boundary; and `u32` is what a handle and a pair are made of, which is what bounds the two.
+///
+/// What cannot be said here is that a handle came from *this* interner: `resolve` and
+/// `is_unquoted` would take a foreign one, which `Symbol::from_raw` can hand out and no field of
+/// a `Symbol` can rule out, so verif reports those two and nothing else can retire them.
+///
+/// invariant: self.unquoted.len() == self.names.len()
+/// invariant: self.names.len() <= u32::MAX as usize
+/// invariant: self.storage.len() <= u32::MAX as usize * 2
+/// invariant: (0..self.names.len()).all(|i| self.names[i].0 as u64 + self.names[i].1 as u64 <= self.storage.len() as u64)
+/// invariant: (0..self.buckets.len()).all(|i| self.buckets[i] as usize <= self.names.len())
+/// invariant: self.names.is_empty() || self.names.len() < self.buckets.len()
+/// invariant: self.buckets.len() <= 1 << 34
+/// invariant: (0..self.names.len()).all(|i| self.storage.is_char_boundary(self.names[i].0 as usize) && self.storage.is_char_boundary(self.names[i].0 as usize + self.names[i].1 as usize))
 pub struct Interner {
     storage: String,
     names: Vec<(u32, u32)>,
@@ -121,6 +141,10 @@ fn slot_from_name(name: &str) -> Option<u32> {
 const HASH_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const HASH_PRIME: u64 = 0x0000_0100_0000_01b3;
 
+/// The hash that a name is looked for with. Its loop needs nothing, which an
+/// invariant says for a name of any length.
+///
+/// invariant: true
 #[inline]
 fn hash_name(name: &str) -> u64 {
     let mut hash = HASH_OFFSET;
@@ -140,6 +164,14 @@ impl Interner {
     }
 
     /// Interns `name` and returns its handle.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the names take more than 4 GiB together: a handle leads to
+    /// its text by a `u32`.
+    ///
+    /// requires: self.storage.len() <= u32::MAX as usize - name.len()
+    /// requires: name.len() <= u32::MAX as usize && self.names.len() < u32::MAX as usize
     #[inline]
     pub fn intern(&mut self, name: &str) -> Symbol {
         let short = short_name_key(name);
@@ -213,6 +245,8 @@ impl Interner {
         }
     }
 
+    /// requires: self.storage.len() <= u32::MAX as usize - 11
+    /// requires: self.names.len() < u32::MAX as usize
     fn push_slot(&mut self, slot: u32) -> Symbol {
         let mut buf = [0u8; 16];
         let mut pos = LOCAL_SLOT_PREFIX.encode_utf8(&mut buf).len();
@@ -246,6 +280,13 @@ impl Interner {
 
     /// Interns the synthetic name for local `slot`, which renumbering assigns
     /// in increasing order and never needs to look up by text.
+    ///
+    /// # Panics
+    ///
+    /// Panics where [`Interner::intern`] does.
+    ///
+    /// requires: self.storage.len() <= u32::MAX as usize - 11
+    /// requires: self.names.len() < u32::MAX as usize
     pub fn intern_slot(&mut self, slot: u32) -> Symbol {
         if let Some(Some(symbol)) = self.slot_symbols.get(slot as usize) {
             return *symbol;
@@ -297,7 +338,9 @@ impl Interner {
     ///
     /// The allocation is created on the first lookup and reused afterwards.
     pub fn resolve_shared(&self, symbol: Symbol) -> Arc<str> {
-        let mut shared = self.shared.lock().expect("interner shared lock");
+        // A foreign symbol panics below before anything is added, so the table
+        // is whole even where the lock is poisoned.
+        let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(existing) = shared.get(&symbol) {
             return Arc::clone(existing);
         }
@@ -323,7 +366,7 @@ impl Interner {
         self.buckets.clear();
         self.shared
             .get_mut()
-            .expect("interner shared lock")
+            .unwrap_or_else(PoisonError::into_inner)
             .clear_for_reuse();
         self.short_cache = [None; SHORT_CACHE_LEN];
         self.slot_symbols.clear();
@@ -333,8 +376,15 @@ impl Interner {
 
     /// Grows the bucket array once for `additional` names, instead of
     /// rehashing at every doubling while they are interned one by one.
+    ///
+    /// There are no more names than handles, so there is no use in more room
+    /// than for that many.
+    ///
+    /// invariant: 64 <= capacity && self.buckets.len() <= capacity && capacity <= 1 << 34
+    /// variant: (1 << 34) - capacity
     pub fn reserve(&mut self, additional: usize) {
         let needed = self.names.len().saturating_add(additional);
+        let needed = needed.min(u32::MAX as usize);
         let mut capacity = self.buckets.len().max(64);
         while (capacity * 3) / 4 < needed {
             capacity *= 2;
@@ -352,6 +402,12 @@ impl Interner {
         }
     }
 
+    /// More than `1 << 34` buckets are never asked for: that is what doubling
+    /// gives for as many names as there are handles.
+    ///
+    /// requires: self.names.len() < capacity && capacity <= 1 << 34
+    /// invariant: self.buckets.len() == capacity
+    /// invariant: (0..self.buckets.len()).all(|i| self.buckets[i] as usize <= self.names.len())
     fn rehash(&mut self, capacity: usize) {
         self.buckets.clear();
         self.buckets.resize(capacity, 0);
@@ -362,6 +418,8 @@ impl Interner {
         }
     }
 
+    /// requires: !self.buckets.is_empty()
+    /// invariant: index < self.buckets.len()
     #[inline]
     fn find(&self, name: &str, hash: u64) -> Option<Symbol> {
         let mask = self.buckets.len() - 1;
@@ -379,6 +437,9 @@ impl Interner {
         }
     }
 
+    /// requires: !self.buckets.is_empty()
+    /// requires: symbol.0 as usize < self.names.len() && symbol.0 < u32::MAX
+    /// invariant: index < self.buckets.len()
     #[inline]
     fn insert(&mut self, symbol: Symbol, hash: u64) {
         let mask = self.buckets.len() - 1;
@@ -416,6 +477,21 @@ mod tests {
         assert_eq!(interner.len(), 2);
         assert_eq!(interner.resolve(a), "add");
         assert_eq!(interner.resolve(b), "sub");
+    }
+
+    #[test]
+    fn a_foreign_symbol_does_not_spoil_the_shared_names() {
+        let mut interner = Interner::new();
+        let symbol = interner.intern("add");
+        let shared = interner.resolve_shared(symbol);
+        std::thread::scope(|scope| {
+            let foreign = scope.spawn(|| interner.resolve_shared(Symbol::from_raw(7)));
+            assert!(foreign.join().is_err());
+        });
+        assert!(interner.shared.is_poisoned());
+        assert!(Arc::ptr_eq(&shared, &interner.resolve_shared(symbol)));
+        interner.clear();
+        assert!(interner.is_empty());
     }
 
     #[test]
