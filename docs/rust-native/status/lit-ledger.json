@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 155,
-   "PASS": 1169,
+   "FAIL": 147,
+   "PASS": 1177,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 151,
-   "PASS": 989,
+   "FAIL": 143,
+   "PASS": 997,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -3487,15 +3487,15 @@
    "rust": true
   },
   "Bitcode/upgrade-tbaa-struct-non-monotonic.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Bitcode/upgrade-tbaa-struct.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Bitcode/upgrade-tbaa.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Bitcode/upgrade-uniform-work-group-size.ll": {
@@ -3887,7 +3887,7 @@
    "rust": false
   },
   "Verifier/absolute_symbol.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/access_group.ll": {
@@ -3931,7 +3931,7 @@
    "rust": true
   },
   "Verifier/amdgpu-cc.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/amdgpu-cfs.ll": {
@@ -4087,7 +4087,7 @@
    "rust": true
   },
   "Verifier/byref.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/byval-1.ll": {
@@ -5239,7 +5239,7 @@
    "rust": true
   },
   "Verifier/structured-gep-indices-bad.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/structured-gep-indices.ll": {
@@ -5303,7 +5303,7 @@
    "rust": true
   },
   "Verifier/tbaa.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/threadlocal-pass.ll": {

@@ -2,10 +2,10 @@
 # Every IR file in llvm/test that llvm-rs and C++ LLVM treat differently.
 # upstream 5fcf0e1e3fd1
 # 49501 files, and 193 on which C++ gives no answer
-# same: 47086 (95.1%)
+# same: 47112 (95.2%)
 # text: 1808 (3.7%)
-# message: 201 (0.4%)
-# accepts: 49 (0.1%)
+# message: 182 (0.4%)
+# accepts: 42 (0.1%)
 # rejects: 357 (0.7%)
 # crash: 0 (0.0%)
 rejects Analysis/CostModel/AArch64/bitextract.ll
@@ -140,7 +140,6 @@ accepts Bitcode/upgrade-elementtype.ll
 text Bitcode/upgrade-garbage-collection-for-objc.ll
 text Bitcode/upgrade-garbage-collection-for-swift.ll
 message Bitcode/upgrade-incompatible-call-attr-prof-23.1.ll
-message Bitcode/upgrade-incompatible-func-attr-11.0.ll
 accepts Bitcode/upgrade-loop-distribute-enable.ll
 accepts Bitcode/upgrade-loop-vectorize-enable.ll
 accepts Bitcode/upgrade-loop-vectorize-predicate-enable.ll
@@ -149,8 +148,8 @@ text Bitcode/upgrade-module-flag.ll
 text Bitcode/upgrade-section-name.ll
 text Bitcode/upgrade-strip-invariant-group.ll
 message Bitcode/upgrade-tbaa-struct-non-monotonic.ll
-accepts Bitcode/upgrade-tbaa-struct.ll
-accepts Bitcode/upgrade-tbaa.ll
+message Bitcode/upgrade-tbaa-struct.ll
+message Bitcode/upgrade-tbaa.ll
 text Bitcode/upgrade-vector-splice-intrinsic.ll
 text CodeGen/AArch64/GlobalISel/arm64-irtranslator-switch.ll
 text CodeGen/AArch64/GlobalISel/atomic-anyextending-load-crash.ll
@@ -1536,7 +1535,6 @@ text CodeGen/X86/hidden-vis-3.ll
 text CodeGen/X86/hidden-vis.ll
 rejects CodeGen/X86/i128-and-beyond.ll
 rejects CodeGen/X86/implicit-null-check.ll
-accepts CodeGen/X86/inconsistent_landingpad.ll
 text CodeGen/X86/indirect-br-gep-unmerge.ll
 text CodeGen/X86/indirect-hidden.ll
 text CodeGen/X86/insertps-O0-bug.ll
@@ -1890,7 +1888,6 @@ text Object/objc-imageinfo-coff.ll
 text Object/objc-imageinfo-elf.ll
 text Object/objc-imageinfo-macho.ll
 text Object/objc-swift-mixed-imageinfo-macho.ll
-accepts SafepointIRVerifier/from-same-relocation-in-phi-nodes.ll
 text ThinLTO/X86/builtin-nostrip-aix.ll
 message ThinLTO/X86/funcimport-tbaa.ll
 text Transforms/AddDiscriminators/inlined.ll
@@ -1952,7 +1949,6 @@ text Transforms/HipStdPar/global-var-indirection-wrong-table-member-2.ll
 text Transforms/HipStdPar/global-var-indirection-wrong-table-member-count.ll
 text Transforms/HipStdPar/global-var-indirection-wrong-table-type.ll
 text Transforms/HipStdPar/global-var-indirection.ll
-message Transforms/HipStdPar/unsupported-thread-local-indirect-use.ll
 text Transforms/HotColdSplit/outline-inner-region.ll
 text Transforms/HotColdSplit/outline-outer-region.ll
 rejects Transforms/HotColdSplit/transfer-debug-info-irlayers.ll
@@ -2239,13 +2235,8 @@ message Verifier/2007-12-21-InvokeParamAttrs.ll
 accepts Verifier/2009-05-29-InvokeResult1.ll
 accepts Verifier/2009-05-29-InvokeResult2.ll
 accepts Verifier/2009-05-29-InvokeResult3.ll
-message Verifier/AMDGPU/intrinsic-amdgcn-call-whole-wave.ll
 message Verifier/AMDGPU/intrinsic-amdgpu-cs-chain.ll
-message Verifier/AMDGPU/intrinsic-prefetch.ll
-message Verifier/AMDGPU/intrinsics-av.ll
-accepts Verifier/AMDGPU/llvm.amdgcn.cooperative.atomic.ll
-message Verifier/AMDGPU/mfma-scale.ll
-message Verifier/AMDGPU/wmma-f8f6f4.ll
+message Verifier/AMDGPU/llvm.amdgcn.cooperative.atomic.ll
 message Verifier/AmbiguousPhi.ll
 message Verifier/NVPTX/compare-and-set.ll
 message Verifier/NVPTX/cp-async-bulk-g2s-cta.ll
@@ -2262,7 +2253,6 @@ accepts Verifier/aarch64-ldstxr.ll
 message Verifier/absolute_symbol.ll
 message Verifier/access_group.ll
 message Verifier/alias-scope-metadata.ll
-message Verifier/amdgpu-cc.ll
 message Verifier/amdgpu-cfs.ll
 message Verifier/amdgpu-expected-active-lanes.ll
 accepts Verifier/arm-intrinsics.ll
@@ -2271,9 +2261,7 @@ accepts Verifier/assume-bundles.ll
 message Verifier/atomics.ll
 message Verifier/bitcast-byte-constexpr-neg.ll
 message Verifier/bitextract-bitinsert-invalid-verifier.ll
-message Verifier/byref.ll
 message Verifier/call-to-non-callable-functions.ll
-message Verifier/callbr-intrinsic.ll
 message Verifier/callbr.ll
 message Verifier/callee-type-metadata.ll
 message Verifier/callees-inline-asm.ll
@@ -2311,9 +2299,6 @@ message Verifier/force-opaque-ptr.ll
 message Verifier/fpmath.ll
 message Verifier/frameescape.ll
 message Verifier/function-metadata-bad.ll
-accepts Verifier/gc_none_token.ll
-message Verifier/gc_relocate_operand.ll
-message Verifier/gc_relocate_return.ll
 message Verifier/global-var-too-big.ll
 message Verifier/guard-intrinsic.ll
 message Verifier/ident-meta1.ll
@@ -2325,7 +2310,6 @@ message Verifier/invalid-cleanuppad-chain.ll
 message Verifier/invalid-disubrange-lowerBound.ll
 message Verifier/invalid-disubrange-stride.ll
 message Verifier/invalid-disubrange-upperBound.ll
-accepts Verifier/invalid-statepoint.ll
 message Verifier/invalid-vp-intrinsics.ll
 message Verifier/invalid_intrinsic_signatures.ll
 accepts Verifier/invariant-load-metadata-invalid.ll
@@ -2336,7 +2320,6 @@ accepts Verifier/issue176674_1.ll
 accepts Verifier/issue176674_2.ll
 accepts Verifier/kcfi-operand-bundles.ll
 message Verifier/llvm.vp.is.fpclass.ll
-message Verifier/logical-pointer-required-failure.ll
 message Verifier/matrix-intrinsics.ll
 message Verifier/mdcompositetype-templateparams-tuple.ll
 message Verifier/mdcompositetype-templateparams.ll
@@ -2355,10 +2338,8 @@ message Verifier/module-flags-note-gnu-property-elf-pauthabi.ll
 message Verifier/module-flags-target-abi.ll
 message Verifier/module-flags-thread-model.ll
 message Verifier/module-flags-wchar-size.ll
-message Verifier/musttail-invalid.ll
 message Verifier/noalias-addrspace.ll
 message Verifier/noalias_scope_decl.ll
-message Verifier/nofpclass-metadata.ll
 message Verifier/nonnull.ll
 accepts Verifier/operand-bundles-wineh.ll
 message Verifier/operand-bundles.ll
@@ -2366,7 +2347,6 @@ message Verifier/pisa-kernel-calling-conv.ll
 message Verifier/preallocated-invalid.ll
 accepts Verifier/ptrauth-constant.ll
 accepts Verifier/ptrauth-operand-bundles.ll
-message Verifier/range-metadata.ll
 message Verifier/raw-sections-align.ll
 message Verifier/raw-sections-flags.ll
 message Verifier/raw-sections.ll
@@ -2374,17 +2354,11 @@ message Verifier/ref.ll
 message Verifier/reloc-none.ll
 accepts Verifier/scalable-vector-struct-gep.ll
 message Verifier/speculative-load.ll
-message Verifier/structured-gep-indices-bad.ll
 message Verifier/swifterror.ll
-message Verifier/swifttailcc-musttail.ll
-message Verifier/tailcc-musttail.ll
 message Verifier/tbaa-cyclic-access-type.ll
 message Verifier/tbaa-cyclic.ll
 message Verifier/tbaa-struct.ll
 message Verifier/tbaa.ll
-message Verifier/threadlocal.ll
-message Verifier/token1.ll
-message Verifier/tokenlike1.ll
 accepts Verifier/variadic.ll
 accepts Verifier/vector-function-abi-variant.ll
 text Verifier/verify-dwarf-no-operands.ll
